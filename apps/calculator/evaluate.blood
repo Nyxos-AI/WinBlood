@@ -1,0 +1,130 @@
+namespace calculator
+
+struct Parameters {
+    values: [f64; 26] = [1.0; 26]
+    angle: Angle = .Radians
+}
+
+priv fn Function.sample(f: Function, x: f64, angle: Angle) -> f64 {
+    let reciprocal = f.kind == .Sec || f.kind == .Csc || f.kind == .Cot
+    let sine = f.kind == .Sin || f.kind == .Csc
+    let cosine = f.kind == .Cos || f.kind == .Sec
+    let scale = if f.hyperbolic || angle == .Radians { 1.0f64 }
+                else if angle == .Degrees { std.f64.PI / 180.0 } else { std.f64.PI / 200.0 }
+    let v = if f.inverse && reciprocal { 1.0 / x } else { x }
+    if f.inverse {
+        if f.hyperbolic {
+            if sine {
+                let t = std.f64.abs(v)
+                return std.f64.copysign(std.f64.ln(t + std.f64.sqrt(t * t + 1.0)), v)
+            }
+            if cosine { return std.f64.ln(v + std.f64.sqrt(v * v - 1.0)) }
+            return 0.5 * std.f64.ln((1.0 + v) / (1.0 - v))
+        }
+        let a = if sine { std.f64.asin(v) } else if cosine { std.f64.acos(v) } else { std.f64.atan(v) }
+        return a / scale
+    }
+    let out = if f.hyperbolic {
+        if sine { std.f64.sinh(v) } else if cosine { std.f64.cosh(v) } else { std.f64.tanh(v) }
+    } else {
+        let t = v * scale
+        if sine { std.f64.sin(t) } else if cosine { std.f64.cos(t) } else { std.f64.tan(t) }
+    }
+    if reciprocal { 1.0 / out } else { out }
+}
+
+fn Unary.sample(op: Unary, x: f64, angle: Angle) -> f64 {
+    match op {
+        .Negate => -x
+        .Absolute => std.f64.abs(x)
+        .Square => x * x
+        .SquareRoot => std.f64.sqrt(x)
+        .CubeRoot => std.f64.cbrt(x)
+        .Exponential => std.f64.exp(x)
+        .Log => std.f64.log10(x)
+        .Ln => std.f64.ln(x)
+        .Floor => std.f64.floor(x)
+        .Ceil => std.f64.ceil(x)
+        .Factorial => {
+            if x < 0.0 || x > 170.0 || std.f64.floor(x) != x { return std.f64.NAN }
+            let product = 1.0f64
+            for i in 2..x.to_u64() + 1 { product *= i.to_f64() }
+            product
+        }
+        .Trig(f) => f.sample(x, angle)
+        _ => std.f64.NAN
+    }
+}
+
+// On a negative base a rational exponent has a real value precisely
+// when its reduced denominator is odd. Do not round a nearby exponent.
+fn odd_power(exponent: f64) -> Option<bool> {
+    if !std.f64.is_finite(exponent) { return .None }
+    for i in 0..32i32 {
+        let d = (2 * i + 1).to_f64()
+        let n = std.f64.round(exponent * d)
+        if n / d == exponent { return .Some(n - 2.0 * std.f64.floor(n / 2.0) != 0.0) }
+    }
+    .None
+}
+
+fn graph_power(a: f64, b: f64) -> f64 {
+    if b == 2.0 { return a * a }
+    if b == 3.0 { return a * a * a }
+    if a < 0.0 && std.f64.floor(b) != b && odd_power(b) is .Some(odd) {
+        let v = std.f64.pow(-a, b)
+        return if odd { -v } else { v }
+    }
+    std.f64.pow(a, b)
+}
+
+fn Binary.sample(op: Binary, a: f64, b: f64) -> f64 {
+    match op {
+        .Add => a + b
+        .Subtract => a - b
+        .Multiply => a * b
+        .Divide => a / b
+        .Mod => a - b * std.f64.floor(a / b)
+        .Power => graph_power(a, b)
+        .Root => {
+            if b == 0.0 { return std.f64.NAN }
+            if b == 2.0 { return std.f64.sqrt(a) }
+            if b == 3.0 { return std.f64.cbrt(a) }
+            if a < 0.0 && b - 2.0 * std.f64.floor(b / 2.0) == 1.0 { return -std.f64.pow(-a, 1.0 / b) }
+            std.f64.pow(a, 1.0 / b)
+        }
+        .LogBase => if a <= 0.0 || a == 1.0 || b <= 0.0 { std.f64.NAN } else { std.f64.ln(b) / std.f64.ln(a) }
+        _ => std.f64.NAN
+    }
+}
+
+/// For y = f(x) return y, for x = f(y) return x. Otherwise return left minus right.
+fn Formula.evaluate(f: Formula, x: f64, y: f64, params: Parameters) -> f64 {
+    let stack: [f64; 64] = [0.0; 64]
+    let n: u64 = 0
+    for op in f.code {
+        match op {
+            .Unary(action) => { stack[n - 1] = action.sample(stack[n - 1], params.angle) }
+            .Binary(action) => {
+                n -= 1
+                stack[n - 1] = action.sample(stack[n - 1], stack[n])
+            }
+            _ => {
+                stack[n] = match op {
+                    .X => x
+                    .Y => y
+                    .Literal(v) => v
+                    .Parameter(i) => params.values[i]
+                    _ => std.f64.NAN
+                }
+                n += 1
+            }
+        }
+    }
+    stack[0]
+}
+
+fn Formula.residual(f: Formula, x: f64, y: f64, params: Parameters) -> f64 {
+    let v = f.evaluate(x, y, params)
+    match f.axis { .Y => y - v, .X => x - v, .Implicit => v }
+}

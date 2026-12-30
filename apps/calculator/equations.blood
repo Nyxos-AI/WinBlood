@@ -1,0 +1,281 @@
+namespace calculator
+
+fn Limits.height(span: Limits) -> f32 { if span.expanded { 139.0 } else { 96.0 } }
+
+fn State.equations(mut s: State, mut p: pane.Pane<Spot>, at: pane.Rect) needs { pane.Ink } {
+    let count = s.graph.rows.len()
+    let lines: Vec<MathLine> = []
+    for i in 0..count {
+        let line = math_line(mut p, s.graph.rows[i].notation())
+        s.graph.rows[i].height = std.num.max(48.0, line.height + 15.0)
+        lines.push(move line)
+    }
+    let equations = s.graph.row_top(count)
+    let content = equations
+    let parameters = s.graph.variables.len()
+    if parameters != 0 { content += 25.0 }
+    for i in s.graph.variables { content += s.graph.limits[i].height() }
+    s.editor.view = at.h
+    s.editor.length = content
+    s.editor.scroll.fit(at.h, content)
+    let offset = s.editor.scroll.place(win.now())
+    if offset != s.editor.scroll.to { p.moves = true }
+    p.wheel(at, .Graph(.List(.Thumb)))
+    let placeholder = s.words.get("MathRichEditBox/PlaceholderText", "Enter an expression", "Ausdruck eingeben")
+    if p.reading { p.element(at, win.Control { role: .Pane, class_name: "ScrollViewer" }) }
+    p.within(at, { mut p =>
+        let y = at.y - offset
+        let input = ""
+        if p.reading {
+            let list = pane.rect(at.x, y, at.w, content)
+            input = s.spoken("EquationInputList", "Function input", "Funktionseingabe")
+            p.element(list, win.Control { role: .Group, name: s.spoken("EquationInputPanel", "Function input panel", "Funktionseingabebereich") })
+            p.element(pane.Rect { h: equations, ..list }, win.Control { role: .List, name: input.clone(), automation_id: "EquationInputList" })
+        }
+        for i in 0..count {
+            let h = s.graph.rows[i].height
+            let r = pane.rect(at.x + 5.0, y, at.w - 10.0, h - 2.0)
+            if p.reading {
+                p.element(pane.rect(r.x - 1.0, r.y, r.w + 2.0, h), win.Control { role: .ListItem, name: input.clone(), selectable: false })
+                p.element(r, win.Control { role: .Group, automation_id: "EquationInputButton", name: input.clone() })
+            }
+            s.equation(mut p, i, r, placeholder, lines[i])
+            y += h
+        }
+        if parameters != 0 {
+            p.fill(pane.rect(at.x + 12.0, y + 12.0, at.w - 24.0, 1.0), s.theme.divider())
+            if p.reading {
+                let area = pane.rect(at.x, y + 25.0, at.w, at.y + content - offset - y - 25.0)
+                p.element(area, win.Control { role: .List, name: s.spoken("VariableListView", "Variable list", "Variablenliste") })
+            }
+            y += 28.0
+            for slot in 0..parameters {
+                let i = s.graph.variables[slot]
+                let h = s.graph.limits[i].height()
+                s.variable(mut p, i, pane.rect(at.x + 5.0, y, at.w - 10.0, h - 6.0))
+                y += h
+            }
+        }
+    }, true)
+    if content > at.h {
+        s.theme.scroll_bar(mut p, at.within(1.0), content - 2.0, offset, { part => .Graph(.List(part)) }, .Right, .Long, true)
+    }
+}
+
+fn State.function_badge(s: State, mut p: pane.Pane<Spot>, at: pane.Rect, i: u64, empty: bool) needs { pane.Ink } {
+    let row = s.graph.rows[i]
+    let hidden = !row.shown || empty
+    let color = curve_color(row.color, s.theme.dark && s.settings.match_graph)
+    let ink: u32 = if hidden { s.theme.pick(0xFFFFFFFF, 0xC5FFFFFF) }
+        else if row.color == 10 || row.color == 4 || s.theme.dark && s.settings.match_graph && row.color == 13 { 0xFF000000 } else { 0xFFFFFFFF }
+    p.as_is({ mut p => p.round(at, 4.0, if hidden { s.theme.pick(0xFF999999, 0x66FFFFFF) } else { color }) })
+    label(mut p, at, "ƒ", pane.Font { size: 20.0, ..fluent.BODY }, ink)
+    if !empty {
+        let n = row.number
+        let mid = at.y + at.h / 2.0
+        p.text("$n", fluent.CAPTION, ink, pane.rect(at.x + 27.0, mid + 1.0, 17.0, 17.0))
+        if p.reading {
+            let w = std.f32.ceil(p.width("$n", fluent.CAPTION))
+            let label = pane.rect(at.x + std.f32.floor(30.0 - w / 2.0), mid + 2.0, w, 15.0)
+            let key = if s.editor.analysis.is_some() { "" } else { "FunctionNumberLabelTextBlock" }
+            p.element(label, win.Control { role: .Text, automation_id: key, name: "$n" })
+        }
+    }
+}
+
+priv fn State.equation(mut s: State, mut p: pane.Pane<Spot>, i: u64, at: pane.Rect, placeholder: str, line: MathLine) needs { pane.Ink } {
+    let id = Spot.Graph(.Input(i))
+    let editing = p.focus == .Some(id)
+    let palette = s.editor.popup == .Some(.Palette(i))
+    let over = palette || p.is_over(at.within(1.0))
+    let empty = s.graph.placeholder(i)
+    let prompt = empty || editing && s.graph.rows[i].input.text == ""
+    let failed = s.graph.rows[i].error.is_some()
+    let error = failed && !editing
+    let color = curve_color(s.graph.rows[i].color, s.theme.dark && s.settings.match_graph)
+    let t = s.theme
+    let border = if error { t.pick(0xFFFF4B52, 0xFFFF99A4) } else if empty { t.pick(0xFF999999, 0xFF777777) } else { color }
+    let fill = if error { t.pick(0x22FF0000, 0x33FF6464) } else if editing { t.pick(0xFFFFFFFF, 0xFF1F1F1F) } else { t.card_fill() }
+    p.round(at, 4.0, fill)
+    if over || editing || error { p.ring(at, 4.0, border) }
+    let inset = if failed { 1.0f32 } else { 0.0f32 }
+    let badge = pane.rect(at.x + inset, at.y + 1.0, 44.0, at.h - 2.0)
+    let show_id = Spot.Graph(.Show(i))
+    let lit = if empty { COLD } else { p.spot(badge, show_id, false) }
+    if !empty && i == s.graph.current && p.stop(show_id) { t.focus(mut p, badge) }
+    if p.reading {
+        let show = !s.graph.rows[i].shown
+        let number = s.graph.rows[i].number
+        let name = if show { s.words.get("showEquationButtonAutomationName", "Show equation %1", "Gleichung %1 anzeigen") }
+                   else { s.words.get("hideEquationButtonAutomationName", "Hide equation %1", "Gleichung %1 ausblenden") }
+        let control = win.Control { name: name.replace("%1", "$number"), automation_id: "EquationButton", role: .Toggle, invoke: false, selected: show, disabled: empty }
+        p.element(badge, move control, if empty { .None } else { .Some(show_id) })
+    }
+    s.function_badge(mut p, badge, i, empty)
+    if !empty {
+        if lit.over { p.round(badge, 4.0, t.hover()) }
+        s.tip(mut p, show_id)
+    }
+    let actions = if prompt { 0u64 } else if editing { 1u64 } else if error { 2u64 } else if over { 3u64 } else { 0u64 }
+    let tools = if error { 72.0f32 } else { 40.0 * actions.to_f32() }
+    let input = pane.rect(badge.x + 44.0, badge.y, at.w - 45.0 - inset - tools, badge.h)
+    let _ = p.spot(input, id)
+    if i == s.graph.current { let _ = p.stop(id) }
+    let line_at = pane.rect(input.x + 10.0, input.y, input.w - 20.0, input.h)
+    if prompt { p.text(placeholder, fluent.BODY, t.text_secondary(), pane.Rect { y: at.y + 13.0, ..line_at }) }
+    if !empty || editing || p.reading {
+        if p.reading {
+            let name = s.spoken("MathRichEditBox", "Open the context menu for available actions", "Öffnen des Kontextmenüs für verfügbare Aktionen")
+            line.read(mut p, id, line_at, win.Control { name, automation_id: "MathRichEditBox" }, mut s.graph.rows[i].input, editing, t.text())
+        }
+        let field = s.graph.rows[i].input
+        line.draw(mut p, line_at, t.text(), t.accents[3], if editing { .Some((field.caret, field.anchor)) } else { .None }, s.editor.lit)
+    }
+    for col in 0..actions {
+        let warning = error && col == 1
+        let width = if warning { 32.0f32 } else { 40.0f32 }
+        let r = pane.rect(at.x + at.w - 40.0 * col.to_f32() - width - 1.0, at.y + (at.h - 40.0) / 2.0, width - 1.0, 40.0)
+        let (part, icon) = if editing { (GraphPart.Clear, "\u{E947}") }
+            else if col == 0 { (GraphPart.Erase(i), "\u{E74D}") }
+            else if error { (GraphPart.Warning(i), "\u{F736}") }
+            else if col == 1 { (GraphPart.Palette(i), "\u{E790}") }
+            else { (GraphPart.Analyze(i), "\u{E945}") }
+        let lit = p.spot(r, .Graph(part), !warning && !palette)
+        if !warning { t.subtle(mut p, r, lit) }
+        label(mut p, r, icon, fluent.glyphs(if warning { 16.0 } else { 14.0 }), if warning { t.pick(0xFFC42B1C, 0xFFFF99A4) } else { t.text_of(lit) })
+        s.tip(mut p, .Graph(part))
+    }
+}
+
+fn Parameter.font(part: Parameter) -> pane.Font {
+    if part == .Value { pane.Font { size: 14.0, ..VARIABLE } } else { fluent.CAPTION }
+}
+
+fn Parameter.inset(part: Parameter, mut p: pane.Pane<Spot>, width: f32, text: str) -> f32 needs { pane.Ink } {
+    let pad = if part == .Value { 1.0f32 } else { 2.0f32 }
+    if part == .Value && width >= 100.0 { return pad }
+    std.f32.max(pad, std.f32.floor((width - p.width(text, part.font())) / 2.0))
+}
+
+priv fn State.parameter_label(s: State, i: u64, part: Parameter) -> str {
+    if s.editor.changing == .Some(.Parameter(i, part)) { s.editor.value.text.clone() }
+    else { s.graph.parameter_text(i, part) }
+}
+
+priv fn State.parameter_box(mut s: State, mut p: pane.Pane<Spot>, at: pane.Rect, i: u64, part: Parameter, text: str) needs { pane.Ink } {
+    let id = GraphPart.Parameter(i, part)
+    let lit = p.spot(at, .Graph(id))
+    let _ = p.stop(.Graph(id))
+    let on = s.editor.changing == .Some(id)
+    let font = part.font()
+    if p.reading {
+        let (key, en, de) = match part {
+            .Value => ("ValueTextBox", "Variable value textbox", "Textfeld für Variablenwert")
+            .Min => ("MinTextBox", "Variable minimum value textbox", "Textfeld für den Variablenminimalwert")
+            .Max => ("MaxTextBox", "Variable maximum value textbox", "Textfeld für den Variablenmaximalwert")
+            .Step => ("StepTextBox", "Variable step value textbox", "Textfeld für den Variableninkrementalwert")
+        }
+        let name = s.spoken("Variable$key", en, de)
+        p.describe(.Graph(id), win.Control { role: .Edit, name, automation_id: key, value: text.clone() })
+    }
+    if lit.over || on { s.theme.subtle(mut p, at, lit) }
+    let ink = if on { s.theme.accent() } else { s.theme.pick(0x36000000, 0x66FFFFFF) }
+    p.fill(p.row(at, -1), ink)
+    let x = part.inset(mut p, at.w, text)
+    let y = if part == .Value { 10.0f32 } else { 16.0f32 }
+    let clear = on && part == .Value && at.w >= 100.0
+    let field = pane.rect(at.x + x, at.y + y, at.w - x - (if clear { 33.0 } else { 1.0 }), if part == .Value { 20.0 } else { 16.0 })
+    if clear {
+        let button = pane.rect(at.x + at.w - 32.0, at.y, 32.0, 32.0)
+        let hit = p.spot(button, .Graph(.ClearValue), false)
+        s.theme.subtle(mut p, button, hit)
+        label(mut p, button, "\u{E711}", fluent.glyphs(12.0), s.theme.text_secondary())
+    }
+    if on {
+        s.editor.value.fit(mut p, field.w, font)
+        s.editor.value.draw(mut p, field, font, s.theme.text(), true, s.theme.accent())
+    } else {
+        p.within(field, { mut p =>
+            p.text(text, font, s.theme.text(), pane.Rect { w: p.width(text, font) + 4.0, ..field })
+        })
+    }
+}
+
+priv fn State.variable(mut s: State, mut p: pane.Pane<Spot>, i: u64, at: pane.Rect) needs { pane.Ink } {
+    let t = s.theme
+    let letter = s.graph.names[i].clone()
+    let span = s.graph.limits[i]
+    let v = s.graph.params.values[i]
+    if p.reading {
+        let item = s.words.get("VariableListViewItem", "Variable %1 list item", "%1-Listenelement der Variablen").replace("%1", letter)
+        p.element(pane.rect(at.x - 4.0, at.y - 3.0, at.w + 8.0, at.h + 6.0), win.Control { role: .ListItem, name: item.clone(), selectable: false })
+        p.element(at, win.Control { role: .Group, name: item })
+    }
+    let _ = p.spot(at, .Graph(.VariableArea(i)), false)
+    p.round(at, 4.0, t.card_fill())
+    let name_width = std.num.max(16.0, std.f32.ceil(p.width(letter, VARIABLE)))
+    let name_at = pane.rect(at.x + 20.0, at.y + 9.0, name_width, 22.0)
+    let equal_at = pane.rect(at.x + name_width + 26.0, at.y + 9.0, 16.0, 22.0)
+    p.text(letter, VARIABLE, t.text(), name_at)
+    p.text("=", VARIABLE, t.text(), equal_at)
+    if p.reading {
+        p.element(name_at, win.Control { role: .Text, name: letter })
+        p.element(equal_at, win.Control { role: .Text, name: "=" })
+    }
+    let value = s.parameter_label(i, .Value)
+    let w = std.f32.max(32.0, std.f32.ceil(p.width(value, fluent.TYPED)))
+    if w >= 70.0 && s.editor.changing == .Some(.Parameter(i, .Value)) { w += 32.0 }
+    w = std.f32.clamp(w, 32.0, std.f32.max(32.0, at.w - name_width - 60.0))
+    s.parameter_box(mut p, pane.rect(at.x + name_width + 48.0, at.y, w, 32.0), i, .Value, value)
+    let part = ((v - span.low) / (span.high - span.low)).to_f32()
+    let track = pane.rect(at.x + 20.0, at.y + 32.0, at.w - 40.0, 32.0)
+    let tip = graph_number(v)
+    let decimals = graph_number(span.step)
+    if (try decimals.find(".")).ok() is .Some(point) && !decimals.contains("e") {
+        if !tip.contains(".") { tip.push(".") }
+        let start = tip.find(".") ?? tip.len()
+        while tip.len() - start < decimals.len() - point { tip.push("0") }
+    }
+    t.slider(mut p, track, part, .Graph(.Track(i)), .Graph(.Thumb(i)), tip)
+    if p.reading {
+        let name = s.spoken("VariableValueSlider", "Variable value slider", "Variablenwert-Schieberegler")
+        let range = win.Range { min: span.low, max: span.high, small: span.step, large: 10.0, inset: 9.0, value: v }
+        let id = Spot.Graph(.Track(i))
+        p.describe(id, win.Control { role: .Slider, name, range, invoke: false })
+        if p.place(id) is .Some(b) && b.h == p.snap(track.h) && (part == 0.0 || part == 1.0) {
+            let left = if part == 0.0 { track.x - 2.0 } else { track.x }
+            p.bounds(id, pane.Rect { x: left, w: track.w + 2.0, ..track })
+        }
+    }
+    if span.expanded {
+        for (x, which, key, en, de) in [
+            (at.x + 49.0, Parameter.Min, "MinTextBlock/Text", "Min", "Min.")
+            (at.x + at.w / 2.0 + 6.0, Parameter.Step, "StepTextBlock/Text", "Step", "Schritt")
+            (at.x + at.w - 50.0, Parameter.Max, "MaxTextBlock/Text", "Max", "Max.")
+        ] {
+            let text = s.words.get(key, en, de)
+            let width = std.f32.ceil(p.width(text, fluent.CAPTION))
+            let number = s.parameter_label(i, which)
+            let room = std.f32.max(30.0, (at.w - 40.0) / 3.0 - width - 5.0)
+            let field_w = std.f32.clamp(std.f32.ceil(p.width(number, fluent.CAPTION)) + 4.0, 30.0, room)
+            let left = match which {
+                .Max => x + 30.0 - field_w
+                .Step => x + std.f32.floor((30.0 - field_w) / 2.0)
+                _ => x
+            }
+            let label_at = pane.rect(left - 5.0 - width, at.y + 74.0, width, 16.0)
+            p.label(text, fluent.CAPTION, t.text_secondary(), label_at, "", .Right)
+            s.parameter_box(mut p, pane.rect(left, at.y + 58.0, field_w, 35.0), i, which, number)
+        }
+    }
+    let r = pane.rect(at.x + std.f32.floor(at.w / 2.0) - 15.0, at.y + at.h - 26.0, 31.0, 20.0)
+    let id = Spot.Graph(.Limits(i))
+    let lit = s.button(mut p, r, id)
+    if p.reading {
+        let name = s.spoken("VariableAreaSettings", "Variable options", "Variable Optionen")
+        p.describe(id, win.Control { role: .Toggle, invoke: false, name, automation_id: "VariableAreaSettings", selected: span.expanded })
+    }
+    t.subtle(mut p, r, lit)
+    label(mut p, r, if span.expanded { "\u{E70E}" } else { "\u{E70D}" }, fluent.glyphs(8.0), t.text_secondary())
+    s.tip(mut p, id)
+}

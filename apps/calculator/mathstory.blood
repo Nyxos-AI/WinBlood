@@ -1,0 +1,130 @@
+namespace calculator
+
+// A submitted equation has one caret stop for each character and object
+// boundary. The field keeps the object kind in a reserved noncharacter.
+// UI Automation sees RichEdit's common start, separator and end instead.
+fn math_marker(c: u32) -> bool { c >= 0xFDD0 && c <= 0xFDEF }
+
+fn structured(text: str) -> bool {
+    for c in text.chars() { if math_marker(c) { return true } }
+    false
+}
+
+fn Notation.editable(n: Notation) -> str {
+    let b = std.bytes.Bytes.new()
+    for sign in n.signs {
+        let c = match sign.part {
+            .Pair => if sign.glyph == '(' { 0xFDD0u32 } else { 0xFDD1u32 }
+            .Fraction => 0xFDD2u32
+            .Power => 0xFDD3u32
+            .Subscript => 0xFDD4u32
+            .Radical => 0xFDD5u32
+            .End if sign.glyph == ')' => 0xFDD6u32
+            .End if sign.glyph == '|' => 0xFDD7u32
+            _ => sign.unit()
+        }
+        let _ = b.push_scalar(c)
+    }
+    std.bytes.Bytes.into_str(move b) ?? ""
+}
+
+priv fn edited_sign(c: u32, byte: u64) -> Sign {
+    let (part, glyph) = match c {
+        0xFDD0u32 => (MathPart.Pair, 40u32)
+        0xFDD1u32 => (MathPart.Pair, 124u32)
+        0xFDD2u32 => (MathPart.Fraction, 0u32)
+        0xFDD3u32 => (MathPart.Power, 0u32)
+        0xFDD4u32 => (MathPart.Subscript, 0u32)
+        0xFDD5u32 => (MathPart.Radical, 0x221Au32)
+        0xFDD6u32 => (MathPart.End, 41u32)
+        0xFDD7u32 => (MathPart.End, 124u32)
+        0xFDEEu32 => (MathPart.Split, 0u32)
+        0xFDEFu32 => (MathPart.End, 0u32)
+        _ => (MathPart.Text, c)
+    }
+    Sign { byte, glyph, part }
+}
+
+fn math_story(text: str) -> Notation {
+    let n = Notation { bytes: text.len(), linear: false }
+    let byte = 0u64
+    for c in text.chars() {
+        n.signs.push(edited_sign(c, byte))
+        byte += if c <= 127 { 1 } else if c <= 0x7FF { 2 } else if c <= 0xFFFF { 3 } else { 4 }
+    }
+    n
+}
+
+// A selection that crosses a boundary owns the whole object. A selection
+// inside either argument is independent of its parent.
+fn Notation.enclose(n: Notation, from: u64, to: u64) -> (u64, u64) {
+    let (a, b) = (from, to)
+    if a == b { return (a, b) }
+    let stack: Vec<(u64, bool)> = []
+    for sign in n.signs {
+        let hit = sign.byte >= from && sign.byte < to
+        match sign.part {
+            .Text => {}
+            .End => {
+                let (start, select) = stack.pop() ?? { break }
+                if hit || select {
+                    a = std.num.min(start, a)
+                    b = std.num.max(sign.byte + 3, b)
+                }
+            }
+            .Split => if hit && !stack.is_empty() { stack[stack.len() - 1].1 = true }
+            _ => stack.push((sign.byte, hit))
+        }
+    }
+    (a, b)
+}
+
+fn Equation.enclose(mut row: Equation) -> bool {
+    let (a, b) = row.input.chosen()
+    if a == b || !structured(row.input.text[a..b]) { return false }
+    let (left, right) = math_story(row.input.text).enclose(a, b)
+    if a == left && b == right { return false }
+    if row.input.caret == a { row.input.caret = left; row.input.anchor = right }
+    else { row.input.caret = right; row.input.anchor = left }
+    true
+}
+
+// Read the field again only after an edit. Explicit grouping prevents a
+// newly entered digit from escaping a denominator or exponent.
+priv fn Notation.expression(n: Notation, mut i: u64, atom: bool = false) -> str {
+    let out = std.bytes.Bytes.new()
+    while i < n.signs.len() {
+        let mark = n.signs[i]
+        if mark.part is .End | .Split { break }
+        i += 1
+        if mark.part == .Text {
+            let _ = out.push_scalar(plain_letter(mark.glyph))
+        } else {
+            let a = n.expression(mut i)
+            if i >= n.signs.len() { break }
+            let second = n.signs[i].part == .Split
+            i += 1
+            let b = if second { n.expression(mut i) } else { "" }
+            if second && i < n.signs.len() { i += 1 }
+            if b == "" && mark.part is .Power | .Fraction { b = "1" }
+            let source = match mark.part {
+                .Pair => if mark.glyph == '|' { "|$a|" } else { "($a)" }
+                .Fraction => "($a)/($b)"
+                .Power => "$a^($b)"
+                .Radical => if a == "" { "sqrt($b)" } else { "root($b;$a)" }
+                .Subscript if a == "log" => "log($b;${n.expression(mut i, true)})"
+                .Subscript => "${a}_$b"
+                _ => ""
+            }
+            out.push_str(source)
+        }
+        if atom { break }
+    }
+    std.bytes.Bytes.into_str(move out) ?? ""
+}
+
+fn math_expression(text: str) -> str {
+    if !structured(text) { return text.clone() }
+    let i = 0u64
+    math_story(text).expression(mut i)
+}

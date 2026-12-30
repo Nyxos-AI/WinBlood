@@ -1,0 +1,128 @@
+namespace calculator
+
+/// Estimate a period from three complete turns on the half-unit sample grid.
+/// The starting phase of cosine and secant is half a cycle ahead.
+priv fn Fit.trig(f: Fit, e: Elementary, op: Function, angle: Angle) -> Bounds {
+    let half = match angle { .Radians => std.f64.PI, .Degrees => 180.0f64, .Grads => 200.0f64 }
+    let factor = std.f64.abs(e.a)
+    let frequency = std.f64.abs(e.b)
+    let axis = -e.c / e.b
+    if op.hyperbolic {
+        let edge = std.f64.ceil(2.0 * std.f64.ln(20.0 / (factor * frequency))) / (2.0 * frequency)
+        let rise = factor * std.f64.sinh(edge * frequency)
+        if op.kind == .Sin { return f.window(axis, e.d, 5.5, 1.4 * rise) }
+        if op.kind == .Cos {
+            let top = factor * std.f64.cosh(edge * frequency)
+            let y = 0.45 * top + 0.05 * factor
+            return f.window(axis, e.d + std.f64.copysign(y, e.a), 5.5, 0.77 * top - 0.07 * factor)
+        }
+        return f.window(axis, e.d, 5.5, 1.4 * factor)
+    }
+    if op.inverse {
+        if op.kind == .Sin { return f.window(axis, e.d, 1.4 / frequency, 0.6 * half * factor) }
+        if op.kind == .Cos {
+            return f.window(axis, e.d + 0.45 * half * e.a, 1.4 / frequency, 0.66 * half * factor)
+        }
+        return f.window(axis, e.d, 7.833333333333 / frequency, 0.7 * half * factor)
+    }
+    let cosine = op.kind == .Cos || op.kind == .Sec
+    let turns = 4.0 * half / frequency
+    let phase = if cosine { turns / 2.0 } else { 0.0 }
+    let steps = std.f64.floor(3.0 * turns + phase + 0.75) - std.f64.floor(phase + 0.75)
+    let dx = 0.5 + steps / 3.0
+    if op.kind == .Tan || op.kind == .Cot {
+        dx = 0.5 + std.f64.round(6.0 * turns) / 6.0
+        let extra = if op.kind == .Tan { 0.0084 * frequency } else { 0.0 }
+        return f.window(0.0, e.d, dx, dx * f.aspect + extra)
+    }
+    // Once a full turn spans fewer than two samples, the period is ambiguous.
+    if turns < 2.0 { dx = 5.5 }
+    let dy = 1.4 * factor
+    if dx > 40.0 * factor { dy = 3.0 * factor }
+    else { dy = std.f64.max(dx * f.aspect, dy) }
+    if op.kind == .Sec { dy += 0.274 * factor }
+    if dx <= 40.0 * factor { dx = dy / f.aspect }
+    let y = if std.f64.abs(e.d) <= factor { 0.0 } else { 0.55 * e.d + std.f64.copysign(0.46 * factor, e.d) }
+    f.area(0.0, y, dx, dy)
+}
+
+/// The slow end of a monotone curve ceases to contribute once consecutive
+/// half-unit samples have nearly the same slope.
+priv fn Fit.exponential(f: Fit, e: Elementary) -> Bounds {
+    let magnitude = std.f64.abs(e.a) * std.f64.exp(e.c)
+    let k = std.f64.abs(e.b)
+    let steep = slope_limit({ x => k * magnitude * std.f64.exp(k * x) })
+    let low = -0.5f64
+    while low > -90.0 && magnitude * k * (std.f64.exp(k * (low + 0.5)) - std.f64.exp(k * low)) > 0.0025 { low -= 0.5 }
+    let high = magnitude * std.f64.exp(k * steep)
+    let tail = magnitude * std.f64.exp(k * low)
+    let sign = std.f64.copysign(1.0, e.a)
+    let lift = sign * e.d
+    let y = 0.45 * high + 0.05 * tail + 0.5 * lift
+    let dy = 0.77 * high - 0.07 * tail + 0.7 * std.f64.abs(lift)
+    if lift + tail <= 0.0 {
+        y = 0.5 * (high + tail) + lift
+        dy = 0.7 * (high - tail)
+    } else if high > 30.0 && tail < 1.0 && lift == 0.0 {
+        let (mid, height) = tick_margins(0.0, high)
+        y = mid
+        dy = height
+    }
+    let dx = std.f64.max(5.5, dy / f.aspect)
+    if dy < dx * f.aspect { y += 0.8 * (dx * f.aspect - dy) }
+    let x = (low + steep) / 3.0
+    if (-x > 0.1 * dx || lift > 0.0) && (steep >= 1.0 || steep < 0.75) {
+        x = std.f64.min(x, 0.5 * (x + steep - 0.8 * dx))
+    }
+    f.window(std.f64.copysign(1.0, e.b) * x, sign * y, dx, dy)
+}
+
+/// The flat tail fixes the horizontal interval. The sampled log curve sits
+/// one tenth of the chart height below the top, reflected for a negative scale.
+priv fn Fit.logarithm(f: Fit, e: Elementary) -> Bounds {
+    let decimal = e.op is .Some(.Log)
+    let scale = if decimal { e.a / std.f64.ln(10.0) } else { e.a }
+    let edge = tail_width({ t => scale / t })
+    let dx = 0.75 * edge + 0.5
+    let dy = std.f64.max(dx * f.aspect, 2.0 * std.f64.abs(scale))
+    let x = -e.c / e.b + std.f64.copysign(0.7 * edge - 0.5, e.b)
+    let anchor = e.a * (if decimal { 1.604943979186 } else { 3.089548957259 })
+    let y = e.d + scale * std.f64.ln(std.f64.abs(e.b)) + anchor - std.f64.copysign(0.8 * dy, scale)
+    f.window(x, y, dx, dy)
+}
+
+fn Fit.function(f: Fit, e: Elementary, angle: Angle, both: bool) -> Option<Bounds> {
+    if e.a == 0.0 { return .Some(f.level(e.d)) }
+    if e.power != 1.0 { return .None }
+    let .Some(op) = e.op else { return .Some(f.line(e.a, e.d, both)) }
+    let sign = std.f64.copysign(1.0, e.b)
+    let x = -e.c / e.b
+    let view = match op {
+        .Exponential => f.exponential(e)
+        .Trig(t) => f.trig(e, t, angle)
+        .Absolute => {
+            let dy = std.f64.max(5.5 * f.aspect, 5.0 * std.f64.abs(e.a * e.b))
+            f.window(x, e.d + std.f64.copysign(0.8 * dy - 0.5, e.a), 5.5, dy)
+        }
+        .SquareRoot => {
+            let dy = std.f64.max(5.5 * f.aspect, 2.0 * std.f64.abs(e.a))
+            f.window(x + 4.0 * sign, e.d + std.f64.copysign(0.8 * dy - 0.515, e.a), 5.5, dy)
+        }
+        .CubeRoot => f.odd_root(x, e.d, std.f64.abs(e.a) * std.f64.cbrt(std.f64.abs(e.b)), 3)
+        .Ln | .Log => f.logarithm(e)
+        _ => return .None
+    }
+    if both {
+        let other = f.transpose()
+        if op is .Exponential {
+            let inverse = Elementary { op: .Some(.Ln), a: 1.0 / e.b, b: 1.0 / e.a, c: -e.d / e.a, d: x }
+            return .Some(view.join(other.logarithm(inverse)))
+        }
+        if op is .SquareRoot | .CubeRoot {
+            let n = if op is .SquareRoot { 2i32 } else { 3i32 }
+            let a = 1.0 / (e.b * std.f64.pow(e.a, n.to_f64()))
+            return .Some(view.join(other.power(PowerCurve { a, n, x: e.d, y: x })))
+        }
+    }
+    .Some(view)
+}

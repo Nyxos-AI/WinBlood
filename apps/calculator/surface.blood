@@ -1,0 +1,269 @@
+namespace calculator
+
+fn State.message(mut s: State, reason: Fault) -> str needs { win.Sys } {
+    let (key, en, de) = match reason {
+        .DivideByZero => ("99", "Cannot divide by zero", "Teilen durch 0 nicht möglich")
+        .Undefined => ("101", "Result is undefined", "Ergebnis ist undefiniert")
+        .Invalid => ("100", "Invalid input", "Ungültige Eingabe")
+        .Overflow => ("107", "Overflow", "Überlauf")
+        .NoResult => ("108", "Result not defined", "Ergebnis nicht definiert")
+    }
+    s.words.get("/CEngineStrings/$key", en, de)
+}
+
+fn State.tip(mut s: State, mut p: pane.Pane<Spot>, id: Spot) needs { pane.Ink } {
+    let seen = p.explains(id) ?? { return }
+    if id is .Graph(.Warning(i)) {
+        let (key, en, de) = match s.graph.rows[i].error {
+            .Some(.TooComplex) => ("TooComplexToSolve", "This function is too complex to graph", "Diese Funktion ist zu komplex.")
+            .Some(.Unsupported) => ("GeneralError", "The equation could not be graphed", "Der Graph der Gleichung konnte nicht dargestellt werden.")
+            .Some(.InvalidToken) => ("InvalidToken", "Invalid characters in the expression", "Ungültige Zeichen im Ausdruck.")
+            .Some(.Imaginary) => ("CannotUseIInReal", "\"i\" and \"I\" cannot be used as variable names", "„i“ und „I“ können nicht als Variablennamen verwendet werden.")
+            .Some(.MissingOpen) => ("ParenthesisMismatch", "The equation is missing an opening parenthesis", "In der Gleichung fehlt eine öffnende Klammer.")
+            _ => ("UnexpectedToken", "Unexpected characters in the expression", "Unerwartete Zeichen im Ausdruck.")
+        }
+        s.theme.tip(mut p, id, seen, .Above, s.words.get(key, en, de))
+        return
+    }
+    let (key, en, de) = match id {
+        .Browse if s.nav.open => ("", "Close navigation", "Navigation schließen")
+        .Browse => ("", "Open navigation", "Navigation öffnen")
+        .Compact if s.compact => ("ExitAlwaysOnTopButton", "Back to full view (Alt+Down)", "Zurück zur Vollansicht (Alt+Nach-unten)")
+        .Compact => ("EnterAlwaysOnTopButton", "Keep on top (Alt+Up)", "Immer im Vordergrund (Alt+Nach-oben)")
+        .History => ("HistoryButton", "History (Ctrl+H)", "Verlauf (Strg+H)")
+        .Graph(.Trace) if s.editor.chart.tracking => ("disableTracingButtonToolTip", "Stop tracing", "Erfassung beenden")
+        .Graph(.Trace) => ("enableTracingButtonToolTip", "Start tracing", "Erfassung starten")
+        .Graph(.Share) => ("shareButton", "Share", "Teilen")
+        .Graph(.Options) => ("graphSettingsButton", "Graph options", "Diagrammoptionen")
+        .Graph(.Zoom(true)) => ("zoomInButton", "Zoom in (Ctrl + plus)", "Vergrößern (Strg + Plus)")
+        .Graph(.Zoom(false)) => ("zoomOutButton", "Zoom out (Ctrl + minus)", "Verkleinern (Strg + Minus)")
+        .Graph(.Fit) => ("graphViewButton", "Refresh view automatically (Ctrl + 0)", "Ansicht automatisch aktualisieren (Strg + 0)")
+        .Graph(.Show(i)) if s.graph.rows[i].shown => ("hideEquationButtonToolTip", "Hide equation", "Gleichung ausblenden")
+        .Graph(.Show(_)) => ("showEquationButtonToolTip", "Show equation", "Gleichung einblenden")
+        .Graph(.Analyze(_)) => ("functionAnalysisButton", "Analyze function", "Funktion analysieren")
+        .Graph(.Back) => ("equationAnalysisBack", "Back to function list", "Zurück zur Funktionsliste")
+        .Graph(.Palette(_)) => ("colorChooserButton", "Change equation style", "Gleichungsstil ändern")
+        .Graph(.Erase(_)) => ("removeButton", "Remove equation", "Gleichung entfernen")
+        .Graph(.Limits(_)) => ("VariableAreaSettings", "Toggle variable options", "Variablenoptionen umschalten")
+        .Memories => ("MemoryButton", "Memory", "Speicher")
+        .Bits(false) => ("fullKeypad", "Full keypad", "Volltastatur")
+        .Bits(true) => ("bitFlip", "Bit toggling keypad", "Tastatur zum Umschalten in Bitmodus")
+        .Empty if s.shelf.memory => ("ClearMemory", "Clear all memory (Ctrl+L)", "Speicher löschen (Strg+L)")
+        .Empty => ("ClearHistory", "Clear all history", "Gesamtverlauf löschen")
+        .Change(_, .Remove) => ("ClearMemoryItemButton", "Clear memory item", "Element im Speicher löschen")
+        .Change(_, .Add) => ("MemPlusItem", "Add to memory item", "Zum Wert im Speicher addieren")
+        .Change(_, .Subtract) => ("MemMinusItem", "Subtract from memory item", "Vom Wert im Speicher subtrahieren")
+        .Memorize(.Clear) => ("ClearMemoryButton", "Clear all memory (Ctrl+L)", "Speicher löschen (Strg+L)")
+        .Memorize(.Recall) => ("MemRecall", "Memory recall (Ctrl+R)", "Speicher abrufen (Strg+R)")
+        .Memorize(.Store) => ("memButton", "Memory store (Ctrl+M)", "Speichern (Strg+M)")
+        .Memorize(.Add) => ("MemPlus", "Memory add (Ctrl+P)", "Zum Speicher addieren (Strg+P)")
+        .Memorize(.Subtract) => ("MemMinus", "Memory subtract (Ctrl+Q)", "Vom Speicher subtrahieren (Strg+Q)")
+        _ => { return }
+    }
+    let resource = if key == "" || key.ends_with("ToolTip") { key } else { "$key/[using:Windows.UI.Xaml.Controls]ToolTipService/ToolTip" }
+    s.theme.tip(mut p, id, seen, .Above, s.words.get(resource, en, de))
+}
+
+const COLD: pane.Lit = pane.Lit { over: false, down: false }
+
+fn State.button(s: State, mut p: pane.Pane<Spot>, at: pane.Rect, id: Spot, enabled: bool = true) -> pane.Lit {
+    if !enabled {
+        if id == .Memories { let _ = p.spot(at, id, false) }
+        return COLD
+    }
+    let lit = p.spot(at, id)
+    // The graph's on-screen keys type into the current equation without taking Tab stops.
+    if s.nav.page == .Graph && id.keypad() { return lit }
+    if p.stop(id) {
+        p.ring(at.within(-3.0), 7.0, s.theme.text(), 2.0)
+        p.ring(at.within(-1.0), 5.0, s.theme.pick(0xFFFFFFFF, 0xFF000000))
+    }
+    if s.flash == .Some(id) { return pane.Lit { over: true, down: true } }
+    lit
+}
+
+fn label(mut p: pane.Pane<Spot>, at: pane.Rect, text: str, font: pane.Font, ink: u32) needs { pane.Ink } {
+    if font.face == 3 { p.glyph(text, font, ink, at); return }
+    let h = font.line_height(p.scale)
+    p.text(text, font, ink, pane.rect(at.x, at.y + (at.h - h) / 2.0, at.w, h), .Middle)
+}
+
+fn State.tool(mut s: State, mut p: pane.Pane<Spot>, at: pane.Rect, id: Spot, glyph: str) needs { pane.Ink } {
+    let lit = s.button(mut p, at, id)
+    if id == .Browse { s.theme.subtle(mut p, at, lit) } else { s.theme.subtle_button(mut p, at, lit) }
+    if id == .Compact && s.theme.contrast is .Some(c) { p.ring(at, 4.0, if lit.over { c.mark } else { c.text }) }
+    if id == .Browse { s.theme.menu_sign(mut p, at.x + 12.0, p.snap(p.snap(at.y) + 10.0), lit) }
+    else if id == .Close {
+        if lit.over { p.fill(at, if lit.down { 0xFFC84049 } else { 0xFFC42B1C }) }
+        label(mut p, at, glyph, fluent.glyphs(10.0), if lit.over { 0xFFFFFFFF } else { s.theme.text() })
+    } else if id == .Empty { label(mut p, at, glyph, fluent.glyphs(16.0), s.theme.text_of(lit)) }
+    else { label(mut p, at, glyph, fluent.glyphs(if s.compact { 14.0 } else { 16.0 }), s.theme.text_of(lit)) }
+    s.tip(mut p, id)
+    if p.reading {
+        match id {
+            .Browse => { p.identify(id, "TogglePaneButton"); p.unlock(id, "H") }
+            .Compact if s.compact => p.identify(id, "CompactAlwaysOnTopButton", s.spoken("ExitAlwaysOnTopButton", "Back to full view", "Zurück zur Vollansicht"))
+            .Compact => p.identify(id, "NormalAlwaysOnTopButton", s.spoken("EnterAlwaysOnTopButton", "Keep on top", "Immer im Vordergrund"))
+            .History => {
+                let name = if s.shelf.open && !s.shelf.memory { s.words.get("HistoryButton_Close", "Close history flyout", "Verlaufserweiterung schließen") }
+                           else { s.words.get("HistoryButton_Open", "Open history flyout", "Verlaufserweiterung öffnen") }
+                p.identify(id, "HistoryButton", name)
+                p.unlock(id, "I")
+            }
+            .Empty => {
+                let (key, en, de, access) = if s.shelf.memory { ("ClearMemory", "Clear all memory", "Gesamten Speicher löschen", "R") }
+                                             else { ("ClearHistory", "Clear all history", "Gesamtverlauf löschen", "Y") }
+                p.identify(id, key, s.spoken(key, en, de))
+                p.unlock(id, access)
+            }
+            .Close => p.identify(id, "Close", s.words.get("", "Close", "Schließen"))
+            _ => {}
+        }
+    }
+}
+
+fn State.icon(s: State, mut p: pane.Pane<Spot>, icon: pane.Rect) needs { pane.Ink } {
+    if p.kept(ICON).is_some() { p.image(ICON, icon) }
+    else { label(mut p, icon, "\u{E8EF}", fluent.glyphs(16.0), s.theme.text()) }
+}
+
+fn State.title_bar(mut s: State, mut p: pane.Pane<Spot>) needs { pane.Ink } {
+    if s.compact {
+        s.tool(mut p, pane.rect(0.0, 0.0, 42.0, 32.0), .Compact, "\u{EE47}")
+        s.tool(mut p, pane.rect(p.w - 46.0, 0.0, 46.0, 32.0), .Close, "\u{E8BB}")
+        return
+    }
+    let ink = s.theme.text()
+    let offset = if s.options.open { 32.0f32 } else { 0.0f32 }
+    s.icon(mut p, pane.rect(16.0 + offset, 7.0, 20.0, 20.0))
+    if p.reading {
+        let width = std.f32.ceil(p.width(s.title, fluent.CAPTION))
+        p.element(pane.rect(48.0 + offset, 9.0, width, 16.0), win.Control { role: .Text, name: s.title.clone(), automation_id: "AppName" })
+    }
+    p.text(s.title, fluent.CAPTION, ink, pane.rect(48.0 + offset, 9.0, p.w - 190.0 - offset, 16.0))
+}
+
+fn page_title(mut p: pane.Pane<Spot>, title: str, inset: f32, ink: u32, name: str = "") needs { pane.Ink } {
+    if p.reading {
+        let at = pane.rect(inset, 42.0, std.f32.ceil(p.width(title, fluent.SUBTITLE)), 27.0)
+        let caption = if name == "" { title.clone() } else { name.clone() }
+        p.element(at, win.Control { role: .Text, name: caption, automation_id: "Header" })
+    }
+    let left = inset - p.letters.lead(title, fluent.SUBTITLE)
+    p.text(title, fluent.SUBTITLE, ink, pane.rect(left, p.snap(42.0), p.w - 2.0 * inset, 28.0), .Left, true)
+}
+
+fn State.header(mut s: State, mut p: pane.Pane<Spot>) needs { pane.Ink } {
+    let ink = s.theme.text()
+    if p.reading {
+        p.element(pane.rect(0.0, BAR, p.w, p.h - BAR), win.Control { role: .Custom, automation_id: "NavView" })
+        p.element(pane.rect(0.0, BAR, 0.0, 0.0), win.Control { role: .Text, automation_id: "PaneTitleTextBlock" }, .None, true)
+    }
+    let name = if p.reading { s.heading_name() } else { "" }
+    page_title(mut p, s.nav.caption, 48.0, ink, name)
+    if !s.nav.open { s.tool(mut p, pane.rect(4.0, 39.0, 40.0, 36.0), .Browse, "") }
+    if s.nav.page == .Calculator(.Standard) {
+        let next = 58.0 + std.f32.ceil(p.width(s.nav.caption, fluent.SUBTITLE))
+        s.tool(mut p, pane.rect(next, 41.0, 32.0, 32.0), .Compact, "\u{EE49}")
+    }
+}
+
+fn State.display(mut s: State, mut p: pane.Pane<Spot>, at: pane.Rect, max: f32) needs { pane.Ink } {
+    let _ = p.spot(at, .Display)
+    if p.reading {
+        p.describe(.Display, win.Control { role: .Text, name: s.result_name(), automation_id: "CalculatorResults", live: true })
+        if !s.compact {
+            let spoken = s.aloud(s.pad.engine.expression().replace(".", s.locale.point))
+            let name = s.words.get("Format_CalculatorExpression", "Expression is %1", "Der Ausdruck lautet %1").replace("%1", spoken)
+            let area = if s.expression == "" { pane.rect(0.0, 0.0, 0.0, 0.0) } else { pane.rect(18.0, at.y - 19.0, at.w - 36.0, 19.0) }
+            p.element(area, win.Control { role: .Text, name, automation_id: "CalculatorExpression" }, .None, true)
+        }
+    }
+    if p.stop(.Display) {
+        p.ring(at, if s.compact { 0.0 } else { 4.0 }, s.theme.text(), 2.0)
+        p.ring(at.within(2.0), if s.compact { 0.0 } else { 2.0 }, s.theme.pick(0xB3FFFFFF, 0xB3000000), 1.0)
+    }
+    if !s.compact { s.trace(mut p, pane.rect(at.x + 2.0, at.y - 23.0, at.w - 4.0, 23.0)) }
+    let pad = if s.compact { 4.0f32 } else { 12.0f32 }
+    let width = at.w - 2.0 * pad
+    let font = pane.Font { face: 1, size: max }
+    let length = p.width(s.result, font)
+    if length >= width { font.size = std.num.max(12.0, std.f32.floor(max * width / length)) }
+    // Smaller letters of this font are relatively wider.
+    while font.size > 12.0 && p.width(s.result, font) >= width { font.size -= 1.0 }
+    let offset = if s.compact { (at.h - font.line_height(p.scale)) / 2.0 } else { 0.0 }
+    let w = std.f32.ceil(p.width(s.result, font) * p.scale) / p.scale
+    let left = s.trails[1].follow(mut p, s.result, width, w)
+    p.area(pane.rect(at.x + pad, at.y, width, at.h), { mut p =>
+        p.text(s.result, font, s.theme.ink(), pane.rect(if w > width { -left } else { width - w }, offset, w, at.h - offset))
+    })
+    s.trail_buttons(mut p, true, left, pane.rect(at.x + pad - 16.0, at.y, width + 32.0, 24.0))
+}
+
+/// A line that may be wider than its place. It starts at its end.
+struct Trail { text: str = "", view: f32 = 0.0, all: f32 = 0.0, scroll: fluent.Scroll = fluent.Scroll {} }
+
+/// How far the line is scrolled.
+priv fn Trail.follow(mut t: Trail, mut p: pane.Pane<Spot>, text: str, view: f32, all: f32) -> f32 {
+    t.view = view
+    t.all = all
+    if t.text == text { t.scroll.fit(view, all) }
+    else {
+        t.text = text.clone()
+        t.scroll.jump(all, view, all)
+    }
+    let left = t.scroll.place(win.now())
+    if left != t.scroll.to { p.moves = true }
+    left
+}
+
+fn Trail.page(mut t: Trail, right: bool) {
+    let now = win.now()
+    let step = t.view * 0.7
+    t.scroll.glide(t.scroll.place(now) + if right { step } else { -step }, t.view, t.all, now, true)
+}
+
+fn Trail.beyond(t: Trail, left: f32, right: bool) -> bool { if right { left + t.view + 4.0 < t.all } else { left > 4.0 } }
+
+priv fn State.trail_buttons(mut s: State, mut p: pane.Pane<Spot>, result: bool, left: f32, at: pane.Rect) needs { pane.Ink } {
+    for right in [false, true] {
+        if !s.trails[if result { 1u64 } else { 0u64 }].beyond(left, right) { continue }
+        let button = pane.rect(if right { at.x + at.w - 20.0 } else { at.x }, at.y, 20.0, at.h)
+        let lit = s.button(mut p, button, .Trail(result, right))
+        if !result && !lit.over { p.round(button, s.theme.round, s.theme.control_fill(lit)) }
+        s.theme.subtle(mut p, button, lit)
+        if result && p.reading {
+            let (key, en, de) = if right { ("CalculationResultScrollRight", "Scroll calculation result right", "Im Berechnungsergebnis nach rechts scrollen") }
+                                else { ("CalculationResultScrollLeft", "Scroll calculation result left", "Im Berechnungsergebnis nach links scrollen") }
+            p.describe(.Trail(true, right), win.Control { role: .Link, class_name: "Hyperlink", automation_id: key, name: s.spoken(key, en, de) })
+        }
+        let ink = if !result { s.theme.text_of(lit) } else if lit.over { s.theme.link(lit) } else { s.theme.accents[3] }
+        let sign = if result { pane.Rect { h: at.h - 7.0, ..button } } else { button }
+        label(mut p, sign, if right { "\u{E970}" } else { "\u{E96F}" }, fluent.glyphs(12.0), ink)
+    }
+}
+
+/// The calculation above the result.
+priv fn State.trace(mut s: State, mut p: pane.Pane<Spot>, at: pane.Rect) needs { pane.Ink } {
+    // Each part stands in a box of whole pixels, two apart. The spaces between them take no room.
+    let parts: Vec<(str, f32)> = []
+    let all = 0.0f32
+    for part in s.expression.replace("(", "( ").replace(")", " )").split(" ") {
+        if part == "" { continue }
+        let w = std.f32.ceil(p.width(part, fluent.BODY)) + 2.0
+        parts.push((part.clone(), w))
+        all += w
+    }
+    let view = at.w - 32.0
+    let left = s.trails[0].follow(mut p, s.expression, view, all)
+    // The buttons are higher than the text and lift it.
+    let y = if all > view + 4.0 { 2.0f32 } else { 4.0f32 }
+    p.area(pane.rect(at.x + 16.0, at.y + y, view, 20.0), { mut p =>
+        let x = std.num.max(view - all, -left)
+        for (part, w) in parts {
+            p.text(part, fluent.BODY, s.theme.pick(0x99000000, 0x99FFFFFF), pane.rect(x + 2.0, 0.0, w - 2.0, 20.0))
+            x += w
+        }
+    })
+    s.trail_buttons(mut p, false, left, pane.Rect { y: at.y + 3.0, h: 20.0, ..at })
+}

@@ -1,0 +1,142 @@
+namespace calculator
+
+@derive(Copy, Eq)
+enum Angle { Degrees, Radians, Grads }
+
+@derive(Copy, Eq)
+enum Trig { Sin, Cos, Tan, Sec, Csc, Cot }
+
+@derive(Copy, Eq)
+struct Function {
+    kind: Trig
+    inverse: bool = false
+    hyperbolic: bool = false
+}
+
+fn Angle.quarter(angle: Angle) -> Number {
+    match angle {
+        .Degrees => num(90)
+        .Radians => pi().over(num(2)) ?? num(0)
+        .Grads => num(100)
+    }
+}
+
+/// Convert the two components after the decimal point between base 60 and base 100.
+fn Number.dms(a: Number, to_degrees: bool) -> Number fails { Fault } {
+    let source = if to_degrees { num(100) } else { num(60) }
+    let target = if to_degrees { num(60) } else { num(100) }
+    let degrees = a.truncated()
+    let minutes = a.minus(degrees).times(source)
+    let seconds = minutes.minus(minutes.truncated()).times(source)
+    degrees.plus(minutes.truncated().plus(seconds.over(target)?).over(target)?)
+}
+
+priv fn Nat.taylor(start: Nat, square: Nat, first: u64) -> Number {
+    let (sum, term, n) = (start.clone(), start.clone(), first)
+    let add = false
+    while !term.empty() {
+        term = term.product(square).by(n * (n + 1))
+        if add { sum = sum.plus(term) } else { sum = sum.minus(term) }
+        n += 2
+        add = !add
+    }
+    scaled(sum, -PLACES, false)
+}
+
+/// Reduce before multiplying by π, so even a long integer number of turns is exact.
+priv fn Number.sin_cos(a: Number, angle: Angle) -> (Number, Number) fails { Fault } {
+    let quarters = a.abs().over(angle.quarter())?
+    let whole = quarters.truncated()
+    let quadrant = whole.remainder(num(4))?.small()?
+    let part = quarters.minus(whole)
+    let mirror = part.times(num(2)).compare(num(1)) > 0
+    if mirror { part = num(1).minus(part) }
+    let radians = part.times(Angle.Radians.quarter())
+    let (s, c) = (radians.clone(), num(1))
+    if !radians.zero() && radians.order() >= -36 {
+        let x = radians.rounded(PLACES)
+        let square = x.product(x)
+        s = x.taylor(square, 2).approx(56)
+        c = fixed_one().taylor(square, 1).approx(56)
+    }
+    if mirror != (quadrant % 2 == 1) {
+        let old = s
+        s = c
+        c = old
+    }
+    if (quadrant >= 2) != a.negative { s = s.negated() }
+    if quadrant == 1 || quadrant == 2 { c = c.negated() }
+    (s, c)
+}
+
+priv fn Number.atan(a: Number) -> Number fails { Fault } {
+    let reciprocal = a.abs().compare(num(1)) > 0
+    let x = if reciprocal { num(1).over(a.abs())? } else { a.abs() }
+    let result = x.clone()
+    if !x.zero() && x.order() >= -36 {
+        let t = x.rounded(PLACES)
+        let one = fixed_one()
+        for _ in 0..2 {
+            let denominator = one.plus(one.plus(t.product(t)).shift(PLACES).root())
+            let (q, _) = t.shift(PLACES).divide(denominator)
+            t = q
+        }
+        result = scaled(t.odd_series(true).scale(4), -PLACES, false)
+    }
+    if reciprocal { result = Angle.Radians.quarter().minus(result) }
+    if a.negative { result.negated() } else { result }
+}
+
+priv fn Number.arc(x: Number, kind: Trig, angle: Angle) -> Number fails { Fault } {
+    let half_pi = Angle.Radians.quarter()
+    let radians = if kind == .Tan {
+        x.atan()?
+    } else {
+        let side = num(1).minus(x.times(x)).sqrt()?
+        let asin = if side.zero() {
+            if x.negative { half_pi.negated() } else { half_pi.clone() }
+        } else { x.over(side)?.atan()? }
+        if kind == .Cos { half_pi.minus(asin) } else { asin }
+    }
+    if angle == .Radians { return radians }
+    radians.times(angle.quarter()).over(half_pi)?
+}
+
+priv fn Number.hyperbolic(x: Number, kind: Trig, inverse: bool) -> Number fails { Fault } {
+    let a = x.abs()
+    if kind != .Cos && (a.zero() || a.order() < -36) { return x.clone() }
+    if inverse && kind == .Cos && x.compare(num(1)) < 0 { fail Fault.Invalid }
+    let value = if inverse {
+        if kind == .Tan {
+            if a.compare(num(1)) >= 0 { fail Fault.Invalid }
+            num(1).plus(a).over(num(1).minus(a))?.ln()?.over(num(2))?
+        } else {
+            let offset = if kind == .Cos { num(-1) } else { num(1) }
+            a.plus(a.times(a).plus(offset).sqrt()?).ln()?
+        }
+    } else if kind == .Tan && a.compare(num(80)) > 0 {
+        num(1)
+    } else {
+        let e = a.exp()?
+        let back = num(1).over(e)?
+        if kind == .Cos { e.plus(back).over(num(2))? }
+        else if kind == .Sin { e.minus(back).over(num(2))? }
+        else { e.minus(back).over(e.plus(back))? }
+    }
+    if x.negative && kind != .Cos { value.negated() } else { value }
+}
+
+fn Function.apply(f: Function, input: Number, angle: Angle) -> Number fails { Fault } {
+    let kind = match f.kind { .Sec => Trig.Cos, .Csc => Trig.Sin, .Cot => Trig.Tan, _ => f.kind }
+    let reciprocal = kind != f.kind
+    let x = if reciprocal && f.inverse { num(1).over(input)? } else { input.clone() }
+    let result = if f.hyperbolic { x.hyperbolic(kind, f.inverse)? }
+                 else if f.inverse { x.arc(kind, angle)? }
+                 else {
+                     let (s, c) = x.sin_cos(angle)?
+                     if kind == .Tan && c.zero() { fail Fault.Invalid }
+                     if kind == .Sin { s } else if kind == .Cos { c } else { s.over(c)? }
+                 }
+    if reciprocal && !f.inverse { result = num(1).over(result)? }
+    result.approx(56).checked()?
+}

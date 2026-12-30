@@ -1,0 +1,92 @@
+namespace calculator
+
+// RichEdit's linear math uses italic Unicode letters. Italic h is in Letterlike Symbols.
+fn math_letter(c: u32) -> u32 {
+    if c == 45 { return 0x2212 }
+    if c == 104 { return 0x210E }
+    if c >= 65 && c <= 90 { return c - 65 + 0x1D434 }
+    if c >= 97 && c <= 122 { return c - 97 + 0x1D44E }
+    if c >= 0x3B1 && c <= 0x3C9 { return c - 0x3B1 + 0x1D6FC }
+    c
+}
+
+fn plain_letter(c: u32) -> u32 {
+    if c == 0x2212 { return 45 }
+    if c == 0x2217 || c == 0x22C5 { return 42 }
+    if c == 0x210E { return 104 }
+    if c >= 0x1D434 && c <= 0x1D44D { return c - 0x1D434 + 65 }
+    if c >= 0x1D44E && c <= 0x1D467 { return c - 0x1D44E + 97 }
+    if c >= 0x1D6FC && c <= 0x1D714 { return c - 0x1D6FC + 0x3B1 }
+    c
+}
+
+fn math_source(text: str) -> str {
+    let b = std.bytes.Bytes.new()
+    let linear = text.starts_with("⁅")
+    for c in text.chars() {
+        if math_marker(c) { continue }
+        if linear && c is '〖' | '〗' { let _ = b.push_scalar(if c == '〖' { 40 } else { 41 }); continue }
+        if c != 0x2045 && c != 0x2046 && c != 0x2061 && c != 10 && c != 13 { let _ = b.push_scalar(plain_letter(c)) }
+    }
+    let source = std.bytes.Bytes.into_str(move b) ?? ""
+    if linear {
+        if source.contains("log_") || source.contains("√(") || source.contains("∜") { source = linear_functions(source) }
+        if source.contains("/") || source.contains("^") || source.contains("√") || source.contains("∛") { source = linear_arguments(source) }
+    }
+    source
+}
+
+fn Equation.limit(row: Equation) -> u64 { if structured(row.input.text) { 16384 } else { 2048 } }
+
+fn Equation.type(mut row: Equation, unit: u16) -> bool {
+    if unit < 32 || unit == 127 || math_marker(unit.to_u32()) { return false }
+    let _ = row.enclose()
+    let (a, b) = row.input.chosen()
+    if row.input.text.len() - (b - a) >= row.limit() { return false }
+    let c = if structured(row.input.text) { math_letter(unit.to_u32()) } else { unit.to_u32() }
+    if c > 0xFFFF {
+        let _ = row.input.type((0xD800 + ((c - 0x10000) >> 10)).to_u16())
+        c = 0xDC00 + (c & 1023)
+    }
+    if !row.input.type(c.to_u16()) { return false }
+    row.entry = .Typed
+    true
+}
+
+fn Equation.selection(row: Equation) -> str {
+    let (a, b) = row.input.chosen()
+    if a == 0 && b == row.input.text.len() { return row.notation(true).text() }
+    if !structured(row.input.text) { return row.notation(true).text(a, b) }
+    let chosen = row.input.text[a..b].clone()
+    if !structured(chosen) { return chosen }
+    notation(math_expression(chosen), true, false, true).text()
+}
+
+fn Equation.press(mut row: Equation, code: u32, keys: win.Keys, hwnd: u64) -> bool needs { win.Sys } {
+    let _ = row.enclose()
+    let (a, b) = row.input.chosen()
+    if keys.ctrl && code == 86 || keys.shift && code == 45 {
+        let copy = win.paste(hwnd)
+        if copy.len() > 2048 * 4 + 6 { return true }
+        let text = math_source(copy)
+        if text != "" && row.input.text.len() - (b - a) + text.len() <= row.limit() {
+            row.input.replace(text)
+            row.entry = if copy.starts_with("⁅") { .Typed } else { .Pasted }
+        }
+        return true
+    }
+    if a < b && (keys.ctrl && (code == 67 || code == 88 || code == 45) || keys.shift && code == 46) {
+        win.copy(hwnd, "⁅${row.selection()}⁆")
+        if code == 88 || code == 46 { row.input.replace("") }
+        return true
+    }
+    if a == b && (code == 8 || code == 46) && structured(row.input.text) {
+        let arrow = if code == 8 { 37u32 } else { 39u32 }
+        let _ = row.input.press(arrow, win.Keys { shift: true, ..keys }, hwnd)
+        if !row.enclose() { row.input.replace("") }
+        return true
+    }
+    let used = row.input.press(code, keys, hwnd)
+    if keys.shift { let _ = row.enclose() }
+    used
+}

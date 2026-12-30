@@ -1,0 +1,125 @@
+namespace calculator
+
+const LIGHT: u8 = fluent.FACES
+const SYMBOLS: u8 = fluent.FACES + 1
+
+fn Unit.name(unit: Unit, mut words: suite.Labels, category: Category) -> str needs { win.Sys } {
+    let key = if category == .Currency { "" } else { "UnitName_${unit.key}" }
+    words.get(key, unit.english, unit.german)
+}
+
+fn State.convert_key(mut s: State, mut p: pane.Pane<Spot>, mut w: win.Window, code: u32, keys: win.Keys) -> bool needs { pane.Ink } {
+    if code == 93 || code == 121 && keys.shift { s.context(mut p, .Value(s.converter.active), true); return true }
+    if keys.ctrl || keys.shift && code == 45 {
+        if code == 67 || code == 45 && keys.ctrl { s.use(.CopyValue(s.converter.active), mut p, mut w) }
+        if code == 86 || code == 45 && keys.shift { s.use(.PasteValue(s.converter.active), mut p, mut w) }
+        return true
+    }
+    if keys.alt { return true }
+    match code {
+        8u32 => s.type(.Press(.Back))
+        27u32 | 46u32 => s.type(.Press(.ClearEntry))
+        38u32 | 40u32 => s.use(.Value(if code == 38 { 0 } else { 1 }), mut p, mut w)
+        110u32 => s.type(.Press(.Point))
+        120u32 => s.type(.Press(.Unary(.Negate)))
+        _ => { return false }
+    }
+    true
+}
+
+priv fn State.value(mut s: State, mut p: pane.Pane<Spot>, row: u64, r: pane.Rect, large: bool) needs { pane.Ink } {
+    let active = row == s.converter.active
+    let bad = active && s.converter.invalid
+    let value = if bad { s.message(.Invalid) } else { s.locale.grouped(s.converter.values[row]) }
+    let category = s.converter.category
+    let index = s.converter.selected[row]
+    let unit = s.converter.units[index]
+    let symbol = if category == .Currency && !bad { unit.short.clone() } else { "" }
+    let before = symbol != "" && win.locale(0x1B) is "0" | "2"
+    let sign = pane.Font { face: LIGHT, size: if large { 32.0 } else { 20.0 } }
+    let room = if symbol == "" { 0.0f32 } else { std.f32.ceil(p.width(symbol, sign)) + 12.0 }
+    let font = pane.Font { face: if active { 1 } else { LIGHT }, size: if large { 46.0 } else { 40.0 } }
+    let length = std.f32.ceil(p.width(value, font))
+    let max = r.w - room - 24.0
+    if length > max {
+        font.size = std.num.max(14.0, std.f32.floor(font.size * max / length))
+        length = std.f32.ceil(p.width(value, font))
+    }
+    let at = pane.Rect { x: if before { r.x + room } else { r.x }, w: std.num.min(length + 24.0, r.w - room), ..r }
+    let id = Spot.Value(row)
+    let _ = p.spot(at, id)
+    if p.stop(id) { p.ring(at, 4.0, s.theme.text(), 2.0) }
+    let bottom = r.y + r.h
+    let high = std.num.min(r.h - 1.0, std.f32.round(font.size * 1.33) + if large { 14.0 } else { 4.0 })
+    p.text(value, font, s.theme.ink(), pane.rect(at.x + 12.0, bottom - high, at.w - 24.0, high))
+    if symbol != "" {
+        let x = if before { r.x + 12.0 } else { at.x + at.w }
+        let h = std.f32.ceil(sign.size * 1.33) + if large { 17.0 } else { 8.0 }
+        p.text(symbol, sign, s.theme.ink(), pane.rect(x, bottom - h, room, h))
+    }
+    let name = unit.name(mut s.words, category)
+    let box = pane.rect(12.0, bottom, std.num.min(r.w - 12.0, std.f32.ceil(p.width(name, fluent.BODY)) + 36.0), if large { 44.0 } else { 32.0 })
+    let drop = Spot.List(.Unit(row))
+    let lit = s.button(mut p, box, drop, !s.converter.invalid)
+    if p.reading {
+        let pattern = if active { s.words.get("Format_ValueFrom", "Convert from %1 %2", "Aus %1 %2 umwandeln") }
+            else { s.words.get("Format_ValueTo", "Converts into %1 %2", "In %1 %2 umwandeln") }
+        let spoken_unit = name.replace(" - ", " ")
+        let spoken = pattern.replace("%1", value).replace("%2", spoken_unit)
+        p.describe(id, win.Control { role: .Text, name: spoken, automation_id: "Value${row + 1}", live: !active })
+        let unit = if active { s.words.get("InputUnit_Name", "Input unit", "Eingabeeinheit") }
+            else { s.words.get("OutputUnit_Name", "Output unit", "Ausgabeeinheit") }
+        let expanded = s.list.showing(.Unit(row))
+        let control = win.Control { role: .ComboBox, name: unit, automation_id: "Units${row + 1}", invoke: false, value_pattern: false, expanded }
+        expose(mut p, box, drop, !s.converter.invalid, move control)
+        if !expanded {
+            let label = pane.Rect { w: box.w - 32.0, ..box }
+            fluent.choice_value(mut p, box, spoken_unit, "", !s.list.shown.contains(.Unit(row)), .Some(label))
+        }
+    }
+    s.theme.subtle(mut p, box, lit)
+    let ink = if lit.down || s.list.showing(.Unit(row)) { s.theme.text_secondary() } else { s.theme.ink() }
+    p.text(name, fluent.BODY, ink, pane.rect(box.x + 4.0, bottom + box.h / 2.0 - 9.0, box.w - 32.0, 20.0), .Left, true)
+    label(mut p, pane.rect(box.x + box.w - 24.0, bottom + 2.0, 12.0, box.h), "\u{E70D}", fluent.glyphs(12.0), s.theme.text_of(lit))
+}
+
+fn State.convert_page(mut s: State, mut p: pane.Pane<Spot>) needs { pane.Ink, std.sys.Clock } {
+    let landscape = p.w >= p.h - 32.0
+    let large = p.w >= 640.0
+    let huge = p.w >= 1280.0 && p.h >= 769.0
+    let currency = s.converter.category == .Currency
+    let available = p.h - TOP
+    if p.reading {
+        p.element(pane.rect(4.0, TOP, p.w - 8.0, available - 4.0), win.Control { role: .Group, class_name: "LandmarkTarget", automation_id: "UnitConverterRootGrid" })
+    }
+    let extra = if currency { 55.0f32 } else { 48.0f32 }
+    let value = if landscape { available * 2.0 / 7.0 } else { std.num.max(56.0, (available - extra - 0.01) / 8.0) }
+    let text = if landscape { value / 2.0 } else { value * 4.0 / 7.0 }
+    let w = if landscape { std.f32.round(p.w / 2.0) } else { p.w }
+    let end = 2.0 * (value + text)
+    let supplementary = TOP + if landscape { std.f32.ceil(end) } else { std.f32.round(end) }
+    if !s.converter.units.is_empty() {
+        for row in 0..2u64 {
+            let from = row.to_f32() * (value + text)
+            let y = TOP + std.f32.round(from)
+            s.value(mut p, row, pane.rect(4.0, y, w - 4.0, TOP + std.f32.round(from + value) - y), large)
+        }
+    }
+    if currency { s.rates_view(mut p, w, supplementary) }
+    else if !s.converter.invalid { s.approximate(mut p, w, supplementary) }
+    let left = if landscape { w } else { 0.0f32 }
+    let top = if landscape { TOP } else { supplementary + extra }
+    let side = p.snap(3.0)
+    let x = divisions(left + side, p.w - left - 2.0 * side, 3, p.scale)
+    let y = divisions(top, p.h - top - side, 5, p.scale)
+    let (size, digit) = if huge { (24.0f32, 46.0f32) } else if large { (20.0f32, 28.0f32) } else { (14.0f32, 18.0f32) }
+    if p.reading {
+        let controls = pane.rect(x[1], y[0], x[3] - x[1], y[1] - y[0]).within(1.0)
+        p.element(controls, win.Control { role: .Group, name: s.spoken("DisplayControls", "Display controls", "Anzeigesteuerelemente") })
+        s.group(mut p, pane.rect(x[0], y[1], x[3] - x[0], y[5] - y[1]).within(1.0), "NumberPad", "Number pad", "Zehnertastatur")
+    }
+    let grid = KeyGrid { x, y, size, digit }
+    s.keycap(mut p, grid, 0, 1, .ClearEntry)
+    s.keycap(mut p, grid, 0, 2, .Back)
+    s.numbers(mut p, grid, 1)
+}

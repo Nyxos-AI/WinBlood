@@ -1,0 +1,154 @@
+/// A translated power, with the linear term retained for cubics.
+/// Reflect falling curves first so there is one set of rules for the margins.
+namespace calculator
+
+@derive(Copy)
+struct PowerCurve {
+    a: f64
+    n: i32
+    linear: f64 = 0.0
+    x: f64 = 0.0
+    y: f64 = 0.0
+}
+
+priv fn PowerCurve.rise(c: PowerCurve, x: f64) -> f64 {
+    c.a * std.f64.pow(x, c.n.to_f64()) + c.linear * x
+}
+
+priv fn PowerCurve.slope(c: PowerCurve, x: f64) -> f64 {
+    c.n.to_f64() * c.a * std.f64.pow(x, c.n.to_f64() - 1.0) + c.linear
+}
+
+/// Scan in half units, then subdivide the last interval to find a tangent
+/// just steeper than ten. An exact tie leaves the next sample in the frame.
+fn slope_limit(slope_at: (f64) -> f64) -> f64 {
+    let edge = 0.5f64
+    while edge <= 90.0 && slope_at(edge) <= 10.0 { edge += 0.5 }
+    let (lo, hi) = (edge - 0.5, edge)
+    if slope_at(lo) == 10.0 || lo == 0.0 && slope_at(0.0) == 0.0 { return edge }
+    for _ in 0..32 {
+        if slope_at(hi) <= 11.0 { break }
+        let mid = (lo + hi) / 2.0
+        let slope = slope_at(mid)
+        if slope == 10.0 { return edge }
+        if slope > 10.0 { hi = mid } else { lo = mid }
+    }
+    hi
+}
+
+fn tick_margins(y: f64, rise: f64) -> (f64, f64) {
+    let below = std.f64.floor(0.1 * rise)
+    let height = std.f64.ceil(rise + y) + below + 2.0
+    (0.7 * height - below - 1.5, 0.75 * height)
+}
+
+/// A minimum above the horizontal axis needs room below it to show the
+/// whole gap. Once the axis is far away, focus on the curve itself.
+priv fn positive_minimum(y: f64, rise: f64) -> (f64, f64) {
+    if y <= 0.01 * rise { return (0.45 * y + 0.395 * rise, 0.55 * y + 0.605 * rise) }
+    if y < 0.24 * rise && rise > 8.0 {
+        return tick_margins(y, rise)
+    }
+    if y < 0.9 * rise { return (0.45 * rise + y / 2.0, 0.77 * rise + 0.7 * y) }
+    if y <= 2.8 * rise { return (y, 1.2 * y + 0.32 * rise) }
+    (y, y + 0.1 * rise)
+}
+
+priv fn PowerCurve.even(c: PowerCurve, f: Fit, rise: f64, sign: f64) -> Bounds {
+    let intercept = c.rise(c.x)
+    let extent = std.f64.max(intercept, rise)
+    let h = c.y
+    let x = if intercept == -h { c.x } else if h < 0.0 { c.x * 5.0 / 6.0 } else { c.x * 0.75 }
+    let (y, dy) = (h + 0.45 * extent, 0.55 * extent)
+    if h > 0.0 && h < 10.0 * extent {
+        let (mid, height) = positive_minimum(h, extent)
+        y = mid
+        dy = height
+    } else if h == 0.0 && intercept > rise {
+        y = 0.5 * extent
+        dy = 0.6 * extent
+    } else if h < 0.0 {
+        let root = std.f64.round(2.0 * std.f64.pow(-h / c.a, 1.0 / c.n.to_f64())) / 2.0
+        let sampled = c.rise(root)
+        if std.f64.abs(extent + h) < std.f64.abs(sampled + h) { sampled = extent }
+        if sampled > -h && h + extent < sampled / 2.0 + 0.1 * extent {
+            y = h / 2.0 + sampled / 4.0
+            dy = sampled / 4.0 - h / 2.0 + 0.1 * std.f64.max(extent, sampled)
+            dy += 0.2 * std.f64.max(0.0, 5.5 * f.aspect - 0.55 * extent)
+        } else if -h >= extent {
+            let top = 0.1 * sampled
+            let bottom = 1.1 * h - (if sampled == -h { 0.0 } else { 0.01 * sampled })
+            y = (top + bottom) / 2.0
+            dy = (top - bottom) / 2.0
+        }
+    }
+    let min_y = 5.5 * f.aspect
+    if dy < min_y {
+        let extra = if extent < 0.25 { -0.96f64 } else if extent < 1.0 { -0.8f64 } else { 0.01f64 }
+        if h > 0.0 { y += 0.8 * (min_y - dy) }
+        else { y = h + 0.8 * min_y + extra * extent }
+    }
+    f.window(x, sign * y, 5.5, dy)
+}
+
+priv fn PowerCurve.odd(c: PowerCurve, f: Fit, rise: f64, sign: f64) -> Bounds {
+    let (x, y) = (0.75 * c.x, c.y)
+    let dy = 1.4 * std.f64.abs(rise)
+    if c.linear < 0.0 {
+        let turn = std.f64.round(2.0 * std.f64.sqrt(-c.linear / (3.0 * c.a))) / 2.0
+        dy = std.f64.max(dy, 1.2 * std.f64.abs(c.rise(turn)))
+    } else if c.x != 0.0 || c.y != 0.0 {
+        let offset = std.f64.abs(c.y)
+        let root = std.f64.floor(2.0 * std.f64.pow(offset / c.a, 1.0 / c.n.to_f64())) / 2.0
+        if std.f64.abs(c.rise(root + 0.5) - offset) < std.f64.abs(c.rise(root) - offset) { root += 0.5 }
+        let sample = std.f64.copysign(c.rise(root), c.y)
+        let delta = (sample + c.rise(c.x)) / 3.0
+        x -= std.f64.copysign(root / 4.0, c.y)
+        y -= delta
+        dy += std.f64.abs(delta)
+        let span = std.f64.max(offset, std.f64.abs(c.rise(c.x)))
+        let crossing = std.f64.abs(delta) * 3.0
+        if span > 8.0 * rise {
+            let width = 2.0 * std.f64.max(root, std.f64.abs(c.x)) + 2.5
+            return f.area(x, sign * y, width, 2.1 * span)
+        }
+        if crossing >= 0.5 * rise && crossing < rise {
+            dy = 0.75 * (2.0 * std.f64.ceil(rise) + 1.0) + std.f64.abs(delta)
+        } else if crossing >= rise {
+            dy = std.f64.max(dy, 1.55 * rise + 0.5 * span)
+            if crossing > span && crossing > 2.0 * rise {
+                dy = 0.75 * (std.f64.ceil(crossing) + 2.0) + std.f64.abs(delta)
+            }
+        }
+        if crossing > span && (crossing < rise || crossing > 2.0 * rise) { y /= 2.0; dy += std.f64.abs(y) }
+    }
+    f.window(x, sign * y, 5.5, dy)
+}
+
+fn Fit.power(f: Fit, curve: PowerCurve) -> Bounds {
+    let sign = std.f64.copysign(1.0, curve.a)
+    let c = PowerCurve { a: sign * curve.a, linear: sign * curve.linear, y: sign * curve.y, ..curve }
+    let radius = slope_limit({ x => c.slope(x) })
+    if radius > 90.0 {
+        let mid = if c.n % 2 == 0 { c.rise(11.0) } else { 0.0 }
+        if mid > 5.5 { return f.window(c.x, curve.y + sign * 4.0, 5.5, 9.75) }
+        return f.window(c.x, curve.y + sign * mid, 5.5, 7.7)
+    }
+    // A near-vertical curve can need different scales to show any bend.
+    if radius == 0.5 {
+        let steep = c.slope(radius)
+        if steep > 70.0 {
+            let width = if steep >= 128.0 { 1.0f64 } else { 2.0f64 }
+            if c.n % 2 == 0 { return f.area(c.x, curve.y + sign * 16.35, width, 19.5) }
+            return f.area(c.x, curve.y, width, 23.1)
+        }
+        if c.n % 2 == 0 { return f.window(c.x, curve.y + sign * 6.6, 5.5, 9.75) }
+        return f.window(c.x, curve.y, 5.5, 7.7)
+    }
+    let rise = c.rise(radius)
+    if c.n % 2 != 0 { return c.odd(f, rise, sign) }
+    if c.slope(radius) > 100.0 {
+        return f.area(c.x, curve.y + sign * 0.945 * rise, 2.0 * radius + 1.0, 1.155 * rise)
+    }
+    c.even(f, rise, sign)
+}

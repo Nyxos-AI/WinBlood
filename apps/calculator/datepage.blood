@@ -1,0 +1,258 @@
+namespace calculator
+
+fn State.mode_name(mut s: State, duration: bool) -> str needs { win.Sys } {
+    if duration { s.words.get("Date_AddSubtractOption/Content", "Add or subtract days", "Tage addieren oder subtrahieren") }
+    else { s.words.get("Date_DifferenceOption/Content", "Difference between dates", "Differenz zwischen Datumsangaben") }
+}
+
+fn State.duration(mut s: State, d: Difference) -> str needs { win.Sys } {
+    if d.total == 0 { return s.words.get("Date_SameDates", "Same dates", "Gleiche Datumsangaben") }
+    let text = ""
+    for (n, key, en, de) in [
+        (d.years, "Year", "year", "Jahr"), (d.months, "Month", "month", "Monat")
+        (d.weeks, "Week", "week", "Woche"), (d.days, "Day", "day", "Tag")
+    ] {
+        if n == 0 { continue }
+        if text != "" { text.push("${win.locale(0xC)} ") }
+        let name = if n == 1 { s.words.get("Date_$key", en, de) }
+            else { s.words.get("Date_${key}s", "${en}s", if key == "Week" { "Wochen" } else { "${de}e" }) }
+        text.push("$n $name")
+    }
+    text
+}
+
+fn State.date_result(mut s: State) needs { win.Sys } {
+    let d = s.dates
+    s.expression = ""
+    if d.duration {
+        s.result = if d.result() is .Some(date) { date.format(win.locale(0x20)) }
+            else { s.words.get("Date_OutOfBoundMessage", "Date out of range", "Datum außerhalb des gültigen Bereichs") }
+    } else {
+        let span = difference(d.from, d.to)
+        s.result = s.duration(span)
+        if span.total >= 7 { s.expression = "${span.total} ${s.words.get("Date_Days", "days", "Tage")}" }
+    }
+}
+
+fn Dates.picked(d: Dates, to: bool) -> fluent.Date { if to { d.to } else if d.duration { d.start } else { d.from } }
+
+fn Dates.picker(d: Dates, to: bool) -> u64 { if to { 1 } else if d.duration { 2 } else { 0 } }
+
+fn State.open_calendar(mut s: State, mut p: pane.Pane<Spot>, to: bool) needs { win.Sys } {
+    let first = std.num.parse_u64(win.locale(0x100C)) ?? 0
+    let c = s.views[s.dates.picker(to)] ?? Calendar { at: s.dates.picked(to), first: (first % 7).to_i32(), to }
+    s.calendar = .Some(c)
+    p.focus = .Some(if c.period == .Decade { Spot.Page(-1) } else { Spot.CalendarTitle })
+}
+
+fn State.close_calendar(mut s: State, mut p: pane.Pane<Spot>) {
+    let c = s.calendar ?? { return }
+    s.views[s.dates.picker(c.to)] = .Some(c)
+    p.focus = .Some(.Pick(c.to))
+    s.calendar = .None
+}
+
+fn State.calendar_action(mut s: State, mut p: pane.Pane<Spot>, id: Spot) needs { win.Sys } {
+    let c = s.calendar ?? { return }
+    match id {
+        .CalendarTitle => {
+            c.up()
+            if c.period == .Decade && p.focus == .Some(.CalendarTitle) { p.focus = .Some(.Page(-1)) }
+        }
+        .Page(by) => c.browse(by)
+        .Date(d) => {
+            if c.choose(d) {
+                if c.to { s.dates.to = d } else if s.dates.duration { s.dates.start = d } else { s.dates.from = d }
+                s.calendar = .Some(c)
+                s.close_calendar(mut p)
+                s.date_result()
+                return
+            }
+            p.focus = .Some(.Cursor)
+        }
+        .Cursor => { s.calendar_action(mut p, .Date(c.cursor())); return }
+        _ => { return }
+    }
+    s.calendar = .Some(c)
+}
+
+fn State.calendar_key(mut s: State, mut p: pane.Pane<Spot>, code: u32, keys: win.Keys) -> bool needs { win.Sys } {
+    let c = s.calendar ?? { return false }
+    if code == 27 { s.close_calendar(mut p); return true }
+    if code == 9 { p.step(keys.shift); return true }
+    if code == 13 || code == 32 { return false }
+    if p.focus is .Some(.Date(date)) { c.at = date }
+    else if p.focus != .Some(.Cursor) { return true }
+    else { c.at = c.cursor() }
+    if keys.ctrl && code == 38 { s.calendar_action(mut p, .CalendarTitle); return true }
+    if keys.ctrl && code == 40 {
+        if c.period != .Month { s.calendar_action(mut p, .Cursor) }
+        return true
+    }
+    let cols = if c.period == .Month { 7i32 } else { 4i32 }
+    let next = match code {
+        33u32 => c.page(-1) ?? c.at
+        34u32 => c.page(1) ?? c.at
+        36u32 => c.edge(false)
+        35u32 => c.edge(true)
+        37u32 => c.advance(-1) ?? c.at
+        38u32 => c.advance(-cols) ?? c.at
+        39u32 => c.advance(1) ?? c.at
+        40u32 => c.advance(cols) ?? c.at
+        _ => { return true }
+    }
+    c.go(next)
+    s.calendar = .Some(c)
+    p.focus = .Some(.Cursor)
+    true
+}
+
+/// The calendar's accessible values mark the direction of each field separately.
+fn marked_date(d: fluent.Date, pattern: str) -> str needs { win.Sys } {
+    let (out, start, field, quoted) = ("", 0u64, false, false)
+    for i in 0..pattern.len() {
+        let ch = pattern.byte(i)
+        if ch == 39 { quoted = !quoted }
+        let next = !quoted && (ch == 100 || ch == 77 || ch == 121)
+        if next != field {
+            out.push(pattern[start..i])
+            out.push("\u{200E}")
+            start = i
+            field = next
+        }
+    }
+    out.push(pattern[start..])
+    d.format(out)
+}
+
+fn State.read_choice(s: State, mut p: pane.Pane<Spot>, at: pane.Rect, field: Drop, key: str, name: str, value: str) needs { pane.Ink } {
+    let id = Spot.List(field)
+    let expanded = s.list.showing(field)
+    p.describe(id, win.Control { role: .ComboBox, name: name.clone(), automation_id: key.clone(), invoke: false, value_pattern: false, expanded })
+    if expanded {
+        if field.bounds(at) is .Some(b) { p.bounds(id, b) }
+        return
+    }
+    let label = pane.rect(at.x + 12.0, at.y + 6.0, std.f32.ceil(p.width(value, fluent.BODY)), 19.0)
+    fluent.choice_value(mut p, at, value, "", field != .DateMode && !s.list.shown.contains(field), .Some(label))
+}
+
+priv fn State.date_mode(mut s: State, mut p: pane.Pane<Spot>) needs { pane.Ink } {
+    let text = s.mode_name(s.dates.duration)
+    let w = std.num.min(p.w - 8.0, 50.0 + std.f32.ceil(p.width(text, fluent.BODY)))
+    let at = pane.rect(4.0, 85.0, w, 32.0)
+    let id = Spot.List(.DateMode)
+    let lit = p.spot(at, id, true, 4.0)
+    if p.reading {
+        let name = s.spoken("DateCalculationOption", "Calculation mode", "Berechnungsmodus")
+        s.read_choice(mut p, at, .DateMode, "DateCalculationOption", name, text)
+    }
+    s.theme.subtle(mut p, at, lit)
+    if p.stop(id) {
+        p.ring(at.within(-4.0), 8.0, s.theme.text(), 2.0)
+        p.round(pane.rect(at.x + 1.0, at.y + 8.0, 3.0, 16.0), 1.5, s.theme.accent())
+    }
+    p.text(text, fluent.BODY, s.theme.text_of(lit), pane.rect(at.x + 12.0, at.y + 6.0, w - 42.0, 20.0), .Left, true)
+    s.theme.drop_sign(mut p, at.x + w - 20.0, at.y + 16.0, lit)
+}
+
+fn date_pattern() -> str needs { win.Sys } {
+    win.locale(0x20).replace("dddd, ", "").replace("dddd ", "").replace(", dddd", "")
+}
+
+priv fn State.picker(mut s: State, mut p: pane.Pane<Spot>, to: bool, y: f32) needs { pane.Ink } {
+    let key = if s.dates.duration { "AddSubtract_Date_FromHeader/Header" } else { "DateDiff_FromHeader/Header" }
+    let heading = if to { s.words.get("DateDiff_ToHeader/Header", "To", "Bis") } else { s.words.get(key, "From", "Von") }
+    let pattern = date_pattern()
+    let text = s.dates.picked(to).format(pattern)
+    let w = std.num.min(p.w - 8.0, std.f32.ceil(p.width(text, fluent.BODY)) + 48.0)
+    let r = pane.rect(4.0, y + 24.0, w, 32.0)
+    let lit = s.button(mut p, r, .Pick(to))
+    if p.reading {
+        let key = if to { "DateDiff_ToDate" } else if s.dates.duration { "AddSubtract_FromDate" } else { "DateDiff_FromDate" }
+        let date = marked_date(s.dates.picked(to), pattern)
+        p.describe(.Pick(to), win.Control { class_name: "CalendarDatePicker", name: heading.clone(), automation_id: key, value: date.clone(), read_only: true })
+        p.bounds(.Pick(to), pane.rect(r.x, y, w, 56.0))
+        let title = pane.rect(16.0, y, std.f32.ceil(p.width(heading, fluent.CAPTION)), 16.0)
+        p.element(title, win.Control { role: .Text, name: heading.clone() })
+        p.element(pane.rect(16.0, y + 30.0, w - 48.0, 21.0), win.Control { role: .Text, name: date, automation_id: "DateText" })
+    }
+    s.theme.subtle(mut p, r, lit)
+    p.text(heading, fluent.CAPTION, s.theme.text_secondary(), pane.rect(16.0, y, w, 16.0))
+    p.text(text, fluent.BODY, s.theme.text_of(lit), pane.rect(16.0, y + 30.0, w - 42.0, 21.0))
+    let font = fluent.glyphs(16.0)
+    label(mut p, pane.rect(w - 24.0, r.y, 16.0, r.h), "\u{E787}", font, s.theme.text_of(lit))
+}
+
+fn State.date_page(mut s: State, mut p: pane.Pane<Spot>) needs { pane.Ink } {
+    // At small heights the gap above the controls shrinks by one ninth of the shortfall.
+    let offset = std.num.min(0.0f32, std.f32.round((p.h - 533.0) / 9.0))
+    p.shift(0.0, offset, { mut p => s.date_body(mut p) })
+    if s.calendar is .Some(c) { s.draw_calendar(mut p, c) }
+}
+
+priv fn State.date_body(mut s: State, mut p: pane.Pane<Spot>) needs { pane.Ink } {
+    let d = s.dates
+    let y = if d.duration { 363.0f32 } else { 294.0f32 }
+    let w = std.num.min(456.0, p.w - 32.0)
+    let font = if p.w >= 480.0 { pane.Font { face: 0, size: 20.0 } } else { fluent.BODY }
+    let step = std.f32.round(font.size * 1.33)
+    let lines = p.wrap(s.result, font, w)
+    let result = pane.rect(16.0, y + 20.0, w, lines.len().to_f32() * step)
+    if p.reading {
+        let height = result.y + result.h - 81.0 + if s.expression == "" { 0.0 } else { 24.0 }
+        p.element(pane.rect(0.0, 81.0, w + 16.0, height), win.Control { role: .Group, class_name: "LandmarkTarget", automation_id: "DateCalculatorGrid" })
+    }
+    s.date_mode(mut p)
+    s.picker(mut p, false, 134.0)
+    if d.duration {
+        let add = s.words.get("AddOption/Content", "Add", "Addieren")
+        let subtract = s.words.get("SubtractOption/Content", "Subtract", "Subtrahieren")
+        let second = 36.0 + std.num.max(80.0, 28.0 + std.f32.ceil(p.width(add, fluent.BODY)))
+        let first = pane.rect(16.0, 213.0, second - 36.0, 32.0)
+        let other = pane.rect(second, 213.0, 28.0 + std.f32.ceil(p.width(subtract, fluent.BODY)), 32.0)
+        s.theme.dot(mut p, first.x, 219.0, .Subtract(false), !d.subtract, add, .Some(first), true)
+        s.theme.dot(mut p, other.x, 219.0, .Subtract(true), d.subtract, subtract, .Some(other), true)
+        if p.reading {
+            p.describe(.Subtract(false), win.Control { role: .Radio, name: add, automation_id: "AddOption", selected: !d.subtract, invoke: false })
+            p.describe(.Subtract(true), win.Control { role: .Radio, name: subtract, automation_id: "SubtractOption", selected: d.subtract, invoke: false })
+        }
+        for (x, field, key, en, de) in [
+            (16.0f32, Drop.Years, "Years", "Years", "Jahre")
+            (112.0f32, Drop.Months, "Months", "Months", "Monate")
+            (208.0f32, Drop.Days, "Days", "Days", "Tage")
+        ] {
+            let at = pane.rect(x, 296.0, 84.0, 32.0)
+            let label = pane.rect(x, 274.0, 84.0, 16.0)
+            let name = s.words.get("${key}Label/Text", en, de)
+            let value = "${s.chosen(field)}"
+            p.label(name, fluent.CAPTION, s.theme.text_secondary(), label, "${key}Label")
+            s.theme.choice(mut p, at, .List(field), value)
+            if p.reading { s.read_choice(mut p, at, field, "${key}Value", name, value) }
+        }
+    } else { s.picker(mut p, true, 214.0) }
+    let title = if d.duration { s.words.get("DateLabel/Text", "Date", "Datum") }
+        else { s.words.get("Date_DifferenceLabel/Text", "Difference", "Differenz") }
+    let label = pane.rect(16.0, y, w, 16.0)
+    p.label(title, fluent.CAPTION, s.theme.text_secondary(), label)
+    y += 20.0
+    let _ = p.spot(result, .Display, false)
+    if p.reading {
+        let (key, name) = if d.duration {
+            let date = if d.result() is .Some(date) { marked_date(date, win.locale(0x20)) } else { s.result.clone() }
+            ("DateResultLabel", s.words.get("Date_ResultingDateAutomationName", "Resulting date %1", "Berechnetes Datum %1").replace("%1", date))
+        } else {
+            ("DateDiffAllUnitsResultLabel", s.words.get("Date_DifferenceResultAutomationName", "Difference %1", "Differenz %1").replace("%1", s.result))
+        }
+        p.element(result, win.Control { role: .Text, class_name: "TextBlock", automation_id: key, name, live: true })
+    }
+    for line in lines {
+        p.text(line, font, s.theme.text(), pane.rect(16.0, y, w, step))
+        y += step
+    }
+    if s.expression != "" {
+        let area = pane.rect(16.0, y + 8.0, w, 16.0)
+        let _ = p.spot(area, .DayCount, false)
+        p.label(s.expression, fluent.CAPTION, s.theme.text_secondary(), area)
+    }
+}

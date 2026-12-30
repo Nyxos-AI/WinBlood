@@ -1,0 +1,185 @@
+namespace calculator
+
+/// Empty values denote absent features. Independent results occupy separate lines.
+struct Features {
+    domain: str = "x∈ℝ"
+    range: str = "y∈ℝ"
+    zeros: str = "∅"
+    intercept: str = "∅"
+    minima: str = ""
+    maxima: str = ""
+    inflections: str = ""
+    vertical: str = ""
+    horizontal: str = ""
+    oblique: str = ""
+    parity: Parity = .Neither
+    period: str = ""
+    changes: Vec<(str, i32)> = []
+    complex: Vec<str> = []
+}
+
+fn fraction_label(x: f64, factor: str = "") -> Option<str> {
+    if !std.f64.is_finite(x) || std.f64.abs(x) > 1e8 { return .None }
+    for d in 1..65i32 {
+        let v = x * d.to_f64()
+        let n = std.f64.round(v)
+        if std.f64.abs(v - n) > 1e-11 { continue }
+        if n == 0.0 { return .Some("0") }
+        let coefficient = if factor == "" || std.f64.abs(n) != 1.0 { "${n.to_i64()}" } else if n < 0.0 { "-" } else { "" }
+        return .Some(if d == 1 { "$coefficient$factor" } else { "$coefficient$factor/$d" })
+    }
+    .None
+}
+
+fn exact_label(x: f64) -> str {
+    if std.f64.is_nan(x) { return "∅" }
+    if std.f64.is_infinite(x) { return if x < 0.0 { "-∞" } else { "∞" } }
+    if fraction_label(x) is .Some(label) { return label }
+    if fraction_label(x / std.f64.PI, "π") is .Some(label) { return label }
+    // A rational square such as 2/3 is written √6/3.
+    for d in 1..33i32 {
+        let v = x * d.to_f64()
+        let square = std.f64.round(v * v)
+        if square > 1e5 { break }
+        if square < 2.0 || std.f64.abs(v * v - square) > 1e-9 { continue }
+        let (factor, rest) = (1i32, square.to_i32())
+        let k = 2i32
+        while k * k <= rest {
+            if rest % (k * k) == 0 { rest /= k * k; factor *= k } else { k += 1 }
+        }
+        let f = std.f64.copysign(factor.to_f64() / d.to_f64(), x)
+        return fraction_label(f, "√$rest") ?? graph_number(x, 8)
+    }
+    cube_label(x) ?? graph_number(x, 8)
+}
+
+// Conjugate roots share a rational center even when neither is rational.
+priv fn conjugate(v: f64, center: f64, point: bool = false) -> str {
+    if center == 0.0 || !std.f64.is_finite(v) || fraction_label(center).is_none() { return exact_label(v) }
+    let delta = v - center
+    let radical = exact_label(delta)
+    if !radical.contains("√") { return exact_label(v) }
+    if point && delta > 0.0 && center > 0.0 { return offset_label(radical, center) }
+    let parts = radical.split("/")
+    let offset = exact_label(center).split("/")
+    if parts.len() == 2 && offset.len() == 2 && parts[1] == offset[1] {
+        let plus = if center > 0.0 { "+" } else { "" }
+        if center > 0.0 && delta < 0.0 { return "(${offset[0]}${parts[0]})/${parts[1]}" }
+        return "(${parts[0]}$plus${offset[0]})/${parts[1]}"
+    }
+    if center > 0.0 && delta < 0.0 { "${exact_label(center)}$radical" }
+    else { "$radical${signed_label(center)}" }
+}
+
+// Coordinates factor out a common integer; range endpoints remain expanded.
+fn offset_label(term: str, offset: f64) -> str {
+    if offset >= 2.0 && offset <= 1e8 && offset == std.f64.floor(offset) && !term.contains("/") {
+        let i = term.find("√") ?? (term.find("π") ?? 0)
+        if i > 0 {
+            let coefficient = std.num.parse_u64(term[0..i]) ?? 0
+            let (f, g) = (coefficient, offset.to_u64())
+            while g > 0 { let r = f % g; f = g; g = r }
+            if coefficient > 1 && f > 1 {
+                let k = if coefficient == f { "" } else { "${coefficient / f}" }
+                return "$f($k${term[i..term.len()]}+${offset.to_u64() / f})"
+            }
+        }
+    }
+    "$term${signed_label(offset)}"
+}
+
+fn signed_label(x: f64) -> str {
+    let label = exact_label(x)
+    if label == "0" { "" } else if x < 0.0 { label } else { "+$label" }
+}
+
+fn line_label(m: f64, b: f64) -> str {
+    if m == 0.0 { return "y=${exact_label(b)}" }
+    let slope = fraction_label(m, "x") ?? "${exact_label(m)}x"
+    if b != 0.0 && m < 0.0 { "y=${exact_label(b)}$slope" }
+    else { "y=$slope${signed_label(b)}" }
+}
+
+priv fn Interval.caption(interval: Interval, center: f64) -> str {
+    if interval.low == std.f64.NEG_INFINITY && interval.high == std.f64.INFINITY { return "ℝ" }
+    let left = if interval.closed_low { "[" } else { "(" }
+    let right = if interval.closed_high { "]" } else { ")" }
+    "$left${conjugate(interval.low, center)};${conjugate(interval.high, center)}$right"
+}
+
+priv fn locations(points: [(f64, f64)], center: f64 = 0.0) -> str {
+    let list = ""
+    for (x, y) in points {
+        if list != "" { list.push("\n") }
+        list.push("(${exact_label(x)},${conjugate(y, center, true)})")
+    }
+    list
+}
+
+fn root_labels(values: [f64], join: str = " or ", prefix: str = "x=") -> str {
+    let list = ""
+    let center = if values.len == 2 { (values[0] + values[1]) / 2.0 } else { 0.0f64 }
+    for v in values {
+        if list != "" { list.push(join) }
+        let label = conjugate(v, center)
+        if values.len == 3 && label.contains(".") { label = cubic_label(values, v) ?? label }
+        list.push("$prefix$label")
+    }
+    list
+}
+
+// The list follows the notation of the left endpoint. A stacked
+// fraction precedes a numeral, while a bare radical comes last.
+priv fn interval_order(x: str) -> u32 {
+    if x == "-∞" { return 3 }
+    if x.starts_with("-") { return if x.contains("/") || x.contains("√") || x.contains("∛") { 2 } else { 4 } }
+    if x.contains("/") { return 0 }
+    if x.starts_with("√") || x.starts_with("∛") { return 5 }
+    1
+}
+
+fn Features.intervals(mut data: Features, spans: [(Interval, i32)]) {
+    let labels: Vec<(u32, str, i32)> = []
+    for (span, direction) in spans {
+        let left = exact_label(span.low)
+        labels.push((interval_order(left), "($left,${exact_label(span.high)})", direction))
+    }
+    for i in win.sorted(labels.len(), { a, b => labels[a].0.cmp(labels[b].0) }) { data.changes.push((labels[i].1.clone(), labels[i].2)) }
+}
+
+fn Features.branches(mut data: Features, x: f64, left: i32, right: i32) {
+    data.intervals([(Interval { low: std.f64.NEG_INFINITY, high: x }, left), (Interval { low: x, high: std.f64.INFINITY }, right)])
+}
+
+fn Analysis.features(a: Analysis, numerator: Polynomial) -> Features {
+    let center = if a.ranges.len() == 2 { (a.ranges[0].high + a.ranges[1].low) / 2.0 } else { 0.0f64 }
+    let data = Features { parity: a.parity, minima: locations(a.minima, center), maxima: locations(a.maxima, center),
+                          inflections: locations(a.inflections), vertical: root_labels(a.poles, "\n") }
+    if a.excluded.len() == 1 { data.domain = "x≠${exact_label(a.excluded[0])}" }
+    else if a.excluded.len() > 1 {
+        let excluded = root_labels(a.excluded, ";", "")
+        data.domain = "x∈ℝ∖{$excluded}"
+    }
+    if numerator.degree() < 0 { data.zeros = data.domain.clone() }
+    else if a.zeros.len() == 1 && fraction_label(a.zeros[0]).is_none() && numerator.single_root() is .Some(root) { data.zeros = "x=$root" }
+    else if !a.zeros.is_empty() { data.zeros = root_labels(a.zeros) }
+    if a.intercept is .Some(v) { data.intercept = "y=${exact_label(v)}" }
+    if a.ranges.len() == 1 && a.ranges[0].low == a.ranges[0].high {
+        data.range = "y∈{${exact_label(a.ranges[0].low)}}"
+    } else if a.ranges.len() == 2 && a.ranges[0].low == std.f64.NEG_INFINITY && a.ranges[1].high == std.f64.INFINITY && a.ranges[0].high == a.ranges[1].low {
+        data.range = "y∈ℝ∖{${exact_label(a.ranges[0].high)}}"
+    } else {
+        let spans = ""
+        for r in a.ranges {
+            if spans != "" { spans.push("∪") }
+            spans.push(r.caption(center))
+        }
+        data.range = "y∈$spans"
+    }
+    if a.asymptote is .Some((slope, offset)) {
+        if slope == 0.0 { data.horizontal = line_label(slope, offset) }
+        else { data.oblique = line_label(slope, offset) }
+    }
+    data.intervals(a.changes)
+    data
+}

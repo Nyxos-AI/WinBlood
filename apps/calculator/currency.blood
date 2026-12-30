@@ -1,0 +1,133 @@
+/// ECB reference rates. Every quote is units per euro. Only currencies in the
+/// daily file and its EUR base may appear in the two lists.
+namespace calculator
+
+priv fn currency(code: str, move scale: Number) -> Unit {
+    let (symbol, country, land, name, wort) = match code {
+        "EUR" => ("€", "Europe", "Europa", "Euro", "Euro")
+        "USD" => ("$", "United States", "Vereinigte Staaten", "Dollar", "Dollar")
+        "GBP" => ("£", "United Kingdom", "Vereinigtes Königreich", "Pound", "Pfund")
+        "JPY" => ("¥", "Japan", "Japan", "Yen", "Yen")
+        "CZK" => ("Kč", "Czechia", "Tschechien", "Koruna", "Krone")
+        "DKK" => ("kr", "Denmark", "Dänemark", "Krone", "Krone")
+        "HUF" => ("Ft", "Hungary", "Ungarn", "Forint", "Forint")
+        "PLN" => ("zł", "Poland", "Polen", "Zloty", "Złoty")
+        "RON" => ("lei", "Romania", "Rumänien", "Leu", "Leu")
+        "SEK" => ("kr", "Sweden", "Schweden", "Krona", "Krone")
+        "CHF" => ("Fr.", "Switzerland", "Schweiz", "Franc", "Franken")
+        "ISK" => ("kr", "Iceland", "Island", "Króna", "Krone")
+        "NOK" => ("kr", "Norway", "Norwegen", "Krone", "Krone")
+        "TRY" => ("₺", "Türkiye", "Türkei", "Lira", "Lira")
+        "AUD" => ("$", "Australia", "Australien", "Dollar", "Dollar")
+        "BRL" => ("R$", "Brazil", "Brasilien", "Real", "Real")
+        "CAD" => ("$", "Canada", "Kanada", "Dollar", "Dollar")
+        "CNY" => ("¥", "China", "China", "Yuan", "Yuan")
+        "HKD" => ("$", "Hong Kong", "Hongkong", "Dollar", "Dollar")
+        "IDR" => ("Rp", "Indonesia", "Indonesien", "Rupiah", "Rupiah")
+        "ILS" => ("₪", "Israel", "Israel", "Shekel", "Schekel")
+        "INR" => ("₹", "India", "Indien", "Rupee", "Rupie")
+        "KRW" => ("₩", "South Korea", "Südkorea", "Won", "Won")
+        "MXN" => ("$", "Mexico", "Mexiko", "Peso", "Peso")
+        "MYR" => ("RM", "Malaysia", "Malaysia", "Ringgit", "Ringgit")
+        "NZD" => ("$", "New Zealand", "Neuseeland", "Dollar", "Dollar")
+        "PHP" => ("₱", "Philippines", "Philippinen", "Peso", "Peso")
+        "SGD" => ("$", "Singapore", "Singapur", "Dollar", "Dollar")
+        "THB" => ("฿", "Thailand", "Thailand", "Baht", "Baht")
+        "ZAR" => ("R", "South Africa", "Südafrika", "Rand", "Rand")
+        _ => { return Unit { key: code.clone(), scale, short: code.clone(), english: code.clone(), german: code.clone() } }
+    }
+    Unit { key: code.clone(), scale, short: symbol, english: "$country - $name", german: "$land - $wort" }
+}
+
+priv fn publication(s: str) -> Option<fluent.Date> {
+    let parts = s.split("-")
+    if parts.len() != 3 || parts[0].len() != 4 || parts[1].len() != 2 || parts[2].len() != 2 { return .None }
+    let date = fluent.Date { year: (std.num.parse_u64(parts[0]) ?? 0).to_i32(),
+                             month: (std.num.parse_u64(parts[1]) ?? 0).to_i32(),
+                             day: (std.num.parse_u64(parts[2]) ?? 0).to_i32() }
+    if date.year < 1999 || date.month < 1 || date.month > 12 || date.day < 1 || date.day > date.month_days() { return .None }
+    .Some(date)
+}
+
+@derive(win.Json)
+struct Daily { fetched: i64, xml: str }
+
+struct Rates {
+    date: Option<fluent.Date> = .None
+    fetched: i64 = 0
+    loading: bool = false
+    failed: bool = false
+    access: Access = .Normal
+    check_at: u64 = 0
+}
+
+fn Rates.due(r: Rates, now: i64) -> bool {
+    !r.loading && (r.date.is_none() || r.fetched > now || now - r.fetched >= 86400)
+}
+
+fn Rates.stale(r: Rates, now: i64) -> bool {
+    r.date.is_some() && now - r.fetched >= 7 * 86400
+}
+
+fn Converter.code(c: Converter, row: u64) -> str {
+    if c.units.is_empty() { return if row == c.active { "USD" } else { "EUR" } }
+    c.units[c.selected[row]].key.clone()
+}
+
+/// Parse the complete daily envelope before replacing any cached rate.
+fn Rates.apply(mut r: Rates, mut c: Converter, data: Daily, german: bool) -> bool {
+    if data.fetched <= 0 || data.xml.len() > 65536 || !data.xml.trim().ends_with("</gesmes:Envelope>") { return false }
+    let list: Vec<Unit> = [currency("EUR", num(1))]
+    let date: Option<fluent.Date> = .None
+    let cubes = data.xml.replace("\"", "'").split("<Cube")
+    for i in 1..cubes.len() {
+        let end = cubes[i].find(">") ?? { return false }
+        let tag = cubes[i][0..end]
+        if tag.trim().is_empty() { continue }
+        let time = win.attribute(tag, "time")
+        if !time.is_empty() {
+            if date.is_some() { return false }
+            date = publication(time)
+            if date.is_none() { return false }
+            continue
+        }
+        let code = win.attribute(tag, "currency")
+        let scale = win.attribute(tag, "rate")
+        if date.is_none() || code.len() != 3 || list.any({ u => u.key == code }) || scale.len() > 24 { return false }
+        for ch in code.chars() { if ch < 65 || ch > 90 { return false } }
+        for ch in scale.chars() { if ch != 46 && (ch < 48 || ch > 57) { return false } }
+        let rate = decimal(scale) ?? { return false }
+        if rate.zero() { return false }
+        list.push(currency(code, num(1).over(rate) ?? { return false }))
+    }
+    let .Some(day) = date else { return false }
+    if list.len() < 2 { return false }
+    if r.date is .Some(old) { if day.ordinal() < old.ordinal() { return false } }
+    list = [list[i].clone() for i in win.sorted(list.len(), { a, b => if german { list[a].german.cmp(list[b].german) } else { list[a].english.cmp(list[b].english) } })]
+    let from = c.code(0)
+    let to = c.code(1)
+    let selected: [u64; 2] = [0, 1]
+    for i in 0..list.len() {
+        if list[i].key == from { selected[0] = i }
+        if list[i].key == to { selected[1] = i }
+    }
+    c.units = list
+    c.selected = selected
+    c.update()
+    r.date = date
+    r.fetched = data.fetched
+    true
+}
+
+fn Rates.load(mut r: Rates, mut c: Converter, folder: str, german: bool) needs { win.Sys } {
+    let json = win.file_text("$folder\\rates.json", 131072) ?? { return }
+    let data = win.from_json<Daily>(json) ?? { return }
+    let _ = r.apply(mut c, data, german)
+}
+
+fn Rates.received(mut r: Rates, mut c: Converter, folder: str, data: Daily, german: bool) needs { win.Sys, win.Ordinals } {
+    r.loading = false
+    r.failed = !r.apply(mut c, data, german)
+    if r.failed { return }
+    let _ = win.write_text("$folder\\rates.json", win.to_json(data))
+}

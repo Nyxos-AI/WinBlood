@@ -1,0 +1,321 @@
+namespace calculator
+
+const GRAPH_HEADING: pane.Font = pane.Font { face: fluent.FACES + 4, size: 20.0 }
+
+const GRAPH_UNITS: [Angle; 3] = [.Radians, .Degrees, .Grads]
+
+fn Bounds.value(b: Bounds, i: u64) -> f64 {
+    match i { 0u64 => b.left, 1u64 => b.right, 2u64 => b.bottom, _ => b.top }
+}
+
+priv fn limit_text(b: Bounds, i: u64) -> str { graph_exponent(graph_number(b.value(i)), "e") }
+
+struct GraphBound {
+    field: pane.Field = pane.Field.new()
+    invalid: bool = false
+}
+
+fn GraphEditor.show_bounds(mut e: GraphEditor, b: Bounds) {
+    e.bounds.clear()
+    for i in 0..4u64 {
+        let field = pane.Field.new()
+        field.text = limit_text(b, i)
+        e.bounds.push(GraphBound { field })
+    }
+}
+
+fn GraphEditor.start_bound(mut e: GraphEditor, i: u64) {
+    if e.changing == .Some(.Bound(i)) || i >= e.bounds.len() { return }
+    e.value = std.mem.replace(mut e.bounds[i].field, pane.Field.new())
+    e.changing = .Some(.Bound(i))
+}
+
+fn GraphEditor.apply_bound(mut e: GraphEditor, i: u64, old: Bounds) -> Option<Bounds> {
+    if i >= e.bounds.len() { return .None }
+    e.bounds[i].field = std.mem.replace(mut e.value, pane.Field.new())
+    let value = [0.0f64; 4]
+    let changed = false
+    for j in 0..4u64 {
+        let n = (try std.num.parse_f64(e.bounds[j].field.text)).ok()
+        e.bounds[j].invalid = n.is_none()
+        value[j] = n ?? 0.0
+        if value[j] != old.value(j) && e.bounds[j].field.text != limit_text(old, j) { changed = true }
+    }
+    for j in [0u64, 2u64] {
+        if e.bounds[j].invalid || e.bounds[j + 1].invalid { continue }
+        if !valid_span(value[j], value[j + 1]) {
+            e.bounds[j].invalid = true
+            e.bounds[j + 1].invalid = true
+        }
+    }
+    for bound in e.bounds { if bound.invalid { return .None } }
+    if !changed { return .None }
+    .Some(Bounds { left: value[0], right: value[1], bottom: value[2], top: value[3] })
+}
+
+fn State.close_graph_popup(mut s: State, mut p: pane.Pane<Spot>) {
+    s.end_value()
+    s.editor.bounds.clear()
+    let id = s.editor.popup.take() ?? { return }
+    p.focus = .Some(.Graph(id))
+    p.stale = true
+}
+
+fn State.graph_popup(mut s: State, mut p: pane.Pane<Spot>, id: GraphPart) needs { pane.Ink } {
+    if id == .Share {
+        let title = s.words.get("ShareActionErrorMessage", "Unable to share at this time.", "Teilen ist zurzeit nicht möglich.")
+        let ok = s.words.get("ShareActionErrorOk", "OK", "OK")
+        let ask: fluent.Ask<Spot> = fluent.Ask { title, buttons: [(ok, .Dismiss)] }
+        s.theme.dialog_box(mut p, ask, { smoke => if smoke { .Sheet } else { .Graph(.Share) } }, { mut _p, _at => })
+        return
+    }
+    let (width, height) = match id {
+        .Options => (320.0f32, 471.0f32)
+        .Palette(_) => (398.0f32, 285.0f32)
+        _ => return
+    }
+    let edge = if s.theme.dark { 0.0f32 } else { 1.0f32 }
+    let right = if id == .Options { chart_width(p.w) - 11.0 - edge } else { p.w }
+    let left = std.num.max(p.room.x + 4.0, right - width)
+    let row = match id { .Palette(i) => i, _ => 0u64 }
+    let below = if id == .Options { GRAPH_TOP + 48.0 + edge } else { GRAPH_TOP + 1.0 + s.graph.row_top(row + 1) - s.editor.scroll.to }
+    let top = std.f32.clamp(below, p.room.y + 4.0, p.room.y + p.room.h - height - 4.0)
+    let box = pane.rect(left, top, width, height)
+    s.flyout(mut p, .None, box, { mut s, mut p =>
+        match id {
+            .Options => s.graph_options(mut p, box)
+            .Palette(i) => s.palette(mut p, box, i)
+            _ => {}
+        }
+    })
+}
+
+priv fn State.graph_options(mut s: State, mut p: pane.Pane<Spot>, box: pane.Rect) needs { pane.Ink } {
+    if s.editor.bounds.is_empty() { s.editor.show_bounds(s.graph.grid.bounds) }
+    let t = s.theme
+    let (x, y) = (box.x + 20.0, box.y)
+    let small = fluent.CAPTION
+    let match_theme = s.words.get("MatchAppTheme/Content", "Match app theme", "Mit App-Thema abgleichen")
+    for (dy, key, en, de) in [
+        (16.0f32, "GraphOptionsHeading", "Graph options", "Diagrammoptionen")
+        (59.0, "GridHeading", "Window", "Fenster")
+        (217.0, "UnitsHeading", "Units", "Einheiten")
+        (293.0, "LineThicknessBoxHeading", "Line thickness", "Linienstärke")
+        (363.0, "GraphThemeHeading", "Graph theme", "Diagrammdesign")
+    ] {
+        let title = key == "GraphOptionsHeading"
+        let text = s.words.get("$key/Text", en, de)
+        let r = pane.rect(x, y + dy, if key == "GridHeading" { 164.0 } else { 278.0 }, if title { 27.0 } else { 16.0 })
+        p.text(text, if title { GRAPH_HEADING } else { small }, if title { t.text() } else { t.text_secondary() }, r)
+        if p.reading {
+            let name = if key == "GraphThemeHeading" { s.spoken(key, "Theme", "Thema") } else { text.clone() }
+            p.element(r, win.Control { role: .Text, name: name.clone(), automation_id: key.clone() })
+            if key == "UnitsHeading" { p.element(pane.rect(x, y + 239.0, 278.0, 38.0), win.Control { role: .Group, name }) }
+            else if key == "GraphThemeHeading" {
+                let w = std.num.max(120.0, std.f32.ceil(p.width(match_theme, fluent.BODY)) + 28.0)
+                p.element(pane.rect(x, y + 385.0, w + 1.0, 64.0), win.Control { role: .Group, name })
+            }
+        }
+    }
+    let reset = s.words.get("ResetViewButton/Content", "Reset view", "Ansicht zurücksetzen")
+    let width = std.f32.ceil(p.width(reset, fluent.CAPTION))
+    let r = pane.rect(x + 278.0 - width, y + 59.0, width, 16.0)
+    let lit = s.button(mut p, r, .Graph(.Reset))
+    if p.reading { p.describe(.Graph(.Reset), win.Control { role: .Link, class_name: "Hyperlink", name: reset.clone() }) }
+    p.text(reset, fluent.CAPTION, t.link(lit), r)
+    let names = ["X-Min", "X-Max", "Y-Min", "Y-Max"]
+    for i in 0..4u64 {
+        let left = x + (i % 2).to_f32() * 144.0
+        let top = y + 79.0 + (i / 2).to_f32() * 66.0
+        let key = "Settings${names[i].replace("-", "")}"
+        let header = s.words.get("Graph$key/Header", names[i], names[i])
+        p.text(header, small, t.text_secondary(), pane.rect(left, top, 134.0, 16.0))
+        let id = GraphPart.Bound(i)
+        let at = pane.rect(left, top + 24.0, 134.0, 32.0)
+        let hit = p.spot(at, .Graph(id))
+        let _ = p.stop(.Graph(id))
+        let on = s.editor.changing == .Some(id)
+        let bad = !on && !hit.over && s.editor.bounds[i].invalid
+        let value = if on { s.editor.value.text.clone() } else { s.editor.bounds[i].field.text.clone() }
+        let clear = on && value != ""
+        if p.reading {
+            p.describe(.Graph(id), win.Control { role: .Edit, name: header.clone(), automation_id: key, value: value.clone(), replace: true })
+            p.element(pane.rect(left, top, 134.0, 16.0), win.Control { role: .Text, name: header })
+            p.bounds(.Graph(id), pane.rect(left, top, if clear { 136.0 } else { 134.0 }, 56.0))
+        }
+        if bad {
+            p.inside(at, 4.0, t.pick(0x22FF0000, 0x33FF6464))
+            p.ring(at, 4.0, t.pick(0xFFFF4B52, 0xFFFF99A4))
+        } else if on {
+            p.round(at, 4.0, t.pick(0xFFFFFFFF, 0xFF1F1F1F))
+            p.ring(at, 4.0, t.pick(0x0F000000, 0x12FFFFFF))
+            p.fill(pane.Rect { x: at.x + 3.0, w: at.w - 6.0, ..p.row(at, -1) }, t.accent())
+        } else {
+            t.field(mut p, at, hit, false)
+            p.fill(pane.Rect { x: at.x + 3.0, w: at.w - 6.0, ..p.row(at, -1) }, t.pick(0x57000000, 0x99FFFFFF))
+        }
+        let field = pane.rect(left + 11.0, top + 30.0, if clear { 92.0 } else { 112.0 }, 20.0)
+        if on { t.typed(mut p, field, mut s.editor.value, true) }
+        else { t.typed(mut p, field, mut s.editor.bounds[i].field, false) }
+        if clear {
+            let at = pane.rect(left + 104.0, top + 24.0, 30.0, 32.0)
+            let lit = p.spot(at, .Graph(.ClearValue), false)
+            t.subtle(mut p, at, lit)
+            label(mut p, at, "\u{E711}", fluent.glyphs(12.0), t.text_secondary())
+        }
+    }
+    for i in 0..3u64 {
+        let (key, en, de) = match GRAPH_UNITS[i] {
+            .Radians => ("Radians", "Radians", "Bogenmaß")
+            .Degrees => ("Degrees", "Degrees", "Grad")
+            .Grads => ("Gradians", "Gradians", "Gon")
+        }
+        let at = pane.rect(x + i.to_f32() * 94.0, y + 239.0, 90.0, 38.0)
+        let id = Spot.Graph(.Units(GRAPH_UNITS[i]))
+        let hit = p.spot(at, id)
+        let on = s.graph.params.angle == GRAPH_UNITS[i]
+        let name = s.words.get("TrigMode$key/Content", en, de)
+        if p.reading { p.describe(id, win.Control { role: .Radio, invoke: false, name: name.clone(), automation_id: key, selected: on }) }
+        if on { t.accent_control(mut p, at, hit) } else { t.control(mut p, at, hit) }
+        label(mut p, at, name, fluent.BODY, if on { t.text_on_accent() } else { t.text_of(hit) })
+        if p.stop(id) {
+            p.ring(at, 4.0, t.text(), 2.0)
+            p.ring(at.within(2.0), 2.0, t.pick(0xB3FFFFFF, 0xB3000000), 1.0)
+        }
+    }
+    s.sample_box(mut p, pane.rect(x, y + 315.0, 278.0, 32.0), true, s.graph.thickness - 1)
+    let light = s.words.get("AlwaysLightTheme/Content", "Always light", "Immer hell")
+    for (same, dy, name) in [(false, 385.0f32, light), (true, 417.0, match_theme)] {
+        let id = Spot.Graph(.Match(same))
+        let on = same == s.settings.match_graph
+        t.dot(mut p, x + if same { 1.0 } else { 0.0 }, y + dy + 6.0, id, on, name, .None, true)
+        if p.reading { p.describe(id, win.Control { role: .Radio, name: name.clone(), selected: on, invoke: false }) }
+    }
+}
+
+priv fn State.palette(mut s: State, mut p: pane.Pane<Spot>, box: pane.Rect, i: u64) needs { pane.Ink } {
+    let t = s.theme
+    let (x, y) = (box.x + 25.0, box.y)
+    let color = s.words.get("LineColorText/Text", "Color", "Farbe")
+    let title = s.words.get("LineOptionsHeading/Text", "Line options", "Linienoptionen")
+    let header = pane.rect(x, y + 16.0, 356.0, 27.0)
+    let label = pane.rect(x, y + 59.0, 348.0, 19.0)
+    p.text(title, GRAPH_HEADING, t.text(), header)
+    p.text(color, fluent.BODY, t.text_secondary(), label)
+    if p.reading {
+        p.element(header, win.Control { role: .Text, name: title })
+        p.element(pane.rect(x - 8.0, y + 59.0, 364.0, 141.0), win.Control { role: .List, class_name: "GridView", automation_id: "ColorChooser", name: color.clone() })
+        p.element(label, win.Control { role: .Text, name: color })
+    }
+    for j in 0..14u64 {
+        let at = pane.rect(x + (j % 7).to_f32() * 52.0, y + 94.0 + (j / 7).to_f32() * 52.0, 36.0, 36.0)
+        let id = Spot.Graph(.Color(j))
+        let lit = p.spot(at.within(-2.0), id)
+        if s.editor.swatch == j && p.stop(id) {
+            p.ring(pane.rect(at.x - 8.0, at.y - 9.0, 54.0, 56.0), 0.0, t.text(), 2.0)
+        }
+        let selected = s.graph.rows[i].color == j
+        if selected || lit.over { p.ring(at.within(-2.0), 20.0, t.text_of(lit), if selected { 2.0 } else { 1.0 }) }
+        let circle = if selected || lit.down { at.within(2.0) } else { at }
+        p.as_is({ mut p => fluent.oval(mut p, circle, circle.w / 2.0, circle.h / 2.0, curve_color(j, s.editor.chart.dark)) })
+        if p.reading {
+            let name = s.color_name(j)
+            p.describe(id, win.Control { role: .ListItem, class_name: "GridViewItem", invoke: false, name: name.clone(), selected })
+            p.element(circle, win.Control { role: .Group, name })
+        }
+    }
+    p.text(s.words.get("StyleChooserBoxHeading/Text", "Style", "Stil"), fluent.BODY, t.text_secondary(), pane.rect(x, y + 200.0, 348.0, 20.0))
+    s.sample_box(mut p, pane.rect(x, y + 235.0, 250.0, 32.0), false, s.graph.rows[i].style)
+}
+
+priv fn State.color_name(mut s: State, i: u64) -> str needs { win.Sys } {
+    if i == 13 {
+        if s.editor.chart.dark { return s.words.get("equationColor14WhiteAutomationName", "White", "Weiß") }
+        return s.words.get("equationColor14BlackAutomationName", "Black", "Schwarz")
+    }
+    let en = ["Navy blue", "Seafoam", "Violet", "Green", "Mint green", "Dark green", "Charcoal", "Red", "Plum light", "Magenta", "Yellow gold", "Orange bright", "Brown"]
+    let de = ["Marineblau", "Gischt", "Lila", "Grün", "Minzgrün", "Dunkelgrün", "Kohle", "Rot", "Pflaume hell", "Magenta", "Gelbgold", "Hellorange", "Braun"]
+    s.words.get("equationColor${i + 1}AutomationName", en[i], de[i])
+}
+
+priv fn State.line_name(mut s: State, thick: bool, index: u64) -> str needs { win.Sys } {
+    if thick {
+        let sizes = ["Small", "Medium", "Large", "ExtraLarge"]
+        let en = ["Small line width", "Medium line width", "Large line width", "Extra large line width"]
+        let de = ["Dünne Linienstärke", "Mittlere Linienstärke", "Dicke Linienstärke", "Sehr dicke Linienstärke"]
+        return s.words.get("${sizes[index]}LineWidthAutomationName", en[index], de[index])
+    }
+    match index {
+        0u64 => s.words.get("solidLineStyleAutomationName", "Solid line style", "Linienart ohne Durchschuss")
+        1u64 => s.words.get("dashLineStyleAutomationName", "Dash line style", "Gedankenstrichlinienart")
+        _ => s.words.get("dotLineStyleAutomationName", "Dot line style", "Punktlinienart")
+    }
+}
+
+fn line_sample(mut p: pane.Pane<Spot>, at: pane.Rect, thick: bool, index: u64, ink: u32, name: str, presented: bool = false) {
+    let w = std.num.min(200.0, at.w - 24.0)
+    let (x, y) = (at.x + (at.w - w) / 2.0, at.y + at.h / 2.0 + if thick && index < 2 { 1.0 } else { 0.0 })
+    let width = if thick { index.to_f32() + 1.0 } else { 2.0f32 }
+    if p.reading && name != "" {
+        let sample = pane.rect(x, std.f32.floor(y - width / 2.0), w, width)
+        if presented { p.element(sample, win.Control { role: .ListItem, class_name: "ComboBoxItem", name: name.clone(), selected: true, automation_id: "ContentPresenter" }) }
+        p.element(sample, win.Control { role: .Group, name: name.clone(), automation_id: "LineGrid" })
+    }
+    let dy = if thick { width / 2.0 } else { 1.25f32 }
+    let mid = if thick { y } else { y + 1.0 }
+    let dash = if thick || index == 0 { w } else if index == 1 { 5.0 } else { 2.5 }
+    let a = x
+    while a < x + w {
+        let b = std.num.min(x + w, a + dash)
+        p.shape([(a, mid - dy), (b, mid - dy), (b, mid + dy), (a, mid + dy)], ink)
+        a = b + 2.5
+    }
+}
+
+priv fn State.sample_box(mut s: State, mut p: pane.Pane<Spot>, at: pane.Rect, thick: bool, index: u64) needs { win.Sys } {
+    let id = Spot.Graph(.Sample(thick))
+    let lit = p.spot(at, id)
+    let focused = p.stop(id)
+    let sample = pane.Rect { w: at.w - 26.0, ..at }
+    let choice = ""
+    if p.reading {
+        let key = if thick { "" } else { "StyleChooserBox" }
+        let name = if thick { s.words.get("LineThicknessBoxHeading/Text", "Line thickness", "Linienstärke") } else { "" }
+        p.describe(id, win.Control { role: .ComboBox, invoke: false, value_pattern: false, name, automation_id: key, expanded: s.menus.is_open() })
+        let bounds = at.within(-4.0)
+        if !thick {
+            bounds.y -= 31.0
+            bounds.h += 31.0
+            if s.menus.is_open() { bounds.w -= 50.0 }
+        }
+        p.bounds(id, bounds)
+        if !s.menus.is_open() { choice = s.line_name(thick, index) }
+    }
+    s.theme.control(mut p, at, lit)
+    if focused {
+        s.theme.focus(mut p, at.within(-1.0))
+        p.round(pane.rect(at.x + 2.0, at.y + 8.0, 3.0, 16.0), 1.5, s.theme.accent())
+    }
+    line_sample(mut p, sample, thick, index, s.theme.ink(), choice, true)
+    s.theme.drop_sign(mut p, at.x + at.w - 20.0, at.y + 16.0, lit, true)
+}
+
+fn State.sample_index(s: State, thick: bool) -> u64 {
+    if thick { s.graph.thickness - 1 } else if s.editor.popup is .Some(.Palette(i)) { s.graph.rows[i].style } else { 0 }
+}
+
+fn State.sample_menu(mut s: State, mut p: pane.Pane<Spot>, thick: bool) needs { win.Sys } {
+    let id = Spot.Graph(.Sample(thick))
+    let box = p.place(id) ?? { return }
+    p.focus = .Some(id)
+    let selected = s.sample_index(thick)
+    let items: Vec<fluent.Item<Spot>> = []
+    let n = if thick { 4u64 } else { 3u64 }
+    for i in 0..n {
+        items.push(fluent.Item { text: "", name: s.line_name(thick, i), high: 38.0, choice: .Some(.Graph(.Stroke(thick, i))), mark: if selected == i { .Bar } else { .None } })
+    }
+    let y = box.y + box.h / 2.0 - 19.0 - 38.0 * selected.to_f32()
+    let width = if thick { 278.0f32 } else { 236.0f32 }
+    s.menus.show(move items, fluent.Anchor { x: box.x, below: y, above: y }, width, 38.0, p.marks(id),
+        fluent.MenuOptions { style: .Picker, from: .Some(selected) })
+}

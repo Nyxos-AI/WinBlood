@@ -1,0 +1,383 @@
+namespace calculator
+
+/// Rows run from newest to oldest. The pad stores them in the reverse order.
+struct Shelf {
+    memory: bool = false
+    open: bool = false
+    current: u64 = 0
+    scroll: fluent.Scroll = fluent.Scroll {}
+    view: f32 = 0.0
+    all: f32 = 0.0
+    other_top: f32 = 0.0
+    changed: Option<Memory> = .None
+    docked: bool = false
+    created: bool = false
+    restore: Spot = .Browse
+    swipe: Swipe = Swipe {}
+    /// How wide an entry is.
+    width: f32 = 0.0
+}
+
+fn State.records_count(s: State) -> u64 { if s.shelf.memory { s.pad.memory.len() } else { s.pad.history().len } }
+
+fn Shelf.height(d: Shelf) -> f32 { if d.memory { 63.0 } else { 62.0 } }
+fn Shelf.step(d: Shelf) -> f32 { if d.memory { 71.0 } else { 82.0 } }
+fn Shelf.top(d: Shelf, row: u64) -> f32 { (if d.open { 24.0f32 } else { 0.0f32 }) + row.to_f32() * d.step() }
+
+fn Shelf.fit(mut d: Shelf, view: f32, count: u64) {
+    d.view = view
+    d.all = d.top(count)
+    d.current = std.num.min(d.current, count.saturating_sub(1))
+    d.scroll.fit(d.view, d.all)
+}
+
+fn Shelf.reveal(mut d: Shelf, row: u64) {
+    d.current = row
+    let y = d.top(row)
+    let to = std.num.min(y - 20.0, std.num.max(y + d.height() + 20.0 - d.view, d.scroll.to))
+    d.scroll.jump(to, d.view, d.all)
+}
+
+fn Shelf.advance(mut d: Shelf, code: u32, count: u64) -> bool {
+    if count == 0 { return false }
+    let i = std.num.min(d.current, count - 1)
+    let page = std.num.max(1u64, (d.view / d.step()).to_u64())
+    match code {
+        33u32 => {
+            while i > 0 && d.top(i - 1) >= d.scroll.to { i -= 1 }
+            if i == d.current { i = i.saturating_sub(page) }
+        }
+        34u32 => {
+            while i + 1 < count && d.top(i + 2) <= d.scroll.to + d.view { i += 1 }
+            if i == d.current { i = std.num.min(i + page, count - 1) }
+        }
+        35u32 => i = count - 1
+        36u32 => i = 0
+        38u32 => i = i.saturating_sub(1)
+        40u32 => i = std.num.min(i + 1, count - 1)
+        _ => return false
+    }
+    d.reveal(i)
+    true
+}
+
+fn Shelf.tab(d: Shelf) -> Spot { if d.memory { .Memories } else { .History } }
+
+fn State.list_focus(s: State) -> Spot {
+    let n = s.records_count()
+    if n == 0 { return if s.shelf.open { .Sheet } else { s.shelf.tab() } }
+    .Record(n - 1 - std.num.min(s.shelf.current, n - 1))
+}
+
+fn State.close_records(mut s: State, mut p: pane.Pane<Spot>) {
+    s.shelf.open = false
+    p.focus = .Some(if s.shelf.memory && s.pad.memory.is_empty() { Spot.Browse } else { s.shelf.tab() })
+}
+
+fn State.open_records(mut s: State, mut p: pane.Pane<Spot>, memory: bool, shortcut: bool = false) {
+    let dock = p.w >= 560.0
+    if !dock && s.shelf.open && memory == s.shelf.memory { return s.close_records(mut p) }
+    if !dock && memory && s.pad.memory.is_empty() { p.focus = .None; return }
+    let changed = memory != s.shelf.memory
+    if changed {
+        s.shelf.memory = memory
+        s.shelf.current = 0
+        let saved = std.mem.replace(mut s.shelf.other_top, s.shelf.scroll.to)
+        s.shelf.scroll = fluent.Scroll { to: saved }
+        s.shelf.swipe = Swipe {}
+    }
+    s.shelf.open = !dock
+    let count = s.records_count()
+    s.shelf.fit(s.shelf.view, count)
+    if !dock {
+        s.shelf.restore = if shortcut { p.focus ?? .Browse } else { s.shelf.tab() }
+        let first = std.num.max(0.0f32, (s.shelf.scroll.to - 24.0) / s.shelf.step()).to_u64()
+        if count > 0 { s.shelf.reveal(if memory { std.num.min(first, count - 1) } else { 0u64 }) }
+        p.focus = .Some(s.list_focus())
+    } else if p.focus is .Some(.History | .Memories) {
+        p.focus = .Some(s.shelf.tab())
+    } else if changed && p.focus is .Some(.Record(_) | .Empty) {
+        if count > 0 { s.shelf.reveal(0) }
+        p.focus = .Some(s.list_focus())
+    }
+}
+
+/// The first time the tabs are created, the History button disappears
+/// before its replacement can take focus. Later it keeps focus across resizes.
+fn State.place_records(mut s: State, mut p: pane.Pane<Spot>, dock: bool) {
+    let was = std.mem.replace(mut s.shelf.docked, dock)
+    let first = dock && !s.shelf.created
+    if dock { s.shelf.created = true }
+    if was && !dock && p.focus is .Some(.History | .Memories | .Record(_) | .Empty) ||
+            first && p.focus == .Some(.History) {
+        p.focus = .Some(match s.pad.engine.kind {
+            .Standard => if s.pad.memory.is_empty() { Spot.Memorize(.Add) } else { Spot.Memorize(.Clear) }
+            .Scientific => .Angle(s.pad.engine.angle.next())
+            .Programmer => .Base(16)
+        })
+    } else if !was && dock && s.shelf.open {
+        p.focus = .Some(match s.shelf.restore {
+            .History if !first => Spot.History
+            .Display | .Compact => s.shelf.restore
+            _ => .Browse
+        })
+    } else if !was && p.focus == .Some(.Memories) && (dock || s.pad.memory.is_empty()) {
+        p.focus = .Some(match s.pad.engine.kind {
+            .Standard => Spot.Press(.Unary(.Percent))
+            .Scientific => .Dropdown(.Trigonometry)
+            .Programmer => .Dropdown(.Bitwise)
+        })
+    }
+    if dock || s.compact { s.shelf.open = false }
+}
+
+fn State.record_focus(mut s: State, mut p: pane.Pane<Spot>, i: u64) {
+    let count = s.records_count()
+    if i >= count { return }
+    s.shelf.reveal(count - 1 - i)
+    p.focus = .Some(.Record(i))
+}
+
+fn State.record_key(mut s: State, mut p: pane.Pane<Spot>, code: u32) -> bool {
+    if p.focus is .Some(.Record(_)) {
+        let count = s.records_count()
+        if s.shelf.advance(code, count) {
+            p.focus = .Some(s.list_focus())
+            return true
+        }
+    } else if p.focus is .Some(.History | .Memories) && p.w >= 560.0 {
+        if code == 35 || code == 39 { s.open_records(mut p, true) }
+        else if (code == 36 || code == 37) && s.pad.engine.kind != .Programmer { s.open_records(mut p, false) }
+        return code >= 35 && code <= 40 || code == 32
+    }
+    s.shelf.open && code != 13 && code != 32
+}
+
+fn State.context(mut s: State, mut p: pane.Pane<Spot>, id: Spot, keyed: bool) needs { pane.Ink } {
+    let items: Vec<fluent.Item<Spot>> = []
+    match id {
+        .Graph(.Surface) => items.push(fluent.Item { text: s.words.get("GraphCopyMenuItem/Text", "Copy", "Kopieren"), choice: .Some(.Graph(.CopyImage)), icon: 0xE8C8 })
+        .Graph(.Parameter(_, _)) | .Graph(.Bound(_)) => {
+            if s.editor.changing.is_none() { return }
+            return s.menus.show_field(mut p, id, s.editor.value, { code => .Graph(.Edit(code, .None)) }, keyed, 0.0, .Acrylic)
+        }
+        .Graph(.Analyzed) => {
+            let row = s.editor.analysis ?? { return }
+            return s.menus.show_field(mut p, id, s.graph.rows[row].input, { code => .Graph(.Edit(code, .None)) }, keyed, 10.0, .Acrylic, true)
+        }
+        .Graph(.FactText(n, k)) => {
+            return s.menus.show_field(mut p, id, s.editor.facts[n].lines[k].field, { code => .Graph(.Edit(code, .Some((n, k)))) }, keyed, 0.0, .Acrylic, true)
+        }
+        .Graph(.Input(row)) => {
+            let field = s.graph.rows[row].input
+            let selection = field.anchor != field.caret
+            for (key, name, en, de, code, icon, allowed) in [
+                ("cut", "CutMenuItem", "Cut", "Ausschneiden", 88u32, 0xE8C6u32, selection)
+                ("copy", "CopyMenuItem", "Copy", "Kopieren", 67u32, 0xE8C8u32, selection)
+                ("paste", "PasteMenuItem", "Paste", "Einfügen", 86u32, 0xE77Fu32, win.has_text())
+                ("undo", "UndoMenuItem", "Undo", "Rückgängig machen", 90u32, 0xE7A7u32, field.can_undo())
+                ("selectAll", "SelectAllMenuItem", "Select all", "Alles auswählen", 65u32, 0xE8B3u32, field.text != "")
+            ] {
+                items.push(fluent.Item { text: s.words.get("${key}EquationMenuItem/Text", en, de), automation_id: name.clone(), choice: .Some(.Graph(.Edit(code, .None))), icon, usable: allowed })
+            }
+            if field.text != "" {
+                items.push(fluent.Item { text: s.words.get("functionAnalysisMenuItem", "Analyze function", "Funktion analysieren"), automation_id: "FunctionAnalysisMenuItem", choice: .Some(.Graph(.Analyze(row))), icon: 0xE945, apart: true, usable: s.graph.rows[row].error.is_none() })
+                items.push(fluent.Item { text: s.words.get("colorChooserMenuItem", "Change equation style", "Gleichungsstil ändern"), automation_id: "ChangeFunctionStyleMenuItem", choice: .Some(.Graph(.Palette(row))), icon: 0xE790 })
+                items.push(fluent.Item { text: s.words.get("removeMenuItem", "Remove equation", "Gleichung entfernen"), automation_id: "RemoveFunctionMenuItem", choice: .Some(.Graph(.Erase(row))), icon: 0xE74D })
+            }
+        }
+        .Value(row) => {
+            items.push(fluent.Item { text: s.words.get("copyMenuItem", "Copy", "Kopieren"), choice: .Some(.CopyValue(row)), icon: 0xE8C8 })
+            items.push(fluent.Item { text: s.words.get("pasteMenuItem", "Paste", "Einfügen"), choice: .Some(.PasteValue(row)), icon: 0xE77F, usable: win.has_text() })
+        }
+        .Display | .DayCount if s.nav.page == .Date => {
+            items.push(fluent.Item { text: s.words.get("copyMenuItem", "Copy", "Kopieren"), choice: .Some(if id == .Display { .Copy } else { .CopyDayCount }), icon: 0xE8C8 })
+        }
+        .Display => {
+            items.push(fluent.Item { text: s.words.get("copyMenuItem", "Copy", "Kopieren"), choice: .Some(.Copy), icon: 0xE8C8 })
+            items.push(fluent.Item { text: s.words.get("pasteMenuItem", "Paste", "Einfügen"), choice: .Some(.Paste), icon: 0xE77F, usable: win.has_text() })
+        }
+        .Record(i) if !s.shelf.memory => {
+            items.push(fluent.Item { text: s.words.get("CopyHistoryMenuItem/Text", "Copy", "Kopieren"), choice: .Some(.CopyItem(i)), icon: 0xE8C8 })
+            items.push(fluent.Item { text: s.words.get("DeleteHistoryMenuItem/Text", "Delete", "Löschen"), name: s.spoken("DeleteHistoryMenuItem", "Delete history item", "Verlaufselement löschen"), choice: .Some(.Delete(i)), icon: 0xE74D })
+        }
+        .Record(i) => {
+            for (op, icon, key, en, de) in [
+                (Memory.Remove, 0xE74Du32, "ClearMemoryMenuItem", "Clear memory item", "Element im Speicher löschen")
+                (Memory.Add, 0xE710u32, "MemPlusMenuItem", "Add to memory item", "Zum Wert im Speicher addieren")
+                (Memory.Subtract, 0xE738u32, "MemMinusMenuItem", "Subtract from memory item", "Vom Wert im Speicher subtrahieren")
+            ] {
+                items.push(fluent.Item { text: s.words.get("$key/Text", en, de), choice: .Some(.Change(i, op)), icon })
+            }
+        }
+        _ => { return }
+    }
+    let (x, y) = p.mouse()
+    let anchor = fluent.Anchor { x, below: y, above: y }
+    if keyed && p.place(id) is .Some(at) {
+        anchor = if id is .Record(_) { fluent.Anchor { rises: true, ..fluent.beside(at, 4.0, .Middle) } }
+            else { fluent.Anchor { x: at.x + at.w / 2.0, below: at.y + at.h, above: at.y + at.h } }
+    }
+    let options = if id is .Record(_) { fluent.MenuOptions { uwp: .Some(.Window) } } else { fluent.MenuOptions {} }
+    s.menus.show(move items, anchor, 96.0, 32.0, keyed, options)
+}
+
+priv fn State.empty_text(mut s: State, memory: bool) -> str needs { win.Sys } {
+    if memory { s.words.get("MemoryPaneEmpty/Text", "There’s nothing saved in memory.", "Es ist nichts im Speicher gespeichert.") }
+    else { s.words.get("HistoryEmpty/Text", "There’s no history yet.", "Es ist noch kein Verlauf vorhanden.") }
+}
+
+priv fn State.pivot(mut s: State, mut p: pane.Pane<Spot>, x: f32) needs { pane.Ink } {
+    let only = s.pad.engine.kind == .Programmer
+    let bar = pane.rect(x, 30.0, p.w - x, 48.0)
+    if p.reading {
+        let area = pane.rect(x, 30.0, p.w - x, p.h - 30.0)
+        let name = if only { s.words.get("DockPanel_MemoryList", "Memory list", "Speicherliste") }
+                   else { s.words.get("DockPanel_HistoryMemoryLists", "History and Memory lists", "Verlaufs- und Speicherlisten") }
+        p.element(area, win.Control { role: .Group, automation_id: "DockPanel", name })
+        p.element(area, win.Control { role: .TabList, automation_id: "DockPivot", class_name: "Pivot" })
+    }
+    let left = x
+    for (id, key, en, de) in [(Spot.History, "HistoryLabel", "History", "Verlauf"), (Spot.Memories, "MemoryLabel", "Memory", "Speicher")] {
+        let memory = id == .Memories
+        if only && !memory { continue }
+        let name = s.words.get("$key/Text", en, de)
+        let w = 24.0 + std.f32.ceil(p.width(name, fluent.BODY))
+        let at = pane.rect(left, bar.y, w, bar.h)
+        let lit = p.spot(at, id)
+        let chosen = memory == s.shelf.memory
+        if p.reading {
+            let empty = if memory { s.pad.memory.is_empty() } else { s.pad.history().is_empty() }
+            let title = if empty { "${s.empty_text(memory)} $name" } else { name.clone() }
+            p.describe(id, win.Control { role: .Tab, automation_id: key.clone(), name: title, class_name: "PivotItem", selected: chosen, invoke: false })
+            p.unlock(id, if memory { "M" } else { "I" })
+        }
+        if chosen && s.theme.contrast is .Some(c) { p.round(at, 4.0, c.mark) }
+        label(mut p, at, name, fluent.BODY, if lit.over { s.theme.text_secondary() } else { s.theme.text() })
+        let part = p.turned(id, chosen, 0.0, 0.0, s.theme.lasts(150.0))
+        if part > 0.0 { p.round(pane.rect(left + w / 2.0 - 8.0 * part, 73.0, 16.0 * part, 3.0), 1.5, s.theme.accent()) }
+        if chosen && p.stop(id) {
+            p.ring(bar, 4.0, s.theme.text(), 2.0)
+            p.ring(bar.within(2.0), 2.0, s.theme.pick(0xB3FFFFFF, 0xB3000000), 1.0)
+        }
+        left += w
+    }
+}
+
+priv fn State.drawer(mut s: State, mut p: pane.Pane<Spot>, y: f32, part: f32) needs { pane.Ink } {
+    p.part()
+    let entire = pane.rect(0.0, 0.0, p.w, p.h)
+    let _ = p.spot(entire, .Dismiss)
+    p.fill(entire, fluent.fade(s.theme.pick(0x4D000000, 0x66000000), part))
+    let sheet = pane.rect(0.0, y - 2.0, p.w, p.h - y + 10.0)
+    let _ = p.spot(sheet, .Sheet, false)
+    // Only its upper edge has a line.
+    p.round(sheet, 8.0, s.theme.pick(0x0F000000, 0x33000000))
+    p.round(pane.Rect { y: sheet.y + 1.0, ..sheet }, 8.0, s.theme.base())
+    if p.reading {
+        let (id, name) = if s.shelf.memory { ("MemoryFlyout", s.words.get("MemoryPane", "Memory", "Speicher")) }
+                         else { ("HistoryFlyout", s.words.get("HistoryPane", "History", "Verlauf")) }
+        s.read_flyout(mut p, id, name)
+    }
+}
+
+priv fn State.item(mut s: State, mut p: pane.Pane<Spot>, i: u64, at: pane.Rect, active: bool) needs { pane.Ink } {
+    let id = Spot.Record(i)
+    p.wheel(at, id)
+    let lit = p.spot(at, id)
+    let focus = active && p.stop(id)
+    let over = lit.over || p.is_over(at)
+    if over && s.shelf.changed.is_none() { p.round(at, s.theme.round, s.theme.hover()) }
+    if focus { p.ring(at, 4.0, s.theme.text(), 2.0) }
+    let now = win.now()
+    let aside = s.shelf.swipe.place(i, now)
+    if aside > 0.0 && s.shelf.swipe.runs(now) { p.moves = true }
+    p.within(at, { mut p =>
+        p.sized(at, if lit.down { 0.975 } else { 1.0 }, { mut p => p.shift(-aside, 0.0, { mut p => s.entry(mut p, i, at, lit.down, over && !p.finger) }) })
+        if aside > 0.0 {
+            let gap = pane.rect(at.x + at.w - aside, at.y, aside, at.h)
+            p.within(gap, { mut p => s.beside(mut p, i, gap) })
+        }
+    })
+}
+
+/// What an entry says, and the buttons of one of the memory under the pointer.
+priv fn State.entry(mut s: State, mut p: pane.Pane<Spot>, i: u64, at: pane.Rect, down: bool, over: bool) needs { pane.Ink } {
+    let memory = s.shelf.memory
+    let left = at.x + 16.0
+    let width = at.w - if memory { 36.0 } else { 32.0 }
+    if !memory {
+        let expression = s.locale.expression(s.pad.history()[i].expression).replace(" ", "   ").replace("   =", " =")
+        p.text(expression, fluent.BODY, s.theme.pick(0x99000000, 0x99FFFFFF), pane.rect(left, at.y + 6.0, width, 20.0), .Right)
+    }
+    let value = if memory { s.pad.engine.render(s.pad.memory[i]) } else { s.pad.engine.render(s.pad.history()[i].result) }
+    let base = if s.pad.engine.kind == .Programmer { s.pad.engine.word.radix } else { 10u64 }
+    let result = s.locale.grouped(value, base)
+    if p.reading {
+        let name = if memory { result.clone() } else { "${s.pad.history()[i].expression.replace(".", s.locale.point)} $result" }
+        p.describe(.Record(i), win.Control { role: .ListItem, name: name.clone(), selectable: false })
+        p.element(at, win.Control { role: .Group, name })
+    }
+    let y = at.y + if memory { 4.0 } else { 29.0 }
+    let font = fluent.SUBTITLE
+    let w = p.width(result, font)
+    if w > width { font.size = std.num.max(12.0, std.f32.floor(font.size * width / w)) }
+    p.text(result, font, if down { s.theme.text_secondary() } else { s.theme.ink() }, pane.rect(left, y, width + 1.0, 28.0), .Right)
+    if memory && over && s.shelf.changed != .Some(.Remove) {
+        let x = at.x + at.w - 126.0
+        for (op, text) in [(Memory.Remove, "MC"), (Memory.Add, "M+"), (Memory.Subtract, "M-")] {
+            let r = pane.rect(x, at.y + 31.0, 36.0, 28.0)
+            let key = Spot.Change(i, op)
+            let hover = p.spot(r, key, false)
+            s.tip(mut p, key)
+            s.theme.control(mut p, r, hover)
+            label(mut p, r, text, fluent.CAPTION, s.theme.text_of(hover))
+            x += 37.0
+        }
+    }
+}
+
+fn State.records(mut s: State, mut p: pane.Pane<Spot>, width: f32, top: f32) needs { pane.Ink } {
+    let dock = width < p.w
+    let x = if dock { width } else { 0.0f32 }
+    let y = if dock { 88.0f32 } else { top + 3.0 }
+    let view = p.h - y - 48.0
+    s.shelf.view = view
+    if dock { s.pivot(mut p, x) }
+    else {
+        let part = p.turned(.Sheet, s.shelf.open, 0.0, 0.0, s.theme.lasts(167.0))
+        if part == 0.0 { return }
+        y += (p.h - top) * (1.0 - part)
+        s.drawer(mut p, y, part)
+    }
+    let at = pane.rect(x + 4.0, y, p.w - x - 8.0, view)
+    let count = s.records_count()
+    s.shelf.fit(view, count)
+    s.shelf.width = at.w
+    let memory = s.shelf.memory
+    if count == 0 {
+        let empty = s.empty_text(memory)
+        let box = pane.rect(x + 12.0, y + 8.0, at.w - 28.0, view + 40.0)
+        if p.reading {
+            let key = if memory { "MemoryPaneEmpty" } else { "HistoryEmpty" }
+            p.element(box, win.Control { role: .Text, automation_id: key, name: empty.clone() })
+        }
+        p.text(empty, fluent.BODY, s.theme.text(), box)
+        return
+    }
+    let offset = s.shelf.scroll.place(win.now())
+    if offset != s.shelf.scroll.to { p.moves = true }
+    let key = if memory { "MemoryListView" } else { "HistoryListView" }
+    p.wheel(at, .Records(.Thumb))
+    let first = if dock { y } else { y + 24.0 }
+    p.viewer(at, win.Control { role: .List, automation_id: key }, { mut p =>
+        for j in 0..count {
+            let start = first + j.to_f32() * s.shelf.step() - offset
+            let active = j == s.shelf.current
+            if !active && !p.reading && (start >= y + view || start + s.shelf.height() <= y) { continue }
+            s.item(mut p, count - 1 - j, pane.rect(at.x, start, at.w, s.shelf.height()), active)
+        }
+    })
+    s.theme.scroll_bar(mut p, at, s.shelf.all, offset, { part => .Records(part) })
+    s.tool(mut p, pane.rect(p.w - 40.0, y + view + 8.0, 32.0, 32.0), .Empty, "\u{E74D}")
+}

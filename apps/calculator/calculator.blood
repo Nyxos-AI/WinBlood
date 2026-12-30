@@ -1,0 +1,655 @@
+namespace calculator
+
+const CLASS: str = "WinBlood.Calculator"
+const FAMILY: str = "Microsoft.WindowsCalculator_8wekyb3d8bbwe"
+const ICON: u32 = 1
+// The frame has one visible pixel above the title bar.
+const BAR: f32 = 33.0
+const TOP: f32 = 81.0
+
+@derive(Copy, Eq)
+enum Spot {
+    Browse, Compact, Close, Display, Trail(bool, bool), History, Memories, Dismiss, Sheet,
+    Choose(Page), Navigation(fluent.BarPart), Settings, Back, About, Appearance, Theme(u32), Link(u64), Options(fluent.BarPart),
+    Angle(Angle), Notation, Second, Dropdown(Panel), PanelKey(Panel, u64), Inverse, Hyperbolic, Random,
+    Base(u64), WordSize(u32), Bits(bool), Shift(Shift),
+    List(Drop), Choice(fluent.ChoicePart), Pick(bool), Subtract(bool), CalendarTitle, Page(i32), Cursor, Date(fluent.Date), DayCount, CopyDayCount,
+    Value(u64), CopyValue(u64), PasteValue(u64), Refresh, Network,
+    Graph(GraphPart),
+    Press(Key), Memorize(Memory), Record(u64), Change(u64, Memory), Empty,
+    Records(fluent.BarPart), Menu(u64, fluent.MenuPart), Copy, Paste, Delete(u64), CopyItem(u64)
+}
+
+struct State {
+    /// The icon of the window, and how many pixels wide it is in the title.
+    icon_side: i32 = 0
+    theme: fluent.Theme
+    settings: Settings
+    options: Options = Options {}
+    nav: Navigation = Navigation {}
+    words: suite.Labels
+    title: str
+    locale: Numerals
+    pad: Pad
+    dates: Dates
+    graph: Graph = Graph {}
+    editor: GraphEditor = GraphEditor {}
+    calendar: Option<Calendar> = .None
+    views: [Option<Calendar>; 3] = [.None; 3]
+    list: List = List {}
+    converter: Converter = Converter { category: .Currency, units: [], selected: [0, 1] }
+    rates: Rates = Rates {}
+    read_rates: bool = false
+    refresh: bool = false
+    writes: bool = false
+    menus: fluent.Menus<Spot>
+    shelf: Shelf = Shelf {}
+    panel: Option<Panel> = .None
+    second: bool = false
+    inverse: bool = false
+    hyperbolic: bool = false
+    bits: bool = false
+    result: str = "0"
+    expression: str = ""
+    /// The calculation and the result.
+    trails: [Trail; 2] = [Trail {}, Trail {}]
+    compact: bool = false
+    over: bool = false
+    flash: Option<Spot> = .None
+    until: u64 = 0
+}
+
+fn folder() -> str needs { std.sys.Env } { suite.app_folder("Calculator") }
+
+fn State.update(mut s: State) needs { win.Sys } {
+    if s.nav.page == .Graph { return }
+    if s.nav.page == .Date { return s.date_result() }
+    if s.nav.page is .Converter(_) { return }
+    let c = s.pad.engine
+    s.expression = s.locale.expression(c.expression())
+    s.result = if c.error is .Some(reason) { s.message(reason) }
+               else { s.locale.grouped(c.display(), if c.kind == .Programmer { c.word.radix } else { 10u64 }) }
+}
+
+priv fn State.draw_page(mut s: State, mut p: pane.Pane<Spot>) -> f32 needs { pane.Ink, std.sys.Clock } {
+    if !s.compact { s.header(mut p) }
+    let dock = !s.compact && p.w >= 560.0
+    let width = if dock { p.w - std.num.min(320.0, p.snap(p.w * 3.0 / 7.0)) } else { p.w }
+    match s.nav.page {
+        .Graph => s.graph_page(mut p)
+        .Date => s.date_page(mut p)
+        .Converter(_) => s.convert_page(mut p)
+        _ => {
+            s.place_records(mut p, dock)
+            let top = s.calculator(mut p, width, dock)
+            if !dock && !s.compact { return top }
+        }
+    }
+    0.0
+}
+
+/// Loads the icon of the title for the scale of the display.
+priv fn State.load_icon(mut s: State, mut p: pane.Pane<Spot>, w: win.Window) needs { pane.Ink } {
+    let side = win.px(20.0, w.scale())
+    if s.icon_side == side { return }
+    s.icon_side = side
+    if win.Resources.current().icon_at(1, side) is .Some(icon) { p.keep(ICON, move icon) }
+}
+
+fn State.show(mut s: State, mut p: pane.Pane<Spot>, w: win.Window) needs { pane.Ink, std.sys.Clock } {
+    s.load_icon(mut p, w)
+    let k = w.scale()
+    if s.options.open {
+        w.layout(win.px(BAR, k), [win.Rect { right: win.px(44.0, k), bottom: win.px(BAR, k), ..win.NO_RECT }])
+    } else if s.compact {
+        let width = w.size().0
+        w.layout(win.px(BAR, k), [win.Rect { right: win.px(44.0, k), bottom: win.px(BAR, k), ..win.NO_RECT },
+            win.Rect { left: width - win.px(46.0, k), right: width, bottom: win.px(BAR, k), ..win.NO_RECT }])
+    } else { w.layout(win.px(BAR, k), []) }
+    p.frame(w, s.theme.dark, { mut p =>
+        s.draw(mut p)
+        if s.compact { return }
+        let c = s.theme
+        fluent.Buttons {
+            ink: c.pick(0xFF000000, 0xFFFFFFFF), idle: c.pick(0xFF7A7A7A, 0xFF858585),
+            over: c.pick(0x1A000000, 0x1AFFFFFF), over_ink: c.pick(0xFF000000, 0xFFFFFFFF), down: c.pick(0x33000000, 0x33FFFFFF), down_ink: c.pick(0xFF000000, 0xFFFFFFFF)
+        }.draw(mut p)
+    })
+}
+
+fn State.draw(mut s: State, mut p: pane.Pane<Spot>) needs { pane.Ink, std.sys.Clock } {
+    if s.flash.is_some() {
+        let now = win.now()
+        if now >= s.until { s.flash = .None } else { p.later((s.until - now).to_u32()) }
+    }
+    s.title_bar(mut p)
+    if s.options.open { s.draw_options(mut p); return }
+    let edge = if s.compact { 0.0f32 } else { s.nav.edge(mut p, s.theme) }
+    let top = 0.0f32
+    if edge > 0.0 {
+        p.paint_within(pane.rect(edge, 0.0, p.w - edge, p.h), { mut p => top = s.draw_page(mut p) })
+        s.draw_navigation(mut p, edge)
+    } else { top = s.draw_page(mut p) }
+    if top > 0.0 { s.records(mut p, p.w, top) }
+    if s.nav.tips { s.access_tips(mut p) }
+    s.list.draw(mut p, s.theme)
+    let line = s.theme.ink()
+    let chosen = s.menus.at().is_none()
+    s.menus.draw(mut p, s.theme, { depth, part => .Menu(depth, part) }, { mut p, item, at, ink =>
+        if item.choice is .Some(.Graph(.Stroke(thick, index))) {
+            if p.reading {
+                let id = Spot.Menu(0, .Item(index))
+                p.bounds(id, pane.rect(at.x + 6.0, at.y + 2.0, at.w - 12.0, at.h - 4.0))
+                if chosen && item.mark == .Bar { p.active_descendant(id) }
+            }
+            return line_sample(mut p, at, thick, index, if thick { line } else { ink }, item.name)
+        }
+        if item.choice is .Some(.Change(_, op)) { memory_icon(mut p, op, at, ink) }
+        else { p.text(win.narrow([item.icon.to_u16()]), fluent.glyphs(16.0), ink, at, .Middle) }
+    })
+    if p.reading && p.focus is .Some(.Record(_)) && s.menus.is_open() {
+        p.identify(.Menu(0, .Back), if s.shelf.memory { "MemoryContextMenu" } else { "HistoryContextMenu" })
+    }
+}
+
+fn State.use(mut s: State, target: Spot, mut p: pane.Pane<Spot>, mut w: win.Window) needs { pane.Ink } {
+    let id = if target is .PanelKey(menu, slot) {
+        if s.panel != .Some(menu) { return }
+        s.panel_item(menu, slot).0
+    } else { target }
+    if target is .PanelKey(_, _) && !(id is .Inverse | .Hyperbolic) {
+        s.inverse = false
+        s.hyperbolic = false
+        if s.nav.page == .Graph { s.panel = .None }
+    }
+    // A graph keypad button only types when a math editor has the keyboard.
+    if s.nav.page == .Graph && (id is .Press(_) | .Graph(.Sign(_)) | .Graph(.Variable(_)) | .Graph(.Enter)) &&
+            !(p.focus is .Some(.Graph(.Input(_)))) { return }
+    match id {
+        .Graph(part) => s.graph_action(mut p, part, w.hwnd)
+        .Press(key) if s.nav.page == .Graph => {
+            s.plot_key(key, w.hwnd)
+            s.focus_equation(mut p)
+        }
+        .Press(_) | .Memorize(_) | .Angle(_) | .Notation | .Random | .Base(_) | .WordSize(_) | .Shift(_) => {
+            s.apply(id)
+            match id {
+                .WordSize(_) => p.focus = .Some(.WordSize(s.pad.engine.word.next()))
+                .Angle(angle) => p.focus = .Some(.Angle(angle.next()))
+                .Memorize(.Clear) => p.focus = .Some(.Memorize(.Add))
+                .Memorize(.Recall) => p.focus = .Some(.Display)
+                _ => {}
+            }
+            if s.panel.take() is .Some(panel) { p.focus = .Some(.Dropdown(panel)) }
+        }
+        .Second => s.second = !s.second
+        .Bits(bits) => s.bits = bits
+        .Dropdown(panel) => {
+            s.panel = .Some(panel)
+            if panel == .Shifts { p.focus = .Some(.Shift(.Arithmetic)) }
+            else if s.nav.page != .Graph { p.focus = .Some(.PanelKey(panel, 0)) }
+        }
+        .Inverse => s.inverse = !s.inverse
+        .Hyperbolic => s.hyperbolic = !s.hyperbolic
+        .Browse => s.browse(mut p)
+        .Choose(page) => {
+            if s.nav.page == .Graph && page != .Graph {
+                let _ = p.take(CHART)
+                for i in 0..s.graph.rows.len() { s.graph.rows[i].plot = Plot {} }
+                s.graph.dirty = true
+                w.point_with(32512)
+            }
+            s.select(page)
+            p.focus = .Some(s.first(p.w))
+        }
+        .List(field) => s.drop(mut p, field)
+        .Value(row) => {
+            s.converter.activate(row)
+            s.settings.remember(s.converter)
+            p.focus = .Some(id)
+        }
+        .CopyValue(row) => win.copy(w.hwnd, s.converter.values[row].replace(".", s.locale.point))
+        .PasteValue(row) => {
+            let text = win.paste(w.hwnd)
+            s.converter.activate(row)
+            if text != "" && !s.converter.paste(text, s.locale) { s.converter.invalid = true }
+            p.focus = .Some(.Value(row))
+        }
+        .Refresh => s.refresh = !s.rates.loading
+        .Network => win.launch("ms-settings:network-status")
+        .Pick(to) => s.open_calendar(mut p, to)
+        .Subtract(sub) => { s.dates.subtract = sub; p.focus = .Some(id) }
+        .CalendarTitle | .Page(_) | .Cursor | .Date(_) => s.calendar_action(mut p, id)
+        .Settings => {
+            s.nav.open = false
+            s.options = Options { open: true }
+            p.focus = .Some(.Appearance)
+        }
+        .Back => { s.options.open = false; p.focus = .Some(s.first(p.w)) }
+        .Appearance => { s.options.theme = !s.options.theme; p.focus = .Some(id) }
+        .About => { s.options.about = !s.options.about; p.focus = .Some(id) }
+        .Theme(mode) => { s.options.picked = true; s.settings.theme = mode; s.load_theme(); p.focus = .Some(id) }
+        .Link(i) => win.launch(LINKS[i])
+        .Copy => win.copy(w.hwnd, if s.nav.page == .Date || s.pad.engine.error.is_some() { s.result.clone() } else { s.pad.engine.display().replace(".", s.locale.point) })
+        .CopyDayCount => win.copy(w.hwnd, s.expression)
+        .Paste => {
+            let text = win.paste(w.hwnd)
+            if text != "" && !s.pad.paste(text, s.locale) {
+                s.pad.engine.error = .Some(.Invalid)
+                p.focus = .Some(.Display)
+            }
+        }
+        .Dismiss if s.panel.is_some() => {
+            if s.panel.take() is .Some(panel) && s.nav.page != .Graph { p.focus = .Some(.Dropdown(panel)) }
+        }
+        .Dismiss if s.calendar.is_some() => s.close_calendar(mut p)
+        .Dismiss if s.nav.page == .Graph => {
+            s.nav.open = false
+            if s.editor.popup.is_some() { s.close_graph_popup(mut p); return }
+            s.focus_equation(mut p)
+        }
+        .Dismiss if s.shelf.open => s.close_records(mut p)
+        .Display | .Dismiss => { s.shelf.open = false; s.nav.open = false; s.panel = .None; p.focus = .Some(s.first(p.w)) }
+        .Trail(result, right) => {
+            let i = if result { 1u64 } else { 0u64 }
+            s.trails[i].page(right)
+            // A button that has nothing left to show goes away.
+            p.focus = .Some(.Trail(result, if s.trails[i].beyond(s.trails[i].scroll.to, right) { right } else { !right }))
+            p.stale = true
+            return
+        }
+        .History | .Memories => s.open_records(mut p, id == .Memories)
+        .Record(i) => {
+            if s.shelf.memory { s.pad.memorize(.Recall, i) } else { s.pad.recall(i) }
+            if s.shelf.open { s.close_records(mut p) } else { p.focus = .Some(.Display) }
+        }
+        .Change(i, op) => {
+            s.pad.memorize(op, i)
+            if p.hot == .Some(id) { s.shelf.changed = .Some(op) }
+            if op == .Remove { s.shelf.swipe = Swipe {}; p.focus = .Some(s.list_focus()) }
+        }
+        .Delete(i) => { s.shelf.swipe = Swipe {}; s.pad.forget(i); p.focus = .Some(s.list_focus()) }
+        .CopyItem(i) => if i < s.pad.history().len { win.copy(w.hwnd, s.pad.engine.render(s.pad.history()[i].result).replace(".", s.locale.point)) }
+        .Empty => {
+            if s.shelf.memory { s.pad.memorize(.Clear) } else { s.pad.forget() }
+            p.focus = .Some(s.list_focus())
+        }
+        .Close => s.over = true
+        .Compact => {
+            s.compact = !s.compact
+            w.stay_on_top(s.compact)
+            if s.compact {
+                w.keep_above(150.0, 151.0)
+                w.shrink(s.settings.small_w, s.settings.small_h)
+                let (free, k) = (w.screen().free, w.scale())
+                w.put(free.right - win.px(s.settings.small_w + 30.0, k) - 2, free.top + win.px(30.0, k))
+            } else {
+                let r = w.place()
+                w.keep_above(320.0, 501.0)
+                w.grow()
+                let _ = win.Sys.place_window(w.hwnd, 0, r.left, r.top, 0, 0, 0x15)
+                if s.settings.zoomed { let _ = win.Sys.show(w.hwnd, 3) }
+            }
+            p.focus = .Some(.Display)
+        }
+        _ => {}
+    }
+    s.update()
+    p.stale = true
+}
+
+fn State.apply(mut s: State, id: Spot) {
+    if s.nav.page is .Converter(_) {
+        if id is .Press(k) { s.converter.press(k) }
+        return
+    }
+    match id {
+        .Press(k) => s.pad.press(k)
+        .Memorize(a) => s.pad.memorize(a)
+        .Angle(a) => s.pad.engine.angle = a
+        .Base(radix) => s.pad.engine.radix(radix)
+        .WordSize(bits) => s.pad.engine.width(bits)
+        .Shift(shift) => { s.pad.engine.word.shift = shift; s.pad.engine.word.carry = 0 }
+        .Notation => {
+            s.pad.engine.scientific = !s.pad.engine.scientific
+            if s.pad.engine.phase == .Typing { s.pad.engine.phase = .Stored }
+        }
+        .Random => {
+            let rng = std.rand.seeded(std.perf.now_ns())
+            let high = natural(rng.below(10000000000000000)).shift(16)
+            let digits = high.plus(natural(rng.below(10000000000000000)))
+            s.pad.engine.store(scaled(digits, -32, false))
+        }
+        _ => { return }
+    }
+    if s.pad.engine.phase == .Answer || id is .Memorize(_) {
+        if s.shelf.memory == (id is .Memorize(_)) {
+            s.shelf.scroll = fluent.Scroll {}
+            s.shelf.current = 0
+        } else { s.shelf.other_top = 0.0 }
+    }
+}
+
+fn State.type(mut s: State, id: Spot) needs { win.Sys } {
+    s.apply(id)
+    s.flash = .Some(id)
+    s.until = win.now() + 50
+    s.update()
+}
+
+// Calculator handles access keys and commands before keyboard focus is
+// updated. The same shortcut can follow either a click or a Tab.
+priv fn State.shortcut(mut s: State, code: u32, keys: win.Keys, mut p: pane.Pane<Spot>, mut w: win.Window) -> bool needs { pane.Ink } {
+    if s.options.open || s.menus.is_open() || s.calendar.is_some() || s.list.menu.is_open() { return false }
+    if !s.compact && (keys.alt || s.nav.tips || s.nav.prefix != "") &&
+            !keys.ctrl && (code >= 48 && code <= 90 || code == 27) {
+        s.nav.tips = false
+        if code == 27 { s.nav.prefix = ""; return true }
+        if keys.alt && code >= 49 && code <= 53 {
+            let page = PAGES[code.to_u64() - 49].0
+            if !s.nav.open && page == s.nav.page { return true }
+            if page != .Graph { p.lead() }
+            s.use(.Choose(page), mut p, mut w)
+            return true
+        }
+        if s.access_key(code) is .Some(action) {
+            if action is .History | .Memories | .Empty {
+                if p.place(action).is_none() || action == .Empty && s.shelf.open ||
+                        action == .Memories && p.w < 560.0 && s.pad.memory.is_empty() { return true }
+                p.lead()
+                s.nav.open = false
+                if action != .Empty { s.open_records(mut p, action == .Memories, true); return true }
+            }
+            s.use(action, mut p, mut w)
+            return true
+        }
+        if keys.alt || s.nav.prefix != "" { return true }
+    }
+    if code != 16 && code != 17 && code != 18 { s.nav.tips = false; s.nav.prefix = "" }
+    if !s.compact && keys.ctrl && !keys.alt && code == 69 {
+        p.lead()
+        s.use(.Choose(.Date), mut p, mut w)
+        return true
+    }
+    if !keys.ctrl || keys.alt || s.nav.open { return false }
+    let .Calculator(kind) = s.nav.page else { return false }
+    match code {
+        72u32 if !s.compact && p.w < 560.0 && kind != .Programmer => { p.lead(); s.open_records(mut p, false, true) }
+        68u32 if keys.shift && kind != .Programmer => {
+            s.pad.forget()
+            if !s.shelf.memory && (s.shelf.open || p.focus is .Some(.Record(_) | .Empty)) {
+                p.focus = .Some(s.list_focus())
+            }
+        }
+        _ if s.shelf.open => return false
+        76u32 => s.type(.Memorize(.Clear))
+        77u32 => s.type(.Memorize(.Store))
+        80u32 => s.type(.Memorize(.Add))
+        81u32 => s.type(.Memorize(.Subtract))
+        82u32 => s.type(.Memorize(.Recall))
+        _ => return false
+    }
+    true
+}
+
+fn State.key(mut s: State, code: u32, keys: win.Keys, mut p: pane.Pane<Spot>, mut w: win.Window) -> bool needs { pane.Ink } {
+    if s.menus.is_open() {
+        if s.editor.popup.is_some() && (code == 9 || code == 115 || keys.alt && code == 38) {
+            s.menus.close()
+            if code == 9 { s.graph_step(mut p, keys.shift, w.hwnd) }
+            return true
+        }
+        if s.menus.key(code) is .Some(action) { s.use(action, mut p, mut w) }
+        return true
+    }
+    if s.calendar.is_some() { return s.calendar_key(mut p, code, keys) }
+    if (s.list.menu.is_open() || p.focus is .Some(.List(_))) && s.list_key(mut p, code, keys) { return true }
+    if s.nav.open { return s.navigate(code, mut p) }
+    if s.options.open { return s.option_key(code, keys, mut p) }
+    if code == 9 {
+        if s.nav.page == .Graph {
+            s.graph_step(mut p, keys.shift, w.hwnd)
+        } else {
+            p.step(keys.shift)
+            if p.focus is .Some(.Dropdown(.Functions)) | .Some(.Dropdown(.Shifts)) { p.step(keys.shift) }
+        }
+        return true
+    }
+    // AltGr writes characters such as @, [ and ] on a German keyboard.
+    if keys.ctrl && keys.alt { return false }
+    if s.nav.page is .Converter(_) { return s.convert_key(mut p, mut w, code, keys) }
+    if s.nav.page == .Date {
+        if keys.ctrl && (code == 67 || code == 45) { s.use(.Copy, mut p, mut w); return true }
+        if p.focus is .Some(.Subtract(sub)) {
+            if fluent.dot_step(code, if sub { 1 } else { 0 }, 2) is .Some(next) { p.focus = .Some(.Subtract(next != 0)) }
+            return code != 32
+        }
+        return code != 13 && code != 32
+    }
+    if code >= 37 && code <= 40 && !keys.alt && !keys.ctrl && s.nav.page != .Graph && keypad_arrow(mut p, code) { return true }
+    if s.panel.is_some() && code == 27 { s.use(.Dismiss, mut p, mut w); return true }
+    if s.nav.page == .Graph { return s.graph_key(mut p, code, keys, w.hwnd) }
+    if s.shelf.open && code == 27 && p.focus is .Some(.Record(_) | .Empty | .Sheet) {
+        s.close_records(mut p)
+        return true
+    }
+    if code == 93 || code == 121 && keys.shift { s.context(mut p, p.focus ?? .Display, true); return true }
+    if s.record_key(mut p, code) { return true }
+    if keys.alt {
+        if s.nav.page == .Calculator(.Standard) && code == (if s.compact { 40u32 } else { 38u32 }) { s.use(.Compact, mut p, mut w) }
+        return true
+    }
+    if s.pad.engine.kind == .Scientific && science_key(code, keys) is .Some(action) {
+        s.type(action)
+        return true
+    }
+    if s.pad.engine.kind == .Programmer && !keys.ctrl {
+        if programmer_key(code) is .Some(action) {
+            s.type(action)
+            if action is .WordSize(_) { p.focus = .Some(.WordSize(s.pad.engine.word.next())) }
+            return true
+        }
+        if code == 81 || code == 82 || code == 110 { return true }
+    }
+    if keys.ctrl || keys.shift && code == 45 {
+        match code {
+            67u32 | 45u32 if keys.ctrl => s.use(.Copy, mut p, mut w)
+            86u32 | 45u32 => s.use(.Paste, mut p, mut w)
+            _ => {}
+        }
+        return true
+    }
+    match code {
+        8u32 => s.type(.Press(.Back))
+        13u32 if p.w >= 560.0 && p.focus is .Some(.History | .Memories) ||
+                p.focus is .Some(.Display | .Memorize(_) | .Base(_) | .Bits(_)) ||
+                p.focus is .Some(key) && key.keypad() => s.type(.Press(.Equals))
+        27u32 => s.type(.Press(.Clear))
+        46u32 => s.type(.Press(.ClearEntry))
+        81u32 => s.type(.Press(.Unary(.Square)))
+        82u32 => s.type(.Press(.Unary(.Reciprocal)))
+        110u32 => s.type(.Press(.Point))
+        120u32 => s.type(.Press(.Unary(.Negate)))
+        _ => { return false }
+    }
+    true
+}
+
+fn State.character(mut s: State, ch: u16) needs { win.Sys } {
+    if s.nav.page == .Graph { s.graph_character(ch); return }
+    if s.nav.page == .Date { return }
+    if ch >= 48 && ch <= 57 { return s.type(.Press(.Digit(ch.to_u64() - 48))) }
+    let point = s.locale.point == win.narrow([ch])
+    if s.nav.page is .Converter(_) {
+        if point { s.type(.Press(.Point)) }
+        if ch == 45 { s.type(.Press(.Unary(.Negate))) }
+        return
+    }
+    if s.pad.engine.kind == .Scientific && science_character(ch) is .Some(k) { return s.type(.Press(k)) }
+    if s.pad.engine.kind == .Programmer {
+        if s.pad.engine.word.character(ch) is .Some(k) { return s.type(.Press(k)) }
+        if ch == 64 { return }
+    }
+    match ch {
+        37u16 => s.type(.Press(.Unary(.Percent)))
+        _ if point => s.type(.Press(.Point))
+        61u16 => s.type(.Press(.Equals))
+        64u16 => s.type(.Press(.Unary(.SquareRoot)))
+        42u16 | 43u16 | 45u16 | 47u16 => s.type(.Press(.Binary(operator(ch.to_u32()) ?? { return })))
+        _ => {}
+    }
+}
+
+fn State.pump(mut s: State, mut p: pane.Pane<Spot>, mut w: win.Window) needs { pane.Ink, std.sys.Clock, std.sys.Env } {
+    let dark = s.theme.dark
+    if s.shelf.swipe.deletes(win.now()) && !s.shelf.memory { s.use(.Delete(s.shelf.swipe.row), mut p, mut w); p.stale = true }
+    if p.stale && !w.has_next() && !w.minimized() { s.show(mut p, w) }
+    w.wake_in(p.blink(w))
+    let e = w.next()
+    if e is .Key { code, keys } && s.shortcut(code, keys, mut p, mut w) {
+        s.writes = false
+        p.stale = true
+        return
+    }
+    let pointer = p.mouse()
+    let touch = p.on(e)
+    if s.shelf.changed.is_some() && (p.mouse() != pointer || e is .Down { .. } | .Wheel { .. }) {
+        s.shelf.changed = .None
+        p.stale = true
+    }
+    if e is .Down { .. } | .Key { .. } { s.shelf.settle(win.now()) }
+    match e {
+        .Close | .End => { s.over = true; return }
+        .Idle => {
+            s.offer_modes()
+            s.editor.chart.rest()
+        }
+        .Look => {
+            s.load_theme()
+            p.stale = true
+        }
+        .Changed => {
+            if w.minimized() { return }
+            if s.compact {
+                let (width, height) = w.size()
+                s.settings.small_w = width.to_f32() / w.scale()
+                s.settings.small_h = height.to_f32() / w.scale()
+            } else {
+                s.settings.zoomed = w.zoomed()
+                if !s.settings.zoomed { s.settings.place = w.place().edges() }
+            }
+        }
+        .Alt if !s.compact && !s.options.open && !s.menus.is_open() => {
+            s.nav.tips = !s.nav.tips
+            s.nav.prefix = ""
+            p.stale = true
+        }
+        .Down { .. } => { s.nav.tips = false; s.nav.prefix = "" }
+        .Finger { down: true, .. } => { s.shelf.swipe.aside = .None; s.shelf.swipe.stayed = false }
+        .Slide { flies, ends, .. } if flies || ends => s.shelf.swipe.release(s.shelf.memory, s.shelf.width, win.now())
+        .Key { code, keys } => {
+            s.writes = !s.key(code, keys, mut p, mut w)
+            p.stale = true
+            if !s.writes { if dark != s.theme.dark { w.dress(s.theme.dark) }; return }
+        }
+        .Char(ch) if s.writes => { s.character(ch); p.stale = true }
+        .Access { action: .Position(value), .. } if s.nav.page == .Graph => {
+            if p.focus is .Some(.Graph(.Track(i))) {
+                s.end_value()
+                s.graph.range_value(i, value)
+                s.graph_focus(mut p, w.hwnd)
+                return
+            }
+        }
+        .Access { action: .Replace, .. } if s.nav.page == .Graph && s.editor.popup == .Some(.Options) => {
+            if p.focus is .Some(.Graph(.Bound(_))) {
+                s.graph_focus(mut p, w.hwnd)
+                s.editor.value.replace_all(w.replacement())
+            }
+        }
+        .Access { action: .Focus, .. } if s.options.open => s.options.reveal = true
+        .Access { action: .Focus, .. } if s.nav.page == .Graph => s.graph_focus(mut p, w.hwnd)
+        .Access { action: .Focus, .. } => if p.focus is .Some(.Record(i)) { s.record_focus(mut p, i) }
+        .Move { .. } if s.nav.page == .Graph => {
+            if p.hot == .Some(.Graph(.Surface)) {
+                s.editor.chart.pointer = .None
+                p.stale = true
+            }
+            w.point_with(if p.hot is .Some(.Graph(.Input(_) | .Parameter(_, _) | .Bound(_) | .FactText(_, _) | .Analyzed)) { 32513 } else { 32512 })
+        }
+        _ => {}
+    }
+    if touch is .Some(t) { s.touched(mut p, mut w, t) }
+    if dark != s.theme.dark { w.dress(s.theme.dark) }
+}
+
+/// What the pointer did to a part, or the key that stands for a click on it.
+fn State.touched(mut s: State, mut p: pane.Pane<Spot>, mut w: win.Window, t: pane.Touch<Spot>) needs { pane.Ink } {
+    p.stale = true
+    let time = win.now()
+    if t.kind is .Press | .Twice && s.nav.page != .Graph &&
+            (t.id is .Press(_) | .Memorize(_) | .Base(_) | .Bits(_) | .Notation || p.w >= 560.0 && t.id is .History | .Memories) {
+        p.focus = .Some(t.id)
+    }
+    if t.kind == .Right && t.id is .Record(i) { s.record_focus(mut p, i) }
+    match t.id {
+        .Menu(depth, part) => if s.menus.touch(depth, part, t.kind, time) is .Some(id) { s.use(id, mut p, mut w) }
+        .Choice(part) => s.list_touch(mut p, part, t.kind)
+        .Sheet => if t.kind is .Wheel { dy, .. } && s.calendar is .Some(current) {
+            let c = current
+            c.wheel(dy, time)
+            s.calendar = .Some(c)
+        }
+        .Record(i) if t.kind is .Wheel { .. } => s.move_record(i, t.kind, time)
+        .Record(_) if p.finger && t.kind == .Menu => s.shelf.swipe.stayed = true
+        .Record(i) if t.kind == .Click && (s.shelf.swipe.stayed || s.shelf.swipe.place(i, time) > 0.0) => {}
+        .Records(part) => s.shelf.scroll.touch(part, t.kind, s.shelf.view, s.shelf.all, time)
+        .Navigation(part) => s.nav.scroll.touch(part, t.kind, p.h - 135.0, NAV_HEIGHT, time)
+        .Options(part) => s.options.scroll.touch(part, t.kind, p.h - TOP - OPTIONS_INSET, s.options.all, time)
+        .Graph(part) if t.kind != .Click && t.kind != .Menu => s.graph_touch(mut p, part, t)
+        _ => if t.kind == .Menu { s.context(mut p, t.id, false) } else if t.kind == .Click { s.use(t.id, mut p, mut w) }
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.Unsafe } { provide { win.Sys, win.Ordinals, pane.Gdi, pane.Write, image.Wic, Network, web.Client, winrt.Runtime, winrt.Transfer, std.sys.Host } {
+        let words = suite.Labels.open(FAMILY, folder())
+        let title = words.get("AppName", "Calculator", "Rechner")
+        let settings = Settings.load()
+        let page = Page.start(std.os.args(), settings.mode)
+        let dates = Dates.new(fluent.Date.from_time(win.local_time()))
+        let s = State { title, words, settings, dates, locale: Numerals.load(), theme: fluent.Theme.load(.All), pad: Pad.new(.Standard), menus: fluent.Menus.new<Spot>() }
+        if s.settings.theme != 0 { s.theme.dark = s.settings.theme == 2 }
+        s.select(page)
+        let faces = fluent.faces()
+        faces.push(pane.Face { family: "Segoe UI Variable", weight: 300 })
+        faces.push(pane.Face { family: "Segoe UI Symbol" })
+        faces.push(pane.Face { family: "Cambria Math" })
+        faces.push(pane.Face { family: "Segoe UI Variable", italic: true, stretch: 5 })
+        faces.push(pane.Face { family: "Segoe UI Variable", weight: 500 })
+        let p: pane.Pane<Spot> = pane.Pane.new(move faces)
+        let at = win.Rect.of(s.settings.place)
+        let beside = at != win.NO_RECT && !win.siblings(CLASS).is_empty()
+        let w = win.Window.open(win.Start { class: CLASS, title: s.title.clone(), w: 336.0, h: 541.0, place: at, beside, uwp: true, zoomed: s.settings.zoomed && !beside, dark: s.theme.dark })
+        w.keep_above(320.0, 501.0)
+        p.focus = .Some(s.first(p.w))
+        if s.read_rates { s.prepare_rates(mut p) }
+        w.reveal({ => s.show(mut p, w) })
+        let hr = winrt.Runtime.start(0)
+        defer { if hr >= 0 { winrt.Runtime.stop() } }
+        s.words.resources.save()
+        while !s.over {
+            if s.editor.transfer.take() is .Some(action) {
+                if s.graph.dirty { s.show(mut p, w) }
+                s.transfer_graph(mut p, w.hwnd, action)
+            }
+            if s.nav.page == .Converter(.Currency) { s.prepare_rates(mut p) }
+            if s.refresh { provide { std.tasks.PoolTasks } { s.fetch(mut p, mut w) } } else { s.pump(mut p, mut w) }
+        }
+        if s.editor.shared.take() is .Some(share) { share.close() }
+        s.settings.save()
+        s.words.resources.save()
+        w.close()
+    } }
+    0
+}

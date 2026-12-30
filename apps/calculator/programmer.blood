@@ -1,0 +1,119 @@
+namespace calculator
+
+const HEX: str = "0123456789ABCDEF"
+
+@derive(Copy, Eq)
+enum Shift { Arithmetic, Logical, Rotate, Carry }
+
+@derive(Copy, Eq)
+struct Word {
+    bits: u32 = 64
+    radix: u64 = 10
+    shift: Shift = .Arithmetic
+    carry: u64 = 0
+}
+
+fn Word.mask(w: Word) -> u64 { std.u64.MAX >> (64 - w.bits) }
+
+@overflow(wrap)
+fn Word.raw(w: Word, value: Number) -> u64 {
+    let v = value.truncated()
+    let x: u64 = 0
+    let i = v.top.words.len()
+    while i > 0 {
+        i -= 1
+        x = x * BASE + v.top.words[i]
+    }
+    if v.negative { x = 0 - x }
+    x & w.mask()
+}
+
+fn Word.signed(w: Word, raw: u64) -> Number {
+    let x = raw & w.mask()
+    if x >> (w.bits - 1) == 1 { return num((x | (std.u64.MAX ^ w.mask())).to_i64()) }
+    num(x.to_i64())
+}
+
+/// The most negative decimal has no positive counterpart at the same width.
+fn Word.parse(w: Word, s: str) -> Option<Number> {
+    let negative = s.starts_with("-")
+    let at = if negative { 1u64 } else { 0u64 }
+    let limit = if w.radix != 10 { w.mask() } else if negative { (w.mask() >> 1) + 1 } else { w.mask() >> 1 }
+    let raw: u64 = 0
+    if at == s.len() { return .None }
+    while at < s.len() {
+        let c = s.byte(at)
+        let digit = if c >= 48 && c <= 57 { (c - 48).to_u64() }
+                    else if c >= 65 && c <= 70 { (c - 55).to_u64() }
+                    else { return .None }
+        if digit >= w.radix || raw > (limit - digit) / w.radix { return .None }
+        raw = raw * w.radix + digit
+        at += 1
+    }
+    if negative && raw != 0 { raw = (raw ^ w.mask()) + 1 }
+    .Some(w.signed(raw))
+}
+
+fn Word.format(w: Word, value: Number, radix: u64) -> str {
+    let raw = w.raw(value)
+    if radix == 10 { return w.signed(raw).format(20) }
+    let out = ""
+    loop {
+        let i = raw % radix
+        out = "${HEX[i..i + 1]}$out"
+        raw /= radix
+        if raw == 0 {
+            if radix == 2 && out != "0" { while out.len() % 4 != 0 { out = "0$out" } }
+            return out
+        }
+    }
+}
+
+fn Word.flip(w: Word, value: Number, bit: u32) -> Number {
+    if bit >= w.bits { return value.clone() }
+    w.signed(w.raw(value) ^ (1u64 << bit))
+}
+
+fn Word.rotate(mut w: Word, value: Number, left: bool) -> Number {
+    let x = w.raw(value)
+    let out = if left { x >> (w.bits - 1) } else { x & 1 }
+    let incoming = if w.shift == .Carry { w.carry } else { out }
+    if w.shift == .Carry { w.carry = out }
+    w.signed(if left { (x << 1) | incoming } else { (x >> 1) | (incoming << (w.bits - 1)) })
+}
+
+@overflow(wrap)
+fn Word.calculate(w: Word, op: Binary, a: Number, b: Number) -> Number fails { Fault } {
+    let (x, y) = (w.raw(a), w.raw(b))
+    let out = match op {
+        .Add => x + y
+        .Subtract => x - y
+        .Multiply => x * y
+        .Divide | .Mod => {
+            if y == 0 {
+                if x == 0 { fail Fault.Undefined }
+                fail Fault.DivideByZero
+            }
+            // Divide magnitudes so even MIN / -1 has a defined wrapped result.
+            let (left, right) = (x >> (w.bits - 1) != 0, y >> (w.bits - 1) != 0)
+            let n = if left { (0 - x) & w.mask() } else { x }
+            let d = if right { (0 - y) & w.mask() } else { y }
+            let q = if op == .Mod { n % d } else { n / d }
+            if left != (op == .Divide && right) { 0 - q } else { q }
+        }
+        .And => x & y
+        .Or => x | y
+        .Xor => x ^ y
+        .Nand => (x & y) ^ w.mask()
+        .Nor => (x | y) ^ w.mask()
+        .Left | .Right | .LogicalRight => {
+            if y >= w.bits.to_u64() { fail Fault.NoResult }
+            let n = y.to_u32()
+            if op == .Left { x << n }
+            else if op == .Right && x >> (w.bits - 1) != 0 { (x >> n) | (w.mask() ^ (w.mask() >> n)) }
+            else { x >> n }
+        }
+        _ => fail Fault.Invalid
+    }
+    w.signed(out)
+}

@@ -1,0 +1,312 @@
+namespace calculator
+
+@derive(Copy, Eq)
+enum Page { Calculator(Kind), Graph, Date, Converter(Category) }
+
+fn State.first(s: State, width: f32) -> Spot {
+    match s.nav.page {
+        .Date => .List(.DateMode)
+        .Graph if width < GRAPH_WIDE => .Graph(.Switch)
+        .Graph if !s.graph.placeholder(s.graph.current) => .Graph(.Show(s.graph.current))
+        .Graph => .Graph(.Input(s.graph.current))
+        .Converter(_) => .Value(0)
+        _ => .Display
+    }
+}
+
+/// Navigation order, the IDs accepted from jump lists, resource names and fallbacks.
+const PAGES: [(Page, u32, str, str, str, str, str); 18] = [
+    (.Calculator(.Standard), 0, "StandardMode", "Standard", "Standard", "\u{E8EF}", "1")
+    (.Calculator(.Scientific), 1, "ScientificMode", "Scientific", "Wissenschaftlich", "\u{F196}", "2")
+    (.Graph, 17, "GraphingCalculatorMode", "Graphing", "Diagramm", "\u{E9D2}", "3")
+    (.Calculator(.Programmer), 2, "ProgrammerMode", "Programmer", "Programmierer", "\u{E943}", "4")
+    (.Date, 3, "DateCalculationMode", "Date calculation", "Datumsberechnung", "\u{E787}", "5")
+    (.Converter(.Currency), 16, "CategoryName_Currency", "Currency", "Währung", "\u{E8C7}", "C")
+    (.Converter(.Volume), 4, "CategoryName_Volume", "Volume", "Volumen", "\u{F2AE}", "V")
+    (.Converter(.Length), 5, "CategoryName_Length", "Length", "Länge", "\u{ECC6}", "L")
+    (.Converter(.Weight), 6, "CategoryName_Weight", "Weight and mass", "Gewicht und Masse", "\u{E7B8}", "W")
+    (.Converter(.Temperature), 7, "CategoryName_Temperature", "Temperature", "Temperatur", "\u{E706}", "TE")
+    (.Converter(.Energy), 8, "CategoryName_Energy", "Energy", "Energie", "\u{ECAD}", "E")
+    (.Converter(.Area), 9, "CategoryName_Area", "Area", "Fläche", "\u{E799}", "AR")
+    (.Converter(.Speed), 10, "CategoryName_Speed", "Speed", "Geschwindigkeit", "\u{F42F}", "S")
+    (.Converter(.Time), 11, "CategoryName_Time", "Time", "Zeit", "\u{E917}", "TI")
+    (.Converter(.Power), 12, "CategoryName_Power", "Power", "Leistung", "\u{E945}", "PO")
+    (.Converter(.Data), 13, "CategoryName_Data", "Data", "Daten", "\u{E965}", "D")
+    (.Converter(.Pressure), 14, "CategoryName_Pressure", "Pressure", "Druck", "\u{EC4A}", "PR")
+    (.Converter(.Angle), 15, "CategoryName_Angle", "Angle", "Winkel", "\u{F0B4}", "AN")
+]
+
+struct Navigation {
+    page: Page = .Calculator(.Standard)
+    caption: str = ""
+    open: bool = false
+    scroll: fluent.Scroll = fluent.Scroll {}
+    tips: bool = false
+    prefix: str = ""
+}
+
+fn Page.start(args: [str], saved: u32) -> Page {
+    let last = Page.Calculator(.Standard)
+    for (page, id, _, _, _, _, _) in PAGES {
+        if id == saved { last = page }
+        if args.len() > 0 && args[0] == "$id" { return page }
+    }
+    last
+}
+
+/// Offers the calculators in the menu of the taskbar button.
+fn State.offer_modes(mut s: State) needs { win.Sys, win.Ordinals, std.sys.Env } {
+    let tasks: Vec<win.Task> = []
+    for (page, id, key, en, de, _, _) in PAGES {
+        if page is .Converter(_) { break }
+        tasks.push(win.Task { title: s.words.get("${key}Text", en, de), arguments: "$id" })
+    }
+    win.set_tasks(tasks, "${folder()}\\tasks.txt")
+}
+
+fn State.select(mut s: State, page: Page) needs { win.Sys } {
+    s.nav.open = false
+    s.nav.tips = false
+    s.panel = .None
+    s.editor.popup = .None
+    s.editor.changing = .None
+    s.calendar = .None
+    s.list.menu.close()
+    s.list.shown.clear()
+    s.list.prefix = ""
+    s.second = false
+    s.inverse = false
+    s.hyperbolic = false
+    if page != s.nav.page { s.pad.engine.finish_input() }
+    s.nav.page = page
+    for (item, id, key, en, de, _, _) in PAGES {
+        if page == item {
+            s.nav.caption = s.words.get("${key}Text", en, de)
+            s.settings.mode = id
+            break
+        }
+    }
+    s.shelf = Shelf { memory: page == .Calculator(.Programmer), created: s.shelf.created }
+    s.bits = false
+    if page is .Calculator(kind) { s.pad.switch(kind) }
+    if page == .Graph {
+        s.graph.point = s.locale.point.clone()
+        if s.graph.rows.is_empty() { s.graph.append() }
+        s.graph.current = 0
+        s.editor.analysis = .None
+        s.editor.facts.clear()
+        s.editor.chart.tracking = false
+        s.editor.chart.pointer = .None
+        s.editor.scroll = fluent.Scroll {}
+    }
+    if page is .Converter(category) {
+        s.converter.change(category, win.locale(0x5A), s.settings)
+        if category == .Currency { s.read_rates = true }
+    }
+    s.update()
+}
+
+const NAV_HEIGHT: f32 = 800.0
+
+priv fn item_y(i: u64) -> f32 { 42.0 + i.to_f32() * 40.0 + if i >= 5 { 40.0 } else { 0.0 } }
+
+fn State.browse(mut s: State, mut p: pane.Pane<Spot>) {
+    s.nav.open = !s.nav.open
+    s.nav.prefix = ""
+    s.nav.tips = false
+    if s.nav.open {
+        p.focus = .Some(.Choose(PAGES[0].0))
+    } else { p.focus = .Some(s.first(p.w)) }
+}
+
+priv fn page_index(page: Page) -> u64 {
+    for i in 0..PAGES.len() { if PAGES[i].0 == page { return i } }
+    0
+}
+
+priv fn Navigation.focus(mut n: Navigation, i: u64, view: f32) -> Spot {
+    if i == PAGES.len() { return .Settings }
+    n.scroll.show(item_y(i) - 20.0, 76.0, view, NAV_HEIGHT)
+    .Choose(PAGES[i].0)
+}
+
+// Tab moves between the main list and the footer. The arrow keys move
+// between entries without changing the active page.
+fn Navigation.step(mut n: Navigation, origin: Spot, code: u32, view: f32) -> Spot {
+    if code == 9 { return if origin is .Choose(_) { .Settings } else { n.focus(page_index(n.page), view) } }
+    if code == 33 || code == 34 {
+        let _ = n.scroll.key(code, view, NAV_HEIGHT, win.now(), true)
+        return origin
+    }
+    if origin is .Choose(page) {
+        let i = page_index(page)
+        if code == 35 { return .Choose(PAGES[PAGES.len() - 1].0) }
+        if code == 38 { return if i == 0 { .Browse } else { n.focus(i - 1, view) } }
+        if code == 40 { return n.focus(i + 1, view) }
+    }
+    if origin == .Browse && code == 40 { return n.focus(0, view) }
+    if origin == .Settings && code == 38 {
+        let i = PAGES.len() - 1
+        while i > 0 && item_y(i) >= n.scroll.to + view { i -= 1 }
+        return n.focus(i, view)
+    }
+    origin
+}
+
+priv fn State.nav_access(mut s: State, i: u64) -> str needs { win.Sys } {
+    let (_, _, key, _, _, _, shortcut) = PAGES[i]
+    if i < 5 { shortcut.clone() } else { s.words.get("${key}AccessKey", shortcut, shortcut) }
+}
+
+fn State.access_key(mut s: State, code: u32) -> Option<Spot> needs { win.Sys } {
+    let key = "${s.nav.prefix}${win.key_name(code)}"
+    s.nav.prefix = ""
+    if key == "H" { return .Some(.Browse) }
+    if s.nav.open {
+        for i in 0..PAGES.len() {
+            let access = s.nav_access(i)
+            if key == access { return .Some(.Choose(PAGES[i].0)) }
+            if access.starts_with(key) { s.nav.prefix = key.clone() }
+        }
+    }
+    if s.nav.page is .Calculator(kind) {
+        if key == "I" && kind != .Programmer { return .Some(.History) }
+        if key == "M" { return .Some(.Memories) }
+        if key == (if s.shelf.memory { "R" } else { "Y" }) { return .Some(.Empty) }
+    }
+    .None
+}
+
+fn State.navigate(mut s: State, code: u32, mut p: pane.Pane<Spot>) -> bool {
+    if code == 27 { s.browse(mut p); return true }
+    p.focus = .Some(s.nav.step(p.focus ?? .Browse, code, p.h - 135.0))
+    code != 13 && code != 32
+}
+
+priv fn State.nav_item(s: State, mut p: pane.Pane<Spot>, y: f32, id: Spot, name: str, glyph: str) needs { pane.Ink } {
+    let y = p.snap(y)
+    let at = pane.rect(4.0, y, 248.0, 36.0)
+    let lit = p.spot(at, id, false)
+    if p.stop(id) { p.ring(pane.rect(0.0, y - 2.0, 256.0, 40.0), 5.0, s.theme.text(), 2.0) }
+    let selected = id == .Choose(s.nav.page)
+    if selected || lit.over { p.round(at, 4.0, if lit.down { s.theme.pressed() } else { s.theme.hover() }) }
+    if selected { p.round(pane.rect(4.0, y + 10.0, 3.0, 16.0), 1.5, s.theme.accent()) }
+    let ink = s.theme.text_of(lit)
+    if id == .Settings { s.theme.cog(mut p, 16.0, p.snap(y + 10.0), lit) }
+    else {
+        p.text(glyph, fluent.glyphs(16.0), ink, pane.rect(16.0, y + 10.0, 16.0, 16.0), .Middle)
+    }
+    p.text(name, fluent.BODY, ink, pane.rect(48.0, y + 9.0, 193.0, 20.0))
+}
+
+priv fn nav_bounds(p: pane.Pane<Spot>, id: Spot, at: pane.Rect) -> pane.Rect {
+    if !p.marks(id) { return at }
+    pane.rect(at.x - 4.0, at.y - 2.0, if id == .Choose(.Calculator(.Standard)) { 252.0 } else { 256.0 }, 40.0)
+}
+
+priv fn State.nav_list(mut s: State, mut p: pane.Pane<Spot>, area: pane.Rect, scroll: f32) needs { pane.Ink } {
+    let y0 = area.y - scroll
+    let group = ""
+    if p.reading {
+        let left = 4.0f32
+        if p.focus is .Some(.Choose(page)) && p.marks(.Choose(page)) {
+            let y = y0 + item_y(page_index(page))
+            if y + 36.0 > area.y && y < area.y + area.h { left = 0.0 }
+        }
+        let width = if left != 0.0 { 248.0 } else if p.focus == .Some(.Choose(PAGES[0].0)) { 252.0 } else { 256.0 }
+        p.element(pane.rect(left, y0 + 11.0, width, NAV_HEIGHT - 13.0), win.Control { role: .Group, automation_id: "MenuItemsHost" })
+    }
+    for i in 0..PAGES.len() {
+        let (page, _, key, en, de, glyph, _) = PAGES[i]
+        let y = y0 + item_y(i)
+        if i == 0 || i == 5 {
+            group = if i == 0 { s.words.get("CalculatorModeText", "Calculator", "Rechner") }
+                    else { s.words.get("ConverterModeText", "Converter", "Konverter") }
+            if p.reading {
+                let w = std.f32.ceil(p.width(group, fluent.BODY_STRONG))
+                p.element(pane.rect(16.0, y - 31.0, w, 19.0), win.Control { role: .Text, automation_id: "HeaderText", name: group.clone() })
+            }
+            p.text(group, fluent.BODY_STRONG, s.theme.text_secondary(), pane.rect(15.0, y - 31.0, 210.0, 20.0))
+        }
+        let visible = y + 36.0 > area.y && y < area.y + area.h
+        let id = Spot.Choose(page)
+        // End can focus a row without scrolling it into view.
+        if !visible {
+            let _ = p.stop(id)
+            if !p.reading { continue }
+        }
+        let name = s.words.get("${key}Text", en, de)
+        if visible { s.nav_item(mut p, y, id, name, glyph) }
+        if p.reading {
+            let code = match page {
+                .Graph => "Graphing"
+                .Date => "Date"
+                _ => key.replace("CategoryName_", "").replace("Mode", "")
+            }
+            let at = nav_bounds(p, id, pane.rect(4.0, y, 248.0, 36.0))
+            let title = s.words.get("NavCategoryItem_AutomationNameFormat", "%1 %2", "%1 %2").replace("%1", name).replace("%2", group)
+            p.element(at, win.Control { role: .ListItem, automation_id: code, class_name: NAV_CLASS, name: title, invoke: false, selected: s.nav.page == page }, .Some(id))
+            p.unlock(id, s.nav_access(i))
+        }
+    }
+}
+
+const NAV_CLASS: str = "Microsoft.UI.Xaml.Controls.NavigationViewItem"
+
+fn Navigation.edge(n: Navigation, mut p: pane.Pane<Spot>, theme: fluent.Theme) -> f32 {
+    let amount = p.turned(.Browse, n.open, 0.0, 0.0, theme.lasts(167.0))
+    256.0 * fluent.settled(amount, n.open)
+}
+
+fn State.draw_navigation(mut s: State, mut p: pane.Pane<Spot>, edge: f32) needs { pane.Ink } {
+    p.part()
+    let _ = p.spot(pane.rect(0.0, BAR, p.w, p.h - BAR), .Dismiss)
+    if p.reading {
+        p.describe(.Dismiss, win.Control { class_name: "SplitViewLightDismiss", automation_id: "LightDismiss", name: s.words.get("Close", "Close", "Schließen"), focusable: false })
+    }
+    p.shift(edge - 256.0, 0.0, { mut p =>
+        let at = pane.rect(-8.0, BAR, 264.0, p.h - BAR)
+        let _ = p.spot(at, .Sheet, false)
+        p.round(at, 8.0, s.theme.pick(0xACFCFCFC, 0x40505050))
+        p.ring(at, 8.0, s.theme.divider())
+        s.tool(mut p, pane.rect(4.0, 39.0, 40.0, 36.0), .Browse, "")
+        if p.reading {
+            p.element(pane.rect(0.0, BAR, 256.0, at.h), win.Control { role: .Window, automation_id: "PaneRoot", class_name: "SplitViewPane" })
+        }
+        let area = pane.rect(0.0, 77.0, 256.0, p.h - 135.0)
+        s.nav.scroll.fit(area.h, NAV_HEIGHT)
+        let scroll = s.nav.scroll.place(win.now())
+        if scroll != s.nav.scroll.to { p.moves = true }
+        p.wheel(area, .Navigation(.Thumb))
+        if p.reading { p.element(area, win.Control { role: .Pane, automation_id: "MenuItemsScrollViewer" }) }
+        p.within(area, { mut p => s.nav_list(mut p, area, scroll) }, true)
+        s.theme.scroll_bar(mut p, area.within(1.0), NAV_HEIGHT - 2.0, scroll, { part => .Navigation(part) }, .Right, .Long, !p.is_over(pane.rect(0.0, BAR, 256.0, p.h - BAR)))
+        let title = s.words.get("SettingsHeader/Text", "Settings", "Einstellungen")
+        let y = p.h - 42.0
+        p.fill(pane.rect(0.0, y - 13.0, 256.0, 1.0), s.theme.divider())
+        s.nav_item(mut p, y, .Settings, title, "")
+        if p.reading {
+            let item = nav_bounds(p, .Settings, pane.rect(4.0, y, 248.0, 36.0))
+            p.element(pane.rect(0.0, y - 2.0, 256.0, 40.0), win.Control { role: .Pane, automation_id: "FooterItemsScrollViewer" })
+            p.element(item, win.Control { role: .Group, automation_id: "FooterMenuItemsHost" })
+            p.element(item, win.Control { role: .ListItem, automation_id: "SettingsItem", class_name: NAV_CLASS, name: title, invoke: false }, .Some(.Settings))
+        }
+    })
+}
+
+fn State.access_tips(mut s: State, mut p: pane.Pane<Spot>) needs { pane.Ink } {
+    for i in 0..p.hits().len {
+        let id = p.hits()[i].id
+        let key = match id {
+            .Browse => "H"
+            .History => "I"
+            .Memories => "M"
+            .Empty => if s.shelf.memory { "R" } else { "Y" }
+            .Choose(page) => s.nav_access(page_index(page))
+            _ => continue
+        }
+        let side = if s.nav.open && id is .Browse | .Choose(_) { fluent.Side.Right }
+                   else if id == .Empty { fluent.Side.Above } else { fluent.Side.Below }
+        s.theme.key_label(mut p, p.points(p.hits()[i].at), key, side)
+    }
+}

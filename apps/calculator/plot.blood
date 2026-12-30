@@ -1,0 +1,237 @@
+namespace calculator
+
+@derive(Copy)
+struct Bounds {
+    left: f64 = -10.0
+    right: f64 = 10.0
+    bottom: f64 = -10.0
+    top: f64 = 10.0
+}
+
+fn valid_span(low: f64, high: f64) -> bool {
+    let span = high - low
+    span >= 1e-12 && span <= 1e14
+}
+
+fn Bounds.valid(b: Bounds) -> bool { valid_span(b.left, b.right) && valid_span(b.bottom, b.top) }
+
+/// Zoom around a fixed fraction of the window, measured from its top left.
+fn Bounds.zoom(mut b: Bounds, factor: f64, x: f64 = 0.5, y: f64 = 0.5) {
+    let dx = (b.right - b.left) * (factor - 1.0)
+    let dy = (b.top - b.bottom) * (factor - 1.0)
+    let next = Bounds { left: b.left - x * dx, right: b.right + (1.0 - x) * dx,
+                        top: b.top + y * dy, bottom: b.bottom - (1.0 - y) * dy }
+    if next.valid() { b = next }
+}
+
+fn Bounds.pan(mut b: Bounds, x: f64, y: f64) {
+    let (dx, dy) = (x * (b.right - b.left), y * (b.top - b.bottom))
+    let next = Bounds { left: b.left - dx, right: b.right - dx, bottom: b.bottom + dy, top: b.top + dy }
+    if next.valid() { b = next }
+}
+
+@derive(Copy)
+struct Grid { bounds: Bounds, frame: Bounds = Bounds {}, w: i32, h: i32 }
+
+fn Grid.x(g: Grid, column: f64) -> f64 { g.bounds.left + (g.bounds.right - g.bounds.left) * column / g.w.to_f64() }
+fn Grid.y(g: Grid, row: f64) -> f64 { g.bounds.top - (g.bounds.top - g.bounds.bottom) * row / g.h.to_f64() }
+fn Grid.column(g: Grid, x: f64) -> f64 { (x - g.bounds.left) * g.w.to_f64() / (g.bounds.right - g.bounds.left) }
+fn Grid.row(g: Grid, y: f64) -> f64 { (g.bounds.top - y) * g.h.to_f64() / (g.bounds.top - g.bounds.bottom) }
+
+// The shorter side sets both intervals when the axes span the same distance.
+fn Grid.spacing(g: Grid, scale: f32) -> (f64, f64) {
+    let (x, y) = (g.bounds.right - g.bounds.left, g.bounds.top - g.bounds.bottom)
+    let w = (g.w.to_f32() / scale).to_i32()
+    let h = (g.h.to_f32() / scale).to_i32()
+    let dx = grid_step(x, w, g.frame.right - g.frame.left) / 5.0
+    let dy = grid_step(y, h, g.frame.top - g.frame.bottom) / 5.0
+    if std.f64.abs(x - y) > 0.001 * std.f64.max(x, y) { return (dx, dy) }
+    if w <= h { (dx, dx) } else { (dy, dy) }
+}
+
+// Zoom is relative to the last automatic view. Each level doubles the target
+// interval before rounding to 1, 2 or 5 times a power of ten.
+fn grid_step(span: f64, pixels: i32, frame: f64) -> f64 {
+    // At full width a span of 20.5 changes levels between 25.770 and 25.771.
+    let scale = std.f64.min(1.25708, std.num.max(pixels, 1).to_f64() / 400.0)
+    let level = std.f64.ceil(std.f64.log2(span / (scale * frame)))
+    let desired = frame * 0.25 * std.f64.pow(2.0, level)
+    let power = std.f64.pow(10.0, std.f64.floor(std.f64.log10(desired)))
+    if desired < power * 2.0 { power } else if desired < power * 5.0 { power * 2.0 } else { power * 5.0 }
+}
+
+@derive(Copy)
+struct Segment { a: (f32, f32), b: (f32, f32) }
+
+/// `dots` tells for each place in the grid of dots whether an inequality holds there.
+struct Plot { lines: Vec<Segment> = [], dots: Vec<bool> = [] }
+
+priv fn Grid.sample(g: Grid, f: Formula, p: Parameters, t: f64) -> f64 {
+    if f.axis == .X { g.column(f.evaluate(0.0, g.y(t), p)) }
+    else { g.row(f.evaluate(g.x(t), 0.0, p)) }
+}
+
+priv fn Grid.explicit(g: Grid, f: Formula, p: Parameters, mut plot: Plot) {
+    let rotated = f.axis == .X
+    let along = if rotated { g.h } else { g.w }
+    let limit = (if rotated { g.w } else { g.h }).to_f64() + 2.0
+    let last = g.sample(f, p, 0.0)
+    for i in 1..along + 1 {
+        let t = i.to_f64()
+        let (a, b) = (last, g.sample(f, p, t))
+        last = b
+        if !std.f64.is_finite(a) || !std.f64.is_finite(b) { continue }
+        if (a < -2.0 && b < -2.0) || (a > limit && b > limit) { continue }
+        let delta = b - a
+        if std.f64.abs(delta) > 2.0 {
+            // Opposite sides of a pole must never be joined through the viewport.
+            let middle = g.sample(f, p, t - 0.5)
+            if !std.f64.is_finite(middle) || middle <= std.f64.min(a, b) || middle >= std.f64.max(a, b) { continue }
+        }
+        let (first, end) = (std.f64.clamp(a, -2.0, limit), std.f64.clamp(b, -2.0, limit))
+        let u = if first == a { t - 1.0 } else { t - 1.0 + (first - a) / delta }
+        let v = if end == b { t } else { t - (b - end) / delta }
+        let segment = if rotated {
+            Segment { a: (first.to_f32(), u.to_f32()), b: (end.to_f32(), v.to_f32()) }
+        } else {
+            Segment { a: (u.to_f32(), first.to_f32()), b: (v.to_f32(), end.to_f32()) }
+        }
+        plot.lines.push(segment)
+    }
+}
+
+/// March through a pair of rows at a time. Each edge crossing is interpolated,
+/// and the sign at the centre resolves cells with two disjoint branches.
+priv fn Grid.implicit(g: Grid, f: Formula, p: Parameters, mut plot: Plot) {
+    let step = std.num.max(2, std.num.max(g.w, g.h) / 280)
+    let columns = (g.w + step - 1) / step
+    let rows = (g.h + step - 1) / step
+    let previous = Vec.filled((columns + 1).to_u64(), 0.0f64)
+    for j in 0..rows + 1 {
+        let y = (j * step).to_f64()
+        let (left, corner) = (0.0f64, 0.0f64)
+        for i in 0..columns + 1 {
+            let x = (i * step).to_f64()
+            let above = previous[i.to_u64()]
+            let here = f.evaluate(g.x(x), g.y(y), p)
+            previous[i.to_u64()] = here
+            if i > 0 && j > 0 {
+                let v = [corner, above, here, left]
+                let w = step.to_f64()
+                let points = [(x - w, y - w), (x, y - w), (x, y), (x - w, y)]
+                let cross: [(f32, f32); 4] = [(0.0, 0.0); 4]
+                let n: u64 = 0
+                for a in 0..4 {
+                    let b = (a + 1) % 4
+                    if (v[a] < 0.0) == (v[b] < 0.0) || !std.f64.is_finite(v[a]) || !std.f64.is_finite(v[b]) { continue }
+                    // Visit a common edge in the same direction from either cell.
+                    let (lo, hi) = if a < 2 { (a, b) } else { (b, a) }
+                    let ratio = v[lo] / (v[lo] - v[hi])
+                    let u = points[lo].0 + ratio * (points[hi].0 - points[lo].0)
+                    let t = points[lo].1 + ratio * (points[hi].1 - points[lo].1)
+                    cross[n] = (u.to_f32(), t.to_f32())
+                    n += 1
+                }
+                if n == 2 && cross[0] != cross[1] { plot.lines.push(Segment { a: cross[0], b: cross[1] }) }
+                if n == 4 {
+                    let center = f.evaluate(g.x(x - w * 0.5), g.y(y - w * 0.5), p)
+                    let first = if (center < 0.0) == (corner < 0.0) { 0u64 } else { 1u64 }
+                    plot.lines.push(Segment { a: cross[first], b: cross[first + 1] })
+                    plot.lines.push(Segment { a: cross[first + 2], b: cross[(first + 3) % 4] })
+                }
+            }
+            left = here
+            corner = above
+        }
+    }
+}
+
+/// Marching squares emits the crossings in scan order. Join their ends before
+/// drawing, so a dashed boundary keeps its rhythm across adjacent cells.
+priv fn Plot.connect(mut plot: Plot) {
+    let n = plot.lines.len()
+    let pending = std.Map.new<u64, u64>()
+    let link = Vec.filled(2 * n, 2 * n)
+    for i in 0..2 * n {
+        let line = plot.lines[i / 2]
+        let (x, y) = if i % 2 == 0 { line.a } else { line.b }
+        let key = (std.f32.to_bits(x).to_u64() << 32) | std.f32.to_bits(y).to_u64()
+        if pending.lookup(key) is .Some(other) {
+            link[other] = i
+            link[i] = other
+            let _ = pending.remove(key)
+        } else { pending.insert(key, i) }
+    }
+    let ordered: Vec<Segment> = []
+    let used = Vec.filled(n, false)
+    for open in [true, false] {
+        for i in 0..2 * n {
+            if used[i / 2] || open && link[i] != 2 * n { continue }
+            let end = i
+            while end < 2 * n && !used[end / 2] {
+                let line = plot.lines[end / 2]
+                used[end / 2] = true
+                ordered.push(if end % 2 == 0 { line } else { Segment { a: line.b, b: line.a } })
+                end = link[end ^ 1]
+            }
+        }
+    }
+    plot.lines = move ordered
+}
+
+/// The parts into which the dots of inequalities divide each side.
+fn Grid.parts(g: Grid) -> u64 { std.num.max(50, g.w / 10).to_u64() }
+
+fn Grid.dot(g: Grid, i: u64) -> (f32, f32) {
+    let n = g.parts()
+    ((i / (n + 1)).to_f32() * g.w.to_f32() / n.to_f32(), (i % (n + 1)).to_f32() * g.h.to_f32() / n.to_f32())
+}
+
+fn Grid.plot(g: Grid, f: Formula, p: Parameters) -> Plot {
+    let plot = Plot {}
+    if g.w < 1 || g.h < 1 || !g.bounds.valid() { return plot }
+    if f.axis == .Implicit { g.implicit(f, p, mut plot); plot.connect() }
+    else { g.explicit(f, p, mut plot) }
+    if f.relation != .Equal {
+        let n = g.parts() + 1
+        for i in 0..n * n {
+            let (x, y) = g.dot(i)
+            plot.dots.push(f.relation.includes(f.residual(g.x(x.to_f64()), g.y(y.to_f64()), p)))
+        }
+    }
+    plot
+}
+
+/// Closest visible point on the curve, including vertical and implicit curves.
+fn Plot.nearest(plot: Plot, x: f32, y: f32, radius: f32) -> Option<(f32, f32)> {
+    let best: Option<(f32, f32)> = .None
+    let limit = radius * radius
+    for line in plot.lines {
+        let (dx, dy) = (line.b.0 - line.a.0, line.b.1 - line.a.1)
+        let squared = dx * dx + dy * dy
+        let t = if squared == 0.0 { 0.0f32 } else {
+            std.f32.clamp(((x - line.a.0) * dx + (y - line.a.1) * dy) / squared, 0.0, 1.0)
+        }
+        let (u, v) = (line.a.0 + t * dx, line.a.1 + t * dy)
+        let distance = (x - u) * (x - u) + (y - v) * (y - v)
+        if distance < limit {
+            best = .Some((u, v))
+            limit = distance
+        }
+    }
+    best
+}
+
+// A trace reports a point on the function, even between two line segments.
+// The precision of the independent coordinate follows the displayed range.
+fn Grid.trace(g: Grid, f: Formula, p: Parameters, u: f32, v: f32) -> (f64, f64) {
+    let (x, y) = (g.x(u.to_f64()), g.y(v.to_f64()))
+    if f.axis == .Implicit { return (x, y) }
+    let rotated = f.axis == .X
+    let span = if rotated { g.bounds.top - g.bounds.bottom } else { g.bounds.right - g.bounds.left }
+    let step = std.f64.pow(10.0, std.f64.floor(std.f64.log10(span)) - 3.0)
+    let t = std.f64.round((if rotated { y } else { x }) / step) * step
+    let result = f.evaluate(t, t, p)
+    if !std.f64.is_finite(result) { return (x, y) }
+    if rotated { (result, t) } else { (t, result) }
+}

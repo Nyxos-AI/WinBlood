@@ -1,0 +1,118 @@
+namespace calculator
+
+// Pull complete cubes out of a rational radicand. The remaining
+// denominator is rationalized with its two-thirds power.
+priv fn cube_parts(value: i32) -> (i32, i32) {
+    let (a, b, k) = (1i32, value, 2i32)
+    while k * k * k <= b {
+        let v = k * k * k
+        if b % v == 0 { b /= v; a *= k } else { k += 1 }
+    }
+    (a, b)
+}
+
+fn cube_label(x: f64) -> Option<str> {
+    let cube = std.f64.abs(x * x * x)
+    if !std.f64.is_finite(cube) || cube < 1.0 / 513.0 || cube > 1e6 { return .None }
+    for d in 1..513i32 {
+        let value = cube * d.to_f64()
+        if value > 1e6 { break }
+        let rounded = std.f64.round(value)
+        if std.f64.abs(rounded - value) > 2e-13 * value { continue }
+        let radicand = rounded.to_i32()
+        let sign = if x < 0.0 { "-" } else { "" }
+        if d == 1 && radicand >= 8 {
+            // Prefer a rational exponent for a pure prime power.
+            let p = 2i32
+            while p * p <= radicand && radicand % p != 0 { p += 1 }
+            let (rest, count) = (radicand, 0i32)
+            while rest % p == 0 { rest /= p; count += 1 }
+            if rest == 1 && count > 1 { return .Some("$sign$p^($count/3)") }
+        }
+        let (a, m) = cube_parts(radicand)
+        let (b, n) = cube_parts(d)
+        let top = if a == 1 && (m > 1 || n > 1) { "" } else { "$a" }
+        if m > 1 { top.push("∛$m") }
+        if n > 1 {
+            if top != "" { top.push("⋅") }
+            top.push("$n^(2/3)")
+        }
+        let bottom = b * n
+        return .Some(if bottom == 1 { "$sign$top" } else { "$sign$top/$bottom" })
+    }
+    .None
+}
+
+// Three real cubic roots are projections of equally spaced points on
+// a circle. Use the smaller of the two equivalent angles when exact.
+fn cubic_label(roots: [f64], v: f64) -> Option<str> {
+    let center = (roots[0] + roots[1] + roots[2]) / 3.0
+    if fraction_label(center).is_none() { return .None }
+    let sum = 0.0f64
+    for root in roots { sum += (root - center) * (root - center) }
+    let r = std.f64.sqrt(2.0 * sum / 3.0)
+    if r == 0.0 || fraction_label(r).is_none() { return .None }
+    let ratio = std.f64.abs((v - center) / r)
+    let sine = ratio * ratio < 0.5
+    let theta = if sine { std.f64.asin(ratio) } else { std.f64.acos(ratio) }
+    let angle = fraction_label(theta / std.f64.PI, "π") ?? { return .None }
+    let wave = if sine { "sin($angle)" } else { "cos($angle)" }
+    let term = fraction_label(std.f64.copysign(r, v - center), wave) ?? { return .None }
+    .Some("$term${signed_label(center)}")
+}
+
+// A monic quintic may include an irreducible quadratic factor. A
+// trial factor is only accepted after checking the product exactly.
+priv fn Polynomial.cubic(p: Polynomial) -> Option<(f64, f64, f64)> {
+    let n = p.degree()
+    if n != 3 && n != 5 { return .None }
+    let top = p.leading()
+    if n == 3 { return .Some((p.at(2) / top, p.at(1) / top, p.at(0) / top)) }
+    for j in 1..33i32 {
+        let q = j.to_f64()
+        for i in -11..12i32 {
+            if i * i >= 4 * j { continue }
+            let t = i.to_f64()
+            let a = p.at(4) / top - t
+            let b = p.at(3) / top - t * a - q
+            let c = p.at(2) / top - t * b - q * a
+            if (t * c + q * b) * top == p.at(1) && q * c * top == p.at(0) { return .Some((a, b, c)) }
+        }
+    }
+    .None
+}
+
+// Cardano's two cube roots share a denominator. Keep it outside
+// the sum and omit the transformation when it would round a coefficient.
+fn Polynomial.single_root(poly: Polynomial) -> Option<str> {
+    let (a, b, c) = poly.cubic() ?? { return .None }
+    let shift = -a / 3.0
+    let third = b / 3.0 - shift * shift
+    let half = shift * shift * shift - (b * shift + c) / 2.0
+    let disc = half * half + third * third * third
+    if !(disc > 0.0) || third == 0.0 || half == 0.0 { return .None }
+    for d in 1..513i32 {
+        let t = std.f64.abs(half) * d.to_f64()
+        let square = disc * d.to_f64() * d.to_f64()
+        if t > 1e5 || square > 1e5 { break }
+        let k = std.f64.round(t)
+        let r = std.f64.round(square)
+        if k == 0.0 || r == 0.0 || std.f64.abs(t - k) > 1e-11 || std.f64.abs(square - r) > 1e-10 { continue }
+        let offset = k.to_u64()
+        let radical = exact_label(std.f64.sqrt(r))
+        let large = "∛($radical+$offset)"
+        let small = if r > k * k { "∛($radical-$offset)" } else { "∛($offset-$radical)" }
+        let terms = if half > 0.0 {
+            if r > k * k { "$large-$small" } else { "$large+$small" }
+        } else if r > k * k { "$small-$large" } else { "-$large-$small" }
+        let (m, n) = cube_parts(d)
+        if shift != 0.0 {
+            let coefficient = fraction_label(shift * m.to_f64(), if n == 1 { "" } else { "∛$n" }) ?? { return .None }
+            if shift > 0.0 { terms.push("+") }
+            terms.push(coefficient)
+        }
+        if n == 1 { return .Some(if m == 1 { terms } else { "($terms)/$m" }) }
+        return .Some("$n^(2/3)($terms)/${m * n}")
+    }
+    .None
+}

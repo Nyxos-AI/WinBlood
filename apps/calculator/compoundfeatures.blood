@@ -1,0 +1,259 @@
+/// Analyze a final composition or pair of elementary terms. Work from
+/// the same postfix instructions and parameter values as the chart.
+namespace calculator
+
+fn Formula.compound_features(f: Formula, params: Parameters) -> Option<Features> {
+    let n = f.code.len()
+    if n < 2 { return .None }
+    let parts = elementary_parts(f.code[0..n - 1], params) ?? { return .None }
+    if f.code[n - 1] is .Unary(.Ln) && parts.len() == 1 { return parts[0].log_quadratic() }
+    let .Binary(op) = f.code[n - 1] else { return .None }
+    if parts.len() != 2 { return .None }
+    let (a, b) = (parts[0], parts[1])
+    if op == .Power && a.a == 0.0 && a.d > 0.0 {
+        return b.scale(std.f64.ln(a.d)).exp_quadratic()
+    }
+    if op == .Divide && a.a == 0.0 && b.op == .Some(.Exponential) { return b.logistic(a.d) }
+    if a.a == 0.0 || b.a == 0.0 || a.power != 1.0 || b.power != 1.0 { return .None }
+    if op == .Power && a.op.is_none() && b.op.is_none() && a.a > 0.0 && a.d == 0.0 && b.d == 0.0 {
+        return .Some(self_power(a.a, b.a))
+    }
+    if !(op is .Add | .Subtract | .Multiply | .Divide) { return .None }
+    if op == .Subtract { b = b.scale(-1.0); op = .Add }
+    if op != .Divide && a.op.is_none() { let first = a; a = b; b = first }
+    if a.op is .Some(.Trig(g)) && !g.hyperbolic && !g.inverse && a.c == 0.0 && a.b > 0.0 {
+        if b.op is .Some(.Trig(h)) && !h.hyperbolic && !h.inverse && a.b == b.b && b.c == 0.0 {
+            return a.waves(g.kind, b, h.kind, op, params.angle)
+        }
+        if b.op.is_none() { return a.wave_and_line(g.kind, b, op, params.angle) }
+    }
+    if b.op.is_some() || a.c != 0.0 { return .None }
+    if op == .Add && a.op == .Some(.Ln) { return .Some(a.log_plus_line(b)) }
+    if op != .Multiply || a.d != 0.0 || b.d != 0.0 { return .None }
+    if a.op == .Some(.Exponential) { return .Some(exp_product(a.a * b.a, a.b)) }
+    if a.op == .Some(.Ln) && a.b > 0.0 { return .Some(log_product(a.a * b.a, a.b)) }
+    .None
+}
+
+priv fn rise(v: f64) -> i32 { if v > 0.0 { 1 } else { -1 } }
+
+priv fn Features.turn(mut data: Features, x: str, y: str, low: bool) {
+    if low {
+        data.minima = "($x,$y)"
+        data.range = "y∈[$y;∞)"
+    } else {
+        data.maxima = "($x,$y)"
+        data.range = "y∈(-∞;$y]"
+    }
+}
+
+priv fn Elementary.log_quadratic(e: Elementary) -> Option<Features> {
+    if e.power != 2.0 || e.a <= 0.0 || e.c != 0.0 { return .None }
+    let a = e.a * e.b * e.b
+    let edge = exact_label(std.f64.sqrt(std.f64.max(0.0, -e.d / a)))
+    let data = Features { parity: .Even, changes: [("($edge,∞)", 1), (if e.d < 0.0 { "(-∞,-$edge)" } else { "(-∞,0)" }, -1)] }
+    if e.d == 0.0 { data.domain = "x≠0"; data.vertical = "x=0" }
+    else if e.d < 0.0 {
+        data.domain = "x∈(-∞;-$edge)∪($edge;∞)"
+        data.vertical = "x=-$edge\nx=$edge"
+    } else {
+        let y = if e.d == 1.0 { "0" } else { "ln(${exact_label(e.d)})" }
+        data.intercept = "y=$y"
+        data.turn("0", y, true)
+        let x = exact_label(std.f64.sqrt(e.d / a))
+        let h = if e.d == 0.5 { "0" } else { "ln(${exact_label(2.0 * e.d)})" }
+        data.inflections = "(-$x,$h)\n($x,$h)"
+    }
+    if e.d == 1.0 { data.zeros = "x=0" }
+    else if e.d < 1.0 {
+        let r = std.f64.sqrt((1.0 - e.d) / a)
+        data.zeros = root_labels([-r, r])
+    }
+    .Some(data)
+}
+
+priv fn Elementary.exp_quadratic(e: Elementary) -> Option<Features> {
+    if e.power != 2.0 || e.a == 0.0 || e.d != 0.0 { return .None }
+    let x = -e.c / e.b
+    let h = exact_label(x)
+    let up = rise(e.a)
+    let data = Features {}
+    data.branches(x, -up, up)
+    if x == 0.0 { data.intercept = "y=1"; data.parity = .Even }
+    else { data.intercept = "y=e^(${exact_label(e.a * e.c * e.c)})" }
+    if e.a < 0.0 {
+        let r = std.f64.sqrt(-0.5 / e.a) / std.f64.abs(e.b)
+        data.range = "y∈(0;1]"
+        data.maxima = "($h,1)"
+        data.horizontal = "y=0"
+        data.inflections = "(${exact_label(x - r)},1/√e)\n(${exact_label(x + r)},1/√e)"
+    } else { data.turn(h, "1", true) }
+    .Some(data)
+}
+
+priv fn Elementary.logistic(e: Elementary, numerator: f64) -> Option<Features> {
+    if e.a * e.d <= 0.0 || numerator == 0.0 { return .None }
+    let limit = numerator / e.d
+    let y = exact_label(limit)
+    let mid = exact_label((std.f64.ln(e.d / e.a) - e.c) / e.b)
+    let direction = rise(-limit * e.b)
+    let data = Features { changes: [("(-∞,∞)", direction)] }
+    data.intercept = "y=${exact_label(numerator / (e.a * std.f64.exp(e.c) + e.d))}"
+    data.range = if limit > 0.0 { "y∈(0;$y)" } else { "y∈($y;0)" }
+    data.inflections = "($mid,${exact_label(limit / 2.0)})"
+    data.horizontal = if e.b < 0.0 { "y=$y\ny=0" } else { "y=0\ny=$y" }
+    .Some(data)
+}
+
+// Products with x have a stationary value in units of 1/e. Retain the
+// exponential in the output, including the second derivative's e².
+priv fn over_e(n: f64, squared: bool = false) -> str {
+    let v = exact_label(n)
+    let e = if squared { "e^2" } else { "e" }
+    let parts = v.split("/")
+    if parts.len() == 2 { "${parts[0]}/(${parts[1]}$e)" } else { "$v/$e" }
+}
+
+priv fn exp_product(a: f64, b: f64) -> Features {
+    let x = exact_label(-1.0 / b)
+    let y = over_e(-a / b)
+    let up = rise(a * b)
+    let data = Features { zeros: "x=0", intercept: "y=0", horizontal: "y=0",
+        inflections: "(${exact_label(-2.0 / b)},${over_e(-2.0 * a / b, true)})" }
+    data.branches(-1.0 / b, -up, up)
+    data.turn(x, y, up > 0)
+    data
+}
+
+priv fn log_product(a: f64, b: f64) -> Features {
+    let x = over_e(1.0 / b)
+    let y = over_e(-a / b)
+    let data = Features { domain: "x>0", zeros: "x=${exact_label(1.0 / b)}", changes: [("($x,∞)", rise(a)), ("(0,$x)", -rise(a))] }
+    data.turn(x, y, a > 0.0)
+    data
+}
+
+priv fn self_power(a: f64, b: f64) -> Features {
+    let x = over_e(1.0 / a)
+    let y = "e^(${over_e(-b / a)})"
+    let data = Features { domain: "x>0", changes: [("($x,∞)", rise(b)), ("(0,$x)", -rise(b))], complex: ["InflectionPoints"] }
+    data.turn(x, y, b > 0.0)
+    if b < 0.0 { data.range = "y∈(0;$y]"; data.horizontal = "y=0" }
+    data
+}
+
+priv fn Elementary.log_plus_line(e: Elementary, line: Elementary) -> Features {
+    let data = Features { zeros: "", vertical: "x=0", complex: ["XIntercept"] }
+    data.domain = if e.b > 0.0 { "x>0" } else { "x<0" }
+    let critical = -e.a / line.a
+    if critical * e.b < 0.0 {
+        data.changes.push((if e.b > 0.0 { "(0,∞)" } else { "(-∞,0)" }, rise(line.a)))
+    } else {
+        let x = exact_label(critical)
+        let y = exact_label(e.a * (std.f64.ln(e.b * critical) - 1.0) + e.d + line.d)
+        data.turn(x, y, e.a < 0.0)
+        let left = if e.b > 0.0 { "(0,$x)" } else { "(-∞,$x)" }
+        let right = if e.b > 0.0 { "($x,∞)" } else { "($x,0)" }
+        data.changes = [(left, rise(e.a)), (right, -rise(e.a))]
+    }
+    data
+}
+
+// sin(bx) and cos(bx) have one amplitude and phase when added and
+// twice the frequency when multiplied.
+priv fn Elementary.waves(a: Elementary, u: Trig, b: Elementary, v: Trig, op: Binary, angle: Angle) -> Option<Features> {
+    if !(u is .Sin | .Cos) || !(v is .Sin | .Cos) || a.d != 0.0 || b.d != 0.0 { return .None }
+    let quarter = quarter_turn(angle)
+    let q = quarter / a.b
+    let h = 2.0 * q
+    let full = 2.0 * h
+    let index = ";n1∈ℤ"
+    if op == .Add && u != v {
+        let sine = if u == .Sin { a.a } else { b.a }
+        let cosine = if u == .Cos { a.a } else { b.a }
+        let amplitude = exact_label(std.f64.sqrt(sine * sine + cosine * cosine))
+        let phase = std.f64.atan(cosine / sine) * h / std.f64.PI
+        let peak = q - phase
+        let root = if phase < 0.0 { -phase } else { h - phase }
+        let high = periodic(full, peak)
+        let low = periodic(full, peak + h)
+        let after = periodic(full, peak + full)
+        let f = Features { range: "y∈[-$amplitude;$amplitude]", period: exact_label(full),
+            zeros: "x=${periodic(h, root)}$index", intercept: "y=${exact_label(cosine)}",
+            changes: [("($high,$low)$index", -rise(sine)), ("($low,$after)$index", rise(sine))] }
+        f.minima = "(${if sine > 0.0 { low } else { high }},-$amplitude)$index"
+        f.maxima = "(${if sine > 0.0 { high } else { low }},$amplitude)$index"
+        let first = periodic(full, h - phase)
+        let second = periodic(full, if phase < 0.0 { -phase } else { full - phase })
+        f.inflections = "($first,0)$index\n($second,0)$index"
+        return .Some(f)
+    }
+    if op != .Multiply { return .None }
+    if u == v {
+        let root = periodic(h, if u == .Sin { 0.0 } else { q })
+        let y = if u == .Sin { 0.0f64 } else { a.a * b.a }
+        return .Some(Features { range: "", zeros: "x=$root$index", intercept: "y=${exact_label(y)}", parity: .Even,
+            period: exact_label(h), complex: ["Range", "Minima", "Maxima", "InflectionPoints", "Monotonicity"] })
+    }
+    let value = a.a * b.a / 2.0
+    let e = Elementary { a: value, b: 2.0 * a.b }
+    let data = e.trig_features(Function { kind: .Sin }, angle) ?? { return .None }
+    let y = exact_label(std.f64.abs(value))
+    let max = if value > 0.0 { 0.5 * q } else { 1.5 * q }
+    let min = if value > 0.0 { 1.5 * q } else { 0.5 * q }
+    data.minima = "(${periodic(full, min)},-$y)$index\n(${periodic(full, min + h)},-$y)$index"
+    data.maxima = "(${periodic(full, max + h)},$y)$index\n(${periodic(full, max)},$y)$index"
+    .Some(data)
+}
+
+priv fn Elementary.wave_and_line(e: Elementary, kind: Trig, line: Elementary, op: Binary, angle: Angle) -> Option<Features> {
+    let q = quarter_turn(angle) / e.b
+    let h = 2.0 * q
+    let cosine = kind == .Cos
+    let first = if cosine { q } else { 0.0f64 }
+    let root = periodic(h, first)
+    let index = ";n1∈ℤ"
+    if op == .Add {
+        let offset = e.d + line.d
+        let f = Features { zeros: "", intercept: "y=${exact_label(offset + if cosine { e.a } else { 0.0 })}", complex: ["XIntercept", "Periodicity"] }
+        if offset == 0.0 && !cosine { f.parity = .Odd }
+        if kind == .Tan {
+            f.domain = "x≠${periodic(h, q)};∀n1∈ℤ"
+            f.range = ""
+            f.complex = ["Range", "XIntercept", "Periodicity", "InflectionPoints", "VerticalAsymptotes", "HorizontalAsymptotes", "ObliqueAsymptotes", "Monotonicity"]
+            return .Some(f)
+        }
+        if !(kind is .Sin | .Cos) { return .None }
+        let m = line.a
+        let y = periodic(m * h, m * first, offset)
+        f.inflections = "($root,$y)$index"
+        let frequency = std.f64.PI / h
+        let target = -m / (frequency * e.a)
+        if std.f64.abs(target) >= 1.0 {
+            f.changes.push(("(-∞,∞)", rise(m)))
+        } else {
+            // Derivative of the sine component is a scaled cosine.
+            let turn = std.f64.acos(target) / frequency
+            let height = e.a * std.f64.sqrt(1.0 - target * target)
+            for (x, v) in [(turn - first, height), (2.0 * h - turn - first, -height)] {
+                let t = if x < 0.0 { x + 2.0 * h } else { x }
+                let point = "(${periodic(2.0 * h, t)},${periodic(m * 2.0 * h, m * t)}${signed_label(offset + v)})$index"
+                if v > 0.0 { f.maxima = point } else { f.minima = point }
+            }
+            f.complex.push("Monotonicity")
+        }
+        return .Some(f)
+    }
+    if !(kind is .Sin | .Cos) || e.d != 0.0 || line.d != 0.0 || !(op is .Multiply | .Divide) { return .None }
+    let f = Features { zeros: "x=$root$index", range: "", parity: if cosine { .Odd } else { .Even },
+        complex: ["Range", "Periodicity", "Minima", "Maxima", "InflectionPoints", "Monotonicity"] }
+    if op == .Multiply {
+        f.zeros.push("∨x=0")
+        f.intercept = "y=0"
+    } else {
+        f.domain = "x≠0"
+        f.horizontal = "y=0"
+        if cosine { f.vertical = "x=0" } else { f.zeros.push(";n1≠0") }
+    }
+    .Some(f)
+}

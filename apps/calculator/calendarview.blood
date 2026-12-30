@@ -1,0 +1,153 @@
+namespace calculator
+
+fn State.draw_calendar(mut s: State, mut p: pane.Pane<Spot>, c: Calendar) needs { pane.Ink } {
+    p.part()
+    let behind = pane.rect(0.0, 0.0, p.w, p.h)
+    let _ = p.spot(behind, .Dismiss)
+    if p.reading { s.read_flyout(mut p, "", "") }
+    p.fill(behind, s.theme.pick(0x4D000000, 0x66000000))
+    let box = if p.w < 360.0 { pane.rect(0.0, 129.0, p.w, 342.0) } else { pane.rect(12.0, 129.0, 336.0, 342.0) }
+    p.float(box, { mut p => s.calendar_panel(mut p, box, c) })
+}
+
+priv fn calendar_button(mut p: pane.Pane<Spot>, t: fluent.Theme, at: pane.Rect, id: Spot, enabled: bool) -> pane.Lit {
+    if !enabled { return COLD }
+    let lit = p.spot(at, id)
+    t.subtle(mut p, at, lit)
+    if p.stop(id) { p.ring(pane.Rect { h: at.h - 2.0, ..at.within(2.0) }, 3.0, t.text(), 2.0) }
+    lit
+}
+
+priv fn State.calendar_panel(mut s: State, mut p: pane.Pane<Spot>, box: pane.Rect, c: Calendar) needs { pane.Ink } {
+    let t = s.theme
+    let _ = p.spot(box, .Sheet, false)
+    let pos = if c.scroll.at == 0 { c.position() } else { c.scroll.place(win.now()) }
+    if c.scroll.at != 0 && pos != c.scroll.to { p.moves = true }
+    let top = std.f32.round(pos)
+    let row = (top / c.line()).to_i32()
+    let shown = c.showing(row)
+    let heading = shown.label()
+    let spoken = if p.reading && c.period != .Decade {
+        marked_date(shown.at, if c.period == .Year { "yyyy" } else { win.locale(0x1006) })
+    } else { heading.clone() }
+    let selected = s.dates.picked(c.to)
+    if p.reading {
+        let value = if c.selected { marked_date(selected, date_pattern()) } else { spoken.clone() }
+        p.element(box, win.Control { role: .Calendar, automation_id: "CalendarView", value, read_only: true })
+    }
+    p.wheel(box, .Sheet)
+    p.grip(box)
+    p.glass(box, 8.0, pane.Glass { shade: if t.dark { 0.4 } else { 0.3 }, ..t.flyout_acrylic() })
+    p.within(pane.rect(box.x, box.y + 49.0, box.w, box.h - 49.0), { mut p => p.round(box, 8.0, t.pick(0x20FFFFFF, 0x07FFFFFF)) })
+    p.fill(pane.rect(box.x, box.y + 48.0, box.w, 1.0), t.pick(0x0F000000, 0x1A000000))
+    let width = std.num.min(box.w - 96.0, std.f32.round(box.w * 5.0 / 7.0))
+    let title = pane.rect(box.x + 8.0, box.y + 8.0, width - 16.0, 32.0)
+    let lit = calendar_button(mut p, t, title, .CalendarTitle, c.period != .Decade)
+    if p.reading {
+        if c.period != .Decade { p.identify(.CalendarTitle, "HeaderButton", spoken) }
+        else { p.element(title, win.Control { automation_id: "HeaderButton", name: spoken.clone(), disabled: true }) }
+        let w = std.f32.ceil(p.width(heading, fluent.BODY_STRONG))
+        p.element(pane.rect(title.x + 8.0, title.y + 7.0, w, 19.0), win.Control { role: .Text, automation_id: "Content", name: spoken.clone() })
+    }
+    p.text(heading, fluent.BODY_STRONG, t.text_of(lit), pane.rect(title.x + 8.0, title.y + 7.0, title.w - 16.0, 20.0))
+    let x = title.x + title.w + 16.0
+    for (by, glyph) in [(-1i32, "\u{EDDB}"), (1i32, "\u{EDDC}")] {
+        let side = if by < 0 { std.f32.round((box.w - width) / 2.0) - 16.0 } else { box.x + box.w - 8.0 - x }
+        let r = pane.rect(x, box.y + 8.0, side, 32.0)
+        let enabled = shown.page(by).is_some()
+        let _ = calendar_button(mut p, t, r, .Page(by), enabled)
+        if p.reading {
+            let (key, name) = if by < 0 { ("PreviousButton", s.words.get("", "Previous", "Zurück")) }
+                else { ("NextButton", s.words.get("", "Next", "Weiter")) }
+            if enabled { p.identify(.Page(by), key, name) }
+            else { p.element(r, win.Control { automation_id: key, name, disabled: true }) }
+            let at = pane.rect(x + std.f32.round((side - 9.0) / 2.0), box.y + 20.0, 9.0, 8.0)
+            p.element(at, win.Control { role: .Text, automation_id: "Content", name: glyph.clone() })
+        }
+        label(mut p, pane.Rect { x: x - 0.5, ..r }, glyph, fluent.glyphs(8.0), if enabled { t.pick(0x73000000, 0x8BFFFFFF) } else { t.text_disabled() })
+        x += side + 16.0
+    }
+    let _ = p.stop(.Cursor)
+    let today = fluent.Date.from_time(win.local_time())
+    if c.period == .Month {
+        let view = pane.rect(box.x + 8.0, box.y + 88.0, box.w - 16.0, 252.0)
+        let step = view.w / 7.0
+        let cols = divisions(view.x, view.w, 7, p.scale)
+        for col in 0..7u64 {
+            let at = pane.rect(cols[col], box.y + 49.0, cols[col + 1] - cols[col], 39.0)
+            let weekday = (c.first.to_u32() + col.to_u32()) % 7
+            let day = win.locale(0x60 + weekday)
+            if p.reading {
+                let width = std.f32.ceil(p.width(day, fluent.BODY_STRONG))
+                let area = pane.rect(std.f32.round(at.x + (at.w - width) / 2.0), at.y + 10.0, width, 19.0)
+                p.element(area, win.Control { role: .Text, automation_id: "WeekDay${col + 1}", name: win.locale(0x2A + weekday) })
+            }
+            label(mut p, at, day, fluent.BODY_STRONG, t.text())
+        }
+        let start = c.begin() + (row - c.row()) * 7
+        let cut = top - row.to_f32() * 42.0
+        let current = if p.focus == .Some(.Cursor) { c.cursor() } else { c.at }
+        let area = view
+        if p.focus == .Some(.Cursor) && c.scroll.at == 0 {
+            let i = current.ordinal() - start
+            if i < 0 { start -= 7 } else if i >= 42 { start += 7 }
+            let col = (current.ordinal() - start) % 7
+            if col == 0 { area.x -= 2.0 }
+            if col == 0 || col == 6 { area.w += 2.0 }
+        }
+        p.viewer(area, win.Control { role: .Pane, class_name: "CalendarScrollViewer", automation_id: "MonthViewScrollViewer" }, { mut p =>
+            // The calendar makes one more week available at either end of the visible month.
+            let (first, last) = if cut != 0.0 { (7i32, 56i32) } else if p.reading { (0i32, 56i32) } else { (7i32, 49i32) }
+            for i in first..last {
+                let d = fluent.Date.from_ordinal(start + i - 7) ?? { continue }
+                let x = view.x + (i % 7).to_f32() * step
+                let y = view.y + (i / 7 - 1).to_f32() * 42.0 - cut
+                let r = pane.rect(std.f32.round(x), y, std.f32.round(step), 42.0).within(1.0)
+                s.date_cell(mut p, shown, r, d, "${d.day}", today == d, c.selected && selected == d, current == d)
+            }
+        })
+    } else {
+        let view = pane.rect(box.x + 2.0, box.y + 50.0, box.w - 4.0, 290.0)
+        let id = if c.period == .Year { "YearViewScrollViewer" } else { "DecadeViewScrollViewer" }
+        let step = view.w / 4.0
+        let side = std.f32.round(step - 18.0)
+        let inset = std.f32.round((73.0 - side) / 2.0)
+        let first = 4 * (row - c.row())
+        let partial = c.scroll.at != 0 && top > row.to_f32() * 72.5
+        p.viewer(view, win.Control { role: .Pane, class_name: "CalendarScrollViewer", automation_id: id }, { mut p =>
+            let end = if partial { 20i32 } else { 16i32 }
+            for i in 0..end {
+                let y = view.y + inset + std.f32.round((row + i / 4).to_f32() * 72.5) - top
+                let d = c.cell(first + i) ?? { continue }
+                let x = view.x + 9.0 + std.f32.round((i % 4).to_f32() * step)
+                let text = if c.period == .Year { d.format("MMM") } else { "${d.year}" }
+                s.date_cell(mut p, shown, pane.rect(x, y, side, side), d, text, c.matches(d, today), false, c.matches(d, c.at))
+            }
+        })
+    }
+}
+
+priv fn State.date_cell(s: State, mut p: pane.Pane<Spot>, c: Calendar, r: pane.Rect, d: fluent.Date, text: str, today: bool, selected: bool, current: bool) needs { pane.Ink } {
+    let t = s.theme
+    let lit = p.spot(r, .Date(d))
+    if p.reading {
+        let name = if c.period == .Year { d.format("MMMM") } else { text.clone() }
+        let day = c.period == .Month
+        p.describe(.Date(d), win.Control { role: if day { .DataItem } else { .Button }, name, selected,
+            class_name: if day { "CalendarViewDayItem" } else { "CalendarViewItem" }, invoke: !day })
+        if p.focus == .Some(.Cursor) && current { p.active_descendant(.Date(d)) }
+    }
+    let radius = std.num.min(r.w, r.h) / 2.0
+    if today { fluent.oval(mut p, r, r.w / 2.0, r.h / 2.0, t.accent_of(lit)) }
+    else if lit.over { fluent.oval(mut p, r, r.w / 2.0, r.h / 2.0, if lit.down { t.pressed() } else { t.hover() }) }
+    if selected && !today { p.ring(r, radius, t.accent(), 1.0) }
+    if p.marks(.Cursor) && current {
+        p.ring(r.within(-3.0), radius + 3.0, t.text(), 2.0)
+        p.ring(r.within(-1.0), radius + 1.0, t.pick(0xFFFFFFFF, 0xFF000000), 1.0)
+    }
+    let color = if today { t.text_on_accent() } else if selected { t.accent_text() }
+        else if c.near(d) { t.text_of(lit) } else { t.text_secondary() }
+    let reading = std.mem.replace(mut p.reading, false)
+    label(mut p, pane.Rect { y: r.y - 0.5, ..r }, text, fluent.BODY, color)
+    p.reading = reading
+}

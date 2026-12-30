@@ -1,0 +1,179 @@
+namespace calculator
+
+priv fn MathLine.result(line: MathLine, mut p: pane.Pane<Spot>, id: GraphPart, at: pane.Rect, name: str,
+                        mut field: pane.Field, t: fluent.Theme, focusable: bool, tab: bool = true) needs { pane.Ink } {
+    let spot = Spot.Graph(id)
+    let edit = id == .Analyzed
+    let inset = if edit { 10.0f32 } else { 0.0f32 }
+    let area = pane.Rect { x: at.x + inset, w: std.num.max(0.0, at.w - 2.0 * inset), ..at }
+    let active = p.focus == .Some(spot)
+    let _ = p.spot(at, spot)
+    if focusable && tab { let _ = p.stop(spot) }
+    let reading = p.reading
+    if reading {
+        let control = win.Control { name: name.clone(), read_only: true, focusable }
+        line.read(mut p, spot, area, move control, mut field, active, t.text())
+        // The text provider describes the whole expression, including its invisible marks.
+        p.reading = false
+    }
+    let selection: Option<(u64, u64)> = if active && field.anchor != field.caret { .Some((field.caret, field.anchor)) } else { .None }
+    line.draw(mut p, area, t.text(), t.accents[3], selection, 0)
+    p.reading = reading
+}
+
+priv fn State.analysis_header(mut s: State, mut p: pane.Pane<Spot>, i: u64, panel: pane.Rect) -> pane.Rect needs { pane.Ink } {
+    let t = s.theme
+    let row = pane.rect(panel.x + 4.0, panel.y, panel.w - 8.0, 47.0)
+    p.round(row, 4.0, t.card_fill())
+    let back = pane.Rect { w: 76.0, ..row }
+    let id = Spot.Graph(.Back)
+    let lit = s.button(mut p, back, id)
+    if p.reading {
+        let name = s.spoken("equationAnalysisBack", "Back to function list", "Zurück zur Funktionsliste")
+        p.describe(id, win.Control { name, automation_id: "BackButton" })
+    }
+    let color = curve_color(s.graph.rows[i].color, s.editor.chart.dark)
+    p.round(back, 4.0, color)
+    label(mut p, pane.Rect { w: 50.0, ..back }, "\u{E72B}", fluent.glyphs(16.0), 0xFFFFFFFF)
+    s.function_badge(mut p, pane.rect(row.x + 27.0, row.y + 1.0, 44.0, 44.0), i, false)
+    if lit.over { p.round(back, 4.0, t.hover()) }
+    s.tip(mut p, id)
+    let line = math_line(mut p, s.graph.rows[i].notation())
+    let name = if p.reading { s.spoken("KGFEquationTextBox", "Function analysis equation box", "Funktionsanalyse-Gleichungsfeld") } else { "" }
+    let width = std.num.min(row.w - 78.0, std.f32.ceil(line.width) + 20.0)
+    let at = pane.rect(back.x + 77.0, row.y + std.f32.floor((48.0 - line.height) / 2.0), width, line.height)
+    line.result(mut p, .Analyzed, at, name, mut s.graph.rows[i].input, t, true)
+    let title = s.words.get("KeyGraphFeaturesLabel/Text", "Function analysis", "Funktionsanalyse")
+    let place = pane.rect(row.x + 8.0, row.y + 59.0, panel.w - 22.0, 27.0)
+    p.element(place, win.Control { role: .Text, name: title.clone() })
+    p.text(title, pane.Font { size: 20.0, ..fluent.BODY }, t.text(), place)
+    pane.rect(panel.x, row.y + 86.0, panel.w, panel.h - 86.0)
+}
+
+fn prose_height(lines: u64) -> f32 { std.f32.round(lines.to_f32() * 18.75) }
+
+fn paragraph_offset(text: str, words: [str], i: u64) -> u64 {
+    let pos = 0u64
+    for j in 0..i {
+        pos += words[j].len()
+        if pos < text.len() && text.byte(pos) is 32 | 10 { pos += 1 }
+    }
+    pos
+}
+
+priv fn paragraph(mut p: pane.Pane<Spot>, id: Spot, at: pane.Rect, field: pane.Field, words: [str], t: fluent.Theme, key: str = "") needs { pane.Ink } {
+    let _ = p.spot(at, id, false)
+    p.element(at, win.Control { role: .Text, name: field.text.clone(), automation_id: key.clone() })
+    let (a, b) = field.chosen()
+    for i in 0..words.len {
+        let line = pane.Rect { y: at.y + prose_height(i), h: 19.0, ..at }
+        p.text(words[i], fluent.BODY, t.text(), line)
+        if p.focus != .Some(id) || a == b { continue }
+        let offset = paragraph_offset(field.text, words, i)
+        let from = std.num.min(words[i].len(), a.saturating_sub(offset))
+        let to = std.num.min(words[i].len(), b.saturating_sub(offset))
+        if from == to { continue }
+        let left = p.width(words[i][0..from], fluent.BODY)
+        let w = p.width(words[i][0..to], fluent.BODY) - left
+        p.within(pane.Rect { x: line.x + left, w, ..line }, { mut p =>
+            p.fill(line, t.accents[3])
+            p.text(words[i], fluent.BODY, 0xFFFFFFFF, line)
+        })
+    }
+}
+
+priv fn Feature.draw(mut item: Feature, mut p: pane.Pane<Spot>, at: pane.Rect, n: u64, current: bool, point: str, t: fluent.Theme) needs { pane.Ink } {
+    let id = Spot.Graph(.Fact(n))
+    let directions = item.lines[0].label != ""
+    let math: Vec<MathLine> = []
+    let paragraphs: Vec<Vec<str>> = []
+    item.height = 36.0
+    item.fills_row = false
+    for part in item.lines {
+        if item.prose {
+            let words = p.wrap(part.field.text, fluent.BODY, at.w)
+            item.height += prose_height(words.len())
+            // Page Down skips a text run that reaches the last 12 px of the row.
+            if !words.is_empty() { item.fills_row = std.f32.floor(p.width(words[words.len() - 1], fluent.BODY)) + 12.0 >= at.w }
+            paragraphs.push(move words)
+        } else {
+            let line = math_line(mut p, feature_notation(part.field.text, point), true, at.w - 6.0)
+            item.height += line.height + 2.0
+            math.push(move line)
+        }
+    }
+    let row = pane.Rect { h: item.height, ..at }
+    let _ = p.spot(row, id, false)
+    if current && p.stop(id) { p.ring(row, 0.0, t.text(), 2.0) }
+    let body = pane.Rect { y: at.y + 10.0, h: item.height - if item.prose { 20.0 } else { 21.0 }, ..row }
+    let title = pane.Rect { h: 16.0, ..body }
+    if p.reading {
+        let group = !directions && item.heading != ""
+        let name = if group { item.heading.clone() } else { "" }
+        p.element(row, win.Control { role: .ListItem, name, invoke: false, selectable: false }, .Some(id))
+        if group { p.element(body, win.Control { role: .Group, name: item.heading.clone() }) }
+        p.element(title, win.Control { role: .Text, name: item.heading.clone(), automation_id: "TitleTextBlock" })
+    }
+    p.text(item.heading, fluent.CAPTION, t.text_secondary(), title)
+    let top = title.y + title.h
+    for k in 0..item.lines.len() {
+        if item.prose {
+            let h = prose_height(paragraphs[k].len())
+            paragraph(mut p, .Graph(.FactText(n, k)), pane.rect(at.x, top, at.w, h), item.lines[k].field, paragraphs[k], t)
+            top += h
+        } else {
+            let line = math[k]
+            let w = std.num.min(at.w - 2.0, std.f32.ceil(line.width) + 4.0)
+            let area = pane.rect(at.x + 1.0, top + 1.0, w, line.height)
+            line.result(mut p, .FactText(n, k), area, "", mut item.lines[k].field, t, directions, current)
+            if directions {
+                let word = item.lines[k].label
+                let x = area.x + std.num.max(63.0, w + 1.0)
+                let size = std.f32.ceil(p.width(word, fluent.BODY))
+                let label = pane.rect(x, area.y + std.f32.floor((area.h - 20.0) / 2.0), size, 19.0)
+                p.element(label, win.Control { role: .Text, name: word.clone() })
+                p.text(word, fluent.BODY, t.text(), label)
+            }
+            top += line.height + 2.0
+        }
+    }
+}
+
+fn State.analysis_view(mut s: State, mut p: pane.Pane<Spot>, i: u64, panel: pane.Rect) needs { pane.Ink } {
+    let error = s.editor.facts.len() == 1
+    if p.reading {
+        let area = if error { pane.Rect { x: panel.x + 4.0, w: panel.w - 8.0, ..panel } } else { panel }
+        let name = s.spoken("FunctionAnalysisGrid", "Function analysis", "Funktionsanalyse")
+        p.element(area, win.Control { role: .Group, name })
+    }
+    let list = s.analysis_header(mut p, i, panel)
+    let content = pane.rect(list.x + 12.0, list.y + 10.0, list.w - 22.0, list.h - 10.0)
+    if error {
+        let text = s.editor.facts[0].lines[0].field.text
+        let words = p.wrap(text, fluent.BODY, content.w)
+        paragraph(mut p, .Graph(.FactText(0, 0)), content, s.editor.facts[0].lines[0].field, words, s.theme, "AnalysisErrorTextBlock")
+        return
+    }
+    let offset = s.editor.scroll.place(win.now())
+    p.wheel(panel, .Graph(.List(.Thumb)))
+    let height = 10.0f32
+    p.within(list, { mut p =>
+        let area = pane.Rect { y: list.y - offset, h: std.num.max(s.editor.length, list.h + offset), ..list }
+        p.element(area, win.Control { role: .List, automation_id: "KeyGraphFeaturesListView" })
+        for n in 0..s.editor.facts.len() {
+            let row = pane.Rect { y: list.y + height - offset, ..content }
+            s.editor.facts[n].top = height
+            s.editor.facts[n].draw(mut p, row, n, s.editor.current_fact == n, s.locale.point, s.theme)
+            height += s.editor.facts[n].height
+        }
+    }, true)
+    height += 12.0
+    s.editor.view = list.h
+    s.editor.length = height
+    s.editor.scroll.fit(list.h, height)
+    if offset != s.editor.scroll.to { p.moves = true }
+    let reading = p.reading
+    p.reading = false
+    s.theme.scroll_bar(mut p, list, height, offset, { part => .Graph(.List(part)) })
+    p.reading = reading
+}

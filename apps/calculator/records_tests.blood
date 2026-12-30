@@ -1,0 +1,119 @@
+namespace calculator
+
+test "switching calculator preserves separate bounded histories and shared memory" {
+    let p = Pad.new(.Standard)
+    p.press(.Digit(7))
+    p.memorize(.Subtract)
+    p.press(.Digit(3))
+    p.memorize(.Store)
+    assert p.memory == [num(-7), num(3)]
+    p.memorize(.Add, 0)
+    assert p.memory[0] == num(-4)
+    for i in 0..21 {
+        p.engine.store(num(i.to_i64()))
+        p.press(.Equals)
+    }
+    assert p.history().len() == 20 && p.history()[0].result == num(1)
+    p.switch(.Scientific)
+    assert p.history().is_empty()
+    p.memorize(.Recall, 0)
+    assert p.engine.value == num(-4)
+    p.press(.Equals)
+    p.memorize(.Store)
+    assert p.engine.expression() == "-4=" && p.engine.display() == "-4"
+    p.switch(.Standard)
+    p.forget(0)
+    assert p.history()[0].result == num(2)
+    p.recall(1)
+    assert p.engine.value == num(3)
+    p.forget()
+    p.memorize(.Clear)
+    assert p.history().is_empty() && p.memory.is_empty()
+}
+
+test "regional digit groups apply to the decimal integer part alone" {
+    let india = Numerals { widths: [3, 2, 0] }
+    assert india.grouped("-123456789.01230") == "-12,34,56,789.01230"
+    assert india.grouped("12345") == "12,345" && india.grouped("-123") == "-123"
+    assert india.grouped("12345678", 16) == "1234 5678" && india.grouped("1234567", 8) == "1 234 567"
+    assert india.grouped("1e-1234") == "1e-1234" && india.grouped("1.e+1234") == "1.e+1234"
+    assert Numerals { widths: [3, 2] }.grouped("123456789") == "1234,56,789"
+    assert Numerals { widths: [0] }.grouped("123456789") == "123456789"
+    for (point, group) in [(",", " "), ("٫", "٬"), (".", "’")] {
+        let local = Numerals { point: point.clone(), group: group.clone() }
+        let text = local.grouped("-1234567.89")
+        assert text == "-1${group}234${group}567${point}89" && local.clean(text) == "-1234567.89"
+    }
+}
+
+test "localized pasted expressions are accepted or rejected as a whole" {
+    let p = Pad.new(.Standard)
+    let german = Numerals { point: ",", group: "." }
+    assert german.grouped("-12345.670") == "-12.345,670"
+    assert german.grouped("AB1234", 16) == "AB 1234"
+    assert p.paste("€ 1.234,56 + -3,5e+1=", german)
+    assert p.engine.display() == "1199.56"
+    assert p.paste("12+3*4=", german)
+    assert p.engine.display() == "60"
+    let count = p.history().len()
+    for bad in ["12*3+bad", "1+(2)", "2%2", "1e12345", "12345678901234567", "2==", "1..2", "sin(2)", "1E5", "3+", "1\n2"] {
+        assert !p.paste(bad, Numerals {})
+    }
+    assert p.engine.display() == "60" && p.history().len() == count
+    for (text, shown) in [("1e5", "1.e+5"), ("1.50", "1.50"), ("-0.5e-3", "-0.5e-3"), (".5", "0.5"), ("007", "7")] {
+        assert p.paste(text, Numerals {}) && p.engine.display() == shown
+    }
+    p.press(.Clear)
+    assert p.paste("5=", Numerals {}) && p.engine.display() == "5" && p.engine.expression() == "5="
+    assert p.paste("-5", Numerals {})
+    p.press(.Digit(2))
+    assert p.engine.display() == "-52"
+    p.switch(.Scientific)
+    assert p.paste("-(2+3)^2+3*4=", Numerals {})
+    assert p.engine.display() == "37"
+    assert p.paste("2*(4+5)=", Numerals {})
+    assert p.engine.display() == "18"
+}
+
+test "programmer paste observes the base, width and digit separators" {
+    let p = Pad.new(.Programmer)
+    p.engine.width(8)
+    p.engine.radix(16)
+    assert p.paste("0xF_Full", Numerals {})
+    assert p.engine.value == num(-1)
+    assert !p.paste("0x1234", Numerals {})
+    assert p.paste("7Fh+01h=", Numerals {})
+    assert p.engine.value == num(-128)
+    p.engine.radix(2)
+    assert p.paste("0b0101'1110", Numerals {})
+    assert p.engine.value == num(94)
+    assert !p.paste("1121", Numerals {})
+    assert p.history().is_empty()
+}
+
+test "memory works on a recalled operand even before it is edited" {
+    let p = Pad.new(.Standard)
+    assert p.paste("12/3=", Numerals {})
+    p.recall(0)
+    p.memorize(.Store)
+    assert p.memory == [num(3)] && p.engine.display() == "4"
+    p.press(.Digit(6))
+    p.memorize(.Recall)
+    assert p.engine.display() == "3" && p.engine.expression() == "12 ÷ 3="
+    p.press(.Equals)
+    assert p.engine.value == num(4)
+}
+
+test "keyboard pages start with the last whole row and bring its margins into view" {
+    let list = Shelf { open: true }
+    list.fit(253.0, 14)
+    assert list.advance(34, 14) && list.current == 1 && list.scroll.to == 0.0
+    assert list.advance(34, 14) && list.current == 4 && list.scroll.to == 181.0
+    assert list.advance(35, 14) && list.current == 13 && list.scroll.to == 919.0
+    assert list.advance(36, 14) && list.current == 0 && list.top(0) - list.scroll.to == 20.0
+    list.memory = true
+    list.fit(253.0, 13)
+    assert list.advance(35, 13) && list.current == 12 && list.scroll.to == 694.0
+    list.fit(253.0, 0)
+    assert !list.advance(38, 0) && list.scroll.to == 0.0
+}

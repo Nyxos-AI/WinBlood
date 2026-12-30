@@ -1,0 +1,208 @@
+namespace calculator
+
+test "plotting never connects the two sides of a pole" {
+    let g = Grid { bounds: Bounds {}, w: 501, h: 301 }
+    let p = Parameters {}
+    let hyperbola = g.plot(formula("1/x")?, p)
+    assert hyperbola.lines.len() > 400
+    assert hyperbola.nearest(250.5, 150.5, 12.0).is_none()
+    for line in hyperbola.lines { assert line.a.0 >= 250.5 || line.b.0 <= 250.5 }
+    let vertical = g.plot(formula("x = 0")?, p)
+    assert vertical.nearest(254.0, 60.0, 6.0) == .Some((250.5f32, 60.0f32))
+    assert vertical.nearest(275.5, 60.0, 25.0).is_none()
+    let jump = g.plot(formula("floor(x)")?, p)
+    assert jump.nearest(250.5, 158.0, 3.0).is_none()
+}
+
+test "implicit curves, their traces and shaded regions share a coordinate system" {
+    let g = Grid { bounds: Bounds {}, w: 400, h: 400 }
+    let f = formula("x² + y² ≤ 25")?
+    let p = Parameters {}
+    let disc = g.plot(f, p)
+    assert disc.dots.len() == 51 * 51
+    assert disc.lines.len() > 350
+    for line in disc.lines {
+        let residual = f.residual(g.x(line.a.0.to_f64()), g.y(line.a.1.to_f64()), p)
+        assert std.f64.abs(residual) < 0.003
+    }
+    for i in 0..disc.dots.len() {
+        let dot = g.dot(i)
+        assert disc.dots[i] == (f.residual(g.x(dot.0.to_f64()), g.y(dot.1.to_f64()), p) <= 0.0)
+    }
+    let point = disc.nearest(298.5, 200.0, 5.0) ?? (0.0f32, 0.0f32)
+    assert std.f32.abs(point.0 - 300.0) < 0.01
+}
+
+test "a dashed implicit contour is one continuous path" {
+    let g = Grid { bounds: Bounds {}, w: 405, h: 407 }
+    let disc = g.plot(formula("x² + y² < 25")?, Parameters {})
+    assert disc.lines.len() > 350
+    for i in 0..disc.lines.len() {
+        let next = (i + 1) % disc.lines.len()
+        assert disc.lines[i].b == disc.lines[next].a
+    }
+}
+
+test "zoom is anchored and panning does not distort the grid" {
+    let g = Grid { bounds: Bounds {}, w: 800, h: 500 }
+    let anchor = (g.x(80.0), g.y(400.0))
+    g.bounds.zoom(0.5, 0.1, 0.8)
+    assert (g.x(80.0), g.y(400.0)) == anchor
+    g.bounds.pan(-0.2, 0.5)
+    assert g.bounds.right - g.bounds.left == 10.0 && g.bounds.top - g.bounds.bottom == 10.0
+}
+
+test "axis labels stay put while resizing within a zoom level" {
+    assert grid_step(34.2, 399, 34.2) == 10.0
+    assert grid_step(34.2, 400, 34.2) == 5.0
+    assert grid_step(34.2, 825, 34.2) == 5.0
+    assert grid_step(20.0, 652, 34.2) == 2.0
+    assert grid_step(0.54, 652, 34.2) == 0.1
+    assert grid_step(200.0, 652, 34.2) == 50.0
+    assert grid_step(19.99, 652, 19.99) == 2.0
+    assert grid_step(20.0, 652, 20.0) == 5.0
+    assert grid_step(40.0, 652, 40.0) == 10.0
+    assert grid_step(5.0, 652, 20.0) == 1.0
+    assert grid_step(25.0, 652, 20.0) == 5.0
+    assert grid_step(25.770, 652, 20.5) == 5.0
+    assert grid_step(25.771, 652, 20.5) == 10.0
+}
+
+test "equal graph spans share the shorter axis interval" {
+    let g = Grid { bounds: Bounds {}, w: 652, h: 634, frame: Bounds { right: 10.5, top: 9.934 } }
+    assert g.spacing(1.0) == (0.4, 0.4)
+    g.bounds.right = 10.1
+    assert g.spacing(1.0) == (1.0, 0.4)
+    g.bounds.top = 10.1
+    assert g.spacing(1.0) == (0.4, 0.4)
+    g.w = 360
+    assert g.spacing(1.0) == (2.0, 2.0)
+}
+
+test "automatic framing keeps equal scale for an explicit curve" {
+    let b = formula("x²-4")?.view(Parameters {}, 652, 634)
+    assert std.f64.abs(b.bottom + 7.025) < 1e-10 && std.f64.abs(b.top - 26.25) < 1e-10
+    assert std.f64.abs(b.right - 17.109858044164) < 1e-10
+    let line = formula("2x+3")?.view(Parameters {}, 652, 634)
+    assert line.left == -6.25 && line.right == 4.75
+}
+
+test "implicit conics combine the frames of the same four explicit branches" {
+    let params = Parameters {}
+    let circle = formula("x²+y²=9")?
+    for (width, height) in [(652i32, 634i32), (831, 564), (528, 850)] {
+        let saved = circle.view(params, width, height)
+        let upper = formula("y=sqrt(9-x²)")?.view(params, width, height)
+        let lower = formula("y=-(9-x²)^(1/2)")?.view(params, width, height)
+        let left = formula("x=-sqrt(9-y²)")?.view(params, width, height)
+        let right = formula("x=(9-y²)^(1/2)")?.view(params, width, height)
+        let both = upper.join(lower).join(left).join(right)
+        assert saved.left == both.left && saved.right == both.right
+        assert saved.top == both.top && saved.bottom == both.bottom
+    }
+    let ring = circle.view(params, 652, 634)
+    assert std.f64.abs(ring.right - 6.05555250089415) < 1e-8
+    assert std.f64.abs(ring.top - 5.7993592300072) < 1e-8
+    let tall = formula("x²/4+y²/9=1")?.view(params, 831, 564)
+    assert std.f64.abs(tall.top - 4.575) < 1e-8 && std.f64.abs(tall.right - 7.64127) < 0.01
+    let moved = formula("(x-5)²+y²=4")?.view(params, 652, 634)
+    assert std.f64.abs(moved.left + 0.645) < 0.01 && std.f64.abs(moved.right - 7.87199) < 0.01
+    let hyperbola = formula("x²-y²=4")?.view(params, 652, 634)
+    assert std.f64.abs(hyperbola.right - 12.1) < 1e-8
+    assert std.f64.abs(hyperbola.top - 9.485127725844) < 1e-6
+    let large = formula("x²-y²=10000")?.view(params, 652, 634)
+    assert std.f64.abs(large.right - 113.88700540448) < 1e-8
+    assert std.f64.abs(large.top - 97.7254601227) < 1e-8
+    let positive = formula("y=sqrt(x²+10000)")?.view(params, 652, 634)
+    assert std.f64.abs(positive.top - 115.602768132947) < 1e-8
+    assert std.f64.abs(positive.bottom + 1.1) < 1e-8
+    let distant = formula("y=sqrt(x²-1000000)")?.view(params, 652, 634)
+    assert distant.right == 1526.0 && std.f64.abs(distant.top - 2599.34240444559) < 1e-8
+    let product = formula("x*y=1")?.view(params, 652, 634)
+    assert product.top == 9.0 && std.f64.abs(product.left + 9.2555205047) < 1e-8
+    let cross = formula("(x-30)*y=0")?.view(params, 554, 598)
+    assert cross.left < 0.0 && cross.right > 30.0 && cross.bottom < 0.0 && cross.top > 0.0
+}
+
+test "automatic framing follows sampled intercepts, translations and tangent limits" {
+    let params = Parameters {}
+    for (expression, x, y, dy) in [
+        ("x+1", 0.0f64, 0.0f64, 6.48619631901841f64)
+        ("(x-5)^2", 3.75, 13.6125, 16.6375)
+        ("x²+2", 0.0, 22.1, 28.5)
+        ("2x²-8", 0.0, 0.0, 10.0)
+        ("x³", 0.0, 0.0, 9.228515625)
+        ("x³-3x", 0.0, 0.0, 5.34815950920245)
+        ("2^x", 0.0, 6.60281973607363, 12.3098519352366)
+    ] {
+        let b = formula(expression)?.view(params, 652, 634)
+        assert std.f64.abs(b.left + b.right - 2.0 * x) < 1e-10
+        assert std.f64.abs(b.bottom - (y - dy)) < 1e-10
+        assert std.f64.abs(b.top - (y + dy)) < 1e-10
+    }
+    assert formula("y≤x²")?.view(params, 652, 460).top == formula("y=x²")?.view(params, 652, 460).top
+    let vertical = formula("x=y²")?.view(params, 652, 634)
+    assert std.f64.abs(vertical.left + 3.025) < 1e-10 && std.f64.abs(vertical.right - 30.25) < 1e-10
+    assert std.f64.abs(formula("x=y")?.view(params, 652, 634).right - 7.7) < 1e-10
+    assert std.f64.abs(formula("1/x")?.view(params, 652, 904).right - 9.0) < 1e-10
+    assert std.f64.abs(formula("sin(2x)")?.view(params, 652, 460).right - 41.0 / 6.0) < 1e-10
+}
+
+test "a region fits the boundary solved in both directions" {
+    let params = Parameters {}
+    for (inequality, direct, inverse) in [
+        ("y<x-4", "y=x-4", "x=y+4")
+        ("y≥1/x", "y=1/x", "x=1/y")
+        ("y>x³", "y=x³", "x=y^(1/3)")
+        ("x≤2y³", "x=2y³", "y=(x/2)^(1/3)")
+        ("y<sqrt(x)", "y=sqrt(x)", "x=y²")
+        ("y>2^x", "y=2^x", "x=ln(y)/ln(2)")
+    ] {
+        let b = formula(inequality)?.view(params, 598, 554)
+        let pair = formula(direct)?.view(params, 598, 554).join(formula(inverse)?.view(params, 598, 554))
+        assert std.f64.abs(b.left - pair.left) + std.f64.abs(b.right - pair.right) < 1e-10
+        assert std.f64.abs(b.bottom - pair.bottom) + std.f64.abs(b.top - pair.top) < 1e-10
+    }
+    assert formula("y>x³")?.view(params, 598, 554).top == 11.0
+    assert formula("y<2x³")?.view(params, 598, 554).top == 10.0
+    assert formula("y<x^5")?.view(params, 598, 554).top == 8.5
+    assert std.f64.abs(formula("y<sqrt(x)")?.view(params, 598, 554).right - 30.25) < 1e-10
+    assert std.f64.abs(formula("y<2^x")?.view(params, 598, 554).top - 26.825) < 1e-10
+    assert std.f64.abs(formula("x=ln(y)")?.view(params, 598, 554).left + 20.4688445445465) < 1e-8
+    assert std.f64.abs(formula("y=log(x)")?.view(params, 652, 634).bottom + 13.7102400698925) < 1e-8
+    let disk = formula("x²+y²<9")?.view(params, 598, 554)
+    assert std.f64.abs(disk.top - 5.5890408374102) < 1e-8
+    assert std.f64.abs(disk.right - 6.28902031171081) < 1e-8
+}
+
+test "a pole and a distant contour do not hide the rest of the graph" {
+    let params = Parameters {}
+    let ring = formula("x²+y²=400")?.view(params, 652, 634)
+    assert ring.top >= 20.0 && ring.top <= 45.0
+    let inverse = formula("1/x²")?.view(params, 652, 634)
+    assert std.f64.abs(inverse.top - 22.15) < 1e-10
+    let bounded = formula("x/(x²+1)")?.view(params, 652, 634)
+    assert bounded.left == -8.5 && bounded.right == 8.5
+    let quartic = formula("x^4-4x²")?.view(params, 652, 634)
+    assert quartic.bottom <= -4.0 && quartic.top <= 6.0
+    for input in ["1/0", "1/(x-x)", "x^999999", "sqrt(-1)", "e^(1000x)", "x^3+10^30"] {
+        assert formula(input)?.view(params, 652, 634).valid()
+    }
+}
+
+test "implicit lines and parabolas fit their explicit forms without confusing higher powers" {
+    let params = Parameters {}
+    let f = Fit { aspect: 634.0 / 652.0 }
+    let line = formula("x+2y=4")?.view(params, 652, 634)
+    let pair = formula("y=2-x/2")?.view(params, 652, 634).join(formula("x=4-2y")?.view(params, 652, 634))
+    assert line.left == pair.left && line.bottom == pair.bottom
+    for (a, b) in [("x²+y=4", "y=4-x²"), ("y²+x=4", "x=4-y²"), ("2x²-y=0", "y=2x²")] {
+        let fit = formula(a)?.view(params, 652, 634)
+        let explicit = formula(b)?.view(params, 652, 634)
+        assert fit.top == explicit.top && fit.right == explicit.right
+        assert fit.bottom == explicit.bottom && fit.left == explicit.left
+    }
+    for source in ["x²+y²+xy*(x-y)=9", "x²+y²+x³=4", "x²+xy+y²=9", "x²+y²=1/x"] {
+        assert f.conic(formula(source)?, params) is .None
+    }
+}

@@ -1,0 +1,310 @@
+namespace calculator
+
+fn Bounds.join(a: Bounds, b: Bounds) -> Bounds {
+    Bounds { left: std.f64.min(a.left, b.left), right: std.f64.max(a.right, b.right),
+             bottom: std.f64.min(a.bottom, b.bottom), top: std.f64.max(a.top, b.top) }
+}
+
+priv fn frame(x: f64, y: f64, dx: f64, dy: f64) -> Bounds {
+    Bounds { left: x - dx, right: x + dx, bottom: y - dy, top: y + dy }
+}
+
+/// Work with the dependent variable upright. Transpose the result for x = f(y).
+@derive(Copy)
+struct Fit { aspect: f64, vertical: bool = false }
+
+fn Fit.transpose(f: Fit) -> Fit { Fit { aspect: 1.0 / f.aspect, vertical: !f.vertical } }
+
+fn Fit.area(f: Fit, x: f64, y: f64, dx: f64, dy: f64) -> Bounds {
+    if f.vertical { frame(y, x, dy, dx) } else { frame(x, y, dx, dy) }
+}
+
+/// Keep units square and include the origin symmetrically when it is close to
+/// the middle. Do this before combining the views of different equations.
+fn Fit.window(f: Fit, cx: f64, cy: f64, width: f64, height: f64, center: bool = true) -> Bounds {
+    let (x, y) = (cx, cy)
+    let dx = std.f64.max(width, height / f.aspect)
+    let dy = dx * f.aspect
+    if center && std.f64.abs(y) < 0.1 * dy {
+        dy += std.f64.abs(y)
+        dx = dy / f.aspect
+        y = 0.0
+    }
+    if center && std.f64.abs(x) < 0.1 * dx {
+        dx += std.f64.abs(x)
+        dy = dx * f.aspect
+        x = 0.0
+    }
+    f.area(x, y, dx, dy)
+}
+
+/// The whole of what was found, in the shape of the window.
+priv fn Fit.around(f: Fit, b: Bounds) -> Bounds {
+    f.window((b.left + b.right) / 2.0, (b.bottom + b.top) / 2.0, (b.right - b.left) / 2.0, (b.top - b.bottom) / 2.0, false)
+}
+
+fn Fit.level(f: Fit, value: f64) -> Bounds {
+    let v = std.f64.abs(value)
+    let pad = f.aspect / 6.0
+    let (y, dy) = (0.0f64, 14.7f64)
+    if v > 100.0 { y = v }
+    else if v > 18.0 { y = v / 2.0; dy = 0.75 * v + 5.25 + pad }
+    else if f.vertical { y = std.f64.max(0.0, v - 8.4); dy += pad }
+    else if v > 5.5 { y = std.f64.max(0.0, v - 8.0); dy = 17.25 + pad }
+    else if f.aspect < 0.75 { dy += pad }
+    f.window(0.0, std.f64.copysign(y, value), 10.5, dy)
+}
+
+/// The intercept is a sample from the half-unit grid. Include its residual
+/// when fitting the line, especially when it misses the crossing by a lot.
+fn Fit.line(f: Fit, slope: f64, offset: f64, both: bool = false) -> Bounds {
+    if slope == 0.0 { return f.level(offset) }
+    if both { return f.line(slope, offset).join(f.transpose().line(1.0 / slope, -offset / slope)) }
+    let root = std.f64.round(-2.0 * offset / slope) / 2.0
+    if root == 0.0 { return f.window(0.0, offset, 5.5, 7.7) }
+    let y = offset + slope * root / 2.0
+    let (m, d, z) = (std.f64.abs(slope), std.f64.abs(root), std.f64.abs(y))
+    let rise = m * d
+    let residual = std.f64.abs(offset) - rise
+    let dx = std.f64.max(5.5, 0.75 * d + 1.25)
+    let floor = dx * f.aspect
+    let dy = std.f64.max(floor, if rise > 2.0 * floor { 0.75 * (rise + 1.0) } else { 0.7 * rise })
+    let cap = std.f64.max(floor, (5.5 - std.f64.ceil(d) / 2.0) * m + std.f64.abs(offset))
+    let whole = std.f64.floor(d) == d
+    if 5.0 * m <= floor && (residual >= 0.0 || !whole) && z < 0.1 * (if d <= 1.0 { cap } else { floor }) {
+        y = 0.0
+        dy = cap
+    } else if residual < -1e-10 {
+        let reach = (if whole { 5.5f64 } else { 5.25f64 }) * m
+        let pad = std.f64.min(z, std.f64.max(0.0, reach - floor)) / 2.0
+        y -= std.f64.copysign(pad, y)
+        dy += pad
+    } else if d <= 1.0 && z <= 0.5 { dy += z }
+    else if d <= 1.0 && residual > 0.0 { dy += 0.5 * residual + 0.05 * rise }
+    f.window(root / 2.0, y, dx, dy)
+}
+
+/// For a/(x-h) + k the near samples stop at a slope of ten. The outer
+/// samples stop where the curvature 2|a|/|x-h|³ has fallen below 0.005.
+fn Fit.reciprocal(f: Fit, a: f64, h: f64, k: f64, both: bool = false) -> Bounds {
+    if a == 0.0 { return f.level(k) }
+    if both { return f.reciprocal(a, h, k).join(f.transpose().reciprocal(a, k, h)) }
+    let size = std.f64.abs(a)
+    let dx = std.f64.max(5.5, 0.5 * std.f64.ceil(2.0 * std.f64.cbrt(400.0 * size) + 2.5))
+    let sample = 0.375 * std.f64.ceil(2.0 * std.f64.sqrt(size / 10.0))
+    let rise = size / sample
+    let dy = if rise > dx * f.aspect { 0.75 * (2.0 * std.f64.ceil(rise) + 1.0) } else { 1.4 * rise }
+    let width = if std.f64.abs(h) > dx / 3.0 { dx + 4.25 } else { dx }
+    let y = k
+    let padding = 0.0f64
+    if k == 0.0 && h != 0.0 { padding = std.f64.abs(a / h) / 3.0 }
+    else if k != 0.0 && h != 0.0 {
+        y = (3.0 * k - a / h) / 4.0
+        if (k - a / h) * k >= 0.0 { padding = std.f64.abs(k - y) }
+    } else if k != 0.0 {
+        let intercept = std.f64.round(2.0 * a / k) / 2.0
+        if std.f64.abs(a / k) <= 0.25 {
+            padding = std.f64.max(0.0, std.f64.abs(k) / 2.0 - 1.6)
+            if std.f64.abs(k) > dx { dy = std.f64.max(dy, 1.2 * std.f64.abs(k) + 1.76); padding = 0.0 }
+        } else if intercept != 0.0 {
+            y -= a / (3.0 * intercept)
+            if std.f64.abs(a / intercept) < std.f64.abs(k) { y = 0.0 }
+            padding = std.f64.abs(k - y)
+        }
+    }
+    f.window(h, y, width, std.f64.max(dy, width * f.aspect) + padding)
+}
+
+/// For proper rational functions the useful flat tails begin where the slope
+/// changes by less than 0.0025 between two consecutive half-unit samples.
+fn tail_width(slope: (f64) -> f64) -> f64 {
+    let edge = 90.0f64
+    let later = slope(edge)
+    while edge > 4.0 {
+        let sooner = slope(edge - 0.5)
+        if std.f64.abs(later - sooner) > 0.0025 { return edge + 1.5 }
+        later = sooner
+        edge -= 0.5
+    }
+    5.5
+}
+
+priv fn Fit.inverse_power(f: Fit, a: f64, n: i32) -> Bounds {
+    let size = std.f64.abs(a)
+    let degree = n.to_f64()
+    let rate = size * degree
+    let dx = tail_width({ x => rate / std.f64.pow(x, degree + 1.0) })
+    let step = std.f64.floor(2.0 * std.f64.pow(rate / 10.0, 1.0 / (degree + 1.0))) / 2.0
+    let y = size * std.f64.pow(2.0, degree)
+    if n % 2 == 0 && y <= 4.0 {
+        let (mid, height) = tick_margins(0.0, 10.0 + y)
+        return f.window(0.0, std.f64.copysign(mid, a), dx, height)
+    }
+    let near = std.f64.max(0.5, step)
+    if near == 0.5 {
+        let far = 1.0f64
+        for _ in 0..24 {
+            if rate / std.f64.pow(near, degree + 1.0) <= 11.0 { break }
+            let mid = 0.5 * (near + far)
+            if rate / std.f64.pow(mid, degree + 1.0) >= 10.0 { near = mid } else { far = mid }
+        }
+    }
+    let top = size / std.f64.pow(near, degree)
+    if n % 2 != 0 { return f.window(0.0, 0.0, dx, 1.4 * top) }
+    let low = size / std.f64.pow(dx - 1.0, degree)
+    let dy = 0.77 * top - 0.07 * low
+    y = 0.45 * top + 0.05 * low + 0.8 * std.f64.max(0.0, dx * f.aspect - dy)
+    f.window(0.0, std.f64.copysign(y, a), dx, dy)
+}
+
+priv fn Fit.fraction(f: Fit, q: Quotient) -> Option<Bounds> {
+    let (n, d) = (q.n.degree(), q.d.degree())
+    if n < 0 { return .Some(f.level(0.0)) }
+    if n == 0 {
+        let power = true
+        for i in 0..d.to_u64() { if q.d.at(i) != 0.0 { power = false; break } }
+        if power { return .Some(f.inverse_power(q.n.at(0) / q.d.leading(), d)) }
+    }
+    if d != 2 || n > d || q.d.at(1) != 0.0 { return .None }
+    let derivative = q.n.derivative().times(q.d).plus(q.n.times(q.d.derivative()), -1.0)
+    let dx = tail_width({ x =>
+        let denom = q.d.value(x)
+        derivative.value(x) / (denom * denom)
+    })
+    let limit = q.n.at(2) / q.d.at(2)
+    let radius = std.f64.sqrt(std.f64.abs(q.d.at(0) / q.d.at(2)))
+    if radius > dx { return .None }
+    let edge = dx - 1.0
+    let margin = 0.0f64
+    if q.d.at(0) * q.d.at(2) > 0.0 {
+        let (low, high) = (limit, limit)
+        for t in derivative.roots() {
+            let v = q.n.value(t) / q.d.value(t)
+            low = std.f64.min(low, v)
+            high = std.f64.max(high, v)
+        }
+        let mid = (low + high) / 2.0
+        if std.f64.abs(mid) > dx * f.aspect * 0.1 || high - low > dx * f.aspect {
+            return .Some(f.window(0.0, mid, dx, 0.7 * (high - low)))
+        }
+    } else if n == 0 && q.d.at(0) * q.d.at(2) < 0.0 {
+        margin = 0.5 * std.f64.abs(q.n.at(0) * (1.0 / q.d.at(0) + 1.0 / q.d.value(edge)))
+    }
+    .Some(f.window(0.0, 0.0, dx, dx * f.aspect + margin))
+}
+
+fn Fit.odd_root(f: Fit, x: f64, y: f64, scale: f64, degree: i32) -> Bounds {
+    let p = 1.0 / degree.to_f64()
+    let dx = tail_width({ t => scale * p * std.f64.pow(t, p - 1.0) })
+    f.window(x, y, dx, 2.0 * scale)
+}
+
+priv fn Fit.rational(f: Fit, q: Quotient, both: bool) -> Option<Bounds> {
+    let n = q.n.degree()
+    if q.d.degree() == 1 && n <= 2 {
+        let h = -q.d.at(0) / q.d.at(1)
+        let a = q.n.value(h) / q.d.at(1)
+        let k = (q.n.at(1) + h * q.n.at(2)) / q.d.at(1)
+        if n <= 1 { return .Some(f.reciprocal(a, h, k, both)) }
+        let slope = q.n.at(2) / q.d.at(1)
+        if q.n.vanishes(h) { return .Some(f.line(slope, k, both)) }
+        let near = std.f64.max(0.125, std.f64.floor(8.0 * std.f64.sqrt(std.f64.abs(a) / 10.0)) / 8.0)
+        let height = 1.4 * std.f64.abs(slope * near + a / near)
+        return .Some(f.window(h, k + slope * h, 5.5, height))
+    }
+    if q.d.degree() != 0 { return f.fraction(q) }
+    let divisor = q.d.at(0)
+    if n <= 1 { return .Some(f.line(q.n.at(1) / divisor, q.n.at(0) / divisor, both)) }
+    let a = q.n.leading() / divisor
+    let (x, linear) = (0.0f64, 0.0f64)
+    if n <= 3 {
+        x = -q.n.at(n.to_u64() - 1) / (n.to_f64() * q.n.leading())
+        if n == 3 { linear = q.n.at(1) / divisor - 3.0 * a * x * x }
+    } else {
+        for i in 1..n.to_u64() { if q.n.at(i) != 0.0 { return .None } }
+    }
+    let y = q.n.value(x) / divisor
+    let view = f.power(PowerCurve { a, n, x, y, linear })
+    if both && linear == 0.0 && n % 2 != 0 {
+        let scale = std.f64.pow(std.f64.abs(a), -1.0 / n.to_f64())
+        return .Some(view.join(f.transpose().odd_root(y, x, scale, n)))
+    }
+    .Some(view)
+}
+
+/// Search outwards when the initial box misses a closed contour entirely.
+/// Join both ends so the first and last cells of open branches count too.
+priv fn Formula.implicit_bounds(f: Formula, params: Parameters) -> Bounds {
+    let radius = 10.0f64
+    let cropped: Option<Bounds> = .None
+    for _ in 0..5 {
+        let preview = Grid { bounds: frame(0.0, 0.0, radius, radius), w: 80, h: 80 }
+        let hull = Bounds { left: radius, right: -radius, bottom: radius, top: -radius }
+        for line in preview.plot(f, params).lines {
+            for (u, v) in [line.a, line.b] {
+                hull = hull.join(frame(preview.x(u.to_f64()), preview.y(v.to_f64()), 0.0, 0.0))
+            }
+        }
+        let wide = hull.left <= -radius || hull.right >= radius
+        let tall = hull.bottom <= -radius || hull.top >= radius
+        if hull.valid() {
+            if !wide && !tall { hull.zoom(2.0); return hull }
+            if cropped is .Some(first) { return first }
+            hull.zoom(1.1)
+            cropped = .Some(hull)
+        }
+        radius *= 4.0
+    }
+    cropped ?? Bounds {}
+}
+
+priv fn Fit.smooth(f: Fit, curve: Formula, params: Parameters) -> Bounds {
+    if !curve.code.is_empty() && curve.code[0] is .X | .Y {
+        if curve.code.len() == 3 && curve.code[1] is .Literal(n) && curve.code[2] is .Binary(.Power)
+                && n > 12.0 && n <= 1024.0 && std.f64.floor(n) == n {
+            return f.power(PowerCurve { a: 1.0, n: n.to_i32() })
+        }
+    }
+    if curve.elementary(params) is .Some(e) && f.function(e, params.angle, curve.relation != .Equal) is .Some(view) && view.valid() { return view }
+    // Prefer finite, moderately inclined branches over isolated samples
+    // adjacent to a singularity. Keep the full range for steep lines.
+    let (low, high) = (std.f64.INFINITY, std.f64.NEG_INFINITY)
+    let (bottom, top) = (low, high)
+    let prev = std.f64.NAN
+    for i in -55i32..56 {
+        let t = i.to_f64() / 10.0
+        let v = curve.evaluate(t, t, params)
+        if std.f64.is_finite(v) && std.f64.abs(v) <= 1e6 {
+            low = std.f64.min(v, low)
+            high = std.f64.max(v, high)
+            if std.f64.abs(v - prev) <= 1.1 {
+                bottom = std.f64.min(bottom, std.f64.min(prev, v))
+                top = std.f64.max(top, std.f64.max(prev, v))
+            }
+        }
+        prev = v
+    }
+    if high < low { return Bounds {} }
+    if top > bottom { low = bottom; high = top }
+    let extent = std.f64.max(std.f64.abs(high), std.f64.abs(low))
+    if low <= 0.0 && high >= 0.0 && extent <= 5.5 {
+        return f.window(0.0, 0.0, 5.5, 1.4 * extent)
+    }
+    f.window(0.0, (low + high) / 2.0, 5.5, 0.7 * (high - low))
+}
+
+fn Formula.view(curve: Formula, params: Parameters, w: i32, h: i32) -> Bounds {
+    if w <= 0 || h <= 0 { return Bounds {} }
+    let vertical = curve.axis == .X
+    let aspect = if vertical { w.to_f64() / h.to_f64() } else { h.to_f64() / w.to_f64() }
+    let fit = Fit { aspect, vertical }
+    if curve.axis == .Implicit {
+        if fit.conic(curve, params) is .Some(view) && view.valid() { return view }
+        return fit.around(curve.implicit_bounds(params))
+    }
+    // Inequalities include the views of the boundary solved in both directions.
+    if curve.quotient(params) is .Some(q) && fit.rational(q, curve.relation != .Equal) is .Some(view) && view.valid() { return view }
+    if fit.radical(curve, params) is .Some(view) && view.valid() { return view }
+    let fallback = fit.smooth(curve, params)
+    if fallback.valid() { fallback } else { Bounds {} }
+}

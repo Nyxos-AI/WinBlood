@@ -1,0 +1,363 @@
+namespace calculator
+
+@derive(win.Json)
+struct Settings {
+    former: u64 = 0
+    theme: u32 = 0
+    match_graph: bool = false
+    mode: u32 = 0
+    place: Vec<i32> = []
+    zoomed: bool = false
+    small_w: f32 = 320.0
+    small_h: f32 = 395.0
+    conversions: Vec<Conversion> = []
+}
+
+fn Settings.load() -> Settings needs { win.Sys, std.sys.Env } {
+    let home = folder()
+    let saved = win.file_text("$home\\settings.json", 65536) ?? "{}"
+    let s = win.from_json<Settings>(saved) ?? Settings {}
+    s.take_over(home)
+    s
+}
+
+fn Settings.take_over(mut s: Settings, home: str) needs { win.Sys } {
+    let saved = suite.new_settings(FAMILY, home, mut s.former) ?? { return }
+    defer saved.close()
+    s.theme = match saved.text("SelectedAppTheme") ?? "" { "Light" => 1, "Dark" => 2, _ => 0 }
+    s.match_graph = saved.is_on("IsGraphThemeMatchApp", false)
+    s.mode = (saved.number("Mode") ?? 0).to_u32()
+    if saved.text("CURRENCY_UNIT_FROM_KEY") is .Some(from) && saved.text("CURRENCY_UNIT_TO_KEY") is .Some(to) {
+        s.conversions = [Conversion { mode: 16, from, to }]
+    }
+}
+
+fn Settings.save(settings: Settings) needs { win.Sys, win.Ordinals, std.sys.Env } {
+    let _ = win.write_text("${folder()}\\settings.json", win.to_json(settings))
+}
+
+fn State.load_theme(mut s: State) needs { win.Sys } {
+    s.theme = fluent.Theme.load(.All)
+    if s.settings.theme != 0 { s.theme.dark = s.settings.theme == 2 }
+}
+
+struct Options {
+    open: bool = false
+    theme: bool = false
+    picked: bool = false
+    about: bool = false
+    scroll: fluent.Scroll = fluent.Scroll {}
+    all: f32 = 0.0
+    reveal: bool = false
+}
+
+// The ScrollViewer includes this inset in its bar, but not in its viewport.
+const OPTIONS_INSET: f32 = 16.0
+
+const LINKS: [str; 5] = [suite.LICENSE, suite.REPOSITORY, suite.SITE, suite.FEEDBACK, suite.REPOSITORY]
+
+fn State.option_key(mut s: State, code: u32, keys: win.Keys, mut p: pane.Pane<Spot>) -> bool needs { win.Sys } {
+    if code == 166 {
+        s.options.open = false
+        p.focus = .Some(s.first(p.w))
+        return true
+    }
+    if code == 13 || code == 32 { return false }
+    if code == 9 {
+        // Before the first selection, Tab enters at Light and Shift+Tab at System.
+        if p.focus is .Some(.Theme(_)) { p.focus = .Some(.Theme(if keys.shift { 1 } else { 0 })) }
+        p.step(keys.shift)
+        if s.options.picked && p.focus is .Some(.Theme(_)) { p.focus = .Some(.Theme(s.settings.theme)) }
+        s.options.reveal = true
+    } else if p.focus is .Some(.Theme(mode)) && code >= 37 && code <= 40 {
+        let i = (mode.to_u64() + 2) % 3
+        // In this one-column RadioButtons group, only the middle item has
+        // horizontal neighbours. Right goes up and Left goes down.
+        let arrow = match code {
+            37u32 | 39 if i != 1 => return true
+            37u32 => 40u32
+            39u32 => 38u32
+            _ => code
+        }
+        let next = fluent.dot_step(arrow, i, 3, true) ?? { return true }
+        if next != i {
+            s.options.picked = true
+            s.settings.theme = ((next + 1) % 3).to_u32()
+            s.load_theme()
+            p.focus = .Some(.Theme(s.settings.theme))
+            s.options.reveal = true
+        }
+    } else {
+        let _ = s.options.scroll.key(code, p.h - TOP - OPTIONS_INSET, s.options.all, win.now(), true)
+    }
+    true
+}
+
+priv fn Options.follow(mut o: Options, mut p: pane.Pane<Spot>, id: Spot, at: pane.Rect, margin: f32 = 20.0) {
+    if !o.reveal || p.focus != .Some(id) { return }
+    let view = p.h - TOP - OPTIONS_INSET
+    o.scroll.show(at.y - TOP - margin, at.h + 2.0 * margin, view, o.all)
+    o.reveal = false
+}
+
+struct OptionText {
+    text: str
+    lines: Vec<str>
+    w: f32
+    h: f32
+    advance: f32
+}
+
+// XAML positions a block's lines relative to its last baseline.
+priv fn OptionText.top(t: OptionText, i: u64) -> f32 { t.h - t.advance * (t.lines.len() - i).to_f32() }
+
+priv fn option_text(mut p: pane.Pane<Spot>, move text: str, width: f32, font: pane.Font = fluent.BODY) -> OptionText needs { pane.Ink } {
+    let lines = p.lines(text, font, width, std.u64.MAX)
+    let w = 0.0f32
+    for line in lines { w = std.num.max(w, std.f32.ceil(p.width(line, font))) }
+    let h = if font.size == fluent.CAPTION.size { lines.len().to_f32() * 16.0 } else { prose_height(lines.len()) }
+    let advance = if lines.len() < 2 { h } else if font.size == fluent.CAPTION.size { 16.0 } else { std.f32.round(p.letters.height(font) * 100.0) / 100.0 }
+    OptionText { text, lines, w, h, advance }
+}
+
+priv fn OptionText.draw(t: OptionText, mut p: pane.Pane<Spot>, x: f32, y: f32, font: pane.Font, ink: u32) needs { pane.Ink } {
+    if p.reading {
+        p.element(pane.rect(x, y, t.w, t.h), win.Control { role: .Text, name: t.text.clone() })
+    }
+    for i in 0..t.lines.len() {
+        p.text(t.lines[i], font, ink, pane.rect(x, y + t.top(i), t.w + 1.0, 20.0))
+    }
+}
+
+priv fn option_heading(mut p: pane.Pane<Spot>, text: str, y: f32, ink: u32, key: str = "") needs { pane.Ink } {
+    let r = pane.rect(24.0, y, p.w - 48.0, 19.0)
+    p.label(text, fluent.BODY_STRONG, ink, r, key)
+}
+
+priv fn State.settings_card(mut s: State, mut p: pane.Pane<Spot>, id: Spot, y: f32, header: str, move description: str, extra: f32, part: f32, version: str = "") -> f32 needs { pane.Ink } {
+    let about = id == .About
+    let x = if p.w >= 376.0 { 83.0f32 } else { 41.0f32 }
+    let beside = about && (version == "" || p.w >= 566.0)
+    let title = option_text(mut p, header.clone(), p.w - x - 69.0)
+    let detail = option_text(mut p, move description, p.w - x - 69.0, fluent.CAPTION)
+    let h = if about && !beside { 80.0 + detail.h }
+            else { std.num.max(70.0, 53.0 + detail.h) }
+    let at = pane.rect(24.0, y, p.w - 48.0, h)
+    let card = pane.Rect { h: h + extra * part, ..at }
+    let t = s.theme
+    let open = if about { s.options.about } else { s.options.theme }
+    let lit = p.spot(at, id, false)
+    let focus = p.stop(id)
+    s.options.follow(mut p, id, at)
+    if p.reading {
+        let key = if about { "AboutExpander" } else { "AppThemeExpander" }
+        p.element(card, win.Control { role: .Group, class_name: "SettingsExpander", automation_id: key, name: header.clone() })
+        p.element(card, win.Control { role: .Group, class_name: "Microsoft.UI.Xaml.Controls.Expander", name: header.clone(), expandable: true, expanded: open, invoke: false, focusable: false }, .Some(id))
+        p.element(pane.rect(25.0, y + 1.0, at.w - 42.0, h - 2.0), win.Control { role: .Group, name: version.clone(), class_name: "SettingsCard" })
+    }
+    t.card(mut p, card)
+    if part > 0.0 { p.fill(pane.rect(25.0, y + h - 1.0, at.w - 2.0, 1.0), t.card_line()) }
+    if lit.over { p.round(at.within(1.0), 4.0, if lit.down { t.pressed() } else { t.hover() }) }
+    if focus {
+        let r = if s.options.all > p.h - TOP - OPTIONS_INSET { at.within(-3.0) } else { pane.Rect { y: at.y - 3.0, h: at.h + 6.0, ..at } }
+        if open {
+            // The header shares a straight edge with the expanded content.
+            p.within(r, { mut p => p.ring(pane.Rect { h: r.h + 8.0, ..r }, 7.0, t.text(), 2.0) })
+            p.fill(pane.rect(r.x, r.y + r.h - 2.0, r.w, 2.0), t.text())
+        } else { p.ring(r, 7.0, t.text(), 2.0) }
+    }
+    t.fold_sign(mut p, p.w - 49.0, y + h / 2.0, part, 1.333333)
+    if x == 83.0 {
+        let icon = pane.rect(43.0, y + std.f32.floor((h - if about && !beside { 46.0 } else { 20.0 }) / 2.0), 20.0, 20.0)
+        if about {
+            p.element(icon, win.Control { role: .Image })
+            s.icon(mut p, icon)
+        } else { label(mut p, icon, "\u{E790}", fluent.glyphs(20.0), t.text()) }
+    }
+    let top = y + if h == 70.0 { 18.0 } else { 17.0 }
+    title.draw(mut p, x, top, fluent.BODY, t.text())
+    detail.draw(mut p, x, top + 19.0, fluent.CAPTION, t.text_secondary())
+    if version != "" {
+        let w = std.f32.ceil(p.width(version, fluent.BODY))
+        let r = if beside { pane.rect(p.w - w - 69.0, y + 26.0, w, 19.0) } else { pane.rect(x, y + h - 36.0, w, 19.0) }
+        p.label(version, fluent.BODY, t.text_secondary(), r, "AboutBuildVersion")
+    }
+    if part > 0.0 && p.reading {
+        p.element(pane.rect(25.0, y + h, at.w - 2.0, extra * part - 1.0), win.Control { role: .Group, class_name: "SettingsCard" })
+    }
+    y + h
+}
+
+// The content retracts before the following cards move up.
+priv fn expansion(mut p: pane.Pane<Spot>, id: Spot, open: bool, t: fluent.Theme) -> (f32, f32) {
+    let fraction = p.turned(id, open, 0.0, 0.0, t.lasts(if open { 333.0 } else { 117.0 }))
+    let reveal = if open { fluent.settled(fraction, true) } else { 1.0 - (1.0 - fraction) * (1.0 - fraction) }
+    let position = p.turned(id, open, 0.0, t.lasts(117.0), t.lasts(367.0), 2)
+    (reveal, fluent.glide(position, open))
+}
+
+priv fn State.appearance(mut s: State, mut p: pane.Pane<Spot>) -> f32 needs { pane.Ink } {
+    let (part, space) = expansion(mut p, .Appearance, s.options.theme, s.theme)
+    let t = s.theme
+    let title = s.words.get("AppThemeExpander/Header", "App theme", "App-Design")
+    let detail = s.words.get("AppThemeExpander/Description", "Select which app theme to display", "Auswählen des anzuzeigenden App-Designs")
+    let rows: Vec<(Spot, str, OptionText)> = []
+    let (w, h) = (120.0f32, 32.0f32)
+    if space > 0.0 || part > 0.0 {
+        for (mode, key, en, de) in [
+            (1u32, "LightThemeRadioButton", "Light", "Hell")
+            (2u32, "DarkThemeRadioButton", "Dark", "Dunkel")
+            (0u32, "SystemThemeRadioButton", "Use system setting", "Systemeinstellung verwenden")
+        ] {
+            let item = option_text(mut p, s.words.get("$key/Content", en, de), p.w - 180.0)
+            w = std.num.max(w, item.w + 28.0)
+            h = std.num.max(h, item.h + 6.0)
+            rows.push((.Theme(mode), key.clone(), move item))
+        }
+    }
+    let inside = h * 3.0 + 32.0
+    let y = s.settings_card(mut p, .Appearance, 120.0, title, move detail, inside, part)
+    if part > 0.0 {
+        p.within(pane.rect(25.0, y, p.w - 50.0, inside * part), { mut p =>
+            p.shift(0.0, inside * (part - 1.0), { mut p =>
+                p.element(pane.rect(83.0, y + 7.0, w, inside - 16.0), win.Control { role: .Group, class_name: "Microsoft.UI.Xaml.Controls.RadioButtons", automation_id: "ThemeRadioButtons" })
+                let top = y + 7.0
+                for (id, key, item) in rows {
+                    let at = pane.rect(83.0, top, std.num.max(120.0, item.w + 28.0), std.num.max(32.0, item.h + 6.0))
+                    let on = id == .Theme(s.settings.theme)
+                    t.dot(mut p, at.x, top + 6.0, id, on, "", .Some(at), true)
+                    if p.reading {
+                        p.describe(id, win.Control { role: .Radio, name: item.text.clone(), automation_id: key.clone(), selected: on, invoke: false })
+                    }
+                    s.options.follow(mut p, id, at)
+                    let label = top + 6.0
+                    for i in 0..item.lines.len() {
+                        p.text(item.lines[i], fluent.BODY, t.text(), pane.rect(111.0, label + item.top(i), item.w + 1.0, 20.0))
+                    }
+                    top += h + 8.0
+                }
+            })
+        })
+    }
+    y + inside * space + 61.0
+}
+
+priv fn State.link(mut s: State, mut p: pane.Pane<Spot>, i: u64, name: str, key: str, at: pane.Rect) -> u32 needs { pane.Ink } {
+    let id = Spot.Link(i)
+    let lit = p.spot(at, id, false)
+    if p.reading { p.element(at, win.Control { role: .Link, class_name: "Hyperlink", automation_id: key.clone(), name: name.clone() }, .Some(id)) }
+    let button = if i == 3 { pane.Rect { x: at.x - 12.0, w: at.w + 12.0, ..at } } else { at }
+    s.theme.stop(mut p, button, id)
+    if i != 3 && p.explains(id) is .Some(seen) { s.theme.tip(mut p, id, seen, .Above, LINKS[i]) }
+    if i != 4 { s.options.follow(mut p, id, at) }
+    s.theme.link(lit)
+}
+
+priv fn State.about(mut s: State, mut p: pane.Pane<Spot>, y: f32) -> f32 needs { pane.Ink } {
+    let (part, space) = expansion(mut p, .About, s.options.about, s.theme)
+    let version = s.words.version()
+    let rows: Vec<(str, OptionText)> = []
+    let inside = 14.0f32
+    if space > 0.0 || part > 0.0 {
+        let links = s.words.links()
+        let keys = ["License", "Source", "Website"]
+        for i in 0..links.len {
+            let item = option_text(mut p, links[i].clone(), p.w - 154.0)
+            inside += item.h + 14.0
+            rows.push((keys[i].clone(), move item))
+        }
+    }
+    let heading = suite.product(s.title)
+    let bottom = s.settings_card(mut p, .About, y, heading, suite.COPYRIGHT.clone(), inside, part, version)
+    if part > 0.0 {
+        p.within(pane.rect(25.0, bottom, p.w - 50.0, inside * part), { mut p =>
+            p.shift(0.0, inside * (part - 1.0), { mut p =>
+                let top = bottom + 11.0
+                for i in 0..rows.len() {
+                    let (key, item) = rows[i]
+                    let at = pane.rect(83.0, top, item.w + 2.0, item.h + 2.0)
+                    let ink = s.link(mut p, i, item.text, key, at)
+                    item.draw(mut p, 84.0, top + 1.0, fluent.BODY, ink)
+                    top += at.h + 12.0
+                }
+            })
+        })
+    }
+    bottom + inside * space + 8.0
+}
+
+priv fn State.feedback(mut s: State, mut p: pane.Pane<Spot>, y: f32) needs { pane.Ink } {
+    let feedback = s.words.get("FeedbackButton/Content", "Send feedback", "Feedback senden")
+    let r = pane.rect(24.0, y, std.f32.ceil(p.width(feedback, fluent.BODY)) + 12.0, 32.0)
+    let ink = s.link(mut p, 3, feedback, "FeedbackButton", r)
+    p.text(feedback, fluent.BODY, ink, pane.Rect { y: y + 6.0, ..r })
+}
+
+priv fn State.contribute(mut s: State, mut p: pane.Pane<Spot>, y: f32) -> f32 needs { pane.Ink } {
+    let message = s.words.get("", "Contribute to WinBlood on GitHub.", "Auf GitHub an WinBlood mitarbeiten.")
+    let text = option_text(mut p, message, p.w - 49.0)
+    let at = pane.rect(25.0, y + 45.0, text.w, text.h)
+    if p.reading {
+        p.element(at, win.Control { role: .Text, class_name: "RichTextBlock", name: "${text.text} ", automation_id: "AboutContribute" })
+    }
+    for i in 0..text.lines.len() {
+        let line = text.lines[i]
+        let top = at.y + text.top(i)
+        let place = pane.Rect { y: top, h: 20.0, ..at }
+        if (try line.find("GitHub")) is .Ok(j) {
+            let link = at.x + p.width(line[0..j], fluent.BODY)
+            let end = at.x + p.width(line[0..j + 6], fluent.BODY)
+            let area = pane.rect(std.f32.floor(link), at.y + std.f32.round(text.advance * i.to_f32()), std.f32.floor(end - link), 18.0)
+            s.options.follow(mut p, .Link(4), pane.Rect { y: top, h: text.advance, ..area }, 0.0)
+            let color = s.link(mut p, 4, "GitHub", "", area)
+            p.text(line[0..j], fluent.BODY, s.theme.text(), place)
+            p.text("GitHub", fluent.BODY, color, pane.Rect { x: link, ..place }, .Left, true)
+            p.text(line[j + 6..], fluent.BODY, s.theme.text(), pane.Rect { x: end, ..place }, .Left, true)
+        } else { p.text(line, fluent.BODY, s.theme.text(), place) }
+    }
+    at.y + text.h
+}
+
+priv fn arrive(mut p: pane.Pane<Spot>, age: f32, draw: (mut pane.Pane<Spot>) -> ()) {
+    if age >= 567.0 { return draw(mut p) }
+    let part = pane.ease(1.0 - p.fades(age, 567.0), 0.1, 0.9, 0.4, 1.0)
+    p.shift(0.0, 50.0 * (1.0 - part), { mut p => p.faded(part, draw) })
+}
+
+fn State.draw_options(mut s: State, mut p: pane.Pane<Spot>) needs { pane.Ink } {
+    let t = s.theme
+    let back = pane.rect(0.0, 1.0, 44.0, 32.0)
+    let lit = s.button(mut p, back, .Back)
+    if p.reading { p.identify(.Back, "BackButton", s.spoken("TitleBarBackButton", "Back", "Zurück")) }
+    t.subtle_button(mut p, back, lit)
+    label(mut p, pane.rect(1.0, 1.0, 44.0, 32.0), "\u{E72B}", fluent.glyphs(12.0), t.text_of(lit))
+    let title = s.words.get("SettingsHeader/Text", "Settings", "Einstellungen")
+    page_title(mut p, title, 24.0, t.text())
+    let age = if t.animated { p.age(.Settings) } else { 1000.0 }
+    let area = pane.rect(0.0, TOP, p.w, p.h - TOP - OPTIONS_INSET)
+    let viewer = pane.Rect { h: p.h - TOP, ..area }
+    if p.reading { p.element(viewer, win.Control { role: .Pane, class_name: "ScrollViewer" }) }
+    p.wheel(area, .Options(.Thumb))
+    let scroll = s.options.scroll.place(win.now())
+    p.within(area, { mut p =>
+        p.shift(0.0, -scroll, { mut p =>
+            let (y, bottom) = (0.0f32, 0.0f32)
+            arrive(mut p, age, { mut p =>
+                option_heading(mut p, s.words.get("SettingsAppearance/Text", "Appearance", "Darstellung"), 93.0, t.text())
+            })
+            arrive(mut p, age - 30.0, { mut p => y = s.appearance(mut p) })
+            arrive(mut p, age - 60.0, { mut p =>
+                option_heading(mut p, s.words.get("AboutGroupTitle/Text", "About", "Info"), y - 27.0, t.text(), "AboutGroupTitle")
+            })
+            arrive(mut p, age - 90.0, { mut p => bottom = s.about(mut p, y) })
+            arrive(mut p, age - 120.0, { mut p => s.feedback(mut p, bottom) })
+            arrive(mut p, age - 150.0, { mut p => s.options.all = s.contribute(mut p, bottom) - TOP })
+        })
+    }, true)
+    s.options.reveal = false
+    s.options.scroll.fit(area.h, s.options.all)
+    if scroll != s.options.scroll.to { p.moves = true }
+    if s.options.all > area.h {
+        t.scroll_bar(mut p, viewer, s.options.all + OPTIONS_INSET, scroll, { part => .Options(part) }, .Right, .Long, true)
+    }
+}

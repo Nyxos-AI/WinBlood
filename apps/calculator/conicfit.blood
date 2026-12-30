@@ -1,0 +1,205 @@
+namespace calculator
+
+/// Signed squares of the radii in (x−h)²/r + (y−k)²/s = 1.
+/// A negative denominator describes one of the two hyperbola orientations.
+@derive(Copy)
+priv struct Conic { h: f64, k: f64, r: f64, s: f64 }
+
+priv fn Conic.transpose(c: Conic) -> Conic {
+    Conic { h: c.k, k: c.h, r: c.s, s: c.r }
+}
+
+priv fn Fit.parabola(f: Fit, a: f64, b: f64, c: f64, e: f64) -> Bounds {
+    let x = -0.5 * b / a
+    f.power(PowerCurve { a: -a / e, n: 2, x, y: -(0.5 * b * x + c) / e })
+}
+
+fn Fit.conic(f: Fit, curve: Formula, params: Parameters) -> Option<Bounds> {
+    let parts = polynomial_parts(curve.code, params, true) ?? { return .None }
+    let p = (parts.pop() ?? { return .None }).n
+    let (a, b, d, e, xy, c) = (p.at(6), p.at(3), p.at(8), p.at(4), p.at(7), p.at(0))
+    if a == 0.0 && d == 0.0 {
+        if xy != 0.0 {
+            let (h, k) = (-e / xy, -b / xy)
+            let scale = h * k - c / xy
+            // (x-h)(y-k) = 0 is the pair of lines, including x = h.
+            if scale == 0.0 { return .Some(f.level(k).join(f.transpose().level(h))) }
+            return .Some(f.reciprocal(scale, h, k, true))
+        }
+        if b == 0.0 || e == 0.0 { return .None }
+        return .Some(f.line(-b / e, -c / e, true))
+    }
+    if xy != 0.0 { return .None }
+    if d == 0.0 && e != 0.0 { return .Some(f.parabola(a, b, c, e)) }
+    if a == 0.0 && b != 0.0 { return .Some(f.transpose().parabola(d, e, c, b)) }
+    if a == 0.0 || d == 0.0 { return .None }
+    let (h, k) = (-0.5 * b / a, -0.5 * e / d)
+    let level = -c - 0.5 * (b * h + e * k)
+    let shape = Conic { h, k, r: level / a, s: level / d }
+    if level == 0.0 || shape.r <= 0.0 && shape.s <= 0.0 { return .None }
+    // Calculator fits the explicit branches independently, then takes their union.
+    let other = f.transpose()
+    .Some(f.branch(shape, 1.0).join(f.branch(shape, -1.0))
+        .join(other.branch(shape.transpose(), 1.0)).join(other.branch(shape.transpose(), -1.0)))
+}
+
+/// Reduce a shifted, scaled square root of a quadratic to the very same branch.
+fn Fit.radical(f: Fit, curve: Formula, params: Parameters) -> Option<Bounds> {
+    let end = curve.code.len()
+    while end > 0 {
+        end -= 1
+        let op = curve.code[end]
+        if !(op is .Unary(.SquareRoot) | .Binary(.Power) | .Binary(.Root)) { continue }
+        let parts = polynomial_parts(curve.code[0..end], params) ?? { return .None }
+        if op is .Binary(action) {
+            let exponent = parts.pop() ?? { return .None }
+            if exponent.n.degree() != 0 || exponent.d.degree() != 0 { return .None }
+            let n = exponent.n.at(0) / exponent.d.at(0)
+            if action == .Root && n != 2.0 || action == .Power && n != 0.5 { return .None }
+        }
+        let q = parts.pop() ?? { return .None }
+        if q.n.degree() != 2 || q.d.degree() != 0 { return .None }
+        let outside: Vec<Instruction> = []
+        for term in parts {
+            if term.n.degree() > 0 || term.d.degree() != 0 { return .None }
+            outside.push(.Literal(term.n.at(0) / term.d.at(0)))
+        }
+        outside.push(.X)
+        for i in end + 1..curve.code.len() {
+            if curve.code[i] is .X | .Y { return .None }
+            outside.push(curve.code[i])
+        }
+        let terms = elementary_parts(outside, params) ?? { return .None }
+        let e = terms[0]
+        if e.op.is_some() || e.power != 1.0 || e.a == 0.0 { return .None }
+        let h = -0.5 * q.n.at(1) / q.n.at(2)
+        let level = q.n.at(0) + 0.5 * q.n.at(1) * h
+        if level == 0.0 { return .None }
+        let c = Conic { h, k: e.d, r: -level / q.n.at(2), s: level * e.a * e.a / q.d.at(0) }
+        if c.r <= 0.0 && c.s <= 0.0 { return .None }
+        return .Some(f.branch(c, std.f64.copysign(1.0, e.a)))
+    }
+    .None
+}
+
+// The measured fits use a half-unit grid for large arcs. Near the origin
+// the grid scales with the diameter. Leave the opposite axis in view until
+// the arc is several radii away from it.
+priv fn Fit.ellipse(f: Fit, c: Conic, rx: f64, ry: f64, sign: f64) -> Bounds {
+    let size = std.f64.max(rx, ry)
+    if size >= 100.0 {
+        let factor = if size >= 1000.0 { 1.0f64 } else { 1.1f64 }
+        return f.area(c.h, c.k, factor * (rx + 1.0), factor * (ry + 1.0))
+    }
+    let fine = size >= 0.5 && size <= 5.0
+    let shift = sign * c.k
+    let crosses = shift < 0.0 && shift > -ry
+    let x = std.f64.abs(c.h)
+    let w = 1.5 * rx + 1.25
+    let inset = 0.0f64
+    if fine {
+        // Count half-unit ticks in the initial interval. Near the vertex
+        // refine the last interval by bisection ten times.
+        let ticks = std.f64.max(1.0, std.f64.floor(2.0 * rx))
+        if ticks >= 3.0 && ticks < 5.0 { ticks = 5.0 }
+        let step = 0.0075 * ticks
+        let count = rx / step
+        let last = std.f64.floor(count)
+        if last == count { last -= 0.5 }
+        w = (if x == 0.0 { 0.02 } else { 0.01875 }) * ticks + 1.5 * step * last
+        let fraction = std.f64.floor(1024.0 * count) / (1024.0 * count)
+        inset = ry * std.f64.sqrt(1.0 - fraction * fraction)
+    }
+    if x > 0.0 {
+        let distance = x / rx
+        if distance < 1.0 { x *= if crosses { 7.0 / 9.0 } else { 5.0 / 7.0 } }
+        else if distance > 1.0 && distance < 4.0 {
+            if distance <= 1.5 { x = 0.55 * x + 0.56 * rx }
+            else {
+                w = 0.5 * x + 0.93 * rx
+                x = 0.55 * x + 0.432 * rx
+                if distance > 2.0 { w = x + 0.3225 * rx }
+            }
+        } else if distance >= 4.0 {
+            x = 0.5 * x + 0.6075 * rx
+            w = x + 0.3225 * rx
+        }
+    }
+    // A tangent is sampled just inside the endpoint. Include the origin
+    // separately if the branch lies entirely to one side of it.
+    let y = if fine { 0.45 * ry + 0.05 * inset } else { 0.5 * ry }
+    if shift > 0.0 || shift < -ry {
+        let (near, far) = if shift > 0.0 { (inset, ry) } else { (ry, inset) }
+        y = 0.55 * shift + 0.505 * far + 0.045 * near
+        w = std.f64.max(w, (std.f64.abs(y) + 0.1027 * ry) / f.aspect)
+    } else if shift < 0.0 {
+        y = shift + 0.5 * (ry + inset)
+        if crosses && std.f64.abs(y) <= 0.2 * ry {
+            if std.f64.abs(shift + 0.5 * ry) > 0.1 * ry { w += 0.4 * std.f64.abs(y) / f.aspect }
+            y = 0.0
+        }
+    }
+    if std.f64.abs(y) < 0.1 * w * f.aspect { y = 0.0 }
+    // Keep the entire arc visible even in narrow views and eccentric ellipses.
+    w = std.f64.max(w, std.f64.abs(std.f64.abs(c.h) - x) + 1.05 * rx)
+    let reach = std.f64.max(std.f64.abs(y - shift), std.f64.abs(y - shift - ry))
+    f.window(std.f64.copysign(x, c.h), sign * y, w, 1.05 * reach, false)
+}
+
+// A branch without a gap is framed from its vertex and the end of the
+// initial 11-unit interval, then extended to include the last half-unit tick.
+priv fn Fit.unbroken(f: Fit, c: Conic, rx: f64, ry: f64, sign: f64) -> Bounds {
+    let gradient = ry / rx
+    if gradient / rx < 0.005 {
+        let rise = std.f64.sqrt(rx * rx + 7.5 * 7.5) * gradient - ry
+        return f.area(c.h, c.k + sign * (ry + 0.5 * rise), 5.5, 1.5 * rise)
+    }
+    let edge = std.f64.sqrt(121.0 + rx * rx) * gradient
+    let (y, height) = (std.f64.max(4.4, ry), 7.7f64)
+    if ry <= 1.5 && f.aspect < 1.0 {
+        y = edge - 6.5
+        height = 9.75
+    } else if ry > 13.2 {
+        let top = 1.1 * (edge + 1.2)
+        let sample = std.f64.min(100.0, std.f64.floor((top + 1.1) / f.aspect) / 2.0)
+        top = std.f64.max(top, std.f64.sqrt(rx * rx + sample * sample) * gradient)
+        y = 0.5 * (top - 1.1)
+        height = y + 1.1
+    } else if ry > 5.0 {
+        y = 0.5 * std.f64.min(ry + 4.4, edge)
+        height = 1.4 * (y + 1.1)
+    }
+    f.window(c.h, c.k + sign * y, 5.5, height, false)
+}
+
+priv fn Fit.branch(f: Fit, c: Conic, sign: f64) -> Bounds {
+    let rx = std.f64.sqrt(std.f64.abs(c.r))
+    let ry = std.f64.sqrt(std.f64.abs(c.s))
+    if c.r > 0.0 && c.s > 0.0 { return f.ellipse(c, rx, ry, sign) }
+    if c.r < 0.0 { return f.unbroken(c, rx, ry, sign) }
+    // The sample just after a vertical tangent supplies both the width and
+    // the vertical offset. Estimate that sample by halving a step as the slope approaches ten.
+    let step = std.f64.pow(2.0, std.f64.floor(std.f64.log2(0.0025 * ry * ry / rx)) + 1.0)
+    let rise = ry * std.f64.sqrt(step * (2.0 * rx + step)) / rx
+    // The initial search ends at ±100. It doubles in each direction until it
+    // reaches the curve. A clipped branch uses the last visible sample too.
+    let scale = std.f64.max(1.0, std.f64.pow(2.0, std.f64.ceil(std.f64.log2(rx / 100.0))))
+    let edge = 100.0 * scale
+    let far = ry * std.f64.sqrt((edge - rx) * (edge + rx)) / rx
+    if rx == edge {
+        let w = edge + scale / 2.0
+        return f.area(c.h, c.k, w, w * f.aspect)
+    }
+    let width = std.f64.max(5.5, 1.5 * (rx + step) + 1.25 * scale)
+    let large = scale == 1.0 && rx >= 3.75
+    if large && rx <= edge / 2.0 { width *= 2.0 }
+    else if large && rx < edge * 2.0 / 3.0 { width = std.f64.min(2.0 * width, 1.5 * edge + scale) }
+    let height = width * f.aspect
+    let y = 0.8 * (height - rise)
+    if large && rx <= edge / 2.0 {
+        y = std.f64.max(0.4 * height - 0.8 * rise, std.f64.min(y, far - height / 2.0))
+    } else if (large && rx < edge * 2.0 / 3.0) || (!large && rx > edge * 2.0 / 3.0 && rx <= edge * 0.8) {
+        y = 0.45 * far
+    } else if rx > edge * 2.0 / 3.0 { y = far - rise }
+    f.window(c.h, c.k + sign * y, width, height)
+}

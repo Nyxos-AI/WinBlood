@@ -1,0 +1,239 @@
+namespace calculator
+
+priv fn keys(mut c: Engine, sequence: str) -> Vec<Record> {
+    let history: Vec<Record> = []
+    for ch in sequence.chars() {
+        let key = match ch {
+            43u32 => Key.Binary(.Add)
+            45u32 => Key.Binary(.Subtract)
+            42u32 => Key.Binary(.Multiply)
+            47u32 => Key.Binary(.Divide)
+            94u32 => Key.Binary(.Power)
+            61u32 => Key.Equals
+            40u32 => Key.Open
+            41u32 => Key.Close
+            46u32 => Key.Point
+            37u32 => Key.Unary(.Percent)
+            64u32 => Key.Unary(.SquareRoot)
+            113u32 => Key.Unary(.Square)
+            126u32 => Key.Unary(.Negate)
+            120u32 => Key.Exponent
+            60u32 => Key.Back
+            _ => Key.Digit((ch - 48).to_u64())
+        }
+        if c.press(key) is .Some(record) { history.push(record) }
+    }
+    history
+}
+
+@tag("arithmetic")
+test "replay Windows Calculator expressions without a desktop" {
+    provide { std.sys.Host } {
+        let cases = win.json_parts(std.sys.Fs.read_text("tests/references/calculator.json")?)
+        let played = 0u64
+        for (name, value) in cases {
+            let mode = if name.starts_with("standard.") { Kind.Standard }
+                else if name.starts_with("scientific.") { Kind.Scientific } else { continue }
+            let c = Engine.new(mode)
+            let input = name[(name.find(".")? + 1)..name.len()]
+            let _ = keys(mut c, input)
+            if input == "4/0=" { assert c.error == .Some(Fault.DivideByZero) }
+            else {
+                assert c.error.is_none()
+                assert c.display() == std.json.decode<str>(value)?
+            }
+            played += 1
+        }
+        assert played == 9
+    }
+}
+
+test "Standard evaluates immediately, records intermediate operations and repeats equals" {
+    let c = Engine.new(.Standard)
+    let history = keys(mut c, "2+3*4==")
+    assert history.len() == 3
+    assert history[0].expression == "2 + 3=" && history[0].result == num(5)
+    assert history[1].expression == "5 × 4=" && history[1].result == num(20)
+    assert c.expression() == "20 × 4=" && c.value == num(80)
+    let _ = keys(mut c, "7=")
+    assert c.expression() == "7 × 4=" && c.value == num(28)
+    c.recall(history[0])
+    let _ = c.press(.Equals)
+    assert c.display() == "5"
+    let _ = c.press(.Equals)
+    assert c.display() == "8"
+    c.clear()
+    let _ = keys(mut c, "2+*3=")
+    assert c.expression() == "2 × 3=" && c.value == num(6)
+    c.clear()
+    let _ = keys(mut c, "2+=")
+    assert c.value == num(4)
+}
+
+test "percent and a unary operation replace the current operand" {
+    let c = Engine.new(.Standard)
+    for (s, result) in [("50%", 0i64), ("80+25%=", 100i64), ("80*25%=", 20i64), ("80/25%=", 320i64),
+                         ("2+9@=", 5i64), ("2+9@5=", 7i64), ("2+~=", 0i64), ("2+5~=", -3i64)] {
+        c.clear()
+        let _ = keys(mut c, s)
+        assert c.value == num(result)
+    }
+    c.clear()
+    let _ = keys(mut c, "2+9@")
+    assert c.expression() == "2 + √(9)"
+    let _ = c.press(.ClearEntry)
+    let _ = c.press(.Equals)
+    assert c.display() == "2"
+    c.clear()
+    let _ = keys(mut c, "~")
+    assert c.expression() == ""
+}
+
+test "scientific precedence, implicit multiplication and automatic closing" {
+    let c = Engine.new(.Scientific)
+    let history = keys(mut c, "2+3*4==")
+    assert history.len() == 2 && history[0].result == num(14)
+    assert c.expression() == "14 + 12=" && c.display() == "26"
+    for (s, result) in [("2^3^2=", 64i64), ("(2+3)*4=", 20i64), ("2(4+5=", 18i64), ("(2+3)4=", 20i64),
+                         ("(2+3)(4+5)=", 45i64), ("2@q-2=", 0i64), ("2@*2@-2=", 0i64)] {
+        c.clear()
+        let _ = keys(mut c, s)
+        assert c.value == num(result)
+    }
+}
+
+test "editing preserves spelling and recovers after errors" {
+    let c = Engine.new(.Standard)
+    let _ = keys(mut c, "12345678901234567")
+    assert c.display() == "1234567890123456"
+    c.clear()
+    let _ = keys(mut c, "0.00000000000000001")
+    assert c.display() == "0.0000000000000000"
+    c.clear()
+    let _ = keys(mut c, "1/0=")
+    assert c.expression() == "1 ÷ " && c.error == .Some(Fault.DivideByZero)
+    let _ = keys(mut c, "+.")
+    assert c.error == .Some(Fault.DivideByZero)
+    let _ = keys(mut c, "2")
+    assert c.display() == "2" && c.error.is_none()
+    c = Engine.new(.Scientific)
+    let _ = keys(mut c, "2x3~")
+    assert c.display() == "2.e-3"
+    let _ = keys(mut c, "=")
+    assert c.display() == "0.002"
+    c.clear()
+    let _ = keys(mut c, "1x9999*10=")
+    assert c.error == .Some(Fault.Overflow)
+    c.clear()
+    let _ = keys(mut c, "0^1~=")
+    assert c.error == .Some(Fault.Invalid)
+}
+
+test "a programmer entry stops at the limit for its sign" {
+    let c = Engine.new(.Programmer)
+    c.width(8)
+    let _ = keys(mut c, "128")
+    assert c.display() == "12"
+    c.clear()
+    let _ = keys(mut c, "1~28")
+    assert c.value == num(-128)
+    let _ = c.press(.Binary(.Mod))
+    let _ = keys(mut c, "3=")
+    assert c.display() == "-2" && c.expression() == "-128 % 3="
+}
+
+test "recalling history leaves the final operand available behind the answer" {
+    let c = Engine.new(.Standard)
+    let history = keys(mut c, "12/3=")
+    c.recall(history[0])
+    assert c.display() == "4" && c.expression() == "12 ÷ 3="
+    let _ = keys(mut c, "<")
+    assert c.display() == "4"
+    let _ = keys(mut c, "5")
+    assert c.display() == "5" && c.expression() == "12 ÷ 3="
+    let _ = keys(mut c, "=")
+    assert c.display() == "2.4" && c.expression() == "12 ÷ 5="
+    let _ = keys(mut c, "=")
+    assert c.display() == "0.48"
+    c.recall(history[0])
+    let _ = keys(mut c, "q=")
+    assert c.display() == "1.333333333333333"
+    c.recall(history[0])
+    let next = keys(mut c, "8*2=")
+    assert next[0].expression == "12 ÷ 8=" && next[1].expression == "1.5 × 2="
+    assert c.value == num(3)
+    c.recall(history[0])
+    let _ = c.press(.ClearEntry)
+    let _ = c.press(.Equals)
+    assert c.error == .Some(Fault.DivideByZero) && c.expression() == "12 ÷ 3="
+    let _ = c.press(.Clear)
+    assert c.display() == "0" && c.expression() == ""
+}
+
+test "scientific history preserves pending operations and completed groups" {
+    let c = Engine.new(.Scientific)
+    for (formula, value) in [("2+3*4=", 17i64), ("(2+3)*4=", 25i64), ("3+4q=", 8i64), ("9/3+2=", 8i64), ("2+3+4=", 10i64),
+                             ("2+(3+4)=", 37i64), ("2*(3+4)=", 70i64)] {
+        c.clear()
+        let rows = keys(mut c, formula)
+        c.recall(rows[0])
+        let _ = keys(mut c, "5=")
+        assert c.value == num(value)
+    }
+    c.clear()
+    let rows = keys(mut c, "2+3*4==")
+    c.recall(rows[1])
+    assert c.display() == "26"
+    let _ = keys(mut c, "2==")
+    assert c.display() == "18" && c.expression() == "16 + 2="
+}
+
+test "only a pending operator starts the next group at zero" {
+    for kind in [Kind.Scientific, .Programmer] {
+        let c = Engine.new(kind)
+        for (formula, value) in [("7(=", 49i64), ("7+()=", 7i64), ("7=()=", 7i64), ("5+2((=", 9i64),
+                                 ("5*(4+(=", 20i64), ("7(2)()=", 196i64), ("7(5*()=", 0i64)] {
+            c.clear()
+            let _ = keys(mut c, formula)
+            assert c.value == num(value)
+        }
+    }
+}
+
+test "a new number records an unfinished square except inside another expression" {
+    let c = Engine.new(.Standard)
+    let rows = keys(mut c, "9q5")
+    assert rows.len() == 1 && rows[0].expression == "sqr(9)" && rows[0].result == num(81)
+    assert c.expression() == "sqr(9)" && c.display() == "5"
+    c.recall(rows[0])
+    let entry = c.press(.ClearEntry) ?? { assert false; return }
+    assert entry.expression == "sqr(9)" && c.display() == "0"
+    assert c.expression() == "sqr(9)"
+    let _ = keys(mut c, "8=4")
+    assert c.expression() == "8=" && c.display() == "4"
+    c.clear()
+    assert keys(mut c, "2+9q5").is_empty()
+    assert c.expression() == "2 + "
+    let _ = keys(mut c, "=q5")
+    assert c.expression() == ""
+    let _ = keys(mut c, "=")
+    assert c.display() == "10"
+    c = Engine.new(.Scientific)
+    assert keys(mut c, "(9q5").is_empty()
+    assert c.expression() == "("
+}
+
+test "percent retains the base and the repeated operator after equals" {
+    let c = Engine.new(.Standard)
+    for (s, result) in [("20+5=7%", "1.75"), ("20+5=%%=", "6.5625"), ("20-5=%%", "0.3375"),
+                        ("20*5=7%", "0.07"), ("20/5=%%=", "0.00008"), ("5=%%", "0.0125")] {
+        c.clear()
+        let _ = keys(mut c, s)
+        assert c.display() == result
+    }
+    c.clear()
+    let h = keys(mut c, "2+3=q<")
+    assert h.len() == 1 && c.expression() == ""
+    let _ = keys(mut c, "=")
+    assert c.expression() == "sqr(5) + 3=" && c.display() == "28"
+}

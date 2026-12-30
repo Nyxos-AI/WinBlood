@@ -1,0 +1,490 @@
+namespace calculator
+
+fn State.graph_character(mut s: State, unit: u16) {
+    if s.editor.changing.is_some() {
+        let _ = s.editor.value.type(unit)
+        return
+    }
+    if s.editor.analysis.is_some() { return }
+    let i = s.graph.current
+    if s.graph.rows[i].type(unit) {
+        s.editor.lit = win.now()
+    }
+}
+
+// A keypad command replaces the selection. The two argument functions
+// select their placeholder so the next digit supplies the degree or base.
+fn Equation.insert(mut row: Equation, text: str, back: u64 = 0, select: u64 = 0) {
+    let _ = row.enclose()
+    let (a, b) = row.input.chosen()
+    if row.input.text.len() - (b - a) + text.len() > row.limit() { return }
+    row.input.replace(text)
+    row.input.caret -= back
+    row.input.anchor = row.input.caret + select
+    row.entry = .Keypad
+}
+
+fn State.plot_key(mut s: State, k: Key, hwnd: u64) needs { win.Sys } {
+    let i = s.graph.current
+    let separator = if s.locale.point == "," { ";" } else { "," }
+    let text = match k {
+        .Digit(n) => "$n"
+        .Pi => "π"
+        .Euler => "e"
+        .Point => s.locale.point.clone()
+        .Clear => { s.graph.rows[i].input.replace_all(""); s.graph.submit(false); return }
+        .Back => { let _ = s.graph.rows[i].press(8, win.NO_KEYS, hwnd); return }
+        .Open => "("
+        .Close => ")"
+        .Unary(.Square) => "^2"
+        .Unary(.Cube) => "^3"
+        .Unary(.Reciprocal) => "1/"
+        .Unary(.Absolute) => "abs()"
+        .Unary(.SquareRoot) => "sqrt()"
+        .Unary(.CubeRoot) => "cbrt()"
+        .Unary(.PowerTen) => "10^"
+        .Unary(.PowerTwo) => "2^"
+        .Unary(.Exponential) => "e^"
+        .Unary(.Floor) => "floor()"
+        .Unary(.Ceil) => "ceiling()"
+        .Unary(.Log) => "log()"
+        .Unary(.Ln) => "ln()"
+        .Unary(.Negate) | .Binary(.Subtract) => "-"
+        .Unary(.Trig(f)) => {
+            let prefix = if f.inverse { "arc" } else { "" }
+            "$prefix${f.name()}()"
+        }
+        .Binary(.Power) => "^"
+        .Binary(.Root) => return s.graph.rows[i].insert("root(x${separator}n)", 2, 1)
+        .Binary(.LogBase) => return s.graph.rows[i].insert("log(b$separator x)", 5, 1)
+        .Binary(.Add) => "+"
+        .Binary(.Multiply) => "*"
+        .Binary(.Divide) => "/"
+        _ => return
+    }
+    s.graph.rows[i].insert(text, if text.ends_with("()") { 1 } else { 0 })
+}
+
+fn State.end_value(mut s: State) {
+    let id = s.editor.changing.take() ?? { return }
+    if id is .Parameter(i, part) { return s.graph.enter_parameter(i, part, s.editor.value.text, s.locale) }
+    if id is .Bound(i) && s.editor.apply_bound(i, s.graph.grid.bounds) is .Some(b) { s.graph.window(b) }
+}
+
+fn State.graph_step(mut s: State, mut p: pane.Pane<Spot>, backwards: bool, hwnd: u64) needs { pane.Ink } {
+    s.end_value()
+    if p.focus is .Some(.Graph(.Input(_))) { s.graph.submit(false) }
+    // Variables are a list. Tab enters the active item and skips over siblings.
+    let vars = s.graph.variables
+    if !vars.is_empty() {
+        if backwards && p.focus is .Some(.Graph(.Parameter(_, .Value))) { p.focus = .Some(.Graph(.Parameter(vars[0], .Value))) }
+        if !backwards && p.focus is .Some(.Graph(.Limits(_))) { p.focus = .Some(.Graph(.Limits(vars[vars.len() - 1]))) }
+    }
+    p.step(backwards)
+    if s.editor.variable is .Some(i) && vars.contains(i) {
+        if !backwards && p.focus is .Some(.Graph(.Parameter(_, .Value))) { p.focus = .Some(.Graph(.Parameter(i, .Value))) }
+        if backwards && p.focus is .Some(.Graph(.Limits(_))) { p.focus = .Some(.Graph(.Limits(i))) }
+    }
+    s.graph_focus(mut p, hwnd)
+}
+
+fn State.graph_focus(mut s: State, mut p: pane.Pane<Spot>, hwnd: u64) needs { pane.Ink } {
+    let .Some(.Graph(part)) = p.focus else { return }
+    if s.editor.changing != .Some(part) { s.end_value() }
+    if part is .Fact(n) { s.focus_fact(mut p, n); return }
+    if part is .FactText(n, _) { s.focus_fact(mut p, n); p.focus = .Some(.Graph(part)); return }
+    if part is .Color(index) { s.editor.swatch = index }
+    if part is .Show(i) { s.graph.current = i; return }
+    if part is .Input(i) {
+        if s.graph.current != i { s.graph.submit(false); s.graph.current = i }
+        s.focus_equation(mut p)
+        return
+    }
+    if part is .Parameter(_, _) | .Bound(_) { s.graph_action(mut p, part, hwnd) }
+    let target = match part {
+        .Track(i) | .Limits(i) | .Parameter(i, _) => i
+        _ => return
+    }
+    s.editor.variable = .Some(target)
+    let y = s.graph.row_top(s.graph.rows.len()) + 28.0
+    for i in s.graph.variables {
+        let height = s.graph.limits[i].height()
+        if i == target {
+            let h = s.editor.view
+            let (start, end) = match part {
+                .Track(_) => (32.0f32, 64.0f32)
+                .Parameter(_, .Value) => (0.0f32, 32.0f32)
+                .Limits(_) => (height - 32.0, height - 12.0)
+                _ => (58.0f32, 93.0f32)
+            }
+            s.editor.scroll.show(y + start, end - start, h, s.editor.length, 20.0)
+            break
+        }
+        y += height
+    }
+}
+
+priv fn State.edit_parameter(mut s: State, mut p: pane.Pane<Spot>, i: u64, part: Parameter) {
+    let id = GraphPart.Parameter(i, part)
+    if s.editor.changing == .Some(id) { return }
+    s.editor.variable = .Some(i)
+    s.editor.changing = .Some(id)
+    s.editor.value.set(s.graph.parameter_text(i, part))
+    s.editor.value.select_all()
+    p.focus = .Some(.Graph(id))
+}
+
+fn State.graph_action(mut s: State, mut p: pane.Pane<Spot>, id: GraphPart, hwnd: u64) needs { pane.Ink } {
+    let i = s.graph.current
+    if id is .Edit(code, _) && s.editor.changing.is_some() {
+        let _ = s.editor.value.press(code, win.Keys { ctrl: true, ..win.NO_KEYS }, hwnd)
+        return
+    }
+    if id != .ClearValue && s.editor.changing != .Some(id) { s.end_value() }
+    match id {
+        .ClearValue => {
+            if s.editor.changing is .Some(.Bound(_)) { s.editor.value.set("") }
+            else { s.editor.value.replace_all("") }
+            return
+        }
+        .Input(_) | .Surface | .List(_) | .Menus | .Track(_) | .Thumb(_) | .Warning(_) => return
+        .Switch => {
+            s.editor.input = !s.editor.input
+            if s.editor.input && s.editor.view == 0.0 { s.focus_equation(mut p); return }
+            if !s.editor.input { s.graph.submit(false) }
+            p.focus = .Some(.Graph(.Switch))
+            return
+        }
+        .Zoom(closer) => return s.graph.zoom(closer)
+        .Share | .CopyImage => {
+            s.graph.submit(false)
+            s.editor.transfer = .Some(id)
+            return
+        }
+        .Fit => {
+            s.graph.automatic = !s.graph.automatic
+            s.graph.refit()
+            return
+        }
+        .Trace => {
+            s.editor.chart.tracking = true
+            s.editor.chart.pointer = .Some((chart_width(p.w) / 2.0 + 40.0, (p.h - GRAPH_TOP) / 2.0 - 40.0))
+            p.focus = .Some(.Graph(.Surface))
+            return
+        }
+        .Options | .Palette(_) => {
+            s.graph.submit(false)
+            s.editor.popup = .Some(id)
+            if id is .Palette(row) {
+                s.editor.swatch = s.graph.rows[row].color
+                p.focus = .Some(.Graph(.Color(s.editor.swatch)))
+            } else { s.editor.bounds.clear(); p.focus = .Some(.Graph(.Reset)) }
+            return
+        }
+        .Reset => {
+            s.editor.bounds.clear()
+            s.graph.automatic = true
+            s.graph.refit()
+            return
+        }
+        .Units(angle) => {
+            if s.graph.automatic { s.editor.bounds.clear() }
+            s.graph.params.angle = angle
+            s.graph.refit()
+            if s.editor.analysis is .Some(row) { s.analyze_graph(mut p, row) }
+            p.focus = .Some(.Graph(id))
+            return
+        }
+        .Match(same) => { s.settings.match_graph = same; p.focus = .Some(.Graph(id)); return }
+        .Color(color) => {
+            if s.editor.popup is .Some(.Palette(row)) { s.graph.rows[row].color = color; s.graph.dirty = true }
+            s.editor.swatch = color
+            p.focus = .Some(.Graph(id))
+            return
+        }
+        .Sample(thick) => { s.sample_menu(mut p, thick); return }
+        .Stroke(thick, index) => {
+            if thick { s.graph.thickness = index + 1 }
+            else if s.editor.popup is .Some(.Palette(row)) { s.graph.rows[row].style = index }
+            s.graph.dirty = true
+            p.focus = .Some(.Graph(.Sample(thick)))
+            return
+        }
+        .Variable(y) => s.graph.rows[i].insert(if y { "y" } else { "x" })
+        .Sign(index) => s.graph.rows[i].insert(SIGNS[index])
+        .Clear => s.graph.rows[i].input.replace_all("")
+        .Enter => s.graph.submit(true)
+        .Show(row) => {
+            s.graph.submit(false)
+            s.graph.rows[row].shown = !s.graph.rows[row].shown
+            s.graph.refit()
+            p.focus = .Some(.Graph(id))
+            return
+        }
+        .Erase(row) => s.graph.erase(row)
+        .Analyze(row) => { s.graph.submit(false); s.analyze_graph(mut p, row); return }
+        .Back => {
+            if s.editor.analysis is .Some(row) {
+                s.graph.current = row
+                s.graph.rows[row].input.caret = s.graph.rows[row].input.text.len()
+                s.graph.rows[row].input.anchor = s.graph.rows[row].input.caret
+            }
+            s.editor.analysis = .None
+            s.editor.facts.clear()
+            s.editor.scroll = fluent.Scroll {}
+        }
+        .Fact(n) => { s.focus_fact(mut p, n); return }
+        .Analyzed | .FactText(_, _) => return
+        .Limits(n) | .VariableArea(n) => { s.graph.toggle_limits(n); s.editor.variable = .Some(n); return }
+        .Bound(n) => {
+            s.editor.start_bound(n)
+            p.focus = .Some(.Graph(id))
+            return
+        }
+        .Parameter(n, part) => return s.edit_parameter(mut p, n, part)
+        .Edit(code, field) => {
+            let keys = win.Keys { ctrl: true, ..win.NO_KEYS }
+            if s.editor.analysis.is_some() {
+                let target = if field is .Some((n, k)) { GraphPart.FactText(n, k) } else { GraphPart.Analyzed }
+                p.focus = .Some(.Graph(target))
+                let _ = s.analysis_key(mut p, code, keys, hwnd)
+                return
+            }
+            let _ = s.graph.rows[i].press(code, keys, hwnd)
+        }
+    }
+    s.focus_equation(mut p)
+}
+
+fn State.graph_touch(mut s: State, mut p: pane.Pane<Spot>, id: GraphPart, touch: pane.Touch<Spot>) needs { pane.Ink } {
+    let start = touch.kind is .Press | .Twice
+    if start && id != .ClearValue && s.editor.changing != .Some(id) { s.end_value() }
+    match id {
+        .Analyzed | .FactText(_, _) => s.result_touch(mut p, id, touch)
+        .Zoom(_) if start => s.editor.repeat = win.now() + 500
+        .Surface => {
+            let (w, h) = (chart_width(p.w), p.h - GRAPH_TOP)
+            if start {
+                s.graph.submit(false)
+                s.editor.chart.origin = s.graph.grid.bounds
+                p.focus = .Some(.Graph(id))
+            }
+            if touch.kind is .Drag { dx, dy } {
+                let b = s.editor.chart.origin
+                b.pan((dx / w).to_f64(), (dy / h).to_f64())
+                s.graph.window(b)
+            }
+            if touch.kind is .Wheel { dy, .. } {
+                let b = s.graph.grid.bounds
+                b.zoom(std.f64.pow(17.0 / 16.0, dy.to_f64()), (touch.x / w).to_f64(), (touch.y / h).to_f64())
+                s.graph.window(b)
+            }
+        }
+        .List(part) => s.editor.scroll.touch(part, touch.kind, s.editor.view, s.editor.length, win.now())
+        .Menus => if touch.kind is .Wheel { dx, dy, finger, .. } {
+            s.editor.aside = std.f32.clamp(s.editor.aside + if finger { dx } else { (dx + dy) * 56.0 }, 0.0, s.editor.spill)
+        }
+        .Input(i) => {
+            if !start && !(touch.kind is .Drag { .. }) && touch.kind != .Right { return }
+            if s.graph.current != i {
+                s.graph.submit(false)
+                s.graph.current = i
+            }
+            s.focus_equation(mut p)
+            if touch.kind == .Right && s.graph.rows[i].input.anchor != s.graph.rows[i].input.caret { return }
+            let at = p.place(.Graph(id)) ?? { return }
+            let line = math_line(mut p, s.graph.rows[i].notation())
+            line.point(mut s.graph.rows[i].input, touch.x - 10.0, touch.y - at.h / 2.0, at.w - 20.0, touch.kind is .Drag { .. } || win.Keys.now().shift)
+            if touch.kind is .Press | .Twice { s.graph.rows[i].input.pick(p.times) }
+            let _ = s.graph.rows[i].enclose()
+        }
+        .Bound(i) if start || touch.kind == .Right || touch.kind is .Drag { .. } => {
+            if s.editor.changing != .Some(id) { s.end_value(); s.editor.start_bound(i) }
+            fluent.touch_text(mut s.editor.value, mut p, touch, win.Keys.now().shift)
+        }
+        .Parameter(i, part) if start || touch.kind == .Right || touch.kind is .Drag { .. } => {
+            if s.editor.changing != .Some(id) { return s.edit_parameter(mut p, i, part) }
+            if touch.kind == .Right && s.editor.value.caret != s.editor.value.anchor { return }
+            let at = p.place(.Graph(id)) ?? { return }
+            let inset = part.inset(mut p, at.w, s.editor.value.text)
+            s.editor.value.point(mut p, part.font(), touch.x - inset, touch.kind is .Drag { .. } || win.Keys.now().shift)
+            if start { s.editor.value.pick(p.times) }
+        }
+        .Track(i) | .Thumb(i) => if start || touch.kind is .Drag { .. } {
+            let bar = p.place(.Graph(.Track(i))) ?? { return }
+            let x = if id is .Track(_) { touch.x - 11.0 } else { p.mouse().0 - bar.x - 11.0 }
+            let length = bar.w - 22.0
+            if length > 0.0 { s.graph.slide(i, (x / length).to_f64()) }
+            s.editor.variable = .Some(i)
+            p.focus = .Some(.Graph(.Track(i)))
+        }
+        _ => {}
+    }
+}
+
+// A row is one stop in the equation list. Vertical navigation lands on
+// its visibility toggle, or directly in the editor for an empty row.
+priv fn State.graph_row(mut s: State, mut p: pane.Pane<Spot>, target: u64) {
+    if target == s.graph.current { return }
+    s.graph.submit(false)
+    if target >= s.graph.rows.len() { return }
+    s.graph.current = target
+    s.focus_equation(mut p)
+    if !s.graph.placeholder(target) { p.focus = .Some(.Graph(.Show(target))) }
+}
+
+/// A key for the value of a variable or an end of an axis.
+priv fn State.value_key(mut s: State, mut p: pane.Pane<Spot>, code: u32, keys: win.Keys, hwnd: u64) -> bool needs { pane.Ink } {
+    if code == 93 || code == 121 && keys.shift { s.context(mut p, p.focus ?? .Graph(.Surface), true); return true }
+    if s.editor.changing is .Some(.Parameter(i, part)) {
+        if code == 13 {
+            s.graph.enter_parameter(i, part, s.editor.value.text, s.locale)
+            let shown = s.graph.parameter_text(i, part)
+            if shown != s.editor.value.text {
+                s.editor.value.set(shown)
+                let _ = s.editor.value.press(36, win.NO_KEYS, hwnd)
+            }
+            return true
+        }
+        if code == 27 { return true }
+    }
+    if code == 13 && s.editor.popup.is_some() { s.graph_step(mut p, false, hwnd); return true }
+    if code == 13 || code == 27 { s.end_value(); s.focus_equation(mut p); return true }
+    let key = match code { 38u32 => 36u32, 40u32 => 35u32, _ => code }
+    s.editor.value.press(key, keys, hwnd)
+}
+
+/// A key for the options of the graph or of a line.
+priv fn State.popup_key(mut s: State, mut p: pane.Pane<Spot>, code: u32, keys: win.Keys, hwnd: u64) -> bool needs { pane.Ink } {
+    if p.focus is .Some(.Graph(.Units(angle))) {
+        for i in 0..3u64 {
+            if GRAPH_UNITS[i] == angle && fluent.dot_step(code, i, 3) is .Some(next) {
+                p.focus = .Some(.Graph(.Units(GRAPH_UNITS[next])))
+            }
+        }
+        return code != 32
+    }
+    if p.focus is .Some(.Graph(.Match(same))) {
+        if fluent.dot_step(code, if same { 1 } else { 0 }, 2) is .Some(next) { p.focus = .Some(.Graph(.Match(next != 0))) }
+        return code != 32
+    }
+    if p.focus is .Some(.Graph(.Color(index))) {
+        s.editor.swatch = match code {
+            35u32 => 13
+            36u32 => 0
+            37u32 => index.saturating_sub(1)
+            38u32 if index >= 7 => index - 7
+            39u32 => std.num.min(index + 1, 13)
+            40u32 if index < 7 => index + 7
+            _ => index
+        }
+        p.focus = .Some(.Graph(.Color(s.editor.swatch)))
+    } else if p.focus is .Some(.Graph(.Sample(thick))) {
+        if code == 115 || keys.alt && code == 40 { s.sample_menu(mut p, thick); return true }
+        let i = s.sample_index(thick)
+        let last = if thick { 3u64 } else { 2u64 }
+        let choice = match code {
+            35u32 => last
+            36u32 => 0
+            38u32 => i.saturating_sub(1)
+            40u32 => std.num.min(i + 1, last)
+            _ => i
+        }
+        if choice != i { s.graph_action(mut p, .Stroke(thick, choice), hwnd) }
+    } else if code >= 37 && code <= 40 { s.graph_step(mut p, code == 37 || code == 38, hwnd) }
+    code != 13 && code != 32
+}
+
+/// A key that moves the point whose value is shown.
+priv fn State.trace_key(mut s: State, mut p: pane.Pane<Spot>, code: u32, keys: win.Keys) {
+    if code == 27 {
+        p.focus = .Some(.Graph(.Trace))
+        return
+    }
+    let (w, h) = (chart_width(p.w), p.h - GRAPH_TOP)
+    let (x, y) = s.editor.chart.pointer ?? (p.mouse().0, p.mouse().1 - GRAPH_TOP)
+    let delta = if keys.shift { 1.0f32 } else { 5.0f32 }
+    match code {
+        37u32 => x -= delta
+        38u32 => y -= delta
+        39u32 => x += delta
+        40u32 => y += delta
+        _ => return
+    }
+    s.editor.chart.pointer = .Some((std.f32.clamp(x, 0.0, w), std.f32.clamp(y, 0.0, h)))
+}
+
+fn State.graph_key(mut s: State, mut p: pane.Pane<Spot>, code: u32, keys: win.Keys, hwnd: u64) -> bool needs { pane.Ink } {
+    if code == 16 || code == 17 || code == 18 { return true }
+    if s.editor.popup.is_some() && code == 27 { s.close_graph_popup(mut p); return true }
+    if s.editor.changing.is_some() { return s.value_key(mut p, code, keys, hwnd) }
+    if s.editor.popup.is_some() { return s.popup_key(mut p, code, keys, hwnd) }
+    if p.focus is .Some(.Graph(.Track(i))) {
+        if s.graph.slider_key(i, code) { return true }
+        if code == 33 || code == 34 {
+            let n = s.graph.variables.len()
+            for j in 0..n {
+                if s.graph.variables[j] != i { continue }
+                if code == 33 && j == 0 || code == 34 && j + 1 == n { break }
+                let index = if code == 33 { j - 1 } else { j + 1 }
+                p.focus = .Some(.Graph(.Parameter(s.graph.variables[index], .Value)))
+                s.graph_focus(mut p, hwnd)
+                break
+            }
+            return true
+        }
+    }
+    if keys.ctrl {
+        match code {
+            67u32 | 45u32 if p.focus == .Some(.Graph(.Surface)) => {
+                s.graph_action(mut p, .CopyImage, hwnd)
+                return true
+            }
+            48u32 => { s.graph_action(mut p, .Fit, hwnd); return true }
+            187u32 | 107u32 | 189u32 | 109u32 => {
+                s.graph_action(mut p, .Zoom(code == 187 || code == 107), hwnd)
+                return true
+            }
+            _ => {}
+        }
+    }
+    if code == 93 || code == 121 && keys.shift { s.context(mut p, p.focus ?? .Graph(.Surface), true); return true }
+    if s.editor.chart.tracking { s.trace_key(mut p, code, keys); return true }
+    if p.focus == .Some(.Graph(.Switch)) {
+        if code == 32 { s.graph_action(mut p, .Switch, hwnd) }
+        return true
+    }
+    if s.editor.analysis.is_some() { return s.analysis_key(mut p, code, keys, hwnd) }
+    if code == 27 { return true }
+    if (code == 33 || code == 34) && p.focus is .Some(.Graph(.Show(_) | .Input(_))) {
+        return s.editor.scroll.key(code, s.editor.view, s.editor.length, win.now(), true)
+    }
+    if p.focus is .Some(.Graph(.Show(i))) {
+        s.graph.current = i
+        if code == 37 || code == 39 { return true }
+        if code == 35 || code == 36 {
+            s.graph_row(mut p, if code == 36 { 0u64 } else { s.graph.rows.len() - 1 })
+            return true
+        }
+    }
+    if code == 36 && !keys.ctrl && !keys.shift && p.focus is .Some(.Graph(.Input(i))) &&
+            s.graph.rows[i].input.caret == 0 && s.graph.rows[i].input.anchor == 0 {
+        s.graph_row(mut p, 0)
+        return true
+    }
+    if (code == 38 || code == 40) && p.focus is .Some(.Graph(.Input(_))) | .Some(.Graph(.Show(_))) {
+        let next = if code == 40 { s.graph.current + 1 } else { s.graph.current.saturating_sub(1) }
+        s.graph_row(mut p, next)
+        return true
+    }
+    let .Some(.Graph(.Input(index))) = p.focus else { return code != 13 && code != 32 }
+    if code == 13 { s.graph_action(mut p, .Enter, hwnd); return true }
+    if keys.alt { return true }
+    if index != s.graph.current {
+        s.graph.submit(false)
+        s.graph.current = index
+    }
+    s.focus_equation(mut p)
+    let i = s.graph.current
+    s.graph.rows[i].press(code, keys, hwnd) || keys.ctrl
+}

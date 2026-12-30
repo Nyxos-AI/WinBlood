@@ -1,0 +1,381 @@
+namespace calculator
+
+@derive(Copy, Eq)
+enum MathEntry { Typed, Pasted, Keypad, Built }
+
+struct Equation {
+    number: u64
+    color: u64
+    style: u64 = 0
+    shown: bool = true
+    input: pane.Field
+    entry: MathEntry = .Typed
+    height: f32 = 48.0
+    submitted: str = ""
+    saved: str = ""
+    curve: Option<Formula> = .None
+    error: Option<GraphError> = .None
+    plot: Plot = Plot {}
+}
+
+@derive(Copy)
+struct Limits {
+    low: f64 = -5.0
+    high: f64 = 5.0
+    step: f64 = 0.1
+    expanded: bool = false
+    entered: [bool; 4] = [false; 4]
+}
+
+@derive(Copy, Eq)
+enum Parameter { Value, Min, Step, Max }
+
+struct Graph {
+    rows: Vec<Equation> = []
+    current: u64 = 0
+    params: Parameters = Parameters {}
+    names: Vec<str> = []
+    variables: Vec<u64> = []
+    point: str = "."
+    limits: [Limits; 26] = [Limits {}; 26]
+    grid: Grid = Grid { bounds: Bounds {}, w: 0, h: 0 }
+    automatic: bool = true
+    reframe: bool = false
+    dirty: bool = true
+    thickness: u64 = 2
+}
+
+fn Graph.append(mut g: Graph) {
+    if g.rows.len() == 14 { return }
+    let used = [false; 14]
+    let number: u64 = 1
+    for row in g.rows {
+        used[row.color] = true
+        number = row.number + 1
+    }
+    // Alternate hues before reusing a colour family.
+    for color in [0u64, 3, 7, 10, 1, 4, 8, 11, 2, 5, 9, 12, 6, 13] {
+        if !used[color] {
+            g.rows.push(Equation { number, color, input: pane.Field.new() })
+            return
+        }
+    }
+}
+
+// Pressing Enter can leave a numbered, empty equation above the placeholder.
+fn Graph.placeholder(g: Graph, i: u64) -> bool {
+    i + 1 == g.rows.len() && g.rows[i].input.text == ""
+}
+
+fn Graph.row_top(g: Graph, i: u64) -> f32 {
+    let y = 0.0f32
+    for j in 0..std.num.min(i, g.rows.len()) { y += g.rows[j].height }
+    y
+}
+
+fn Graph.refit(mut g: Graph) {
+    g.dirty = true
+    g.reframe = g.automatic
+}
+
+priv fn Graph.collect(mut g: Graph) {
+    let mask: u32 = 0
+    for row in g.rows {
+        if row.curve is .Some(f) { mask = mask | f.parameters }
+    }
+    let order: Vec<u64> = []
+    for i in 0..g.names.len() {
+        if mask & (1u32 << i.to_u32()) == 0 {
+            g.limits[i] = Limits {}
+            g.params.values[i] = 1.0
+            g.names[i] = ""
+        } else { order.push(i) }
+    }
+    g.variables = [order[i] for i in win.sorted(order.len(), { a, b => g.names[order[a]].cmp(g.names[order[b]]) })]
+    g.refit()
+}
+
+priv fn Equation.finish(row: Equation, text: str, point: str) -> str fails { GraphError } {
+    let commas = point != "," && text.contains(",") && (text.contains("root(") || text.contains("log("))
+    let open = 0u64
+    let previous = 0u32
+    for symbol in text.chars() {
+        let c = plain_letter(symbol)
+        if c == '(' { open += 1 }
+        if c == ')' {
+            if open == 0 { fail GraphError.MissingOpen }
+            open -= 1
+        }
+        if c == '.' && point != "." || c == ',' && point != "," && !commas || c == '٫' && point != "٫" { fail GraphError.InvalidToken }
+        // Pasted plain text retains italic variables. Typed function names are upright.
+        if row.entry == .Pasted && (c == 'I' || c == 'i' && previous != 'p') { fail GraphError.Imaginary }
+        if row.entry == .Pasted && (c == 0x221A || c == 0x221B) { fail GraphError.InvalidToken }
+        previous = c
+    }
+    if text.contains("!=") || text.contains("≠") { fail GraphError.Unsupported }
+    let end = text.len()
+    while end != 0 && text.byte(end - 1) == '=' { end -= 1 }
+    let inverse = text.contains("arc") && text.contains("h(")
+    if open != 0 || end < text.len() || commas || inverse {
+        if open > 48 || text.len() + open > 2048 { fail GraphError.TooComplex }
+        let closed = text[0..end].clone()
+        for _ in 0..open { closed.push(")") }
+        if commas { closed = closed.replace(",", ";") }
+        // RichEdit recognizes the inverse name before the h. The remaining
+        // letter is an argument with a slider of its own.
+        if inverse {
+            for name in ["sin", "cos", "tan", "sec", "csc", "cot"] {
+                closed = closed.replace("arc${name}h(", "arc$name(h)(")
+            }
+        }
+        if closed.len() > 2048 { fail GraphError.TooComplex }
+        return closed
+    }
+    text.clone()
+}
+
+priv fn Equation.submit(mut row: Equation, mut names: Vec<str>, point: str) {
+    let text = math_expression(row.input.text)
+    let result = try row.finish(text, point)
+    row.saved = row.input.text.clone()
+    row.curve = .None
+    row.error = .None
+    row.submitted = match result { .Ok(source) => source, .Err(reason) => { row.error = .Some(reason); text.clone() } }
+    if row.error.is_some() { return }
+    if row.submitted != text && !structured(row.saved) {
+        row.input.replace_all(row.submitted)
+        row.saved = row.submitted.clone()
+    }
+    if row.submitted == "y" { row.error = .Some(.Unsupported); return }
+    if !row.submitted.trim().is_empty() {
+        match try named_formula(row.submitted, mut names) {
+            .Ok(f) => {
+                row.curve = .Some(f)
+                row.entry = .Built
+                let built = notation(row.submitted, true).editable()
+                row.saved = if structured(built) { built } else { row.submitted.clone() }
+                row.input.set("")
+                row.input.replace(row.saved)
+            }
+            .Err(e) => row.error = .Some(e)
+        }
+    }
+}
+
+/// Typing leaves the last submitted curve in place until Enter or focus loss.
+fn Graph.submit(mut g: Graph, enter: bool) {
+    let i = g.current
+    // The same letters can represent upright function names when typed
+    // and a product of italic variables when pasted.
+    let changed = g.rows[i].saved != g.rows[i].input.text
+    if changed || (g.rows[i].entry != .Built && g.rows[i].input.text != "" && !structured(g.rows[i].input.text)) {
+        g.rows[i].submit(mut g.names, g.point)
+        if enter {
+            g.rows[i].input.caret = 0
+            g.rows[i].input.anchor = 0
+        }
+        g.collect()
+    }
+    if i + 1 == g.rows.len() && (enter || g.rows[i].input.text != "") { g.append() }
+    if !enter { return }
+    if !g.rows[i].shown { g.rows[i].shown = true; g.refit() }
+    g.current = std.num.min(i + 1, g.rows.len() - 1)
+}
+
+fn Graph.erase(mut g: Graph, index: u64) {
+    let _ = g.rows.remove(index) ?? { return }
+    let n = g.rows.len()
+    if n == 0 || g.rows[n - 1].input.text != "" { g.append() }
+    else { g.rows[n - 1].number = if n > 1 { g.rows[n - 2].number + 1 } else { 1 } }
+    g.current = std.num.min(index, g.rows.len() - 1)
+    g.collect()
+}
+
+priv fn Parameter.slot(part: Parameter) -> u64 {
+    match part { .Value => 0, .Min => 1, .Step => 2, .Max => 3 }
+}
+
+// WinUI binds the initial numbers and slider updates in the user's locale.
+// Submitting a field instead writes an invariant, six-significant-digit label.
+fn Graph.parameter_text(g: Graph, i: u64, part: Parameter) -> str {
+    let entered = g.limits[i].entered[part.slot()]
+    let raw = graph_number(g.parameter(i, part), if entered { 6 } else { 15 })
+    if entered { graph_exponent(raw) } else { graph_exponent(raw).replace(".", g.point) }
+}
+
+fn graph_exponent(raw: str, marker: str = "E") -> str {
+    let at = raw.find("e") ?? { return raw.clone() }
+    let power = raw[at + 1..raw.len()]
+    let negative = power.starts_with("-")
+    let digits = if negative { power[1..power.len()].clone() } else { power.clone() }
+    let sign = if negative { "-" } else { "+" }
+    let zero = if digits.len() < 2 { "0" } else { "" }
+    "${raw[0..at]}$marker$sign$zero$digits"
+}
+
+fn Graph.enter_parameter(mut g: Graph, i: u64, part: Parameter, text: str, numbers: Numerals) {
+    let raw = text.trim()
+    if numbers.group != "" { raw = raw.replace(numbers.group, "") }
+    if numbers.point != "." { raw = raw.replace(numbers.point, ".") }
+    if (try std.num.parse_f64(raw)).ok() is .Some(n) { g.change(i, part, n) }
+    g.limits[i].entered[part.slot()] = true
+}
+
+fn Graph.toggle_limits(mut g: Graph, i: u64) {
+    let show = !g.limits[i].expanded
+    for j in g.variables { g.limits[j].expanded = j == i && show }
+}
+
+fn Graph.parameter(g: Graph, i: u64, part: Parameter) -> f64 {
+    match part {
+        .Value => g.params.values[i]
+        .Min => g.limits[i].low
+        .Step => g.limits[i].step
+        .Max => g.limits[i].high
+    }
+}
+
+fn Graph.change(mut g: Graph, i: u64, part: Parameter, v: f64) {
+    if !std.f64.is_finite(v) || std.f64.abs(v) > 1e14 { return }
+    let span = g.limits[i]
+    let value = g.params.values[i]
+    match part {
+        .Value => {
+            span.low = std.f64.min(span.low, v)
+            span.high = std.f64.max(span.high, v)
+            value = v
+        }
+        .Min => { span.low = v; if v >= span.high { span.high = v + 10.0 } }
+        .Step => if v >= 1e-12 { span.step = v }
+        .Max => { span.high = v; if v <= span.low { span.low = v - 10.0 } }
+    }
+    if span.low != g.limits[i].low { span.entered[Parameter.Min.slot()] = false }
+    if span.high != g.limits[i].high { span.entered[Parameter.Max.slot()] = false }
+    g.limits[i] = span
+    value = std.f64.clamp(value, span.low, span.high)
+    if value != g.params.values[i] {
+        g.limits[i].entered[Parameter.Value.slot()] = false
+        g.params.values[i] = value
+        g.dirty = true
+    }
+}
+
+// RangeValue.SetValue bypasses tick snapping and supplies a WinUI float.
+fn Graph.range_value(mut g: Graph, i: u64, value: f64) {
+    let span = g.limits[i]
+    g.change(i, .Value, std.f64.clamp(value.to_f32().to_f64(), span.low, span.high))
+}
+
+fn Graph.slide(mut g: Graph, i: u64, position: f64) {
+    let span = g.limits[i]
+    let v = span.low + (span.high - span.low) * std.f64.clamp(position, 0.0, 1.0)
+    if v > span.low && v < span.high { v = std.f64.round(v / span.step) * span.step }
+    g.change(i, .Value, std.f64.clamp(v, span.low, span.high))
+}
+
+fn Graph.slider_key(mut g: Graph, i: u64, code: u32) -> bool {
+    let span = g.limits[i]
+    let tick = g.params.values[i] / span.step
+    // A half-step tie snaps towards the old value before moving a full tick.
+    let v = match code {
+        35u32 => span.high
+        36u32 => span.low
+        37u32 | 40u32 => (std.f64.floor(tick + 0.5) - 1.0) * span.step
+        38u32 | 39u32 => (std.f64.ceil(tick - 0.5) + 1.0) * span.step
+        _ => { return false }
+    }
+    g.change(i, .Value, std.f64.clamp(v, span.low, span.high))
+    true
+}
+
+priv fn Graph.frame(g: Graph, w: i32, h: i32) -> Bounds {
+    let all: Option<Bounds> = .None
+    for row in g.rows {
+        if !row.shown { continue }
+        if row.curve is .Some(f) {
+            let view = f.view(g.params, w, h)
+            if view.valid() {
+                all = .Some(if all is .Some(last) { last.join(view) } else { view })
+            }
+        }
+    }
+    all ?? Bounds {}
+}
+
+fn Graph.plot(mut g: Graph, w: i32, h: i32) {
+    if g.reframe {
+        g.grid.frame = g.frame(w, h)
+        g.grid.bounds = g.grid.frame
+        g.reframe = false
+    }
+    g.grid.w = w
+    g.grid.h = h
+    for i in 0..g.rows.len() {
+        let line = Plot {}
+        if g.rows[i].shown && g.rows[i].curve is .Some(f) { line = g.grid.plot(f, g.params) }
+        g.rows[i].plot = move line
+    }
+    g.dirty = false
+}
+
+fn Graph.window(mut g: Graph, bounds: Bounds) {
+    if !bounds.valid() { return }
+    g.grid.bounds = bounds
+    g.automatic = false
+    g.reframe = false
+    g.dirty = true
+}
+
+fn Graph.zoom(mut g: Graph, closer: bool) {
+    let b = g.grid.bounds
+    b.zoom(if closer { 16.0 / 17.0 } else { 17.0 / 16.0 })
+    g.window(b)
+}
+
+// A double carries up to 53 bits of significand. Use the same decimal
+// rounding as the keypad for the final digits of graph labels.
+priv fn graph_decimal(v: f64) -> Number {
+    if v == 0.0 { return num(0) }
+    let bits = std.f64.to_bits(std.f64.abs(v))
+    let exponent = (bits >> 52).to_i32()
+    let mantissa = bits & 0xFFFFFFFFFFFFF
+    if exponent == 0 { exponent = 1 }
+    else { mantissa += 1u64 << 52 }
+    let top = natural(mantissa)
+    let bottom = natural(1)
+    exponent -= 1075
+    // Scaling by up to 2^29 leaves at most one carry word in base 10^9.
+    while exponent != 0 {
+        let n = std.num.clamp(exponent, -29, 29)
+        if n > 0 { top = top.scale(1u64 << n.to_u64()) }
+        else { bottom = bottom.scale(1u64 << (-n).to_u64()) }
+        exponent -= n
+    }
+    Number { top, bottom, negative: v < 0.0 }
+}
+
+/// Graph settings and labels use significant digits, independent of Calculator precision.
+fn graph_number(v: f64, precision: i32 = 6) -> str {
+    if !std.f64.is_finite(v) { return if v < 0.0 { "−∞" } else { "∞" } }
+    if v == 0.0 { return "0" }
+    let value = graph_decimal(v)
+    let places = precision - 1 - value.order()
+    let digits = value.rounded(places).text()
+    let order = digits.len().to_i32() - 1 - places
+    let sign = if v < 0.0 { "-" } else { "" }
+    if order < -4 || order >= precision { "$sign${fixed(digits, digits.len().to_i32() - 1)}e$order" }
+    else { "$sign${fixed(digits, places)}" }
+}
+
+// The trace window uses the round-trip format for x, and exactly 15
+// fractional digits with thousands separators for y.
+fn Numerals.trace(n: Numerals, x: f64, y: f64) -> str {
+    let a = graph_number(x, 15)
+    if (std.num.parse_f64(a) ?? 0.0) != x { a = graph_number(x, 17) }
+    let value = graph_decimal(y)
+    let b = value.places(std.num.min(15, 14 - value.order()))
+    if !b.contains(".") { b.push(".") }
+    let point = b.find(".") ?? b.len()
+    while b.len() < point + 16 { b.push("0") }
+    "(${graph_exponent(a).replace(".", n.point)}, ${n.grouped(b)})"
+}

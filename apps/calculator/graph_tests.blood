@@ -1,0 +1,320 @@
+namespace calculator
+
+test "linear RichEdit equations round trip between the clipboard and the parser" {
+    assert notation("h=x^2-π", false, true).text() == "ℎ=𝑥^2−𝜋"
+    assert math_source("⁅𝑦=𝑠𝑖𝑛(𝑥)+𝑎∗𝑥⁆") == "y=sin(x)+a*x"
+    let text = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyzαπθ²√()+-*/.45"
+    assert math_source(notation(text, false, true).text()) == text
+    assert (try formula(math_source("⁅𝑦=𝑥^2−4⁆"))) is .Ok(_)
+    assert (try formula("𝑦=𝑥^2−4")) is .Ok(_)
+}
+
+test "a second curve can extend one edge without changing the other three" {
+    let g = Graph {}
+    g.append()
+    g.rows[0].input.set("y=x^2-4")
+    g.submit(true)
+    g.plot(652, 634)
+    let first = g.grid.bounds
+    g.rows[1].input.set("y=-x")
+    g.submit(true)
+    g.plot(652, 634)
+    let both = g.grid.bounds
+    assert first.left == both.left && first.right == both.right && first.top == both.top
+    assert std.f64.abs(both.bottom + 7.7) < 1e-10
+}
+
+test "editing retains the old graph until submission and manual framing survives a resize" {
+    let g = Graph {}
+    g.append()
+    g.rows[0].input.set("y=x")
+    g.submit(true)
+    assert g.rows.len() == 2 && g.current == 1
+    g.plot(652, 634)
+    assert std.f64.abs(g.grid.bounds.top - 7.7) < 1e-10
+    g.current = 0
+    g.rows[0].input.set("y=x+")
+    assert !g.rows[0].plot.lines.is_empty() && !g.dirty
+    g.submit(false)
+    g.plot(652, 634)
+    assert g.rows[0].error == .Some(.Syntax) && g.rows[0].plot.lines.is_empty()
+    assert g.grid.bounds.left == -10.0
+    g.window(Bounds { left: -3.0, right: 3.0 })
+    g.rows[0].input.set("x^2-4")
+    g.submit(true)
+    g.plot(352, 483)
+    assert g.grid.bounds.left == -3.0 && !g.rows[0].plot.lines.is_empty()
+    assert g.rows[0].error.is_none()
+}
+
+test "equation errors distinguish a missing bracket, invalid variable and wrong decimal mark" {
+    let g = Graph { point: "," }
+    g.append()
+    for (text, error) in [
+        ("y=x+", GraphError.Syntax)
+        ("a=1", GraphError.Unsupported)
+        ("y=x!", GraphError.Unsupported)
+        ("y=2.5x", GraphError.InvalidToken)
+        ("y=2٫5x", GraphError.InvalidToken)
+        ("y=x)", GraphError.MissingOpen)
+        ("y=i*x", GraphError.Imaginary)
+        ("y=sin(x)", GraphError.Imaginary)
+    ] {
+        g.rows[0].input.set(text)
+        g.rows[0].entry = .Pasted
+        g.submit(false)
+        assert g.rows[0].error == .Some(error) && g.rows[0].curve.is_none()
+    }
+    g.rows[0].entry = .Typed
+    g.submit(false)
+    assert g.rows[0].curve.is_some() && g.rows[0].error.is_none()
+    g.rows[0].input.set("y=sin(x+1,5")
+    g.submit(false)
+    assert g.rows[0].submitted == "y=sin(x+1,5)" && g.rows[0].curve.is_some()
+    g.rows[0].input.set("y=x+5!+1=")
+    g.submit(false)
+    assert g.rows[0].input.text == "y=x+5!+1" && g.rows[0].curve.is_some()
+    g.rows[0].input.set("y==")
+    g.submit(false)
+    assert g.rows[0].input.text == "y" && g.rows[0].error == .Some(.Unsupported)
+    g.rows[0].input.set("x+1=")
+    g.submit(false)
+    assert g.rows[0].input.text == "x+1" && g.rows[0].curve.is_some()
+    g.point = "٫"
+    g.rows[0].input.set("y=x+1٫5")
+    g.submit(false)
+    assert g.rows[0].submitted == "y=x+1٫5" && g.rows[0].curve.is_some()
+    assert feature_notation("1.5", g.point, true).text() == "1٫5"
+}
+
+test "keypad entry stays literal until submission and selects the argument to replace" {
+    let g = Graph {}
+    g.append()
+    g.rows[0].insert("x")
+    g.rows[0].input.select_all()
+    g.rows[0].insert("sqrt()", 1)
+    g.rows[0].insert("x")
+    assert g.rows[0].notation().text() == "sqrt(x)" && g.rows[0].input.caret == 6
+    g.rows[0].input.select_all()
+    g.rows[0].insert("root(x,n)", 2, 1)
+    assert g.rows[0].input.chosen() == (7u64, 8u64)
+    g.rows[0].insert("3")
+    assert g.rows[0].notation(true).text() == "root(x,3)"
+    g.submit(false)
+    assert g.rows[0].curve.is_some() && g.rows[0].notation(true).text() == "∛𝑥"
+    g.rows[0].input.select_all()
+    g.rows[0].insert("log(b, x)", 5, 1)
+    assert g.rows[0].input.chosen() == (4u64, 5u64)
+    g.rows[0].insert("2")
+    g.submit(false)
+    assert g.rows[0].curve.is_some() && g.rows[0].notation(true).text() == "log_2 𝑥"
+    g.rows[0].input.set("arcsinh(x)")
+    g.submit(false)
+    assert g.variables.len() == 1 && g.names[g.variables[0]] == "h"
+    assert g.rows[0].notation(true).text() == "arcsin(ℎ)(𝑥)"
+}
+
+test "a boundary selects a whole object while an edit inside keeps both arguments" {
+    let g = Graph {}
+    g.append()
+    g.rows[0].input.set("y=x^2+1")
+    g.submit(false)
+    let n = g.rows[0].notation()
+    assert n.signs[2].part == .Power && n.signs[6].part == .End
+    g.rows[0].input.caret = n.signs[6].byte
+    g.rows[0].input.anchor = n.signs[7].byte
+    assert g.rows[0].enclose() && g.rows[0].selection() == "𝑥^2"
+    g.rows[0].input.anchor = n.signs[6].byte
+    g.rows[0].input.caret = n.signs[6].byte
+    assert g.rows[0].type('4')
+    g.submit(false)
+    assert g.rows[0].notation(true).text() == "𝑦=𝑥^24+1"
+    g.rows[0].input.set("y=x^2")
+    g.submit(false)
+    assert g.rows[0].type('2')
+    g.submit(false)
+    let power = g.rows[0].curve ?? { assert false; return }
+    assert power.evaluate(3.0, 0.0, g.params) == 18.0
+    assert g.rows[0].notation(true).text() == "𝑦=𝑥^2⋅2"
+    g.rows[0].input.set("1/x")
+    g.submit(false)
+    let fraction = g.rows[0].notation()
+    let at = fraction.signs[3].byte
+    g.rows[0].input.anchor = at
+    g.rows[0].input.caret = at
+    assert g.rows[0].type('2')
+    g.submit(false)
+    let f = g.rows[0].curve ?? { assert false; return }
+    assert f.evaluate(2.0, 0.0, g.params) == 0.25
+}
+
+test "graph colours and labels stay with surviving functions" {
+    let g = Graph {}
+    g.append()
+    let colors = [false; 14]
+    for i in 0..14u64 {
+        assert g.current == i && !colors[g.rows[i].color]
+        colors[g.rows[i].color] = true
+        g.rows[i].input.set("x+$i")
+        g.submit(true)
+    }
+    assert g.rows.len() == 14 && g.current == 13
+    g.erase(0)
+    assert g.rows.len() == 14 && g.rows[0].number == 2
+    assert g.rows[13].number == 15 && g.rows[13].color == 0
+    while g.rows.len() > 1 { g.erase(0) }
+    assert g.rows[0].number == 1 && g.current == 0
+}
+
+test "parameter controls snap to steps, widen limits and disappear with the last use" {
+    let g = Graph {}
+    g.append()
+    g.rows[0].input.set("ax+b")
+    g.submit(true)
+    g.rows[1].input.set("bx")
+    g.submit(true)
+    assert g.variables.len() == 2
+    g.slide(0, 0.739)
+    assert graph_number(g.params.values[0]) == "2.4"
+    g.change(1, .Value, 18.0)
+    assert g.parameter(1, .Max) == 18.0
+    g.change(1, .Min, 25.0)
+    assert g.parameter(1, .Max) == 35.0 && g.parameter(1, .Value) == 25.0
+    g.erase(0)
+    assert g.variables.len() == 1 && g.variables[0] == 1 && g.params.values[0] == 1.0 && g.params.values[1] == 25.0
+    g.erase(0)
+    assert g.variables.is_empty() && g.limits[1].high == 5.0
+}
+
+test "variable names are case-sensitive, sorted and shared across equations" {
+    let g = Graph {}
+    g.append()
+    g.rows[0].input.set("z*x+b+a")
+    g.submit(true)
+    assert g.names[g.variables[0]] == "a" && g.names[g.variables[2]] == "z"
+    g.change(g.variables[0], .Value, 4.0)
+    g.rows[1].input.set("a2*x+A+a_2")
+    g.submit(true)
+    assert g.variables.len() == 5
+    for (i, key) in [(0u64, "A"), (1u64, "a"), (2u64, "a_2"), (3u64, "b"), (4u64, "z")] {
+        assert g.names[g.variables[i]] == key
+    }
+    g.change(g.variables[0], .Value, 2.0)
+    g.change(g.variables[2], .Value, 3.0)
+    assert g.params.values[g.variables[1]] == 4.0
+    g.erase(0)
+    assert g.variables.len() == 2 && g.names[g.variables[1]] == "a_2"
+    let .Some(f) = g.rows[0].curve else { assert false; return }
+    assert f.evaluate(5.0, 0.0, g.params) == 20.0
+}
+
+test "graph numeric captions round across orders of magnitude" {
+    assert graph_number(-16.103395806272) == "-16.1034"
+    assert graph_number(-6.04632352941177) == "-6.04632"
+    assert graph_number(9.9999999) == "10"
+    assert graph_number(0.00012345678) == "0.000123457"
+    assert graph_number(0.000012345678) == "1.23457e-5"
+    assert graph_number(1e14) == "1e14"
+    assert graph_number(1e-320).ends_with("e-321")
+}
+
+test "submitted variable fields use six digits without rounding the underlying value" {
+    let g = Graph { point: "," }
+    let de = Numerals { point: ",", group: "." }
+    assert g.parameter_text(0, .Step) == "0,1"
+    g.enter_parameter(0, .Value, "1,234567", de)
+    assert g.params.values[0] == 1.234567 && g.parameter_text(0, .Value) == "1.23457"
+    g.enter_parameter(0, .Value, "3.2", de)
+    assert g.params.values[0] == 32.0
+    g.enter_parameter(0, .Value, "123456789", de)
+    assert g.parameter_text(0, .Value) == "1.23457E+08" && g.limits[0].high == 123456789.0
+    g.enter_parameter(0, .Value, "bad", de)
+    assert g.params.values[0] == 123456789.0
+    g.enter_parameter(0, .Step, "-2", de)
+    assert g.limits[0].step == 0.1 && g.parameter_text(0, .Step) == "0.1"
+    g.enter_parameter(0, .Step, "0,5", de)
+    assert g.limits[0].step == 0.5
+    g.enter_parameter(0, .Value, "1e-5", de)
+    assert g.parameter_text(0, .Value) == "1E-05"
+}
+
+test "variable sliders use the zero-based ticks and expose any value through automation" {
+    let g = Graph { variables: [0, 1], point: "," }
+    g.toggle_limits(0)
+    assert g.limits[0].expanded && !g.limits[1].expanded
+    g.toggle_limits(1)
+    assert !g.limits[0].expanded && g.limits[1].expanded
+    g.change(0, .Step, 2.0)
+    assert g.slider_key(0, 36) && g.params.values[0] == -5.0
+    for v in [-4.0f64, -2.0, 0.0, 2.0, 4.0, 5.0] {
+        assert g.slider_key(0, 39) && g.params.values[0] == v
+    }
+    assert g.slider_key(0, 37) && g.params.values[0] == 4.0
+    g.slide(0, 0.65)
+    assert g.params.values[0] == 2.0
+    g.range_value(0, -1e-10)
+    assert g.params.values[0] == -1e-10f32.to_f64()
+    g.range_value(0, 1.33)
+    assert g.parameter_text(0, .Value) == "1,33000004291534"
+    assert g.slider_key(0, 38) && g.params.values[0] == 4.0
+    assert g.slider_key(0, 35) && g.params.values[0] == 5.0
+}
+
+test "a trace follows the function at the zoom level and reports all fifteen decimal places" {
+    let grid = Grid { bounds: Bounds {}, w: 600, h: 600 }
+    let curve = formula("y=x^2-4") ?? { assert false; return }
+    let (a, b) = grid.trace(curve, Parameters {}, 419.1, 0.0)
+    let de = Numerals { point: ",", group: "." }
+    assert de.trace(a, b) == "(3,97, 11,760900000000000)"
+    assert de.trace(57.0 * 0.01, -1234.5) == "(0,57000000000000006, -1.234,500000000000000)"
+    let vertical = formula("x=2*y") ?? { assert false; return }
+    let small = Grid { bounds: Bounds { bottom: -1.0, top: 1.0 }, w: 600, h: 600 }
+    let (x, y) = small.trace(vertical, Parameters {}, 0.0, 262.5)
+    assert Numerals {}.trace(x, y) == "(0.25, 0.125000000000000)"
+}
+
+test "Enter numbers a blank row but leaving the placeholder alone does not" {
+    let g = Graph {}
+    g.append()
+    g.submit(false)
+    assert g.rows.len() == 1 && g.placeholder(0)
+    g.submit(true)
+    assert g.current == 1 && !g.placeholder(0) && g.placeholder(1)
+    g.rows[1].input.set(" ")
+    g.submit(true)
+    assert g.rows[1].error.is_none() && g.rows[1].curve.is_none() && g.placeholder(2)
+}
+
+test "a graph window is applied as a whole after correcting a bad bound" {
+    let original = Bounds {}
+    let e = GraphEditor {}
+    e.show_bounds(original)
+    for (i, text) in [(0u64, "12"), (2u64, "6"), (1u64, "x"), (1u64, "7,5")] {
+        e.start_bound(i)
+        e.value.set(text)
+        e.changing = .None
+        assert e.apply_bound(i, original).is_none()
+        assert e.bounds[1].invalid
+        assert e.bounds[0].invalid == (i != 1)
+    }
+    e.start_bound(1)
+    e.value.set("3.00e1")
+    e.changing = .None
+    let b = e.apply_bound(1, original) ?? { assert false; return }
+    assert b.left == 12.0 && b.right == 30.0 && b.bottom == 6.0 && b.top == 10.0
+    assert e.bounds[1].field.text == "3.00e1"
+    e.show_bounds(b)
+    assert e.bounds[1].field.text == "30"
+    e.start_bound(0)
+    assert e.value.caret == 0 && e.value.anchor == 0
+}
+
+test "tabbing through rounded graph bounds keeps the underlying precision" {
+    let b = Bounds { left: 2.34567891234567, right: 5000000000.0 }
+    let e = GraphEditor {}
+    e.show_bounds(b)
+    assert e.bounds[0].field.text == "2.34568" && e.bounds[1].field.text == "5e+09"
+    e.start_bound(0)
+    e.changing = .None
+    assert e.apply_bound(0, b).is_none()
+}

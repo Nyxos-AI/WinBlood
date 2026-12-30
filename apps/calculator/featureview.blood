@@ -1,0 +1,120 @@
+namespace calculator
+
+struct FeatureLine {
+    field: pane.Field
+    label: str
+}
+
+priv fn result_line(move text: str, move label: str = "") -> FeatureLine {
+    let field = pane.Field.new()
+    field.text = move text
+    FeatureLine { field, label }
+}
+
+struct Feature {
+    heading: str
+    lines: Vec<FeatureLine> = []
+    prose: bool = false
+    fills_row: bool = false
+    top: f32 = 0.0
+    height: f32 = 0.0
+}
+
+priv fn State.feature_name(mut s: State, key: str) -> str needs { win.Sys } {
+    let (en, de) = match key {
+        "Domain" => ("Domain", "Domäne")
+        "Range" => ("Range", "Bereich")
+        "XIntercept" => ("X-Intercept", "X-Achsenabschnitt")
+        "YIntercept" => ("Y-Intercept", "Y-Achsenabschnitt")
+        "InflectionPoints" => ("Inflection points", "Wendepunkte")
+        "VerticalAsymptotes" => ("Vertical asymptotes", "Vertikale Asymptoten")
+        "HorizontalAsymptotes" => ("Horizontal asymptotes", "Horizontale Asymptoten")
+        "ObliqueAsymptotes" => ("Oblique asymptotes", "Schräge Asymptoten")
+        "Parity" => ("Parity", "Parität")
+        "Periodicity" => ("Period", "Periode")
+        "Monotonicity" => ("Monotonicity", "Monotonie")
+        _ => (key.clone(), key.clone())
+    }
+    s.words.get(key, en, de)
+}
+
+priv fn State.absent_feature(mut s: State, key: str) -> str needs { win.Sys } {
+    let (en, de) = match key {
+        "Domain" => return s.words.get("KGFDomainNone", "The domain could not be calculated.", "Die Domäne konnte nicht berechnet werden.")
+        "Range" => return s.words.get("KGFRangeNone", "The range could not be calculated.", "Der Bereich konnte nicht berechnet werden.")
+        "XIntercept" => ("x-intercepts", "x-Achsenabschnitte")
+        "YIntercept" => ("y-intercepts", "y-Achsenabschnitte")
+        "Minima" => ("minima", "Minima")
+        "Maxima" => ("maxima", "Maxima")
+        "InflectionPoints" => ("inflection points", "Wendepunkte")
+        "VerticalAsymptotes" => ("vertical asymptotes", "vertikalen Asymptoten")
+        "HorizontalAsymptotes" => ("horizontal asymptotes", "horizontalen Asymptoten")
+        _ => ("oblique asymptotes", "schiefen Asymptoten")
+    }
+    s.words.get("KGF${key}None", "The function has no $en.", "Die Funktion hat keine $de.")
+}
+
+fn State.analyze_graph(mut s: State, mut p: pane.Pane<Spot>, row: u64) needs { win.Sys } {
+    let .Some(f) = s.graph.rows[row].curve else { return }
+    let features = f.features(s.graph.params)
+    s.editor.analysis = .Some(row)
+    s.editor.facts.clear()
+    s.graph.rows[row].input.anchor = 0
+    s.graph.rows[row].input.caret = 0
+    s.editor.current_fact = 0
+    s.editor.scroll = fluent.Scroll {}
+    p.focus = .Some(.Graph(.Back))
+    let .Some(a) = features else {
+        let why = if f.axis == .Implicit && f.relation == .Equal {
+            s.words.get("KGFVariableIsNotX", "Analysis requires a function of x, such as y=x.", "Die Analyse erfordert eine Funktion von x wie y=x.")
+        } else {
+            s.words.get("KGFAnalysisNotSupported", "Analysis is not supported for this function.", "Für diese Funktion wird keine Analyse unterstützt.")
+        }
+        s.editor.facts.push(Feature { heading: "", lines: [result_line(move why)], prose: true })
+        return
+    }
+    for (key, value) in [
+        ("Domain", a.domain.clone()), ("Range", a.range.clone()), ("XIntercept", a.zeros.clone()),
+        ("YIntercept", a.intercept.clone()), ("Minima", a.minima.clone()), ("Maxima", a.maxima.clone()),
+        ("InflectionPoints", a.inflections.clone()), ("VerticalAsymptotes", a.vertical.clone()),
+        ("HorizontalAsymptotes", a.horizontal.clone()), ("ObliqueAsymptotes", a.oblique.clone())
+    ] {
+        let item = Feature { heading: s.feature_name(key), prose: value == "" }
+        if item.prose { item.lines.push(result_line(s.absent_feature(key))) }
+        else { for line in value.lines() { item.lines.push(result_line(line.clone())) } }
+        s.editor.facts.push(move item)
+    }
+    let parity = match a.parity {
+        .Odd => s.words.get("KGFParityOdd", "The function is odd.", "Die Funktion ist ungerade.")
+        .Even => s.words.get("KGFParityEven", "The function is even.", "Die Funktion ist gerade.")
+        .Neither => s.words.get("KGFParityNeither", "The function is neither even nor odd.", "Die Funktion ist weder gerade noch ungerade.")
+        .Unknown => s.words.get("KGFParityUnknown", "The parity is unknown.", "Die Funktionsparität ist unbekannt.")
+    }
+    let heading = s.feature_name("Parity")
+    s.editor.facts.push(Feature { heading, lines: [result_line(move parity)], prose: true })
+    if a.period != "" {
+        let period = s.feature_name("Periodicity")
+        s.editor.facts.push(Feature { heading: period, lines: [result_line(a.period.clone())] })
+    }
+    let last = Feature { heading: s.feature_name("Monotonicity"), prose: a.changes.is_empty() }
+    for (span, direction) in a.changes {
+        let word = if direction < 0 { s.words.get("KGFMonotonicityDecreasing", "Decreasing", "Abnehmend") }
+                   else if direction > 0 { s.words.get("KGFMonotonicityIncreasing", "Increasing", "Zunehmend") }
+                   else { s.words.get("KGFMonotonicityConstant", "Constant", "Konstante") }
+        last.lines.push(result_line(span.clone(), move word))
+    }
+    if last.prose {
+        let error = s.words.get("KGFMonotonicityError", "Monotonicity could not be determined.", "Die Monotonie konnte nicht ermittelt werden.")
+        last.lines.push(result_line(move error))
+    }
+    s.editor.facts.push(move last)
+    if !a.complex.is_empty() {
+        let message = s.words.get("KGFTooComplexFeaturesError", "Calculator could not determine the following features.", "Der Rechner konnte folgende Merkmale nicht bestimmen.")
+        let list = ""
+        for key in a.complex {
+            if list != "" { list.push("; ") }
+            list.push(s.feature_name(key))
+        }
+        s.editor.facts.push(Feature { heading: "", lines: [result_line(move message), result_line(move list)], prose: true })
+    }
+}

@@ -1,0 +1,92 @@
+namespace calculator
+
+fn State.panel_item(s: State, panel: Panel, slot: u64) -> (Spot, str) {
+    if panel == .Bitwise {
+        let ops: [(Spot, str); 6] = [
+            (.Press(.Binary(.And)), "AND"), (.Press(.Binary(.Or)), "OR"), (.Press(.Unary(.Not)), "NOT")
+            (.Press(.Binary(.Nand)), "NAND"), (.Press(.Binary(.Nor)), "NOR"), (.Press(.Binary(.Xor)), "XOR")
+        ]
+        return ops[slot].clone()
+    }
+    if panel == .Inequalities {
+        return (.Graph(.Sign(slot)), SIGNS[slot].clone())
+    }
+    if panel == .Functions {
+        let functions: [(Spot, str); 6] = [
+            (.Press(.Unary(.Absolute)), "|x|"), (.Press(.Unary(.Floor)), "⌊x⌋")
+            (.Press(.Unary(.Ceil)), "⌈x⌉"), (.Random, "rand")
+            (.Press(.Unary(.Dms)), "→dms"), (.Press(.Unary(.Degrees)), "→deg")
+        ]
+        return functions[slot].clone()
+    }
+    if slot == 0 { return (.Inverse, "2ⁿᵈ") }
+    if slot == 4 { return (.Hyperbolic, "hyp") }
+    let angles: [Trig; 6] = [.Sin, .Cos, .Tan, .Sec, .Csc, .Cot]
+    let f = Function { kind: angles[slot - 1 - slot / 4], inverse: s.inverse, hyperbolic: s.hyperbolic }
+    (.Press(.Unary(.Trig(f))), f.symbol(.Degrees).replace("₀", ""))
+}
+
+// WinUI keeps the calculator in the automation tree behind a light-dismiss
+// flyout. Graphing also keeps keyboard focus and the caret in the equation.
+fn State.flyout(mut s: State, mut p: pane.Pane<Spot>, panel: Option<Panel>, at: pane.Rect, draw: (mut State, mut pane.Pane<Spot>) -> ()) needs { pane.Ink } {
+    if s.nav.page != .Graph || panel.is_none() { p.part() }
+    let _ = p.spot(pane.rect(0.0, 1.0, p.w, p.h - 1.0), .Dismiss)
+    if p.reading {
+        p.describe(.Dismiss, win.Control { focusable: false, class_name: "PopupRoot", automation_id: "Light Dismiss", name: s.words.get("", "Close", "Schließen") })
+    }
+    let t = s.theme
+    let elapsed = if t.animated && panel.is_none() { p.age(.Sheet) } else { 120.0f32 }
+    if elapsed < 120.0 { p.moves = true }
+    t.popup(mut p, at, at, std.num.min(elapsed / 120.0, 1.0), { mut p =>
+        p.round(at.within(1.0), 7.5, t.pick(0x66FFFFFF, 0x21000000))
+        let _ = p.spot(at, .Sheet)
+        if p.reading {
+            let automation_id = match panel {
+                .None => ""
+                .Some(.Trigonometry) => "Trigflyout"
+                .Some(.Functions) => "FuncFlyout"
+                .Some(.Bitwise) => "BitwiseFlyout"
+                .Some(.Shifts) => "BitShiftFlyout"
+                .Some(.Inequalities) => "InequalityFlyout"
+            }
+            p.describe(.Sheet, win.Control { role: .Pane, focusable: false, class_name: "Flyout", automation_id })
+        }
+        draw(mut s, mut p)
+    })
+}
+
+fn State.key_panel(mut s: State, mut p: pane.Pane<Spot>, panel: Panel, from: pane.Rect, mode: u64) needs { pane.Ink } {
+    let bitwise = panel == .Bitwise
+    let trig = panel == .Trigonometry
+    let graph = s.nav.page == .Graph
+    let columns = if trig { 4u64 } else if panel == .Inequalities { 5u64 } else { 3u64 }
+    let (cell, height, size, symbol) = match mode {
+        2u64 => (129.0f32, 96.0f32, 34.0f32, 38.0f32)
+        1u64 => (if bitwise { 138.5f32 } else { 120.0f32 }, 72.0f32, 20.0f32, 22.0f32)
+        _ => (64.5f32, 48.0f32, if bitwise || graph { 14.0f32 } else { 12.0f32 }, 16.0f32)
+    }
+    let rows = if graph && !trig { 1u64 } else { 2u64 }
+    let origin = if graph && p.w >= GRAPH_WIDE { chart_width(p.w) } else { 0.0f32 }
+    let width = std.num.min(p.w - origin - 8.0, std.f32.round(columns.to_f32() * cell) + 6.0)
+    let (start, end) = if graph { (origin + 3.0, p.w - width) } else { (4.0f32, p.w - width - 4.0) }
+    let left = std.num.clamp(from.x + (from.w - width) / 2.0, start, end)
+    let at = pane.rect(left, from.y + from.h + 1.0, width, height * rows.to_f32() + 6.0)
+    s.flyout(mut p, .Some(panel), at, { mut s, mut p =>
+        let x = divisions(left + 3.0, width - 6.0, columns, p.scale)
+        let y = at.y + 3.0
+        // The two mode toggles come first in the tab order.
+        let order = [0u64, 4, 1, 2, 3, 5, 6, 7]
+        for i in 0..rows * columns {
+            let slot = if trig { order[i] } else { i }
+            let (row, col) = (slot / columns, slot % columns)
+            let r = pane.rect(x[col], y + row.to_f32() * height, x[col + 1] - x[col], height).within(1.0)
+            let (action, text) = s.panel_item(panel, slot)
+            let on = action == .Inverse && s.inverse || action == .Hyperbolic && s.hyperbolic
+            let id = Spot.PanelKey(panel, slot)
+            let ink = s.cap(mut p, r, id, false, on, true)
+            if p.reading { s.read_panel_key(mut p, id, action, on) }
+            let font = if action == .Inverse { std.num.max(14.0, size) } else if panel == .Inequalities || panel == .Functions && action != .Random { symbol } else { size }
+            label(mut p, r, text, pane.Font { size: font, ..fluent.BODY }, ink)
+        }
+    })
+}

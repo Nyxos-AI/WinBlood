@@ -1,0 +1,171 @@
+namespace calculator
+
+@derive(Copy, Eq)
+enum Period { Month, Year, Decade }
+
+@derive(Copy)
+struct Calendar {
+    at: fluent.Date
+    to: bool = false
+    period: Period = .Month
+    selected: bool = false
+    anchor: Option<fluent.Date> = .None
+    scroll: fluent.Scroll = fluent.Scroll {}
+    fraction: f32 = 0.0
+    first: i32 = 0
+}
+
+fn Calendar.label(c: Calendar) -> str needs { win.Sys } {
+    let decade = c.at.year / 10 * 10
+    match c.period {
+        .Month => c.at.format(win.locale(0x1006))
+        .Year => "${c.at.year}"
+        .Decade => "$decade - ${decade + 9}"
+    }
+}
+
+fn Calendar.begin(c: Calendar) -> i32 {
+    let start = fluent.Date { day: 1, ..c.at }.ordinal()
+    start - (start + 7 - c.first) % 7
+}
+
+/// The virtual grid starts in January 1601. Round row positions before
+/// subtracting the scroll offset, especially for alternating 72 and 73 pixel rows.
+fn Calendar.row(c: Calendar) -> i32 {
+    match c.period {
+        .Month => (c.begin() + 6) / 7
+        .Year => (c.at.year - 1601) * 3
+        .Decade => std.num.max(0, c.at.year / 10 * 10 - 1601) / 4
+    }
+}
+
+fn Calendar.line(c: Calendar) -> f32 { if c.period == .Month { 42.0 } else { 72.5 } }
+
+fn Calendar.position(c: Calendar) -> f32 { std.f32.round(c.row().to_f32() * c.line()) }
+
+fn Calendar.wheel(mut c: Calendar, by: f32, now: u64) {
+    if by == 0.0 { return }
+    let h = if c.period == .Month { 252.0f32 } else { 290.0f32 }
+    let rows = match c.period {
+        .Month => {
+            let last = fluent.Date { year: 9999, month: 12, day: 31 }.ordinal()
+            (last + (7 - c.first) % 7) / 7 + 1
+        }
+        .Year => 8399 * 3
+        .Decade => 2100
+    }
+    let to = if c.scroll.at == 0 { c.position() } else { c.scroll.to }
+    let from = if c.scroll.at == 0 { to } else { c.scroll.place(now) }
+    // Windows rounds a burst of detents together and rounds halves toward zero.
+    let distance = by * h * 3.0 / 20.0
+    if c.scroll.at != 0 && now - c.scroll.at < 250 { distance += c.fraction }
+    let step = if distance < 0.0 { std.f32.floor(distance + 0.5) } else { std.f32.ceil(distance - 0.5) }
+    c.fraction = distance - step
+    let end = rows.to_f32() * c.line() - h
+    c.scroll = fluent.Scroll { from, to: std.num.clamp(to + step, 0.0, end), at: now }
+}
+
+/// The heading follows the middle cell as the grid scrolls under it.
+fn Calendar.showing(c: Calendar, row: i32) -> Calendar {
+    let move_by = row - c.row()
+    if move_by == 0 { return c }
+    let index = if c.period == .Month { move_by * 7 + 24 } else { move_by * 4 + 10 }
+    Calendar { at: c.cell(index) ?? c.at, ..c }
+}
+
+priv fn Calendar.settle(mut c: Calendar) {
+    if c.scroll.at == 0 { return }
+    c.at = c.showing((c.scroll.to / c.line()).to_i32()).at
+    c.scroll = fluent.Scroll {}
+}
+
+/// A day in a six-week grid or a month or year in four rows of four.
+fn Calendar.cell(c: Calendar, i: i32) -> Option<fluent.Date> {
+    match c.period {
+        .Month => fluent.Date.from_ordinal(c.begin() + i)
+        .Year => c.at.add_months(1 - c.at.month + i)
+        .Decade => {
+            let year = 1601 + 4 * c.row() + i
+            c.at.add_months((year - c.at.year) * 12)
+        }
+    }
+}
+
+fn Calendar.page(c: Calendar, by: i32) -> Option<fluent.Date> {
+    c.at.add_months(by * match c.period { .Month => 1, .Year => 12, .Decade => 120 })
+}
+
+/// Paging with the header leaves keyboard focus on its previous date.
+fn Calendar.browse(mut c: Calendar, by: i32) {
+    c.settle()
+    let next = c.page(by) ?? { return }
+    let old = c.anchor ?? c.at
+    c.go(next)
+    c.anchor = .Some(old)
+}
+
+fn Calendar.cursor(c: Calendar) -> fluent.Date {
+    let previous = c.anchor ?? { return c.at }
+    if c.period != .Month { return c.at }
+    let i = previous.ordinal() - c.begin()
+    if i >= -7 && i < 49 { previous } else { c.at }
+}
+
+fn Calendar.advance(c: Calendar, by: i32) -> Option<fluent.Date> {
+    match c.period {
+        .Month => c.at.add_days(by)
+        .Year => c.at.add_months(by)
+        .Decade => c.at.add_months(12 * by)
+    }
+}
+
+fn Calendar.edge(c: Calendar, end: bool) -> fluent.Date {
+    match c.period {
+        .Month => fluent.Date { day: if end { c.at.month_days() } else { 1 }, ..c.at }
+        .Year => c.at.add_months((if end { 12 } else { 1 }) - c.at.month) ?? c.at
+        .Decade => {
+            let year = std.num.max(1601, c.at.year / 10 * 10 + if end { 9 } else { 0 })
+            c.at.add_months(12 * (year - c.at.year)) ?? c.at
+        }
+    }
+}
+
+fn Calendar.near(c: Calendar, d: fluent.Date) -> bool {
+    match c.period {
+        .Month => c.at.year == d.year && c.at.month == d.month
+        .Year => c.at.year == d.year
+        .Decade => c.at.year / 10 == d.year / 10
+    }
+}
+
+fn Calendar.matches(c: Calendar, a: fluent.Date, b: fluent.Date) -> bool {
+    if a.year != b.year { return false }
+    if c.period == .Decade { return true }
+    a.month == b.month && (c.period == .Year || a.day == b.day)
+}
+
+fn Calendar.up(mut c: Calendar) {
+    c.settle()
+    c.anchor = .None
+    c.period = if c.period == .Month { .Year } else { .Decade }
+}
+
+/// Moving between months starts at day one. Going straight back down
+/// without changing the month returns to the day that had focus.
+fn Calendar.go(mut c: Calendar, d: fluent.Date) {
+    c.scroll = fluent.Scroll {}
+    c.anchor = .None
+    if c.matches(c.at, d) { return }
+    c.at = match c.period {
+        .Month => d
+        .Year => fluent.Date { day: 1, ..d }
+        .Decade => fluent.Date { day: 1, month: 1, ..d }
+    }
+}
+
+fn Calendar.choose(mut c: Calendar, d: fluent.Date) -> bool {
+    c.go(d)
+    if c.period == .Month { c.selected = true; return true }
+    c.period = if c.period == .Decade { .Year } else { .Month }
+    false
+}

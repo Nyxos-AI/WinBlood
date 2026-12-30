@@ -1,0 +1,161 @@
+/// Function analysis works from coefficients, independent of the current view.
+/// Coefficients are in ascending powers of x. The zero polynomial is empty.
+namespace calculator
+
+struct Polynomial { parts: Vec<f64> = [] }
+
+priv fn polynomial(move parts: Vec<f64>) -> Polynomial {
+    let n = parts.len()
+    while n > 0 && parts[n - 1] == 0.0 { n -= 1 }
+    parts.truncate(n)
+    Polynomial { parts }
+}
+
+fn Polynomial.degree(p: Polynomial) -> i32 { p.parts.len().to_i32() - 1 }
+fn Polynomial.at(p: Polynomial, i: u64) -> f64 { if i < p.parts.len() { p.parts[i] } else { 0.0 } }
+fn Polynomial.leading(p: Polynomial) -> f64 { if p.parts.is_empty() { 0.0 } else { p.parts[p.parts.len() - 1] } }
+
+fn Polynomial.plus(p: Polynomial, q: Polynomial, factor: f64 = 1.0) -> Polynomial {
+    let n = std.num.max(p.parts.len(), q.parts.len())
+    polynomial([p.at(i) + factor * q.at(i) for i in 0..n])
+}
+
+fn Polynomial.times(p: Polynomial, q: Polynomial) -> Polynomial {
+    let out = Vec.filled(p.parts.len() + q.parts.len(), 0.0f64)
+    for i in 0..p.parts.len() {
+        for j in 0..q.parts.len() { out[i + j] += p.parts[i] * q.parts[j] }
+    }
+    polynomial(out)
+}
+
+fn Polynomial.derivative(p: Polynomial) -> Polynomial {
+    polynomial([p.parts[i] * i.to_f64() for i in 1..p.parts.len()])
+}
+
+fn Polynomial.value(p: Polynomial, x: f64) -> f64 {
+    let (n, v) = (p.parts.len(), 0.0f64)
+    while n > 0 {
+        n -= 1
+        v = x * v + p.parts[n]
+    }
+    v
+}
+
+fn Polynomial.vanishes(p: Polynomial, x: f64) -> bool {
+    let (n, scale) = (p.parts.len(), 0.0f64)
+    while n > 0 {
+        n -= 1
+        scale = scale * std.f64.abs(x) + std.f64.abs(p.parts[n])
+    }
+    std.f64.abs(p.value(x)) <= 1e-12 * scale
+}
+
+/// Between consecutive roots of the derivative there can be at most one
+/// crossing. Check the boundaries as well, to find roots of even multiplicity.
+fn Polynomial.roots(p: Polynomial) -> Vec<f64> {
+    let result: Vec<f64> = []
+    if p.degree() < 1 { return result }
+    if p.degree() == 1 { return [-p.parts[0] / p.parts[1]] }
+    let limit = 1.0f64
+    for v in p.parts { limit = std.f64.max(limit, 1.0 + std.f64.abs(v / p.leading())) }
+    let cuts = p.derivative().roots()
+    cuts.push(limit)
+    let (a, on_root) = (-limit, false)
+    for b in cuts {
+        if b <= a || b > limit { continue }
+        let at_root = p.vanishes(b)
+        let negative = p.value(a) < 0.0
+        if !on_root && !at_root && negative != (p.value(b) < 0.0) {
+            let (lo, hi) = (a, b)
+            for _ in 0..96 {
+                // A zero derivative at the origin must remain exact for the parent polynomial.
+                let mid = if lo < 0.0 && hi > 0.0 { 0.0f64 } else { 0.5 * (lo + hi) }
+                if mid == lo || mid == hi { break }
+                let y = p.value(mid)
+                if y == 0.0 { lo = mid; hi = mid; break }
+                if negative == (y < 0.0) { lo = mid } else { hi = mid }
+            }
+            result.push(0.5 * (lo + hi))
+        }
+        if at_root { result.push(b) }
+        a = b
+        on_root = at_root
+    }
+    result
+}
+
+struct Quotient { n: Polynomial, d: Polynomial }
+
+priv fn whole(move n: Polynomial) -> Quotient { Quotient { n, d: polynomial([1.0]) } }
+
+priv fn Quotient.times(a: Quotient, b: Quotient) -> Quotient {
+    Quotient { n: a.n.times(b.n), d: a.d.times(b.d) }
+}
+
+priv fn Quotient.combine(a: Quotient, b: Quotient, op: Binary) -> Option<Quotient> {
+    let q = match op {
+        .Add | .Subtract => {
+            let n = a.n.times(b.d).plus(b.n.times(a.d), if op == .Add { 1.0 } else { -1.0 })
+            Quotient { n, d: a.d.times(b.d) }
+        }
+        .Multiply => a.times(b)
+        .Divide => Quotient { n: a.n.times(b.d), d: a.d.times(b.n) }
+        .Power => {
+            if b.d.degree() != 0 || b.n.degree() > 0 { return .None }
+            let exponent = b.n.at(0) / b.d.at(0)
+            if std.f64.abs(exponent) > 12.0 || std.f64.floor(exponent) != exponent { return .None }
+            let out = whole(polynomial([1.0]))
+            for _ in 0..std.f64.abs(exponent).to_u64() {
+                out = out.times(a)
+                if out.n.degree() > 12 || out.d.degree() > 12 { return .None }
+            }
+            if exponent < 0.0 { Quotient { n: out.d, d: out.n } } else { out }
+        }
+        _ => { return .None }
+    }
+    if q.d.degree() < 0 || q.n.degree() > 12 || q.d.degree() > 12 { return .None }
+    for v in q.n.parts { if !std.f64.is_finite(v) { return .None } }
+    for v in q.d.parts { if !std.f64.is_finite(v) { return .None } }
+    .Some(q)
+}
+
+/// For a plane quadratic substitute x=t³ and y=t⁴. The six terms occupy
+/// distinct powers 0, 3, 4, 6, 7 and 8. Every higher order term starts at 9.
+fn polynomial_parts(code: [Instruction], params: Parameters, plane: bool = false) -> Option<Vec<Quotient>> {
+    let stack: Vec<Quotient> = []
+    for instruction in code {
+        let q = match instruction {
+            .X | .Y => {
+                if !plane { whole(polynomial([0.0, 1.0])) }
+                else if instruction is .X { whole(polynomial([0.0, 0.0, 0.0, 1.0])) }
+                else { whole(polynomial([0.0, 0.0, 0.0, 0.0, 1.0])) }
+            }
+            .Literal(v) => whole(polynomial([v]))
+            .Parameter(i) => whole(polynomial([params.values[i]]))
+            .Unary(.Negate) => {
+                let a = stack.pop() ?? { return .None }
+                a.n = a.n.times(polynomial([-1.0]))
+                a
+            }
+            .Unary(.Square) => {
+                let a = stack.pop() ?? { return .None }
+                a.combine(a, .Multiply) ?? { return .None }
+            }
+            .Binary(op) => {
+                let b = stack.pop() ?? { return .None }
+                let a = stack.pop() ?? { return .None }
+                a.combine(b, op) ?? { return .None }
+            }
+            _ => { return .None }
+        }
+        if plane && (q.d.degree() != 0 || q.n.degree() > 8) { return .None }
+        stack.push(q)
+    }
+    .Some(move stack)
+}
+
+fn Formula.quotient(f: Formula, params: Parameters) -> Option<Quotient> {
+    if f.axis == .Implicit { return .None }
+    let parts = polynomial_parts(f.code, params) ?? { return .None }
+    (try parts.pop()).ok()
+}

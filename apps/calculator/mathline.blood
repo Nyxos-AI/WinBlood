@@ -1,0 +1,416 @@
+namespace calculator
+
+const MATH: pane.Font = pane.Font { face: fluent.FACES + 2, size: 14.0 }
+const VARIABLE: pane.Font = pane.Font { face: fluent.FACES + 3, size: 16.0 }
+
+priv struct Mark {
+    sign: Sign
+    left: f32 = 0.0
+    up: f32 = 0.0
+    size: f32 = 14.0
+    text: str
+    width: f32 = 0.0
+    bar: f32 = 0.0
+    stretch: f32 = 0.0
+    // At a fraction bar the preceding character is in the numerator.
+    stop: Option<(f32, f32)> = .None
+}
+
+priv fn Mark.caret(mark: Mark) -> (f32, f32) {
+    let (dx, dy) = mark.stop ?? (0.0f32, 0.0f32)
+    (mark.left + dx, mark.up + dy)
+}
+
+@derive(Copy)
+priv struct Span {
+    start: u64
+    end: u64
+    width: f32 = 0.0
+    above: f32
+    below: f32
+}
+
+struct MathLine {
+    priv marks: Vec<Mark> = []
+    priv rows: Vec<Span> = []
+    priv bytes: u64
+    priv literal: bool
+    priv result: bool
+    width: f32 = 0.0
+    height: f32 = 0.0
+    priv axis: f32 = 0.0
+}
+
+priv fn math_symbol(c: u32) -> str {
+    if c == 0 || c == 0x2061 { return "" }
+    if c <= 0xFFFF { return win.narrow([c.to_u16()]) }
+    let v = c - 0x10000
+    win.narrow([(0xD800 + (v >> 10)).to_u16(), (0xDC00 + (v & 1023)).to_u16()])
+}
+
+priv fn operator_space(c: u32) -> f32 {
+    match c {
+        61u32 | 0x2264 | 0x2265 | 0x2260 | 0x2208 | 60 | 62 => 3.9
+        43u32 | 0x2212 => 3.5
+        0x2217u32 | 0x22C5 | 0x222A | 0x2216 => 2.5
+        _ => 0.0
+    }
+}
+
+priv fn MathLine.shift(mut line: MathLine, span: Span, dx: f32, up: f32) {
+    for i in span.start..span.end {
+        line.marks[i].left += dx
+        line.marks[i].up += up
+    }
+}
+
+priv fn MathLine.place_mark(mut line: MathLine, mut p: pane.Pane<Spot>, i: u64, x: f32, size: f32) -> f32 needs { pane.Ink } {
+    let width = p.width(line.marks[i].text, pane.Font { size, ..MATH })
+    line.marks[i].size = size
+    line.marks[i].left = x
+    line.marks[i].width = width
+    width
+}
+
+priv fn Span.reach(mut s: Span, above: f32, below: f32) {
+    s.above = std.num.max(s.above, above)
+    s.below = std.num.max(s.below, below)
+}
+
+/// Stretches the brackets at `open` and `close` to what is between them, and says how much wider each becomes.
+priv fn MathLine.stretch(mut line: MathLine, mut inner: Span, open: u64, close: u64, size: f32, display: bool) -> f32 {
+    let k = size / MATH.size
+    let high = inner.above + inner.below
+    let compact = !display && inner.above >= size && high <= 24.0 * k
+    if !compact && high <= 24.0 * k { return 0.0 }
+    let tall = high > 31.0 * k
+    let h = if tall { std.num.max(36.0 * k, high - 2.0 * k) } else { 23.0 * k }
+    let more = if compact { k } else if tall && line.marks[open].sign.glyph != '[' && inner.width >= 4.0 * size { 5.0 * k } else { 3.5 * k }
+    let half = h / 2.0 + k
+    if compact { inner.reach(18.0 * k, 14.0 * k) }
+    else if inner.above > half && inner.below < half {
+        // A tall numerator raises the brackets relative to the fraction bar.
+        inner.above += half - inner.below
+        line.marks[open].up = (inner.above - inner.below) / 2.0
+        line.marks[close].up = line.marks[open].up
+    } else { inner.reach(half, half) }
+    for i in [open, close] {
+        line.marks[i].width += more
+        line.marks[i].stretch = h
+    }
+    more
+}
+
+/// The arguments of a math object have independent baselines. Measure them
+/// before shifting their marks into the surrounding expression.
+priv fn MathLine.span(mut line: MathLine, mut p: pane.Pane<Spot>, start: u64, size: f32, display: bool, breakable: bool = false) -> Span needs { pane.Ink } {
+    let k = size / MATH.size
+    let small = std.num.max(8.0, size * 0.73)
+    let out = Span { start, end: start, above: 8.0 * k, below: 8.0 * k }
+    let unary = !breakable || start == 0
+    let short = true
+    let i = start
+    while i < line.marks.len() {
+        let s = line.marks[i].sign
+        if s.part is .End | .Split { break }
+        // Only a top-level operator can start a continuation line.
+        if breakable && i > start && s.part == .Text && (s.glyph is '=' | '∪' | '∖' | '∈' | '≠' || !unary && s.glyph is '+' | '−') { break }
+        let x = out.width
+        if s.part == .Text {
+            // A lowercase numerator without ascenders needs less headroom.
+            if !(plain_letter(s.glyph) is 'π' | 'a' | 'c' | 'e' | 'g' | 'm' | 'n' | 'o' | 'p' | 'q' | 'r' | 's' | 'u' | 'v' | 'w' | 'x' | 'y' | 'z') { short = false }
+            let space = if line.literal || size < MATH.size || unary && (s.glyph == 0x2212 || s.glyph == 43) { 0.0f32 } else { operator_space(s.glyph) }
+            if line.literal && s.glyph == '^' {
+                line.marks[i].text = "↑"
+                line.marks[i].up = 3.0
+                out.width += line.place_mark(mut p, i, x, small)
+            } else { out.width += 2.0 * space + line.place_mark(mut p, i, x + space, size) }
+            if line.result && s.glyph == ';' { out.width += 2.4 * k }
+            if line.result && s.glyph == ',' {
+                let digits = i > start && i + 1 < line.marks.len()
+                             && decimal_digit(line.marks[i - 1].sign.glyph) && decimal_digit(line.marks[i + 1].sign.glyph)
+                if !digits { out.width += 1.6 * k }
+            }
+            unary = space > 0.0 || s.glyph is '(' | '^' | '/' | ',' | ';'
+            i += 1
+            continue
+        }
+        short = false
+        let left = line.place_mark(mut p, i, x, size)
+        let a = line.span(mut p, i + 1, if s.part == .Radical { std.num.max(8.0, size * 0.6) } else { size }, display && s.part != .Fraction)
+        let split = a.end
+        if s.part == .Pair {
+            let right = line.place_mark(mut p, split, x, size)
+            if s.glyph is '(' | '[' {
+                let more = line.stretch(mut a, i, split, size, display)
+                left += more
+                right += more
+            }
+            line.shift(a, x + left, 0.0)
+            line.marks[split].left = x + left + a.width
+            out.width += left + a.width + right
+            out.reach(a.above, a.below)
+            i = split + 1
+        } else {
+            let b = line.span(mut p, split + 1, if s.part is .Power | .Subscript { small } else { size }, display && s.part == .Radical)
+            if b.start == b.end { b.width = small * 0.7 }
+            match s.part {
+                .Fraction => {
+                    // Cambria Math uses tighter shifts inside a fraction or script.
+                    let above = if !display { 8.2f32 } else if a.above > 12.0 * k { 10.6f32 } else { 12.0f32 }
+                    let clearance = if display { 1.0f32 } else { -0.5f32 }
+                    let w = std.num.max(a.width, b.width) + if display { 0.0 } else { 2.0 * k }
+                    if line.result && w < size && i > start && line.marks[i - 1].sign.glyph == '−' {
+                        x += 2.0 * k
+                        out.width += 2.0 * k
+                    }
+                    let top = std.num.max(above * k, a.below + clearance * k)
+                    let bottom = if display { std.num.max(8.0 * k, b.above) } else { std.num.max(7.04 * k, b.above + clearance * k) }
+                    line.shift(a, x + (w - a.width) / 2.0, top)
+                    line.shift(b, x + (w - b.width) / 2.0, -bottom)
+                    line.marks[split].left = x
+                    line.marks[split].bar = w
+                    line.marks[split].stop = .Some(((w + a.width) / 2.0, top))
+                    line.marks[b.end].stop = .Some((if b.start == b.end { -w } else { (b.width - w) / 2.0 }, -bottom))
+                    let gap = if !display && b.width > size { 1.0f32 } else { 2.0f32 }
+                    out.reach(top + a.above - 2.0 * k, bottom + b.below - gap * k)
+                    out.width += w
+                }
+                .Power | .Subscript => {
+                    let up = if s.part == .Subscript { -2.86 * k }
+                             else if display && b.below > 8.0 * k { b.below - 3.0 * k }
+                             else { std.num.max(4.2 * k, a.above - b.below + 2.0 * k) }
+                    let gap = if s.part == .Subscript { 0.6 * k } else { k }
+                    line.shift(a, x, 0.0)
+                    line.marks[split].left = x + a.width
+                    line.shift(b, x + a.width + gap, up)
+                    line.marks[b.end].stop = .Some((if b.start == b.end { -b.width } else { 0.0f32 }, up))
+                    out.reach(up + b.above - k, a.below)
+                    out.width += a.width + gap + b.width
+                }
+                .Radical => {
+                    let index = if a.width > 0.0 { std.num.max(2.0 * k, a.width - 4.0 * k) } else { 0.0f32 }
+                    line.marks[i].left += index
+                    line.shift(a, x, 7.0 * k)
+                    line.shift(b, x + left + index, 0.0)
+                    line.marks[split].left = x + left + index - k
+                    line.marks[split].bar = b.width + 2.0 * k
+                    let bar = std.num.max(7.0 * k, b.above + if display { k } else { -k })
+                    line.marks[split].up = bar
+                    out.reach(if display { bar + 2.0 * k } else { std.num.max(12.0 * k, bar + 4.0 * k) }, b.below)
+                    out.width += left + b.width + index
+                }
+                _ => {}
+            }
+            line.marks[b.end].left = out.width
+            i = b.end + 1
+        }
+        unary = false
+    }
+    out.end = i
+    if short { out.above = 5.0 * k }
+    out
+}
+
+priv fn Span.height(span: Span) -> f32 {
+    std.num.max(16.0, std.f32.round(span.above + span.below))
+}
+
+priv fn Span.baseline(span: Span) -> f32 {
+    let h = span.height()
+    if h < 19.0 { 8.0 } else { std.f32.round(span.above) }
+}
+
+fn math_line(mut p: pane.Pane<Spot>, n: Notation, result: bool = false, width: f32 = 0.0) -> MathLine needs { pane.Ink } {
+    let line = MathLine { bytes: n.bytes, literal: n.literal, result }
+    for sign in n.signs { line.marks.push(Mark { sign, text: math_symbol(sign.glyph) }) }
+    let row = line.span(mut p, 0, MATH.size, true, width > 0.0)
+    while width > 0.0 && row.end < line.marks.len() {
+        let term = line.span(mut p, row.end, MATH.size, true, true)
+        if term.start == term.end { break }
+        if row.width + term.width > width {
+            line.rows.push(row)
+            let space = line.marks[term.start].left
+            line.shift(term, -space, 0.0)
+            term.width -= space
+            // Adjacent rows share the one-point external leading.
+            term.below -= 1.0
+            row = term
+        } else {
+            line.shift(term, row.width, 0.0)
+            row.width += term.width
+            row.reach(term.above, term.below)
+            row.end = term.end
+        }
+    }
+    line.rows.push(row)
+    // The final caret is on the last row. Express every mark's rise from that baseline.
+    for part in line.rows {
+        line.width = std.num.max(line.width, part.width)
+        line.height += part.height()
+    }
+    let baseline = line.height - row.height() + row.baseline()
+    line.axis = baseline - std.f32.ceil(line.height / 2.0)
+    let top = 0.0f32
+    for i in 0..line.rows.len() - 1 {
+        let part = line.rows[i]
+        line.shift(part, 0.0, baseline - top - part.baseline())
+        top += part.height()
+    }
+    line
+}
+
+priv fn MathLine.index(line: MathLine, byte: u64) -> u64 {
+    if byte == line.bytes { return line.marks.len() }
+    for i in 0..line.marks.len() { if line.marks[i].sign.byte >= byte { return i } }
+    line.marks.len()
+}
+
+priv fn MathLine.place(line: MathLine, byte: u64) -> f32 {
+    let i = line.index(byte)
+    if i == line.marks.len() { line.rows[line.rows.len() - 1].width } else { line.marks[i].caret().0 }
+}
+
+priv fn MathLine.offset(line: MathLine, caret: u64, width: f32) -> f32 {
+    if line.rows.len() > 1 { return 0.0 }
+    std.num.max(0.0, line.place(caret) - width + 2.0)
+}
+
+fn MathLine.point(line: MathLine, mut field: pane.Field, x: f32, y: f32, width: f32, extend: bool) {
+    let target = x + line.offset(field.caret, width)
+    let top = -std.f32.ceil(line.height / 2.0)
+    let row = line.rows[0]
+    for i in 1..line.rows.len() {
+        if y < top + row.height() { break }
+        top += row.height()
+        row = line.rows[i]
+    }
+    let dy = y - top - row.baseline()
+    let best = (target - row.width) * (target - row.width) + dy * dy
+    field.caret = if row.end == line.marks.len() { field.text.len() } else { line.marks[row.end].sign.byte }
+    for i in row.start..row.end {
+        let mark = line.marks[i]
+        let (left, up) = mark.caret()
+        let (dx, dy) = (target - left, y - line.axis + up)
+        let distance = dx * dx + dy * dy
+        if distance < best {
+            field.caret = mark.sign.byte
+            best = distance
+        }
+    }
+    if !extend { field.anchor = field.caret }
+}
+
+// UI Automation offsets count UTF-16 units. The source and undo history use bytes.
+fn MathLine.read(line: MathLine, mut p: pane.Pane<Spot>, id: Spot, at: pane.Rect, move control: win.Control, mut field: pane.Field, editing: bool, ink: u32) {
+    let text = std.bytes.Bytes.new()
+    let story = win.Story { family: "Cambria Math", style: win.TextStyle { color: ink } }
+    let unit = 0u32
+    for mark in line.marks {
+        let c = mark.sign.unit()
+        let _ = text.push_scalar(c)
+        story.stops.push(win.TextStop { offset: unit, x: mark.caret().0 })
+        unit += if c > 0xFFFF { 2u32 } else { 1u32 }
+    }
+    story.stops.push(win.TextStop { offset: unit, x: line.rows[line.rows.len() - 1].width })
+    while p.text_request(id) is .Some(request) {
+        if request.action != .Select { continue }
+        let (a, b) = (0u64, 0u64)
+        for j in 0..line.marks.len() {
+            let stop = story.stops[j].offset
+            let next = if j + 1 == line.marks.len() { field.text.len() } else { line.marks[j + 1].sign.byte }
+            if stop < request.from { a = next }
+            if stop < request.to { b = next }
+        }
+        field.anchor = a
+        field.caret = b
+    }
+    let anchor = story.stops[line.index(field.anchor)].offset
+    let caret = story.stops[line.index(field.caret)].offset
+    story.selection = .Some((anchor, caret))
+    let origin = at.x - line.offset(if editing { field.caret } else { 0u64 }, at.w)
+    for stop in mut story.stops { stop.x = (origin + stop.x) * p.scale }
+    let y = at.y + std.f32.floor((at.h - line.height) / 2.0)
+    for i in 0..line.rows.len() {
+        let row = line.rows[i]
+        let (first, last) = (row.start + i, row.end + i)
+        let (from, to) = (story.stops[first].offset, story.stops[last].offset)
+        let edge = (origin + row.width) * p.scale
+        if i + 1 < line.rows.len() {
+            // The same offset ends this row and starts the next at the left margin.
+            let _ = story.stops.insert(last, win.TextStop { offset: to, x: edge }) ?? {}
+        }
+        let bounds = win.Rect { left: win.px(origin, p.scale), top: win.px(y, p.scale),
+                                right: std.f32.round(edge).to_i32(), bottom: win.px(y + row.height(), p.scale) }
+        story.rows.push(win.TextRow { from, to, at: bounds, first: first.to_u32(), count: (last + 1 - first).to_u32() })
+        y += row.height()
+    }
+    control.role = .Edit
+    control.class_name = "RichEditBox"
+    control.value_pattern = false
+    control.value = std.bytes.Bytes.into_str(move text) ?? ""
+    p.describe(id, move control)
+    p.story(id, move story)
+}
+
+priv fn Mark.bracket(mark: Mark, mut p: pane.Pane<Spot>, x: f32, middle: f32, color: u32) {
+    let sign = if mark.sign.part == .Pair { 1.0f32 } else { -1.0f32 }
+    let left = if sign > 0.0 { x + 1.5 } else { x + mark.width - 1.5 }
+    let w = sign * std.num.max(3.75, mark.width - 4.5)
+    let h = mark.stretch / 2.0
+    if mark.sign.glyph is '[' | ']' {
+        p.line([(left + w, middle - h), (left, middle - h), (left, middle + h), (left + w, middle + h)], 1.0, color)
+    } else {
+        let arc: [(f32, f32); 13] = [(0.0, 0.0); 13]
+        for j in 0..13u64 {
+            let v = (j.to_f32() - 6.0) / 6.0
+            arc[j] = (left + w * v * v, middle + h * v)
+        }
+        p.line(arc, 1.0, color)
+    }
+}
+
+fn MathLine.draw(line: MathLine, mut p: pane.Pane<Spot>, at: pane.Rect, ink: u32, accent: u32, selection: Option<(u64, u64)>, lit: u64) needs { pane.Ink } {
+    let (caret, anchor) = selection ?? (0u64, 0u64)
+    let (a, b) = (std.num.min(caret, anchor), std.num.max(caret, anchor))
+    let origin = at.x - line.offset(caret, at.w)
+    let middle = at.y + at.h / 2.0
+    let y = middle + line.axis
+    p.within(at, { mut p =>
+        let start = line.place(a)
+        let all = a == 0 && b > 0 && b == line.bytes
+        if all {
+            let top = middle - std.f32.ceil(line.height / 2.0)
+            for row in line.rows {
+                p.fill(pane.rect(origin, top, row.width + 4.0, row.height()), accent)
+                top += row.height()
+            }
+        } else if a < b && line.rows.len() == 1 && line.index(a) < line.marks.len() && line.marks[line.index(a)].sign.unit() == 0xFDD0 && line.place(b) > start {
+            p.fill(pane.rect(origin + start, middle - std.f32.ceil(line.height / 2.0), line.place(b) - start, line.height), accent)
+        } else if a < b {
+            // A selection in the numerator can end to the left of where it began.
+            for mark in line.marks {
+                if mark.sign.byte < a || mark.sign.byte >= b { continue }
+                if mark.width > 0.0 { p.fill(pane.rect(origin + mark.left, y - mark.up - mark.size / 2.0, mark.width, mark.size + 1.0), accent) }
+                if mark.bar > 0.0 { p.fill(pane.rect(origin + mark.left, y - mark.up - 1.0, mark.bar, 3.0), accent) }
+            }
+        }
+        for mark in line.marks {
+            let selected = all || a <= mark.sign.byte && mark.sign.byte < b
+            let color = if selected { 0xFFFFFFFFu32 } else { ink }
+            let x = origin + mark.left
+            let top = y - mark.up
+            if mark.bar > 0.0 { p.fill(pane.rect(x, top, mark.bar, 1.0), color) }
+            if mark.stretch > 0.0 { mark.bracket(mut p, x, top, color); continue }
+            if mark.text == "" { continue }
+            let font = pane.Font { size: mark.size, ..MATH }
+            let baseline = if mark.size < MATH.size { 0.46f32 } else { 0.58f32 }
+            p.text(mark.text, font, color, pane.rect(x, top - mark.size * baseline, mark.width + 3.0, 1.25 * mark.size))
+        }
+        if selection.is_some() && a == b {
+            let i = line.index(caret)
+            let up = if !line.literal && i < line.marks.len() { line.marks[i].caret().1 } else { 0.0f32 }
+            p.caret(pane.rect(origin + start, y - up - MATH.size / 2.0, 1.0, MATH.size), ink, lit)
+        }
+    })
+}

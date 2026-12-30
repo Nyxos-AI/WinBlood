@@ -1,0 +1,271 @@
+/// Compile a graph expression once. Drawing and tracing evaluate the same
+/// postfix instructions without allocating or reparsing at each sample.
+namespace calculator
+
+@derive(Copy, Eq)
+enum Axis { Y, X, Implicit }
+
+@derive(Copy, Eq)
+enum Relation { Equal, Less, Greater, AtMost, AtLeast, Unequal }
+
+fn Relation.reversed(r: Relation) -> Relation {
+    match r { .Less => .Greater, .Greater => .Less, .AtMost => .AtLeast, .AtLeast => .AtMost, _ => r }
+}
+
+fn Relation.includes(r: Relation, residual: f64) -> bool {
+    if !std.f64.is_finite(residual) { return false }
+    match r {
+        .Equal => residual == 0.0
+        .Less => residual < 0.0
+        .Greater => residual > 0.0
+        .AtMost => residual <= 0.0
+        .AtLeast => residual >= 0.0
+        .Unequal => residual != 0.0
+    }
+}
+
+@derive(Copy)
+enum Instruction { Literal(f64), X, Y, Parameter(u64), Unary(Unary), Binary(Binary) }
+
+struct Formula {
+    axis: Axis
+    relation: Relation
+    code: Vec<Instruction>
+    parameters: u32
+}
+
+@derive(Copy, Eq, Show)
+enum GraphError { Syntax, InvalidToken, Imaginary, MissingOpen, Unsupported, TooComplex }
+
+priv struct Parser {
+    text: str
+    at: u64 = 0
+    depth: u32 = 0
+    code: Vec<Instruction> = []
+    x: bool = false
+    y: bool = false
+    parameters: u32 = 0
+    names: Vec<str> = []
+}
+
+priv fn normalize_graph(input: str) -> str fails { GraphError } {
+    if input.len() > 2048 { fail GraphError.TooComplex }
+    let text = std.bytes.Bytes.new()
+    for symbol in input.chars() {
+        let c = plain_letter(symbol)
+        match c {
+            32u32 | 9u32 | 10u32 | 13u32 | 160u32 | 0x2061u32 => {}
+            215u32 | 183u32 | 8901u32 => text.push_str("*")
+            247u32 | 8260u32 => text.push_str("/")
+            960u32 => text.push_str("pi")
+            8730u32 => text.push_str("sqrt")
+            8731u32 => text.push_str("cbrt")
+            178u32 => text.push_str("^2")
+            179u32 => text.push_str("^3")
+            8304u32 => text.push_str("0")
+            185u32 => text.push_str("1")
+            8315u32 => text.push_str("^-")
+            8804u32 => text.push_str("<=")
+            8805u32 => text.push_str(">=")
+            8800u32 => text.push_str("!=")
+            0x2308u32 => text.push_str("ceiling(")
+            0x230Au32 => text.push_str("floor(")
+            0x2309u32 | 0x230Bu32 => text.push_str(")")
+            44u32 | 0x66Bu32 => text.push_str(".")
+            91u32 | 123u32 => text.push_str("(")
+            93u32 | 125u32 => text.push_str(")")
+            _ if c < 128 => text.push_byte(c.to_u8())
+            _ => fail GraphError.InvalidToken
+        }
+    }
+    std.bytes.Bytes.into_str(move text) ?? { fail GraphError.Syntax }
+}
+
+priv fn Parser.peek(p: Parser) -> u8 { if p.at < p.text.len() { p.text.byte(p.at) } else { 0 } }
+
+priv fn Parser.take(mut p: Parser, word: str) -> bool {
+    if !p.text[p.at..p.text.len()].starts_with(word) { return false }
+    p.at += word.len()
+    true
+}
+
+priv fn digit(c: u8) -> bool { c >= 48 && c <= 57 }
+
+priv fn variable_letter(c: u8) -> bool { c >= 'A' && c <= 'Z' || c >= 'a' && c <= 'z' }
+
+priv fn Parser.literal(mut p: Parser) fails { GraphError } {
+    let start = p.at
+    while digit(p.peek()) { p.at += 1 }
+    if p.take(".") { while digit(p.peek()) { p.at += 1 } }
+    let n = std.num.parse_f64(p.text[start..p.at]) ?? { fail GraphError.Syntax }
+    if !std.f64.is_finite(n) { fail GraphError.Syntax }
+    p.code.push(.Literal(n))
+}
+
+priv fn Parser.function(mut p: Parser) -> Option<Unary> {
+    for (name, action) in [("sqrt", Unary.SquareRoot), ("cbrt", Unary.CubeRoot), ("abs", Unary.Absolute),
+            ("log", Unary.Log), ("ln", Unary.Ln), ("floor", Unary.Floor),
+            ("ceiling", Unary.Ceil), ("ceil", Unary.Ceil), ("fact", Unary.Factorial)] {
+        if p.take(name) { return .Some(action) }
+    }
+    let start = p.at
+    let inverse = p.take("arc")
+    for (name, kind) in [("sin", Trig.Sin), ("cos", Trig.Cos), ("tan", Trig.Tan),
+                         ("sec", Trig.Sec), ("csc", Trig.Csc), ("cot", Trig.Cot)] {
+        if p.take(name) {
+            let hyperbolic = p.take("h")
+            if p.take("^-1") { inverse = true }
+            return .Some(.Trig(Function { kind, hyperbolic, inverse }))
+        }
+    }
+    p.at = start
+    .None
+}
+
+// An equation stores only a slot. The spelling and value belong to the graph
+// so that two curves sharing a variable also share its slider.
+priv fn Parser.parameter(mut p: Parser, name: str) fails { GraphError } {
+    let slot = p.names.len()
+    for i in 0..p.names.len() {
+        if p.names[i] == name { slot = i; break }
+        if p.names[i] == "" && slot == p.names.len() { slot = i }
+    }
+    if slot >= 26 { fail GraphError.TooComplex }
+    if slot == p.names.len() { p.names.push(name.clone()) }
+    else { p.names[slot] = name.clone() }
+    p.parameters = p.parameters | (1u32 << slot.to_u32())
+    p.code.push(.Parameter(slot))
+}
+
+priv fn Parser.atom(mut p: Parser, bar: bool) fails { GraphError } {
+    let c = p.peek()
+    if digit(c) || c == 46 { p.literal()?; return }
+    if p.take("-") || p.take("+") {
+        p.expression(3, bar)?
+        if c == 45 { p.code.push(.Unary(.Negate)) }
+        return
+    }
+    if p.take("(") {
+        p.expression(0, false)?
+        if !p.take(")") { fail GraphError.Syntax }
+        return
+    }
+    if p.take("|") {
+        p.expression(0, true)?
+        if !p.take("|") { fail GraphError.Syntax }
+        p.code.push(.Unary(.Absolute))
+        return
+    }
+    if p.take("pi") { p.code.push(.Literal(std.f64.PI)); return }
+    if p.take("root(") {
+        p.expression(0, false)?
+        if !p.take(";") { fail GraphError.Syntax }
+        p.expression(0, false)?
+        if !p.take(")") { fail GraphError.Syntax }
+        p.code.push(.Binary(.Root))
+        return
+    }
+    if p.function() is .Some(action) {
+        let square = p.take("^2")
+        if p.take("(") {
+            p.expression(0, false)?
+            if action == .Log && p.take(";") {
+                p.expression(0, false)?
+                if !p.take(")") { fail GraphError.Syntax }
+                p.code.push(.Binary(.LogBase))
+                if square { p.code.push(.Unary(.Square)) }
+                return
+            }
+            if !p.take(")") { fail GraphError.Syntax }
+        } else if digit(p.peek()) {
+            p.literal()?
+            while variable_letter(p.peek()) { p.expression(4, bar)?; p.code.push(.Binary(.Multiply)) }
+        } else { p.expression(3, bar)? }
+        p.code.push(.Unary(action))
+        if square { p.code.push(.Unary(.Square)) }
+        return
+    }
+    if !variable_letter(c) { fail GraphError.Syntax }
+    p.at += 1
+    if c == 'e' { p.code.push(.Literal(std.f64.E)); return }
+    if c == 'i' || c == 'I' { fail GraphError.Imaginary }
+    let letter = p.text[p.at - 1..p.at].clone()
+    if p.take("_") || digit(p.peek()) {
+        let start = p.at
+        while digit(p.peek()) { p.at += 1 }
+        if p.at == start { fail GraphError.Syntax }
+        p.parameter("${letter}_${p.text[start..p.at]}")?
+        return
+    }
+    match c {
+        120u8 => { p.x = true; p.code.push(.X) }
+        121u8 => { p.y = true; p.code.push(.Y) }
+        _ => p.parameter(letter)?
+    }
+}
+
+priv fn Parser.expression(mut p: Parser, minimum: i32, bar: bool) fails { GraphError } {
+    if p.depth >= 48 { fail GraphError.TooComplex }
+    p.depth += 1
+    let first = p.code.len()
+    p.atom(bar)?
+    loop {
+        if p.take("!") {
+            for i in first..p.code.len() {
+                if p.code[i] is .X | .Y { fail GraphError.Unsupported }
+            }
+            p.code.push(.Unary(.Factorial))
+            continue
+        }
+        let c = p.peek()
+        let implicit = c == 40 || (c == 124 && !bar) || variable_letter(c) || digit(c)
+        let op = if implicit { Binary.Multiply } else { operator(c.to_u32()) ?? { break } }
+        if op.precedence() < minimum { break }
+        if !implicit { p.at += 1 }
+        p.expression(op.precedence() + 1, bar)?
+        p.code.push(.Binary(op))
+    }
+    p.depth -= 1
+}
+
+priv fn parse_side(s: str, names: [str]) -> Parser fails { GraphError } {
+    let p = Parser { text: s.clone() }
+    for name in names { p.names.push(name.clone()) }
+    p.expression(0, false)?
+    if p.at != s.len() { fail GraphError.Syntax }
+    if p.code.len() > 512 { fail GraphError.TooComplex }
+    p
+}
+
+fn named_formula(input: str, mut names: Vec<str>) -> Formula fails { GraphError } {
+    let s = normalize_graph(input)?
+    let (left, right, relation) = ("y", s.clone(), Relation.Equal)
+    for (sign, comparison) in [("<=", Relation.AtMost), (">=", Relation.AtLeast), ("!=", Relation.Unequal),
+                         ("=", Relation.Equal), ("<", Relation.Less), (">", Relation.Greater)] {
+        if (try s.find(sign)) is .Ok(i) {
+            left = s[0..i].clone()
+            right = s[i + sign.len()..s.len()].clone()
+            relation = comparison
+            break
+        }
+    }
+    if left == "f(x)" { left = "y" }
+    if (right == "y" && left != "x") || (right == "x" && left != "y") {
+        let old = left
+        left = right
+        right = old
+        relation = relation.reversed()
+    }
+    let rhs = parse_side(right, names)?
+    if (left == "y" && !rhs.y) || (left == "x" && !rhs.x) {
+        let axis = if left == "x" { Axis.X } else { Axis.Y }
+        names = rhs.names
+        return Formula { axis, relation, parameters: rhs.parameters, code: rhs.code }
+    }
+    let lhs = parse_side(left, rhs.names)?
+    if !lhs.x && !rhs.x && !lhs.y && !rhs.y { fail GraphError.Unsupported }
+    names = lhs.names
+    for op in rhs.code { lhs.code.push(op) }
+    lhs.code.push(.Binary(.Subtract))
+    Formula { axis: .Implicit, relation, parameters: lhs.parameters | rhs.parameters, code: lhs.code }
+}

@@ -1,0 +1,131 @@
+namespace calculator
+
+priv fn now_seconds() -> i64 needs { std.sys.Clock } { std.sys.Clock.wall().ns / 1000000000 }
+
+/// No network library or background task is needed until Currency is opened.
+fn State.prepare_rates(mut s: State, mut p: pane.Pane<Spot>) needs { Network, win.Sys, std.Unsafe, std.sys.Env, std.sys.Clock } {
+    let ms = win.now()
+    if !s.read_rates && ms < s.rates.check_at { return }
+    let network = access()
+    let fresh = s.read_rates
+    if fresh {
+        s.rates = Rates {}
+        s.rates.load(mut s.converter, folder(), win.language() & 1023 == 7)
+        s.converter.restore(s.settings)
+        s.read_rates = false
+    }
+    s.rates.check_at = ms + 15000
+    if fresh || network != s.rates.access {
+        s.rates.access = network
+        s.refresh = network == .Normal && s.rates.due(now_seconds())
+        p.stale = true
+    }
+}
+
+/// Keep dispatching the window while the one HTTPS request is outstanding.
+fn State.fetch(mut s: State, mut p: pane.Pane<Spot>, mut w: win.Window) needs { web.Client, pane.Ink, std.tasks.Tasks, std.sys.Env, std.sys.Clock } {
+    let hwnd = w.hwnd
+    s.rates.loading = true
+    s.rates.failed = false
+    s.refresh = false
+    p.stale = true
+    let done: win.Line<str> = win.Line.new(1)
+    defer { win.Line.release(move done) }
+    scope {
+        let request = fork {
+            done.tell(hwnd, download_rates())
+        }
+        while !s.over {
+            if done.take() is .Some(xml) {
+                let data = Daily { fetched: now_seconds(), xml }
+                let german = win.language() & 1023 == 7
+                if s.converter.category == .Currency {
+                    s.rates.received(mut s.converter, folder(), data, german)
+                    s.converter.restore(s.settings)
+                    s.read_rates = false
+                } else {
+                    let other = Converter.new(.Currency, "")
+                    s.rates.received(mut other, folder(), data, german)
+                }
+                p.stale = true
+                break
+            }
+            s.pump(mut p, mut w)
+        }
+        if s.over { win.hide(hwnd) }
+        std.tasks.Task.join_ok(move request)
+    }
+}
+
+priv fn State.spin(s: State, mut p: pane.Pane<Spot>, x: f32, y: f32, radius: f32) {
+    let progress = (win.now() % 2000).to_f32() / 2000.0
+    let arc: Vec<(f32, f32)> = []
+    let length = 0.1 + 0.65 * (0.5 - std.f32.cos(progress * 6.283185) / 2.0)
+    for i in 0..41u64 {
+        let angle = (2.0 * progress - length * i.to_f32() / 40.0) * 6.283185
+        arc.push((x + radius * std.f32.cos(angle), y + radius * std.f32.sin(angle)))
+    }
+    p.stroke(arc, radius * 0.12, s.theme.accent())
+    p.moves = true
+}
+
+fn State.rates_view(mut s: State, mut p: pane.Pane<Spot>, w: f32, y: f32) needs { pane.Ink, std.sys.Clock } {
+    let t = s.theme
+    let text = t.text_secondary()
+    let loading = s.rates.loading || s.refresh || s.read_rates
+    let offline = s.rates.access == .Offline
+    let (a, b) = (s.converter.active, 1 - s.converter.active)
+    if s.rates.date is .Some(date) {
+        let ratio = s.locale.grouped(s.converter.ratio())
+        let source = s.converter.code(a)
+        let target = s.converter.code(b)
+        let value = s.words.get("CurrencyFromToRatioFormat", "%1 %2 = %3 %4", "%1 %2 = %3 %4")
+            .replace("%1", "1").replace("%2", source).replace("%3", ratio).replace("%4", target)
+        let provider = s.words.get("", "ECB", "EZB")
+        let old = s.rates.stale(now_seconds())
+        let font = pane.Font { face: if old { 1 } else { 0 }, size: 12.0 }
+        let stamp = "$provider · ${date.format()}"
+        let ratio_at = pane.rect(16.0, y, w - 24.0, 16.0)
+        let time_at = pane.Rect { y: y + 16.0, ..ratio_at }
+        if p.reading {
+            let from = s.converter.units[s.converter.selected[a]].name(mut s.words, .Currency)
+            let to = s.converter.units[s.converter.selected[b]].name(mut s.words, .Currency)
+            let spoken = value.replace(source, from).replace(target, to).replace(" - ", " ")
+            let w = std.num.min(ratio_at.w, std.f32.ceil(std.num.max(p.width(value, fluent.CAPTION), p.width(stamp, font))))
+            p.element(pane.Rect { w, ..ratio_at }, win.Control { role: .Text, name: spoken, automation_id: "CurrencyRatioEqualityBlock" })
+            p.element(pane.Rect { w, ..time_at }, win.Control { role: .Text, name: stamp.clone(), automation_id: "CurrencyTimestampTextBlock" })
+        }
+        p.text(value, fluent.CAPTION, text, ratio_at)
+        p.text(stamp, font, if old { t.text() } else { text }, time_at)
+    } else if loading {
+        s.spin(mut p, w / 2.0, (y + TOP) / 2.0, std.num.min(65.0, (y - TOP) / 8.0))
+    }
+    if loading {
+        p.text(s.words.get("UpdatingCurrencyRates", "Updating currency rates", "Wechselkurse werden aktualisiert"), fluent.CAPTION, text, pane.rect(16.0, y + 36.0, w - 24.0, 18.0))
+    } else if offline {
+        let note = s.words.get("OfflineStatusHyperlinkText", "Offline. Check your %HL%network settings%HL%", "Offline. Überprüfen Sie die %HL%Netzwerkeinstellungen%HL%")
+        let parts = note.split("%HL%")
+        let before = parts[0]
+        let link = if parts.len() > 1 { parts[1] } else { "" }
+        let x = 16.0 + p.width(before, fluent.CAPTION)
+        p.text(before, fluent.CAPTION, text, pane.rect(16.0, y + 36.0, w - 24.0, 18.0))
+        let r = pane.rect(x, y + 36.0, w - x - 4.0, 18.0)
+        let lit = s.button(mut p, r, .Network)
+        if p.reading { p.describe(.Network, win.Control { role: .Link, name: link.clone() }) }
+        p.text(link, fluent.CAPTION, t.link(lit), r)
+    } else {
+        let link = s.words.get("RefreshButtonText/Content", "Update rates", "Preise aktualisieren")
+        let r = pane.rect(16.0, y + 36.0, std.f32.ceil(p.width(link, fluent.BODY)), 19.0)
+        let lit = s.button(mut p, r, .Refresh)
+        if p.reading { p.describe(.Refresh, win.Control { role: .Link, name: link.clone(), automation_id: "CurrencyRefreshBlock" }) }
+        p.text(link, fluent.BODY, t.link(lit), r)
+        let status = if s.rates.failed { s.words.get("FailedToRefresh", "Couldn’t update rates. Try again later.", "Kurse konnten nicht aktualisiert werden.") }
+            else if s.rates.access == .Metered { s.words.get("DataChargesMayApply", "Data charges may apply.", "Es können Datengebühren anfallen.") } else { "" }
+        if status != "" {
+            let rest = pane.rect(19.0 + r.w, y + 39.0, w - r.w - 24.0, 16.0)
+            p.text(status, fluent.CAPTION, text, rest, .Left, true)
+            p.tip(rest, status, true)
+        }
+    }
+    if !loading { p.later(15000) }
+}

@@ -1,0 +1,101 @@
+namespace calculator
+
+fn State.focus_fact(mut s: State, mut p: pane.Pane<Spot>, n: u64) {
+    if n >= s.editor.facts.len() { return }
+    p.focus = .Some(.Graph(.Fact(n)))
+    s.editor.current_fact = n
+    let row = s.editor.facts[n]
+    let h = s.editor.view
+    let top = std.f32.clamp(s.editor.scroll.to, row.top + std.num.min(h - 20.0, row.height + 20.0) - h, row.top - 20.0)
+    s.editor.scroll.jump(top, h, s.editor.length)
+}
+
+fn GraphEditor.fact_page(e: GraphEditor, n: u64, up: bool) -> u64 {
+    let list = e.facts
+    let at = e.scroll.to
+    let i = n
+    if up {
+        while i > 0 && list[i - 1].top >= at { i -= 1 }
+        if i == n {
+            while i > 0 && list[i - 1].top >= list[n].top - e.view { i -= 1 }
+        }
+    } else {
+        let end = at + e.view
+        while i + 1 < list.len() && list[i + 1].top + list[i + 1].height <= end { i += 1 }
+        while i > n && list[i].fills_row { i -= 1 }
+        if i == n {
+            while i + 1 < list.len() && list[i + 1].top < list[n].top + e.view { i += 1 }
+        }
+    }
+    i
+}
+
+fn State.analysis_key(mut s: State, mut p: pane.Pane<Spot>, code: u32, keys: win.Keys, hwnd: u64) -> bool needs { win.Sys } {
+    let .Some(.Graph(id)) = p.focus else { return code != 13 && code != 32 }
+    if id is .Fact(n) {
+        let last = s.editor.facts.len() - 1
+        let target = match code {
+            33u32 | 34 => s.editor.fact_page(n, code == 33)
+            35u32 => last
+            36u32 => 0u64
+            38u32 => n.saturating_sub(1)
+            40u32 => std.num.min(last, n + 1)
+            _ => return true
+        }
+        s.focus_fact(mut p, target)
+        return true
+    }
+    let copy = keys.ctrl && (code == 67 || code == 45 && !keys.shift)
+    let select = code is 35 | 36 | 37 | 39 || keys.ctrl && code == 65
+    if id == .Analyzed {
+        if (select || copy) && s.editor.analysis is .Some(i) {
+            let _ = s.graph.rows[i].press(code, keys, hwnd)
+        }
+        return true
+    }
+    if id is .FactText(n, k) {
+        if select { let _ = s.editor.facts[n].lines[k].field.press(code, keys, hwnd) }
+        if copy {
+            let f = s.editor.facts[n].lines[k].field
+            let (a, b) = f.chosen()
+            if a < b {
+                if s.editor.facts[n].prose { win.copy(hwnd, f.text[a..b]) }
+                else { win.copy(hwnd, "⁅${feature_notation(f.text, s.locale.point, true).text(a, b)}⁆") }
+            }
+        }
+        return true
+    }
+    code != 13 && code != 32
+}
+
+fn State.result_touch(mut s: State, mut p: pane.Pane<Spot>, id: GraphPart, touch: pane.Touch<Spot>) needs { pane.Ink } {
+    if !(touch.kind is .Press | .Twice | .Drag { .. }) { return }
+    let at = p.place(.Graph(id)) ?? { return }
+    let dy = touch.y - at.h / 2.0
+    let extend = touch.kind is .Drag { .. } || win.Keys.now().shift
+    if id == .Analyzed && s.editor.analysis is .Some(i) {
+        p.focus = .Some(.Graph(id))
+        let line = math_line(mut p, s.graph.rows[i].notation())
+        line.point(mut s.graph.rows[i].input, touch.x - 10.0, dy, at.w - 20.0, extend)
+        if !extend { s.graph.rows[i].input.pick(p.times) }
+        let _ = s.graph.rows[i].enclose()
+    }
+    if id is .FactText(n, k) {
+        if touch.kind != .Press || s.editor.facts[n].lines[k].label != "" { p.focus = .Some(.Graph(id)) }
+        if s.editor.facts[n].prose {
+            let lines = p.wrap(s.editor.facts[n].lines[k].field.text, fluent.BODY, at.w)
+            if lines.is_empty() { return }
+            let i = std.num.min(lines.len() - 1, std.num.max(0.0, touch.y / 18.75).to_u64())
+            let field = pane.Field.new()
+            field.text = lines[i].clone()
+            field.point(mut p, fluent.BODY, touch.x, false)
+            let at = paragraph_offset(s.editor.facts[n].lines[k].field.text, lines, i) + field.caret
+            s.editor.facts[n].lines[k].field.caret = at
+            if !extend { s.editor.facts[n].lines[k].field.anchor = at }
+        } else {
+            let line = math_line(mut p, feature_notation(s.editor.facts[n].lines[k].field.text, s.locale.point), true, at.w - 4.0)
+            line.point(mut s.editor.facts[n].lines[k].field, touch.x, dy, at.w, extend)
+        }
+        if !extend { s.editor.facts[n].lines[k].field.pick(p.times) }
+    }
+}

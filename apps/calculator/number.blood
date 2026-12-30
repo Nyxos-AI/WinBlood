@@ -1,0 +1,227 @@
+/// Keep a fraction between operations. Only input, display and transcendental functions
+/// need to know about decimal places.
+namespace calculator
+
+@derive(Copy, Eq, Show)
+enum Fault { DivideByZero, Undefined, Invalid, Overflow, NoResult }
+
+@derive(Eq)
+struct Number {
+    top: Nat
+    bottom: Nat
+    negative: bool = false
+}
+
+fn num(n: i64) -> Number {
+    let magnitude = if n < 0 { (-(n + 1)).to_u64() + 1 } else { n.to_u64() }
+    Number { top: natural(magnitude), bottom: natural(1), negative: n < 0 }
+}
+
+fn Number.zero(a: Number) -> bool { a.top.empty() }
+
+priv fn Nat.one(a: Nat) -> bool { a.words.len() == 1 && a.words[0] == 1 }
+
+fn Number.integer(a: Number) -> bool { a.bottom.one() }
+
+fn fraction(move top: Nat, move bottom: Nat, negative: bool) -> Number {
+    if top.empty() { return num(0) }
+    if !bottom.one() && !top.one() {
+        let (a, b) = (top.clone(), bottom.clone())
+        while !b.empty() && !b.one() {
+            let (_, rest) = a.divide(b)
+            a = b
+            b = rest
+        }
+        if b.empty() {
+            let (n, _) = top.divide(a)
+            let (d, _) = bottom.divide(a)
+            top = n
+            bottom = d
+        }
+    }
+    Number { top, bottom, negative }
+}
+
+fn Number.abs(a: Number) -> Number {
+    Number { top: a.top.clone(), bottom: a.bottom.clone() }
+}
+
+fn Number.negated(a: Number) -> Number {
+    Number { top: a.top.clone(), bottom: a.bottom.clone(), negative: !a.negative && !a.zero() }
+}
+
+fn Number.compare(a: Number, b: Number) -> i32 {
+    if a.negative != b.negative { return if a.negative { -1 } else { 1 } }
+    let order = if a.bottom == b.bottom { a.top.compare(b.top) }
+                else { a.top.times(b.bottom).compare(b.top.times(a.bottom)) }
+    if a.negative { -order } else { order }
+}
+
+fn Number.plus(a: Number, b: Number) -> Number {
+    if a.zero() { return b.clone() }
+    if b.zero() { return a.clone() }
+    let (left, right, d) = if a.bottom == b.bottom {
+        (a.top.clone(), b.top.clone(), a.bottom.clone())
+    } else {
+        (a.top.times(b.bottom), b.top.times(a.bottom), a.bottom.times(b.bottom))
+    }
+    if a.negative == b.negative { return fraction(left.plus(right), d, a.negative) }
+    if left.compare(right) < 0 { return fraction(right.minus(left), d, b.negative) }
+    fraction(left.minus(right), d, a.negative)
+}
+
+fn Number.minus(a: Number, b: Number) -> Number { a.plus(b.negated()) }
+
+fn Number.times(a: Number, b: Number) -> Number {
+    fraction(a.top.times(b.top), a.bottom.times(b.bottom), a.negative != b.negative)
+}
+
+fn Number.over(a: Number, b: Number) -> Number fails { Fault } {
+    if b.zero() {
+        if a.zero() { fail Fault.Undefined }
+        fail Fault.DivideByZero
+    }
+    fraction(a.top.times(b.bottom), a.bottom.times(b.top), a.negative != b.negative)
+}
+
+fn Number.truncated(a: Number) -> Number {
+    let (q, _) = a.top.divide(a.bottom)
+    fraction(q, natural(1), a.negative)
+}
+
+fn Number.remainder(a: Number, b: Number) -> Number fails { Fault } {
+    a.minus(a.over(b)?.truncated().times(b))
+}
+
+/// Apply a decimal exponent without a floating-point conversion.
+fn scaled(move digits: Nat, power: i32, negative: bool) -> Number {
+    if power < 0 { return fraction(digits, natural(1).shift(-power), negative) }
+    fraction(digits.shift(power), natural(1), negative)
+}
+
+fn decimal(s: str) -> Number fails { Fault } {
+    let negative = s.starts_with("-")
+    let at = if negative || s.starts_with("+") { 1u64 } else { 0u64 }
+    let (digits, point, power) = ("", false, 0i32)
+    while at < s.len() {
+        let c = s.byte(at)
+        if c == 101 { break }
+        if c == 46 && !point {
+            point = true
+        } else if c >= 48 && c <= 57 {
+            digits.push(s[at..at + 1])
+            if point { power -= 1 }
+        } else { fail Fault.Invalid }
+        at += 1
+    }
+    if digits.is_empty() { fail Fault.Invalid }
+    if at < s.len() {
+        at += 1
+        let minus = at < s.len() && s.byte(at) == 45
+        if minus || (at < s.len() && s.byte(at) == 43) { at += 1 }
+        if at == s.len() { fail Fault.Invalid }
+        let exponent: i32 = 0
+        while at < s.len() {
+            let c = s.byte(at)
+            if c < 48 || c > 57 { fail Fault.Invalid }
+            exponent = 10 * exponent + c.to_i32() - 48
+            if exponent > 9999 { fail Fault.Overflow }
+            at += 1
+        }
+        if minus { power -= exponent } else { power += exponent }
+    }
+    let top = Nat {}
+    let end = digits.len()
+    while end > 0 {
+        let start = end - std.num.min(end, 9u64)
+        top.words.push(std.num.parse_u64(digits[start..end]) ?? 0)
+        end = start
+    }
+    top.trim()
+    scaled(top, power, negative)
+}
+
+/// The exponent in scientific notation.
+fn Number.order(a: Number) -> i32 {
+    if a.zero() { return 0 }
+    let k = a.top.digits() - a.bottom.digits()
+    let smaller = if k >= 0 { a.top.compare(a.bottom.shift(k)) < 0 }
+                  else { a.top.shift(-k).compare(a.bottom) < 0 }
+    if smaller { k - 1 } else { k }
+}
+
+fn Number.checked(move a: Number) -> Number fails { Fault } {
+    let k = a.order()
+    if k < -9999 || k > 9999 { fail Fault.Overflow }
+    // Discard noise below the guard places after combining two series results.
+    if a.top.digits() > PLACES && a.bottom.digits() > PLACES && a.top.digits() + a.bottom.digits() > 3 * PLACES {
+        return a.approx(56)
+    }
+    a
+}
+
+fn Number.rounded(a: Number, places: i32, half_up: bool = true) -> Nat {
+    let (q, rest, d) = if places >= 0 {
+        let (whole, rem) = a.top.shift(places).divide(a.bottom)
+        (whole, rem, a.bottom.clone())
+    } else {
+        let divisor = a.bottom.shift(-places)
+        let (whole, rem) = a.top.divide(divisor)
+        (whole, rem, divisor)
+    }
+    let halfway = rest.plus(rest).compare(d)
+    if halfway > 0 || (half_up && halfway == 0) { q.plus(natural(1)) } else { q }
+}
+
+fn Number.places(a: Number, count: i32, half_up: bool = true) -> str {
+    let digits = a.rounded(count, half_up)
+    let result = fixed(digits.text(), count)
+    if a.negative && !digits.empty() { "-$result" } else { result }
+}
+
+fn Number.approx(a: Number, precision: i32) -> Number {
+    let places = precision - 1 - a.order()
+    scaled(a.rounded(places), -places, a.negative)
+}
+
+fn fixed(digits: str, places: i32) -> str {
+    let out = ""
+    if places <= 0 {
+        out.push(digits)
+        for _ in 0..-places { out.push("0") }
+        return out
+    }
+    let n = places.to_u64()
+    if digits.len() <= n {
+        out.push("0.")
+        for _ in digits.len()..n { out.push("0") }
+        out.push(digits)
+    } else {
+        let cut = digits.len() - n
+        out.push(digits[0..cut])
+        out.push(".")
+        out.push(digits[cut..digits.len()])
+    }
+    let end = out.len()
+    while out.byte(end - 1) == 48 { end -= 1 }
+    if out.byte(end - 1) == 46 { end -= 1 }
+    out[0..end].clone()
+}
+
+fn Number.format(a: Number, precision: i32, scientific: bool = false) -> str {
+    let exponent = a.order()
+    let sign = if a.negative { "-" } else { "" }
+    let places = precision - exponent - 1
+    // Up to two leading fractional zeros count against the display width.
+    if !scientific && exponent >= -3 { places = std.num.min(precision, places) }
+    let digits = a.rounded(places).text()
+    if !a.zero() { exponent = digits.len().to_i32() - 1 - places }
+    if !scientific && exponent < precision && exponent >= -precision {
+        let plain = fixed(digits, places)
+        if plain.len() <= precision.to_u64() + 2 { return "$sign$plain" }
+    }
+    let mantissa = fixed(digits, digits.len().to_i32() - 1)
+    if !mantissa.contains(".") { mantissa.push(".") }
+    let plus = if exponent < 0 { "" } else { "+" }
+    "$sign${mantissa}e$plus$exponent"
+}

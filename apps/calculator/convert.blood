@@ -1,0 +1,166 @@
+namespace calculator
+
+struct Equivalent { index: u64, text: str, distance: Number }
+
+struct Converter {
+    category: Category
+    units: Vec<Unit>
+    selected: [u64; 2]
+    values: [str; 2] = ["0", "0"]
+    active: u64 = 0
+    replace: bool = false
+    equivalents: Vec<Equivalent> = []
+    example: Option<Equivalent> = .None
+    invalid: bool = false
+}
+
+fn Category.signed(c: Category) -> bool { c == .Temperature || c == .Power || c == .Angle }
+
+fn Category.initial(c: Category, country: str) -> [u64; 2] {
+    let us = country == "US" || country == "FM" || country == "MH" || country == "PW" || country == "LR"
+    let fahrenheit = us || country == "BS" || country == "KY"
+    match c {
+        .Volume => if us { [0, 4] } else { [4, 0] }
+        .Length => if us { [4, 7] } else { [7, 4] }
+        .Weight => if us { [7, 10] } else { [10, 7] }
+        .Temperature => if fahrenheit { [0, 1] } else { [1, 0] }
+        .Energy => [1, 4]
+        .Area => if us { [2, 6] } else { [6, 2] }
+        .Speed => if us { [2, 4] } else { [4, 2] }
+        .Time => [4, 3]
+        .Power => if country == "GB" { [0, 2] } else { [1, 2] }
+        .Data => [13, 9]
+        .Pressure | .Angle | .Currency => [0, 1]
+    }
+}
+
+fn Converter.new(category: Category, country: str) -> Converter {
+    let c = Converter { category, units: category.units(country), selected: category.initial(country) }
+    c.update()
+    c
+}
+
+fn Converter.convert(c: Converter, value: Number, from: u64, to: u64) -> Number fails { Fault } {
+    if from == to { return value.clone() }
+    if c.category == .Temperature {
+        let offset = decimal("273.15")?
+        let celsius = match from {
+            1u64 => value.minus(num(32)).times(num(5)).over(num(9))?
+            2u64 => value.minus(offset)
+            _ => value.clone()
+        }
+        return match to {
+            1u64 => celsius.times(num(9)).over(num(5))?.plus(num(32))
+            2u64 => celsius.plus(offset)
+            _ => celsius
+        }
+    }
+    value.times(c.units[from].scale).over(c.units[to].scale)?
+}
+
+fn currency_places(code: str) -> i32 {
+    match code {
+        "ISK" | "JPY" | "KRW" => 0
+        _ => 2
+    }
+}
+
+priv fn converted(output: Number, input: str) -> str {
+    let k = output.order()
+    if k < -14 || k > 14 { return output.format(7, true) }
+    if k < -6 { return output.places(15) }
+    let digits = input.replace("-", "")
+    if digits.contains(".") {
+        let last = digits.len()
+        while last > 0 && digits.byte(last - 1) == 48 { last -= 1 }
+        digits = digits[0..last].clone().replace(".", "")
+    }
+    let count = std.num.clamp(digits.len().to_i32(), 7, 15)
+    output.places(std.num.max(0, count - std.num.max(1, k + 1)))
+}
+
+priv fn Converter.suggest(mut c: Converter, value: Number) {
+    c.equivalents.clear()
+    c.example = .None
+    if c.category == .Currency || (value.zero() && !c.category.signed()) { return }
+    for i in 0..c.units.len() {
+        if i == c.selected[0] || i == c.selected[1] { continue }
+        let v = c.convert(value, c.selected[c.active], i) ?? { continue }
+        let k = v.order()
+        let text = v.places(if k < 2 { 2 } else if k == 2 { 1 } else { 0 })
+        if text == "0" && (!c.category.signed() || c.units[i].example) { continue }
+        // Values closest to one come first, with reciprocals at equal distance.
+        let distance = if k < 0 { num(1).over(v.abs()) ?? { continue } } else { v.abs() }
+        let item = Equivalent { index: i, text, distance }
+        if c.units[i].example {
+            if c.example is .Some(best) { if best.distance.compare(item.distance) <= 0 { continue } }
+            c.example = .Some(item)
+        } else { c.equivalents.push(item) }
+    }
+    c.equivalents = [c.equivalents[i].clone() for i in win.sorted(c.equivalents.len(), { a, b => c.equivalents[a].distance.compare(c.equivalents[b].distance).cmp(0) })]
+}
+
+fn Converter.update(mut c: Converter) {
+    if c.units.is_empty() { return }
+    let (a, b) = (c.active, 1 - c.active)
+    let input = decimal(c.values[a]) ?? num(0)
+    let out = c.convert(input, c.selected[a], c.selected[b]) ?? num(0)
+    let display = if c.category == .Currency { out.places(currency_places(c.units[c.selected[b]].key), false) }
+                  else { converted(out, c.values[a]) }
+    c.values[b] = display
+    c.suggest(input)
+}
+
+fn Converter.select(mut c: Converter, row: u64, index: u64) {
+    if index >= c.units.len() || c.units[index].example { return }
+    if row == c.active && c.selected[row] != index { c.replace = true }
+    c.selected[row] = index
+    c.invalid = false
+    c.update()
+}
+
+fn Converter.activate(mut c: Converter, row: u64) {
+    if c.active == row { return }
+    c.active = row
+    c.invalid = false
+    c.replace = true
+}
+
+fn Converter.press(mut c: Converter, key: Key) {
+    if c.units.is_empty() { return }
+    let s = if c.invalid || c.replace && key != .Unary(.Negate) { "0" } else { c.values[c.active].clone() }
+    let places = if c.category == .Currency { currency_places(c.units[c.selected[c.active]].key) } else { 15 }
+    match key {
+        .Digit(d) => {
+            if d > 9 { return }
+            if (try s.find(".")) is .Ok(i) { if s.len() - i - 1 >= places.to_u64() { return } }
+            s = append_digit(s, d, if s.starts_with("0.") || s.starts_with("-0.") { 14 } else { 15 })
+        }
+        .Point => {
+            if s.contains(".") || places == 0 { return }
+            s.push(".")
+        }
+        .Back => { s = erase_digit(s) }
+        .Unary(.Negate) if c.category.signed() => { s = if s == "0" { "-0" } else { change_sign(s) } }
+        .Clear | .ClearEntry => { s = "0" }
+        _ => { return }
+    }
+    c.values[c.active] = s
+    c.invalid = false
+    c.replace = false
+    c.update()
+}
+
+fn Converter.paste(mut c: Converter, text: str, locale: Numerals) -> bool {
+    if c.units.is_empty() || text.len() > 512 { return false }
+    let s = locale.clean(text)
+    if s.contains("e") || (!c.category.signed() && s.starts_with("-")) { return false }
+    let value = decimal_literal(s, false, 16) ?? { return false }
+    if c.category == .Currency {
+        c.values[c.active] = value.places(currency_places(c.units[c.selected[c.active]].key), false)
+    } else { c.values[c.active] = value.format(16) }
+    c.invalid = false
+    c.replace = false
+    c.update()
+    true
+}

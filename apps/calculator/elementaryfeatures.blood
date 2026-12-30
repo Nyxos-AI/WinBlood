@@ -1,0 +1,137 @@
+namespace calculator
+
+fn half_line(start: f64, positive: bool, closed: bool) -> str {
+    let edge = exact_label(start)
+    if positive { if closed { "[$edge;∞)" } else { "($edge;∞)" } }
+    else { if closed { "(-∞;$edge]" } else { "(-∞;$edge)" } }
+}
+
+priv fn Elementary.features(e: Elementary, angle: Angle) -> Option<Features> {
+    let op = e.op ?? { return .None }
+    if e.b == 0.0 { return .None }
+    if op is .Trig(f) { return e.trig_features(f, angle) }
+    let start = -e.c / e.b
+    let x = exact_label(start)
+    let y = exact_label(e.d)
+    let point = "($x,$y)"
+    let direction = if (e.a < 0.0) == (e.b < 0.0) { 1i32 } else { -1i32 }
+    let branch = if e.b > 0.0 { "($x,∞)" } else { "(-∞,$x)" }
+    let root = -e.d / e.a
+    let data = Features {}
+    let intercept = e.a * op.sample(e.c, angle) + e.d
+    if std.f64.is_finite(intercept) { data.intercept = "y=${exact_label(intercept)}" }
+    match op {
+        .Absolute | .SquareRoot => {
+            data.range = "y∈${half_line(e.d, e.a > 0.0, true)}"
+            if e.a > 0.0 { data.minima = point.clone() } else { data.maxima = point.clone() }
+            if op == .SquareRoot {
+                let relation = if e.b > 0.0 { "≥" } else { "≤" }
+                data.domain = "x$relation$x"
+                if root >= 0.0 { data.zeros = "x=${exact_label((root * root - e.c) / e.b)}" }
+                data.changes.push((branch.clone(), direction))
+            } else {
+                if start == 0.0 { data.parity = .Even }
+                if root == 0.0 { data.zeros = "x=$x" }
+                else if root > 0.0 {
+                    let distance = root / std.f64.abs(e.b)
+                    data.zeros = root_labels([start - distance, start + distance])
+                }
+                let m = e.a * std.f64.abs(e.b)
+                let up = if m > 0.0 { 1i32 } else { -1i32 }
+                data.branches(start, -up, up)
+                data.oblique = "${line_label(m, e.d - m * start)}\n${line_label(-m, e.d + m * start)}"
+            }
+        }
+        .CubeRoot => {
+            data.zeros = "x=${exact_label((root * root * root - e.c) / e.b)}"
+            if start == 0.0 && e.d == 0.0 { data.parity = .Odd }
+            data.inflections = point.clone()
+            data.changes = [("(-∞,∞)", direction)]
+        }
+        .Ln | .Log => {
+            let relation = if e.b > 0.0 { ">" } else { "<" }
+            let argument = if op == .Ln { std.f64.exp(root) } else { std.f64.pow(10.0, root) }
+            data.domain = "x$relation$x"
+            data.zeros = "x=${exact_label((argument - e.c) / e.b)}"
+            data.vertical = "x=$x"
+            data.changes.push((branch.clone(), direction))
+        }
+        .Exponential => {
+            data.range = "y∈${half_line(e.d, e.a > 0.0, false)}"
+            data.horizontal = "y=$y"
+            if root > 0.0 { data.zeros = "x=${exact_label((std.f64.ln(root) - e.c) / e.b)}" }
+            data.changes = [("(-∞,∞)", direction)]
+        }
+        .Floor | .Ceil => {
+            data.range = ""
+            data.zeros = ""
+            data.complex = ["Range", "XIntercept", "Monotonicity"]
+        }
+        _ => return .None
+    }
+    .Some(data)
+}
+
+// A transformed power a(bx+c)^k+d can have one real branch or two.
+// Work in the argument of the power and map back to graph coordinates.
+priv fn Elementary.power_features(e: Elementary) -> Features {
+    let k = e.power
+    let parity = odd_power(k)
+    let odd = parity == .Some(true)
+    let start = -e.c / e.b
+    let x = exact_label(start)
+    let y = exact_label(e.d)
+    let data = Features {}
+    if start == 0.0 && parity.is_some() {
+        if !odd { data.parity = .Even }
+        else if e.d == 0.0 { data.parity = .Odd }
+    }
+    let intercept = e.a * graph_power(e.c, k) + e.d
+    if std.f64.is_finite(intercept) { data.intercept = "y=${exact_label(intercept)}" }
+    let target = -e.d / e.a
+    if target == 0.0 {
+        if k > 0.0 { data.zeros = "x=$x" }
+    } else if target > 0.0 || odd {
+        let offset = std.f64.copysign(std.f64.pow(std.f64.abs(target), 1.0 / k), target) / e.b
+        if std.f64.is_finite(offset) {
+            if parity == .Some(false) {
+                let r = std.f64.abs(offset)
+                data.zeros = root_labels([start - r, start + r])
+            } else { data.zeros = "x=${exact_label(start + offset)}" }
+        }
+    }
+    if !odd { data.range = "y∈${half_line(e.d, e.a > 0.0, k > 0.0)}" }
+    if k < 0.0 {
+        data.horizontal = "y=$y"
+        data.vertical = "x=$x"
+        data.domain = "x≠$x"
+        if odd { data.range = "y∈ℝ∖{$y}" }
+    } else if odd { data.inflections = "($x,$y)" }
+    else if e.a > 0.0 { data.minima = "($x,$y)" }
+    else { data.maxima = "($x,$y)" }
+    let right = "($x,∞)"
+    let left = "(-∞,$x)"
+    let rise = if (e.a < 0.0) == (k < 0.0) { 1i32 } else { -1i32 }
+    let sign = if e.b > 0.0 { rise } else { -rise }
+    if parity.is_none() {
+        let bound = if e.b > 0.0 { if k > 0.0 { "≥" } else { ">" } } else if k > 0.0 { "≤" } else { "<" }
+        data.domain = "x$bound$x"
+        data.changes.push((if e.b > 0.0 { right } else { left }, sign))
+    } else if odd && k > 0.0 { data.changes.push(("(-∞,∞)", sign)) }
+    else { data.branches(start, if odd { sign } else { -rise }, if odd { sign } else { rise }) }
+    data
+}
+
+fn Formula.features(f: Formula, params: Parameters) -> Option<Features> {
+    if f.axis != .Y || f.relation != .Equal { return .None }
+    if f.quotient(params) is .Some(q) { return .Some(q.analyze().features(q.n)) }
+    let e = f.elementary(params) ?? { return f.compound_features(params) }
+    if e.a == 0.0 {
+        let data = Features { range: "y∈{${exact_label(e.d)}}", intercept: line_label(0.0, e.d),
+            horizontal: line_label(0.0, e.d), parity: .Even, changes: [("(-∞,∞)", 0)] }
+        if e.d == 0.0 { data.zeros = data.domain.clone(); data.parity = .Unknown }
+        return .Some(data)
+    }
+    if e.power != 1.0 { return .Some(e.power_features()) }
+    e.features(params.angle)
+}

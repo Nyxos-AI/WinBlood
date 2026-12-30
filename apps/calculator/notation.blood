@@ -1,0 +1,569 @@
+namespace calculator
+
+/// The editable source stays linear. Each sign in the built-up expression
+/// knows the byte it came from, including RichEdit's invisible object marks.
+@derive(Copy, Eq)
+enum MathPart { Text, Pair, Power, Subscript, Fraction, Radical, Split, End }
+
+@derive(Copy)
+struct Sign {
+    byte: u64
+    glyph: u32
+    part: MathPart = .Text
+}
+
+fn Sign.unit(s: Sign) -> u32 {
+    match s.part {
+        .Text => s.glyph
+        .Split => 0xFDEE
+        .End => 0xFDEF
+        _ => 0xFDD0
+    }
+}
+
+struct Notation { signs: Vec<Sign> = [], bytes: u64, linear: bool, space: bool = false, literal: bool = false, after_object: bool = false }
+
+fn Notation.text(n: Notation, from: u64 = 0, to: u64 = 0xFFFFFFFF) -> str {
+    let b = std.bytes.Bytes.new()
+    for s in n.signs {
+        if s.byte >= from && s.byte < to { let _ = b.push_scalar(s.unit()) }
+    }
+    std.bytes.Bytes.into_str(move b) ?? ""
+}
+
+@derive(Copy)
+priv struct Letter { byte: u64, c: u32, after: u64 }
+
+priv struct MathSource {
+    letters: Vec<Letter> = []
+    built: bool
+    pasted: bool
+    result: bool = false
+}
+
+priv fn MathSource.c(s: MathSource, i: u64) -> u32 { s.letters[i].c }
+priv fn MathSource.byte(s: MathSource, i: u64) -> u64 { s.letters[i].byte }
+
+priv fn Notation.write(mut n: Notation, byte: u64, glyph: u32, part: MathPart = .Text, copy: u32 = 0) {
+    if !n.linear { n.signs.push(Sign { byte, glyph, part }); return }
+    n.after_object = part == .End
+    let c = if part == .Text { glyph } else { copy }
+    if c == 0 { return }
+    if n.space && !(c is 32 | 43 | 0x2212 | 0x22C5 | 47 | 61 | 94 | 60 | 62 | 0x2264 | 0x2265) {
+        n.signs.push(Sign { byte, glyph: 32 })
+    }
+    n.space = false
+    n.signs.push(Sign { byte, glyph: c })
+}
+
+fn decimal_digit(c: u32) -> bool { c >= 48 && c <= 57 }
+
+priv fn decimal_mark(c: u32) -> bool { c is '.' | ',' | '٫' }
+
+priv fn MathSource.name(s: MathSource, i: u64, end: u64) -> (str, u64) {
+    let j = i
+    while j < end && j - i <= 8 && s.c(j) >= 97 && s.c(j) <= 122 { j += 1 }
+    if j == i || j - i > 8 || j == end || (s.c(j) != 40 && !decimal_digit(s.c(j))) { return ("", i) }
+    let b = std.bytes.Bytes.new()
+    for at in i..j { b.push_byte(s.c(at).to_u8()) }
+    let word = std.bytes.Bytes.into_str(move b) ?? ""
+    match word {
+        "sin" | "cos" | "tan" | "sec" | "csc" | "cot" | "sinh" | "cosh" | "tanh" | "sech" | "csch" | "coth" |
+        "arcsin" | "arccos" | "arctan" | "arcsec" | "arccsc" | "arccot" |
+        "ln" | "log" | "sqrt" | "cbrt" | "root" |
+        "abs" | "floor" | "ceiling" | "ceil" => (word, j)
+        _ => ("", i)
+    }
+}
+
+priv fn MathSource.grouped(s: MathSource, a: u64, b: u64) -> bool {
+    b > a + 1 && s.c(a) == 40 && s.letters[a].after == b
+}
+
+priv fn MathSource.subscript(s: MathSource, i: u64, end: u64) -> u64 {
+    let c = s.c(i)
+    if c == 'e' || !(c >= 'A' && c <= 'Z' || c >= 'a' && c <= 'z') { return i }
+    let first = if i + 1 < end && s.c(i + 1) == '_' { i + 2 } else { i + 1 }
+    if first < end && decimal_digit(s.c(first)) { first } else { i }
+}
+
+priv fn MathSource.atom(s: MathSource, i: u64, end: u64) -> u64 {
+    let c = s.c(i)
+    let start = if c >= 'a' && c <= 'z' { s.name(i, end).1 } else { i }
+    let next = std.num.min(s.letters[start].after, end)
+    if decimal_digit(s.c(start)) || decimal_mark(s.c(start)) && next < end && decimal_digit(s.c(next)) {
+        while next < end && (decimal_digit(s.c(next)) || decimal_mark(s.c(next))) { next += 1 }
+        if start != i {
+            while next < end && s.c(next) >= 'a' && s.c(next) <= 'z' { next += 1 }
+        }
+    } else if c == 112 && next < end && s.c(next) == 105 {
+        next += 1
+    } else if (c == 0x221A || c == 0x221B) && next < end {
+        let value = next
+        next = std.num.min(s.letters[next].after, end)
+        if decimal_digit(s.c(value)) {
+            while next < end && (decimal_digit(s.c(next)) || decimal_mark(s.c(next))) { next += 1 }
+        }
+    }
+    else {
+        let digits = s.subscript(i, end)
+        if digits != i {
+            next = digits
+            while next < end && decimal_digit(s.c(next)) { next += 1 }
+        }
+    }
+    next
+}
+
+// A denominator ends at the next product. For example, 1/2x is (1/2)x.
+priv fn MathSource.factor(s: MathSource, i: u64, b: u64) -> (u64, u64) {
+    let at = i
+    let power = i
+    loop {
+        if at + 1 < b && (s.c(at) == 45 || s.c(at) == 43) { at += 1 }
+        at = s.atom(at, b)
+        if at + 1 >= b || s.c(at) != 94 { break }
+        power = at
+        at += 1
+    }
+    (at, power)
+}
+
+priv fn MathSource.needs_parens(s: MathSource, a: u64, b: u64, fraction: bool) -> bool {
+    let i = a
+    while i < b {
+        if s.c(i) is '+' | '-' | '/' | 0x22C5 || s.c(i) == '*' && i + 1 < b && decimal_digit(s.c(i + 1)) { return true }
+        if s.result && fraction && s.c(i) == '^' && i + 1 < b && s.atom(i + 1, b) < b { return true }
+        if !fraction && (s.c(i) == '^' || s.subscript(i, b) != i) { return true }
+        i = s.letters[i].after
+    }
+    false
+}
+
+priv fn MathSource.argument(s: MathSource, mut n: Notation, a: u64, b: u64, depth: u64, fraction: bool = false) {
+    // A delimiter belongs to the linear form, not to the stacked argument.
+    let (start, end) = (a, b)
+    while s.grouped(start, end) { start += 1; end -= 1 }
+    let wrap = n.linear && start < end && s.needs_parens(start, end, fraction)
+    if wrap { n.write(s.byte(a), 40) }
+    s.sequence(mut n, start, end, depth)
+    if wrap {
+        let nested = s.result && n.after_object && a > 0 && s.c(a - 1) is '√' | '∛'
+        if s.result && fraction { n.space = false }
+        n.write(s.byte(b - 1), 41)
+        if nested && b + 1 < s.letters.len() { n.write(s.byte(b - 1), 32) }
+    }
+    if n.linear && !fraction && !wrap && start < end {
+        let word = s.name(start, end).0
+        if word != "" && word != "sqrt" && word != "cbrt" && word != "root" { n.write(s.byte(b - 1), 32) }
+    }
+}
+
+priv fn MathSource.entry(s: MathSource, mut n: Notation, a: u64, b: u64) {
+    let i = a
+    while i < b {
+        let (word, arg) = s.name(i, b)
+        if !s.pasted && word != "" && word != "sqrt" && word != "cbrt" && word != "abs" {
+            for j in i..arg { n.write(s.byte(j), s.c(j)) }
+            n.write(s.byte(arg), 0x2061)
+            i = arg
+        } else {
+            let c = s.c(i)
+            n.write(s.byte(i), if c == 42 && !s.pasted { 0x2217 } else { math_letter(c) })
+            i += 1
+        }
+    }
+}
+
+priv fn MathSource.separator(s: MathSource, a: u64, b: u64, c: u32) -> u64 {
+    let i = a
+    while i < b && s.c(i) != c { i = s.letters[i].after }
+    std.num.min(i, b)
+}
+
+priv fn MathSource.indexed_root(s: MathSource, mut n: Notation, a: u64, arg: u64, split: u64, end: u64, depth: u64) {
+    let index = split + 1
+    let special = end == index + 1 && (s.c(index) == '3' || s.c(index) == '4')
+    let radical = if !special { 0x221Au32 } else if s.c(index) == '3' { 0x221Bu32 } else { 0x221Cu32 }
+    n.write(s.byte(a), 0x221A, .Radical, radical)
+    if !n.linear || !special {
+        if n.linear { n.write(s.byte(a), '(') }
+        let start = n.signs.len()
+        s.sequence(mut n, index, end, depth + 1)
+        // The degree precedes the radicand in a built expression. It belongs
+        // to the root sign when selecting or copying the linear source.
+        for i in start..n.signs.len() { n.signs[i].byte = s.byte(a + 1) }
+    }
+    let wrap = !special || split > arg + 1
+    n.write(s.byte(arg - 1), 0, .Split, if !special { '&' } else if wrap { '(' } else { 0 })
+    s.sequence(mut n, arg, split, depth + 1)
+    n.write(s.byte(end), 0, .End, if wrap { ')' } else { 0 })
+}
+
+priv fn MathSource.log_base(s: MathSource, mut n: Notation, a: u64, arg: u64, split: u64, end: u64, depth: u64) {
+    n.write(s.byte(a), 0, .Subscript)
+    for j in a..arg - 1 { n.write(s.byte(j), s.c(j)) }
+    n.write(s.byte(arg - 1), 0, .Split, '_')
+    let brackets = n.linear && s.factor(arg, split).0 < split
+    if brackets { n.write(s.byte(arg), '(') }
+    s.sequence(mut n, arg, split, depth + 1)
+    if brackets { n.write(s.byte(split - 1), ')') }
+    n.write(s.byte(split), 0, .End, ' ')
+    let from = split + 1
+    let wrap = s.factor(from, end).0 < end
+    if wrap { n.write(s.byte(from), '(', .Pair, '(') }
+    s.sequence(mut n, from, end, depth + 1)
+    if wrap { n.write(s.byte(end), ')', .End, ')') }
+}
+
+priv fn MathSource.base(s: MathSource, mut n: Notation, a: u64, b: u64, depth: u64) {
+    let c = s.c(a)
+    if decimal_digit(c) || decimal_mark(c) {
+        let (first, last) = (a, b)
+        while first + 1 < b && s.c(first) == '0' && decimal_digit(s.c(first + 1)) { first += 1 }
+        if decimal_mark(c) { n.write(s.byte(a), '0') }
+        let point = first
+        while point < b && !decimal_mark(s.c(point)) { point += 1 }
+        if point < b {
+            while last > point + 1 && s.c(last - 1) == '0' { last -= 1 }
+            if last == point + 1 { last = point }
+        }
+        for j in first..last { n.write(s.byte(j), s.c(j)) }
+        return
+    }
+    let sub = s.subscript(a, b)
+    if sub != a {
+        n.write(s.byte(a), 0, .Subscript)
+        n.write(s.byte(a), math_letter(c))
+        n.write(s.byte(a + 1), 0, .Split, '_')
+        for j in sub..b { n.write(s.byte(j), s.c(j)) }
+        n.write(s.byte(b), 0, .End)
+        n.space = n.linear
+        return
+    }
+    let (word, arg) = s.name(a, b)
+    if (word == "root" || word == "log") && s.grouped(arg, b) {
+        let mid = s.separator(arg + 1, b - 1, ';')
+        if mid > arg + 1 && mid + 2 < b {
+            if word == "root" { s.indexed_root(mut n, a, arg + 1, mid, b - 1, depth) }
+            else { s.log_base(mut n, a, arg + 1, mid, b - 1, depth) }
+            return
+        }
+    }
+    if c == 0x221A || c == 0x221B || word == "sqrt" || word == "cbrt" {
+        let first = if word != "" { arg } else { a + 1 }
+        if first < b {
+            let root = if c == 0x221B || word == "cbrt" { 0x221Bu32 } else { 0x221Au32 }
+            n.write(s.byte(a), 0x221A, .Radical, root)
+            if root == 0x221B && !n.linear { n.write(s.byte(a), 51) }
+            n.write(s.byte(first), 0, .Split)
+            s.argument(mut n, first, b, depth + 1)
+            n.write(s.byte(b), 0, .End)
+            return
+        }
+    }
+    if word != "" && decimal_digit(s.c(arg)) {
+        for j in a..arg { n.write(s.byte(j), s.c(j)) }
+        n.write(s.byte(arg), 40, .Pair, 40)
+        for j in arg..b { n.write(s.byte(j), math_letter(s.c(j))) }
+        n.write(s.byte(if n.linear { b - 1 } else { b }), 41, .End, 41)
+        return
+    }
+    if (s.c(arg) == 40 || c == 124 || c == 0x2308 || c == 0x230A) && s.letters[arg].after == b && b > arg + 1 {
+        let bar = c == 124 || word == "abs"
+        if c == 0x2308 || c == 0x230A {
+            let f = if c == 0x2308 { "ceiling" } else { "floor" }
+            for ch in f.chars() { n.write(s.byte(a), ch) }
+        } else if !bar { for j in a..arg { n.write(s.byte(j), s.c(j)) } }
+        let left = if bar { 124u32 } else { 40u32 }
+        let right = if bar { 124u32 } else { 41u32 }
+        n.write(s.byte(if bar { a } else { arg }), left, .Pair, left)
+        s.sequence(mut n, arg + 1, b - 1, depth + 1)
+        n.write(s.byte(b - 1), right, .End, right)
+        return
+    }
+    if c == 112 && b == a + 2 && s.c(a + 1) == 105 {
+        n.write(s.byte(a), math_letter(0x3C0))
+        return
+    }
+    for j in a..b { n.write(s.byte(j), math_letter(s.c(j))) }
+}
+
+priv fn MathSource.product(s: MathSource, mut n: Notation, a: u64, b: u64, depth: u64) {
+    let i = a
+    let first = n.signs.len()
+    let coefficient = first
+    let function = false
+    while i < b {
+        let join = i
+        if s.c(i) == '*' {
+            if s.result { n.write(s.byte(i), 0x22C5) }
+            i += 1
+            if i == b || s.c(i) == '*' { continue }
+        }
+        let (end, power) = s.factor(i, b)
+        let number = i == power && (decimal_digit(s.c(i)) || decimal_mark(s.c(i)))
+        // A numeric factor following a named function is displayed before
+        // the product. A plain variable followed by a number keeps its dot.
+        if number && function {
+            let byte = if coefficient == first { s.byte(a) } else { n.signs[coefficient - 1].byte }
+            let digits = Notation { bytes: 0, linear: false }
+            if coefficient != first { digits.write(byte, 0x22C5) }
+            s.base(mut digits, i, end, depth)
+            for d in digits.signs {
+                n.signs.insert(coefficient, Sign { byte, ..d }) ?? { return }
+                coefficient += 1
+            }
+            i = end
+            continue
+        }
+        if i > a && number { n.write(s.byte(join), 0x22C5) }
+        let negative = s.c(i) == 45 || s.c(i) == 43
+        let wrap = negative && (i > a || end < b)
+        if wrap { n.write(s.byte(i), 40, .Pair, 40) }
+        if negative { n.write(s.byte(i), math_letter(s.c(i))); i += 1 }
+        if i < power {
+            let grouped = s.atom(i, power) < power || s.name(i, power).1 != i
+            n.write(s.byte(i), 0, .Power)
+            if grouped { n.write(s.byte(i), 40, .Pair, 40) }
+            let digits = n.linear && s.result && i + 1 < power && decimal_digit(s.c(i)) && !grouped
+            if digits { n.write(s.byte(i), '〖') }
+            s.term(mut n, i, power, depth + 1, true)
+            if digits { n.write(s.byte(power - 1), '〗') }
+            if grouped { n.write(s.byte(power), 41, .End, 41) }
+            n.write(s.byte(power), 0, .Split, 94)
+            s.argument(mut n, power + 1, end, depth + 1)
+            n.write(s.byte(end), 0, .End)
+            n.space = n.linear
+        } else if i < end {
+            let word = s.name(i, end).0
+            if word != "" { function = true }
+            s.base(mut n, i, end, depth)
+            if number && join == a { coefficient = n.signs.len() }
+            if n.linear && end < b {
+                if word == "sqrt" || word == "cbrt" || s.c(i) is 0x221A | 0x221B { n.space = true }
+            }
+        }
+        if wrap { n.write(s.byte(if n.linear { end - 1 } else { end }), 41, .End, 41) }
+        i = end
+    }
+}
+
+priv fn MathSource.term(s: MathSource, mut n: Notation, a: u64, b: u64, depth: u64, built: bool) {
+    if a >= b { return }
+    if !built || depth >= 40 { s.entry(mut n, a, b); return }
+    let i = a
+    let slash = a
+    while i < b {
+        if s.c(i) == 47 && i > a && i + 1 < b { slash = i }
+        i = s.letters[i].after
+    }
+    if slash == a { s.product(mut n, a, b, depth); return }
+    let first = if s.result && s.c(a) == 45 { n.write(s.byte(a), 0x2212); a + 1 } else { a }
+    let (end, _) = s.factor(slash + 1, b)
+    n.write(s.byte(first), 0, .Fraction)
+    s.argument(mut n, first, slash, depth + 1, true)
+    n.write(s.byte(slash), 0, .Split, 47)
+    s.argument(mut n, slash + 1, end, depth + 1, true)
+    n.write(s.byte(end), 0, .End)
+    if n.linear {
+        let first = if s.grouped(slash + 1, end) { slash + 2 } else { slash + 1 }
+        let (word, _) = s.name(first, end)
+        if n.space || word != "" && word != "sqrt" && word != "cbrt" { n.write(s.byte(end - 1), 32) }
+    }
+    n.space = n.linear && end < b
+    s.product(mut n, end, b, depth)
+}
+
+priv fn MathSource.sequence(s: MathSource, mut n: Notation, a: u64, b: u64, depth: u64) {
+    let (start, i) = (a, a)
+    let built = s.built || depth != 0
+    while i < b {
+        let c = s.c(i)
+        let sum = (c == 43 || c == 45) && i > start && s.c(i - 1) != 94 && s.c(i - 1) != 47 && s.c(i - 1) != 42
+        let pair = i + 1 < b && s.c(i + 1) == 61 && (c == 60 || c == 62 || c == 33)
+        if sum || pair || c == 42 && !built || c == 60 || c == 61 || c == 62 || c == 0x2260 || c == 0x2264 || c == 0x2265 {
+            // A typed operator completes the term before it. Pasting stays linear until submission.
+            s.term(mut n, start, i, depth, built || !s.pasted)
+            if pair && (built || !s.pasted) {
+                n.write(s.byte(i), match c { 60u32 => 0x2264, 62u32 => 0x2265, _ => 0x2260 })
+                i += 1
+            } else { n.write(s.byte(i), if c == 42 && !s.pasted { 0x2217 } else { math_letter(c) }) }
+            i += 1
+            start = i
+        } else { i = s.letters[i].after }
+    }
+    s.term(mut n, start, b, depth, built)
+}
+
+priv fn math_letters(text: str, built: bool, pasted: bool) -> MathSource {
+    let s = MathSource { built, pasted }
+    let open: Vec<u64> = []
+    let at = 0u64
+    for ch in text.chars() {
+        let c = plain_letter(ch)
+        if built && (c == 32 || c == 9) { at += 1; continue }
+        let i = s.letters.len()
+        s.letters.push(Letter { byte: at, c, after: i + 1 })
+        if c == 40 || c == 0x2308 || c == 0x230A || c == 124 && (open.is_empty() || s.c(open[open.len() - 1]) != 124) {
+            open.push(i)
+        } else if (c == 41 || c == 124 || c == 0x2309 || c == 0x230B) && !open.is_empty() {
+            let from = open[open.len() - 1]
+            let right = if s.c(from) == 124 { 124u32 } else { s.c(from) + 1 }
+            if right == c {
+                s.letters[from].after = i + 1
+                open.truncate(open.len() - 1)
+            }
+        }
+        at += if ch <= 127 { 1 } else if ch <= 0x7FF { 2 } else if ch <= 0xFFFF { 3 } else { 4 }
+    }
+    let count = s.letters.len()
+    s.letters.push(Letter { byte: at, c: 0, after: count + 1 })
+    s
+}
+
+// Restore the keypad's argument order from an indexed radical or logarithm.
+// Copying a third or fourth root uses its dedicated Unicode sign.
+priv fn MathSource.functions(s: MathSource, mut out: std.bytes.Bytes, a: u64, b: u64, depth: u64) {
+    let i = a
+    while i < b {
+        let c = s.c(i)
+        if depth < 40 && c == 0x221A && i + 1 < b && s.c(i + 1) == '(' {
+            let end = s.letters[i + 1].after - 1
+            let mid = s.separator(i + 2, end, '&')
+            if end < b && mid > i + 2 && mid + 1 < end {
+                out.push_str("root(")
+                s.functions(mut out, mid + 1, end, depth + 1)
+                out.push_str(";")
+                s.functions(mut out, i + 2, mid, depth + 1)
+                out.push_str(")")
+                i = end + 1
+                continue
+            }
+        }
+        if depth < 40 && c == 0x221C && i + 1 < b {
+            let end = s.atom(i + 1, b)
+            let skip = if s.grouped(i + 1, end) { 1u64 } else { 0u64 }
+            out.push_str("root(")
+            s.functions(mut out, i + 1 + skip, end - skip, depth + 1)
+            out.push_str(";4)")
+            i = end
+            continue
+        }
+        if depth < 40 && i + 6 < b && c == 'l' && s.c(i + 1) == 'o' && s.c(i + 2) == 'g' && s.c(i + 3) == '_' {
+            let mid = s.atom(i + 4, b)
+            if mid + 1 < b && s.c(mid) == ' ' {
+                let end = s.factor(mid + 1, b).0
+                let base = if s.grouped(i + 4, mid) { 1u64 } else { 0u64 }
+                let arg = if s.grouped(mid + 1, end) { 1u64 } else { 0u64 }
+                out.push_str("log(")
+                s.functions(mut out, i + 4 + base, mid - base, depth + 1)
+                out.push_str(";")
+                s.functions(mut out, mid + 1 + arg, end - arg, depth + 1)
+                out.push_str(")")
+                i = end
+                continue
+            }
+        }
+        let _ = out.push_scalar(c)
+        i += 1
+    }
+}
+
+fn linear_functions(text: str) -> str {
+    let s = math_letters(text, false, true)
+    let out = std.bytes.Bytes.new()
+    s.functions(mut out, 0, s.letters.len() - 1, 0)
+    std.bytes.Bytes.into_str(move out) ?? ""
+}
+
+// UnicodeMath ends an argument with a space. 1/2𝑥 and 1/2 𝑥 must
+// remain different expressions after a clipboard round trip.
+fn linear_arguments(text: str) -> str {
+    let s = math_letters(text, false, true)
+    let count = s.letters.len() - 1
+    let from = 0u64
+    let out = ""
+    for i in 0..count {
+        if !(s.c(i) is '/' | '^' | 0x221A | 0x221B) || i + 1 >= count || s.byte(i) < from { continue }
+        let next = s.factor(i + 1, count).0
+        let end = next
+        while end < count {
+            let c = s.c(end)
+            if !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || decimal_digit(c) || c == 0x3C0) { break }
+            end = s.factor(end, count).0
+        }
+        if end > next {
+            out.push(text[from..s.byte(i + 1)])
+            out.push("(${text[s.byte(i + 1)..s.byte(end)]})")
+            from = s.byte(end)
+        }
+    }
+    out.push(text[from..text.len()])
+    out
+}
+
+fn notation(text: str, built: bool, pasted: bool = false, linear: bool = false) -> Notation {
+    let s = math_letters(text, built, pasted)
+    let n = Notation { bytes: text.len(), linear }
+    s.sequence(mut n, 0, s.letters.len() - 1, 0)
+    n
+}
+
+// Result lists use commas between coordinates and semicolons between
+// interval endpoints. Build each coordinate as an independent expression.
+fn feature_notation(text: str, decimal: str = ",", linear: bool = false) -> Notation {
+    let n = Notation { bytes: text.len(), linear }
+    let s = math_letters(text, false, false)
+    s.built = true
+    s.result = true
+    let end = s.letters.len() - 1
+    let (a, i) = (0u64, 0u64)
+    while i < end {
+        let c = s.c(i)
+        if c == '(' && s.letters[i].after > i + 1 && (i > a || s.c(s.letters[i].after) == '/') {
+            i = s.letters[i].after
+            continue
+        }
+        let open = c is '(' | '[' | '{'
+        let close = c is ')' | ']' | '}'
+        if open || close || c is ',' | ';' | ' ' | '∖' | '∪' | '∈' | '∀' | '=' | '≠' | '+' | '-' {
+            s.sequence(mut n, a, i, 0)
+            if c == ' ' {
+                // In linear math a space ends the preceding object before the
+                // ordinary spaces around a word such as “or”.
+                if n.after_object { n.write(s.byte(i), ' ') }
+                n.write(s.byte(i), ' ')
+                i += 1
+                while i < end && s.c(i) != ' ' { n.write(s.byte(i), s.c(i)); i += 1 }
+                if i < end { n.write(s.byte(i), ' ') }
+            } else if open { n.write(s.byte(i), c, .Pair, c) }
+            else if close { n.write(s.byte(i), c, .End, c) }
+            else { n.write(s.byte(i), if c == ';' && decimal != "," { ',' } else { math_letter(c) }) }
+            a = i + 1
+        }
+        i += 1
+    }
+    s.sequence(mut n, a, end, 0)
+    if decimal == "," || decimal == "٫" {
+        let point = if decimal == "," { ',' } else { '٫' }
+        for sign in mut n.signs { if sign.glyph == '.' { sign.glyph = point } }
+    }
+    n
+}
+
+fn Equation.notation(row: Equation, linear: bool = false) -> Notation {
+    let built = row.entry == .Built && row.input.text == row.saved
+    if structured(row.input.text) {
+        if !linear { return math_story(row.input.text) }
+        if built { return notation(row.submitted, true, false, true) }
+        return notation(math_expression(row.input.text), true, false, true)
+    }
+    if !built && row.entry == .Keypad {
+        let n = Notation { bytes: row.input.text.len(), linear, literal: true }
+        let s = math_letters(row.input.text, false, false)
+        for i in 0..s.letters.len() - 1 { n.write(s.byte(i), s.c(i)) }
+        return n
+    }
+    notation(row.input.text, built, row.entry == .Pasted, linear)
+}

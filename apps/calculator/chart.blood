@@ -1,0 +1,184 @@
+namespace calculator
+
+const CHART: u32 = 2
+const GRAPH_TOP: f32 = TOP + 4.0
+const GRAPH_WIDE: f32 = 800.0
+
+struct Chart {
+    canvas: Option<pane.Pane<u8>> = .None
+    dark: bool = false
+    scale: f32 = 0.0
+    selected: Option<u64> = .None
+    origin: Bounds = Bounds {}
+    tracking: bool = false
+    pointer: Option<(f32, f32)> = .None
+}
+
+fn curve_color(i: u64, dark: bool) -> u32 {
+    let light = [0xFF0063B1u32, 0xFF00B7C3, 0xFF6600CC, 0xFF107C10, 0xFF00CC6A, 0xFF008055, 0xFF58595B,
+                 0xFFE81123, 0xFFE3008C, 0xFFB31564, 0xFFFFB900, 0xFFF7630C, 0xFF8E562E, 0xFF000000]
+    if !dark { return light[i] }
+    let night = [0xFF4D92C8u32, 0xFF4DCDD5, 0xFFA366E0, 0xFF58A358, 0xFF4DDB97, 0xFF4DA688, 0xFF8A8B8C,
+                 0xFFEF5865, 0xFFEB4DAF, 0xFFCA5B93, 0xFFFFCE4D, 0xFFF99255, 0xFFB0896D, 0xFFFFFFFF]
+    night[i]
+}
+
+fn chart_width(w: f32) -> f32 {
+    if w < GRAPH_WIDE { w } else { w - std.f32.clamp(std.f32.round(w / 3.0), 300.0, 420.0) }
+}
+
+priv struct Label { text: str, at: pane.Rect, align: pane.Align }
+
+/// Draws the lines across one axis and collects the numbers beside it.
+priv fn Grid.ruler(grid: Grid, mut p: pane.Pane<u8>, mut labels: Vec<Label>, vertical: bool, dark: bool, k: f32, step: f64) needs { pane.Ink } {
+    let b = grid.bounds
+    let (low, high, length) = if vertical { (b.bottom, b.top, grid.h) } else { (b.left, b.right, grid.w) }
+    let first = std.f64.ceil(low / step)
+    let minor: u32 = if dark { 0xFF373737 } else { 0xFFE3E3E3 }
+    let major: u32 = if dark { 0xFF4F4F4F } else { 0xFFC6C6C6 }
+    let (x, y) = (grid.column(0.0).to_f32(), grid.row(0.0).to_f32())
+    let font = pane.Font { face: 0, size: 12.0 * k }
+    let count = std.f64.ceil((high - low) / step).to_u64()
+    for i in 0..count + 1 {
+        let n = first + i.to_f64()
+        let value = n * step
+        let tick = n % 5.0 == 0.0
+        let color = if tick && value > low && value < high { major } else { minor }
+        let at = if vertical { grid.row(value) } else { grid.column(value) }.to_f32()
+        if at < -k || at > length.to_f32() + k { continue }
+        if std.f32.round(at) == length.to_f32() { at = length.to_f32() }
+        if vertical { p.line([(0.0, at), (p.w, at)], k, color) }
+        else { p.line([(at, 0.0), (at, p.h)], k, color) }
+        if !tick || n == 0.0 && (!vertical || x < 0.0 || x > p.w) || at < 7.0 * k || at > length.to_f32() - 7.0 * k { continue }
+        let text = graph_number(value).replace("-", "−")
+        let width = p.width(text, font) + k
+        if vertical {
+            let right = std.f32.clamp(x - 4.0 * k, width + 2.0 * k, p.w - 3.0 * k)
+            let top = at + if n == 0.0 { 2.0 * k } else { -8.5 * k }
+            labels.push(Label { text: move text, at: pane.rect(right - width, top, width, 16.0 * k), align: .Right })
+        } else {
+            let top = std.f32.clamp(y + 2.0 * k, k, p.h - 17.0 * k)
+            labels.push(Label { text: move text, at: pane.rect(at - width / 2.0, top, width, 16.0 * k), align: .Middle })
+        }
+    }
+}
+
+priv fn Grid.axes(grid: Grid, mut p: pane.Pane<u8>, ink: u32, k: f32) needs { pane.Ink } {
+    let (x, y) = (grid.column(0.0).to_f32(), grid.row(0.0).to_f32())
+    let font = pane.Font { face: 0, size: 12.0 * k }
+    let edge = 2.5 * k
+    if x >= 0.0 && x <= p.w {
+        p.line([(x, edge), (x, p.h - edge)], k, ink)
+        p.line([(x - 5.5 * k, 7.5 * k), (x, edge), (x + 5.5 * k, 7.5 * k)], k, ink)
+        p.text("y", font, ink, pane.rect(x - 19.0 * k, -k, 10.0 * k, 16.0 * k), .Middle)
+    }
+    if y >= 0.0 && y <= p.h {
+        p.line([(edge, y), (p.w - edge, y)], k, ink)
+        p.line([(p.w - 7.5 * k, y - 5.5 * k), (p.w - edge, y), (p.w - 7.5 * k, y + 5.5 * k)], k, ink)
+        p.text("x", font, ink, pane.rect(p.w - 12.0 * k, y + 5.0 * k, 10.0 * k, 16.0 * k), .Middle)
+    }
+}
+
+/// The pieces of a broken line stick out by half their width at both ends.
+priv fn plot_path(mut p: pane.Pane<u8>, path: [(f32, f32)], weight: f32, style: u64, ink: u32) {
+    if path.len < 2 { return }
+    if style == 0 { p.stroke(path, weight, ink) }
+    else if style == 1 { p.dashes(path, weight, weight, weight * 3.0, ink, weight * 3.5) }
+    else { p.dashes(path, weight, 0.02, weight * 2.0 - 0.02, ink) }
+}
+
+priv fn Equation.paint(row: Equation, mut p: pane.Pane<u8>, ink: u32, weight: f32, k: f32) {
+    let .Some(f) = row.curve else { return }
+    let style = match f.relation {
+        .Equal => row.style
+        .Less | .Greater | .Unequal => 1u64
+        _ => 0u64
+    }
+    let width = if style != 0 { weight + k } else { weight }
+    let path: Vec<(f32, f32)> = []
+    for line in row.plot.lines {
+        let n = path.len()
+        if n > 0 && (path[n - 1] != line.a || (style == 0 && n > 32)) {
+            plot_path(mut p, path, width, style, ink)
+            path.clear()
+        }
+        if path.is_empty() { path.push(line.a) }
+        // Collapse collinear samples before stroking a straight stretch.
+        if path.len() > 1 {
+            let start = path[path.len() - 2]
+            let (dx, dy) = (line.b.0 - start.0, line.b.1 - start.1)
+            let cross = (line.a.1 - start.1) * dx - (line.a.0 - start.0) * dy
+            if std.f32.abs(cross) < 0.001 { path.truncate(path.len() - 1) }
+        }
+        path.push(line.b)
+    }
+    plot_path(mut p, path, width, style, ink)
+}
+
+/// Where several inequalities hold, their colours mix. As in the original, each after the first counts with red and blue swapped.
+priv fn Graph.paint_dots(g: Graph, mut p: pane.Pane<u8>, dark: bool, selected: Option<u64>, k: f32) {
+    let n = g.grid.parts() + 1
+    for i in 0..n * n {
+        let sum = [0u32; 3]
+        let (count, marked) = (0u32, false)
+        for r in 0..g.rows.len() {
+            if !g.rows[r].shown || !(g.rows[r].plot.dots.get(i) ?? false) { continue }
+            let color = curve_color(g.rows[r].color, dark)
+            for part in 0u32..3 { sum[if count == 0 { part } else { 2 - part }.to_u64()] += color >> (part * 8) & 0xFF }
+            count += 1
+            marked = marked || selected == .Some(r)
+        }
+        if count == 0 { continue }
+        let color = 0xFF000000 | (sum[2] / count) << 16 | (sum[1] / count) << 8 | sum[0] / count
+        let (a, b) = g.grid.dot(i)
+        let (x, y) = (std.f32.floor(a) - k, std.f32.floor(b) - k)
+        if marked {
+            for side in [pane.rect(x - k, y - k, 3.0 * k, k), pane.rect(x - k, y + k, 3.0 * k, k), pane.rect(x - k, y, k, k), pane.rect(x + k, y, k, k)] { p.fill(side, color) }
+        } else {
+            p.fill(pane.rect(x - k, y, 3.0 * k, k), color)
+            p.fill(pane.rect(x, y - k, k, 3.0 * k), color)
+        }
+    }
+}
+
+/// Gives back what only painting needs.
+fn Chart.rest(mut c: Chart) needs { pane.Gdi } {
+    let canvas = c.canvas.take() ?? { return }
+    let _ = canvas.on(.Idle)
+    c.canvas = .Some(move canvas)
+}
+
+fn Chart.paint(mut c: Chart, mut g: Graph, mut p: pane.Pane<Spot>, at: pane.Rect, dark: bool, selected: Option<u64>) needs { pane.Ink } {
+    let k = p.scale
+    let (w, h) = (win.px(at.w, k), win.px(at.h, k))
+    if w < 1 || h < 1 { return }
+    let redraw = g.dirty || g.grid.w != w || g.grid.h != h || c.scale != k
+    if redraw { g.plot(w, h) }
+    if redraw || c.dark != dark || c.selected != selected || p.kept(CHART).is_none() {
+        c.dark = dark
+        c.scale = k
+        c.selected = selected
+        let canvas = c.canvas.take() ?? pane.Pane.new<u8>([pane.Face { family: "Segoe UI", italic: true, stretch: 5 }])
+        let picture = p.take(CHART) ?? win.Image { w: 0, h: 0, pixels: [] }
+        canvas.renew(mut picture, w, h, { mut layer =>
+            let (paper, ink) = if dark { (0xFF1F1F1Fu32, 0xFFFFFFFFu32) } else { (0xFFFFFFFFu32, 0xFF000000u32) }
+            layer.fill(pane.rect(0.0, 0.0, layer.w, layer.h), paper)
+            let (dx, dy) = g.grid.spacing(k)
+            let labels: Vec<Label> = []
+            g.grid.ruler(mut layer, mut labels, false, dark, k, dx)
+            g.grid.ruler(mut layer, mut labels, true, dark, k, dy)
+            for label in labels { layer.fill(label.at, paper) }
+            g.grid.axes(mut layer, ink, k)
+            for i in 0..g.rows.len() {
+                if !g.rows[i].shown { continue }
+                let weight = g.thickness.to_f32() + if selected == .Some(i) { 1.0 } else { 0.0 }
+                g.rows[i].paint(mut layer, curve_color(g.rows[i].color, dark), weight * k, k)
+            }
+            g.paint_dots(mut layer, dark, selected, k)
+            for label in labels { layer.text(label.text, pane.Font { face: 0, size: 12.0 * k }, ink, label.at, label.align, true) }
+        })
+        c.canvas = .Some(move canvas)
+        p.keep(CHART, move picture)
+    }
+    p.image(CHART, at)
+}

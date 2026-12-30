@@ -1,0 +1,244 @@
+namespace calculator
+
+@derive(Copy, Eq)
+enum GraphPart {
+    Switch, Surface, Trace, Share, CopyImage, Options, Zoom(bool), Fit,
+    Input(u64), Show(u64), Analyze(u64), Palette(u64), Erase(u64), Clear, Warning(u64),
+    List(fluent.BarPart), Menus, Sign(u64), Variable(bool), Enter,
+    Parameter(u64, Parameter), VariableArea(u64), ClearValue, Limits(u64), Track(u64), Thumb(u64), Edit(u32, Option<(u64, u64)>),
+    Reset, Bound(u64), Units(Angle), Match(bool), Color(u64), Sample(bool), Stroke(bool, u64),
+    Back, Analyzed, Fact(u64), FactText(u64, u64)
+}
+
+struct GraphEditor {
+    chart: Chart = Chart {}
+    input: bool = false
+    lit: u64 = 0
+    scroll: fluent.Scroll = fluent.Scroll {}
+    view: f32 = 0.0
+    length: f32 = 0.0
+    aside: f32 = 0.0
+    spill: f32 = 0.0
+    repeat: u64 = 0
+    value: pane.Field = pane.Field.new()
+    changing: Option<GraphPart> = .None
+    bounds: Vec<GraphBound> = []
+    variable: Option<u64> = .None
+    popup: Option<GraphPart> = .None
+    swatch: u64 = 0
+    transfer: Option<GraphPart> = .None
+    shared: Option<winrt.Share> = .None
+    analysis: Option<u64> = .None
+    facts: Vec<Feature> = []
+    current_fact: u64 = 0
+}
+
+fn State.focus_equation(mut s: State, mut p: pane.Pane<Spot>) {
+    s.editor.lit = win.now()
+    let i = s.graph.current
+    p.focus = .Some(.Graph(.Input(i)))
+    s.editor.scroll.show(s.graph.row_top(i), s.graph.rows[i].height, s.editor.view, s.graph.row_top(s.graph.rows.len()))
+}
+
+fn State.graph_page(mut s: State, mut p: pane.Pane<Spot>) needs { pane.Ink } {
+    let both = p.w >= GRAPH_WIDE
+    let width = chart_width(p.w)
+    if both && p.focus == .Some(.Graph(.Switch)) { p.focus = .Some(s.first(p.w)) }
+    if !both {
+        if !s.editor.input && p.focus is .Some(.Graph(.Input(_))) | .Some(.Graph(.Show(_))) {
+            p.focus = .Some(.Graph(.Switch))
+        }
+        s.graph_switch(mut p)
+    }
+    if s.editor.chart.tracking && p.focus != .Some(.Graph(.Surface)) {
+        s.editor.chart.tracking = false
+        s.editor.chart.pointer = .None
+    }
+    if both || !s.editor.input {
+        if p.held is .Some(.Graph(.Zoom(closer))) && p.hot == p.held {
+            let now = win.now()
+            if now >= s.editor.repeat {
+                s.graph.zoom(closer)
+                s.editor.repeat = now + 65
+            }
+            p.later((s.editor.repeat - now).to_u32())
+        }
+        let at = pane.rect(0.0, GRAPH_TOP, width, p.h - GRAPH_TOP)
+        let selected: Option<u64> = if s.editor.analysis.is_some() { s.editor.analysis }
+                       else if p.focus is .Some(.Graph(.Input(i))) { .Some(i) } else { .None }
+        s.editor.chart.paint(mut s.graph, mut p, at, s.theme.dark && s.settings.match_graph, selected)
+        let _ = p.spot(at, .Graph(.Surface))
+        if p.stop(.Graph(.Surface)) { p.ring(at.within(1.0), 0.0, s.theme.text(), 2.0) }
+        if p.reading {
+            p.describe(.Graph(.Surface), win.Control { role: .Group, automation_id: "GraphingControl", name: s.chart_name() })
+        }
+        p.wheel(at, .Graph(.Surface))
+        p.grip(at)
+        s.chart_tools(mut p, at)
+        s.chart_trace(mut p, at)
+    }
+    if both || s.editor.input {
+        let left = if both { width } else { 0.0f32 }
+        if s.editor.analysis is .Some(row) {
+            s.analysis_view(mut p, row, pane.rect(left, GRAPH_TOP, p.w - left, p.h - GRAPH_TOP))
+        } else {
+            let top = p.h - std.num.min(400.0, std.f32.round((p.h - TOP) * 2.2 / 3.2))
+            s.equations(mut p, pane.rect(left, GRAPH_TOP, p.w - left, top - GRAPH_TOP))
+            s.advanced(mut p, p.w - left, top, left)
+        }
+    }
+    if s.editor.popup is .Some(part) { s.graph_popup(mut p, part) }
+}
+
+priv fn State.chart_name(mut s: State) -> str needs { win.Sys } {
+    let name = s.words.get("graphAutomationName",
+        "Graph viewing window, x-axis bounded by %1 and %2, y-axis bounded by %3 and %4, displaying %5 equations",
+        "Diagrammanzeigefenster, x-Achse begrenzt durch %1 und %2, y-Achse begrenzt durch %3 und %4, Anzeige von %5 Gleichungen")
+    let count = 0u64
+    for row in s.graph.rows { if row.curve.is_some() { count += 1 } }
+    for i in 0..4u64 {
+        let v = if count == 0 && s.graph.automatic { 0.0 } else { s.graph.grid.bounds.value(i) }
+        name = name.replace("%${i + 1}", graph_number(v, 15).replace(".", s.locale.point))
+    }
+    name.replace("%5", "$count")
+}
+
+priv fn State.graph_switch(mut s: State, mut p: pane.Pane<Spot>) needs { pane.Ink } {
+    let r = pane.rect(p.w - 76.0, 41.0, 64.0, 30.0)
+    let lit = p.spot(r, .Graph(.Switch))
+    if p.stop(.Graph(.Switch)) {
+        p.ring(pane.rect(r.x - 6.0, r.y - 5.0, 76.0, 40.0), 0.0, s.theme.text(), 2.0)
+    }
+    if p.reading {
+        let name = s.spoken("SwitchModeToggleButton", "Switch to equation mode", "In den Gleichungsmodus wechseln")
+        p.describe(.Graph(.Switch), win.Control { role: .Toggle, class_name: "ToggleSwitch", invoke: false, name, automation_id: "SwitchModeToggleButton", selected: s.editor.input })
+        p.element(pane.rect(r.x + 50.0, r.y + 12.0, 5.0, 14.0), win.Control { role: .Text, name: "x", automation_id: "EquationsIconX" })
+    }
+    p.round(r, 4.0, s.theme.card_fill())
+    p.ring(r, 4.0, s.theme.accent())
+    for i in 0..2u64 {
+        let on = s.editor.input == (i == 1)
+        let at = pane.rect(r.x + 32.0 * i.to_f32(), r.y, 32.0, r.h)
+        if on { p.round(at, 4.0, s.theme.accent()) } else { s.theme.subtle(mut p, at, lit) }
+        let ink = if on { s.theme.text_on_accent() } else { s.theme.text_of(lit) }
+        if i == 0 { label(mut p, at, "\u{E9D2}", fluent.glyphs(14.0), ink) }
+        else {
+            label(mut p, pane.Rect { x: at.x - 1.0, ..at }, "ƒ", fluent.CAPTION, ink)
+            label(mut p, pane.rect(at.x + 15.0, at.y + 13.0, 10.0, 12.0), "x", pane.Font { size: 10.0, ..VARIABLE }, ink)
+        }
+    }
+}
+
+priv fn State.chart_tools(mut s: State, mut p: pane.Pane<Spot>, at: pane.Rect) needs { pane.Ink } {
+    let edge = if s.theme.dark { 0.0f32 } else { 1.0f32 }
+    let a = pane.rect(at.w - 120.0 - 2.0 * edge, at.y + 8.0, 112.0 + 2.0 * edge, 40.0 + 2.0 * edge)
+    let b = pane.rect(at.w - 48.0, p.h - 120.0 - 2.0 * edge, 40.0, 112.0 + 2.0 * edge)
+    let ids = [GraphPart.Trace, .Share, .Options, .Zoom(true), .Zoom(false), .Fit]
+    let glyphs = ["\u{E7C9}", "\u{E72D}", "\u{E713}", "\u{E948}", "\u{E949}", "\u{E81D}"]
+    for r in [a, b] {
+        p.round(r, if s.theme.dark { 4.0 } else { 8.0 }, s.theme.pick(0xFFF3F3F3, 0xFF303030))
+        if !s.theme.dark { p.ring(r, 8.0, 0xFFEBEBEB) }
+    }
+    for i in 0..6u64 {
+        let d = 36.0 * (i % 3).to_f32()
+        let r = if i < 3 { pane.rect(a.x + 4.0 + edge + d, a.y + 4.0 + edge, 32.0, 32.0) }
+                else { pane.rect(b.x + 4.0 + edge, b.y + 4.0 + edge + d, 32.0 - 2.0 * edge, 32.0) }
+        let id = Spot.Graph(ids[i])
+        let lit = s.button(mut p, r, id)
+        let on = i == 0 && s.editor.chart.tracking
+        if p.reading {
+            if i == 0 {
+                let name = if on { s.words.get("disableTracingButtonToolTip", "Stop tracing", "Erfassung beenden") }
+                           else { s.words.get("enableTracingButtonToolTip", "Start tracing", "Erfassung starten") }
+                p.describe(id, win.Control { name, automation_id: "ActiveTracing", role: .Toggle, invoke: false, selected: on })
+            } else { s.announce(mut p, r, id) }
+        }
+        if on { p.round(r, 4.0, s.theme.accent()) } else { s.theme.subtle(mut p, r, lit) }
+        let ink = if on { s.theme.text_on_accent() } else if (i == 0 || i == 5) && !lit.down { s.theme.ink() } else { s.theme.text_of(lit) }
+        label(mut p, r, glyphs[i], fluent.glyphs(if i < 3 { 16.0 } else { 14.0 }), ink)
+        if i == 5 && s.graph.automatic { label(mut p, r, "•", fluent.BODY, ink) }
+        s.tip(mut p, id)
+    }
+}
+
+priv fn State.chart_trace(s: State, mut p: pane.Pane<Spot>, at: pane.Rect) needs { pane.Ink } {
+    let c = s.editor.chart
+    if c.pointer.is_none() && p.hot != .Some(.Graph(.Surface)) || p.held.is_some() { return }
+    let mouse = p.mouse()
+    let (x, y) = c.pointer ?? (mouse.0, mouse.1 - at.y)
+    let k = c.scale
+    if c.pointer.is_some() {
+        let (left, top) = (x + 2.5, y + at.y + 0.5)
+        let pointer = [(left, top), (left, top + 17.0), (left + 5.0, top + 12.0), (left + 12.0, top + 12.0), (left, top)]
+        p.line(pointer, 6.0, 0x0C000000)
+        p.line(pointer, 3.0, 0x16000000)
+        p.shape(pointer, 0xFFFFFFFF)
+        p.line(pointer, 1.0, 0xFF000000)
+    }
+    let limit = 25.0f32 * k
+    let best: Option<(f32, f32, u64)> = .None
+    for i in 0..s.graph.rows.len() {
+        if s.graph.rows[i].plot.nearest(x * k, y * k, limit) is .Some((u, v)) {
+            let (dx, dy) = (x * k - u, y * k - v)
+            limit = std.f32.sqrt(dx * dx + dy * dy)
+            best = .Some((u, v, i))
+        }
+    }
+    let .Some((u, v, i)) = best else { return }
+    let row = s.graph.rows[i]
+    let .Some(f) = row.curve else { return }
+    let (a, b) = s.graph.grid.trace(f, s.graph.params, u, v)
+    let caption = s.locale.trace(a, b)
+    let w = std.f32.min(at.w, std.f32.ceil(p.width(caption, fluent.CAPTION)) + 18.0)
+    let tx = std.f32.floor(u / k)
+    let ty = std.f32.floor(v / k)
+    let left = if tx + 15.0 + w >= at.w { std.f32.max(0.0, tx - 15.0 - w) } else { tx + 15.0 }
+    let top = at.y + if ty >= 30.0 { ty - 30.0 } else { ty }
+    let bubble = pane.rect(left, top, w, 30.0)
+    p.as_is({ mut p => p.round(pane.rect(u / k - 3.0, at.y + v / k - 3.0, 6.0, 6.0), 3.0, curve_color(row.color, c.dark)) })
+    p.shadow(bubble, 4.0, 16.0, 6.0, 0.18)
+    p.round(bubble, 4.0, s.theme.flyout())
+    p.ring(bubble, 4.0, s.theme.card_line())
+    let text = pane.rect(left + 9.0, top + 6.0, w - 18.0, 16.0)
+    p.label(caption, fluent.CAPTION, s.theme.text(), text, "TraceValue")
+}
+
+fn State.graph_menus(mut s: State, mut p: pane.Pane<Spot>, at: pane.Rect) -> pane.Rect needs { pane.Ink } {
+    p.wheel(at, .Graph(.Menus))
+    let source = at
+    let start = at.x + 3.0 - s.editor.aside
+    let x = start
+    p.within(pane.Rect { w: at.w - 2.0, ..at }, { mut p =>
+        for panel in [Panel.Trigonometry, .Inequalities, .Functions] {
+            let r = s.dropdown(mut p, panel, pane.rect(x, at.y, 220.0, at.h), fluent.CAPTION)
+            if s.panel == .Some(panel) { source = r }
+            x += r.w + 2.0
+        }
+    })
+    s.editor.spill = std.num.max(0.0, x - start + 4.0 - at.w)
+    if s.editor.aside > s.editor.spill { s.editor.aside = s.editor.spill; p.moves = true }
+    source
+}
+
+const SIGNS: [str; 5] = ["<", "≤", "=", "≥", ">"]
+
+fn State.graph_cap(mut s: State, mut p: pane.Pane<Spot>, key: Key, at: pane.Rect) -> bool needs { pane.Ink } {
+    let id: Spot = match key {
+        .Exponent | .Binary(.Mod) => .Graph(.Variable(key == .Binary(.Mod)))
+        .Unary(.Factorial) => .Graph(.Sign(2))
+        .Unary(.Negate) => .Press(key)
+        .Equals => .Graph(.Enter)
+        _ => return false
+    }
+    let ink = s.cap(mut p, at, id, key == .Unary(.Negate), key == .Equals, true)
+    if p.reading { s.announce(mut p, at, id) }
+    match key {
+        .Exponent | .Binary(.Mod) => {
+            label(mut p, pane.Rect { y: at.y - 2.0, ..at }, if key == .Exponent { "𝑥" } else { "𝑦" }, pane.Font { size: 16.0, ..fluent.BODY }, ink)
+        }
+        .Unary(.Factorial) => label(mut p, at, "\u{E94E}", fluent.glyphs(14.0), ink)
+        .Unary(.Negate) => label(mut p, at, "(−)", fluent.BODY, ink)
+        _ => label(mut p, at, "\u{E751}", fluent.glyphs(14.0), ink)
+    }
+    true
+}

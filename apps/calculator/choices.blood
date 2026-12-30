@@ -1,0 +1,170 @@
+namespace calculator
+
+@derive(Copy, Eq)
+enum Drop { DateMode, Years, Months, Days, Unit(u64) }
+
+struct List {
+    field: Drop = .DateMode
+    menu: fluent.Choices = fluent.Choices.uwp()
+    shown: Vec<Drop> = []
+    prefix: str = ""
+    last: u64 = 0
+}
+
+fn State.chosen(s: State, field: Drop) -> u64 {
+    match field {
+        .DateMode => if s.dates.duration { 1 } else { 0 }
+        .Years => s.dates.years.to_u64()
+        .Months => s.dates.months.to_u64()
+        .Days => s.dates.days.to_u64()
+        .Unit(row) => s.converter.selected[row]
+    }
+}
+
+fn State.choose(mut s: State, field: Drop, value: u64) needs { win.Sys } {
+    match field {
+        .DateMode => s.dates.duration = value == 1
+        .Years => s.dates.years = value.to_i32()
+        .Months => s.dates.months = value.to_i32()
+        .Days => s.dates.days = value.to_i32()
+        .Unit(row) => {
+            s.converter.select(row, value)
+            s.settings.remember(s.converter)
+        }
+    }
+    s.update()
+}
+
+fn State.item_count(s: State, field: Drop) -> u64 {
+    match field { .DateMode => 2, .Unit(_) => s.converter.labels(), _ => 1000 }
+}
+
+fn State.item_text(mut s: State, field: Drop, i: u64) -> str needs { win.Sys } {
+    match field {
+        .DateMode => s.mode_name(i == 1)
+        .Unit(_) => s.converter.units[i].name(mut s.words, s.converter.category)
+        _ => "$i"
+    }
+}
+
+fn Drop.bounds(field: Drop, at: pane.Rect) -> Option<pane.Rect> {
+    match field {
+        .Unit(_) => .Some(at)
+        .DateMode => .Some(pane.Rect { w: 78.0, ..at.within(-4.0) })
+        _ => .None
+    }
+}
+
+fn List.showing(l: List, field: Drop) -> bool { l.menu.is_open() && l.field == field }
+
+fn List.draw(l: List, mut p: pane.Pane<Spot>, t: fluent.Theme) needs { pane.Ink } {
+    if !l.menu.is_open() { return }
+    let owner = p.owner(.List(l.field))
+    let tight = l.field is .Years | .Months | .Days
+    p.part()
+    l.menu.draw(mut p, t, owner, { part => .Choice(part) }, l.field.bounds(l.menu.box), tight)
+}
+
+fn State.drop(mut s: State, mut p: pane.Pane<Spot>, field: Drop) needs { pane.Ink } {
+    let spot = Spot.List(field)
+    let at = p.place(spot) ?? { return }
+    let count = s.item_count(field)
+    let items = Vec.with_capacity<str>(count)
+    let width = if field == .DateMode { 278.0f32 } else { at.w }
+    for i in 0..count {
+        let text = s.item_text(field, i)
+        if field is .DateMode | .Unit(_) { width = std.num.max(width, std.f32.ceil(p.width(text, fluent.BODY)) + 36.0) }
+        items.push(text)
+    }
+    if !s.list.shown.contains(field) { s.list.shown.push(field) }
+    let selected = s.chosen(field)
+    s.list.field = field
+    s.list.menu.show(move items, .Some(selected), at, std.num.min(width, p.w - at.x))
+    s.list.prefix = ""
+    p.focus = .Some(spot)
+}
+
+fn State.end_list(mut s: State, mut p: pane.Pane<Spot>, chosen: Option<u64>) needs { win.Sys } {
+    let field = s.list.field
+    s.list.menu.close()
+    if chosen is .Some(i) { s.choose(field, i) }
+    p.focus = .Some(.List(field))
+}
+
+fn State.list_touch(mut s: State, mut p: pane.Pane<Spot>, part: fluent.ChoicePart, kind: pane.TouchKind) needs { win.Sys } {
+    if part == .Around && kind == .Click { s.end_list(mut p, .None); return }
+    let item = s.list.menu.touch(part, kind, win.now())
+    if item.is_some() { s.end_list(mut p, item) }
+}
+
+/// A fresh prefix starts after the current item and wraps. More letters
+/// refine that match. Even numbered choices are searched as text.
+fn List.prefix_start(mut l: List, field: Drop, letter: str, now: u64, current: u64) -> u64 {
+    if l.field != field || now - l.last > 1000 { l.prefix = "" }
+    l.field = field
+    l.last = now
+    let start = if l.prefix == "" { current + 1 } else { current }
+    if l.prefix.len() < 64 { l.prefix.push(letter) }
+    start
+}
+
+fn find_choice(start: u64, prefix: str, count: u64, label: (u64) -> str) -> Option<u64> {
+    for j in 0..count {
+        let i = (start + j) % count
+        if label(i).lower().starts_with(prefix) { return .Some(i) }
+    }
+    .None
+}
+
+fn State.list_key(mut s: State, mut p: pane.Pane<Spot>, code: u32, keys: win.Keys) -> bool needs { pane.Ink } {
+    let open = s.list.menu.is_open()
+    let field = if open { s.list.field } else if p.focus is .Some(.List(which)) { which } else { return false }
+    if !open && fluent.Choices.toggle(code, keys) { s.drop(mut p, field); return true }
+    let digit = if code >= 96 && code <= 105 { code - 48 } else { code }
+    let numeric = field is .Years | .Months | .Days
+    if !keys.ctrl && !keys.alt && (if numeric { digit >= 48 && digit <= 57 } else { code >= 65 && code <= 90 }) {
+        let letter = if numeric { "${digit - 48}" } else { win.key_name(code).lower() }
+        let current = if open { s.list.menu.chosen ?? 0 } else { s.chosen(field) }
+        let count = s.item_count(field)
+        let start = s.list.prefix_start(field, letter, win.now(), current)
+        let prefix = s.list.prefix.clone()
+        let found = find_choice(start, prefix, count, { i => s.item_text(field, i) })
+        if found is .Some(i) {
+            if open {
+                s.list.menu.chosen = .Some(i)
+                s.list.menu.active = .None
+                s.list.menu.reveal()
+            } else { s.choose(field, i) }
+        }
+        return true
+    }
+    if open {
+        match s.list.menu.key(code, keys) {
+            .Cancel => {
+                p.lead()
+                s.end_list(mut p, .None)
+                if code == 9 { p.step(keys.shift) }
+            }
+            .Take(i) => { p.lead(); s.end_list(mut p, .Some(i)) }
+            .Stay => {}
+        }
+        return true
+    }
+    if keys.ctrl || keys.alt { return false }
+    let i = fluent.choice_step(code, s.chosen(field), s.item_count(field)) ?? { return false }
+    s.choose(field, i)
+    true
+}
+
+test "combo boxes search forward from a selection and refine a typed prefix" {
+    let list = List {}
+    let first = list.prefix_start(.Years, "4", 100, 123)
+    assert find_choice(first, list.prefix, 1000, { i => "$i" }) == .Some(400)
+    let next = list.prefix_start(.Years, "4", 200, 400)
+    assert find_choice(next, list.prefix, 1000, { i => "$i" }) == .Some(440)
+    assert list.prefix_start(.Years, "0", 1400, 440) == 441 && list.prefix == "0"
+    assert list.prefix_start(.Years, "9", 1500, 0) == 0 && list.prefix == "09"
+    assert find_choice(0, list.prefix, 1000, { i => "$i" }).is_none()
+    assert list.prefix_start(.Days, "2", 1600, 999) == 1000 && list.prefix == "2"
+    assert find_choice(1000, list.prefix, 1000, { i => "$i" }) == .Some(2)
+}

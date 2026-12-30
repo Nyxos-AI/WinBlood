@@ -1,0 +1,158 @@
+namespace calculator
+
+@derive(Copy)
+struct Interval { low: f64, high: f64, closed_low: bool = false, closed_high: bool = false }
+
+@derive(Copy, Eq)
+enum Parity { Even, Odd, Neither, Unknown }
+
+struct Analysis {
+    excluded: Vec<f64> = []
+    ranges: Vec<Interval> = []
+    zeros: Vec<f64> = []
+    intercept: Option<f64> = .None
+    minima: Vec<(f64, f64)> = []
+    maxima: Vec<(f64, f64)> = []
+    inflections: Vec<(f64, f64)> = []
+    poles: Vec<f64> = []
+    asymptote: Option<(f64, f64)> = .None
+    changes: Vec<(Interval, i32)> = []
+    parity: Parity = .Neither
+}
+
+priv fn Polynomial.multiplicity(p: Polynomial, x: f64) -> (i32, f64) {
+    let v = p.clone()
+    let order: i32 = 0
+    while v.degree() > 0 && v.vanishes(x) {
+        v = v.derivative()
+        order += 1
+    }
+    (order, v.value(x))
+}
+
+priv fn Quotient.limit(q: Quotient, x: f64, from_left: bool) -> f64 {
+    if q.n.degree() < 0 { return 0.0 }
+    if std.f64.is_infinite(x) {
+        let degree = q.n.degree() - q.d.degree()
+        let ratio = q.n.leading() / q.d.leading()
+        if degree < 0 { return 0.0 }
+        if degree == 0 { return ratio }
+        let sign = if x < 0.0 && degree % 2 == 1 { -ratio } else { ratio }
+        return std.f64.copysign(std.f64.INFINITY, sign)
+    }
+    let (a, top) = q.n.multiplicity(x)
+    let (b, bottom) = q.d.multiplicity(x)
+    if a == b { return top / bottom }
+    if a > b { return 0.0 }
+    let sign = if from_left && (b - a) % 2 == 1 { -top } else { top }
+    std.f64.copysign(std.f64.INFINITY, sign / bottom)
+}
+
+priv fn Quotient.parity(q: Quotient) -> Parity {
+    let mirror = q.d.clone()
+    for i in 0..mirror.parts.len() { if i % 2 == 1 { mirror.parts[i] = -mirror.parts[i] } }
+    let mixed = q.n.times(mirror)
+    let (even, odd) = (true, true)
+    for i in 0..mixed.parts.len() {
+        if mixed.parts[i] == 0.0 { continue }
+        if i % 2 == 0 { odd = false } else { even = false }
+    }
+    if even && odd { .Unknown } else if even { .Even } else if odd { .Odd } else { .Neither }
+}
+
+priv fn Quotient.asymptote(q: Quotient) -> Option<(f64, f64)> {
+    if q.d.degree() == 0 {
+        if q.n.degree() > 1 { return .None }
+        return .Some((q.n.at(1) / q.d.at(0), q.n.at(0) / q.d.at(0)))
+    }
+    let gap = q.n.degree() - q.d.degree()
+    if gap > 1 { return .None }
+    if gap < 0 { return .Some((0.0, 0.0)) }
+    let ratio = q.n.leading() / q.d.leading()
+    if gap == 0 { return .Some((0.0, ratio)) }
+    let i = q.d.degree().to_u64()
+    let offset = (q.n.at(i) - ratio * q.d.at(i - 1)) / q.d.leading()
+    .Some((ratio, offset))
+}
+
+priv fn union(mut ranges: Vec<Interval>) {
+    ranges = [ranges[i] for i in win.sorted(ranges.len(), { a, b => ranges[a].low.cmp(ranges[b].low) })]
+    let used: u64 = 0
+    for i in 0..ranges.len() {
+        let next = ranges[i]
+        if used > 0 {
+            let last = ranges[used - 1]
+            if next.low < last.high || (next.low == last.high && (next.closed_low || last.closed_high)) {
+                if next.low == last.low && next.closed_low { ranges[used - 1].closed_low = true }
+                if next.high > last.high {
+                    ranges[used - 1].high = next.high
+                    ranges[used - 1].closed_high = next.closed_high
+                } else if next.high == last.high && next.closed_high { ranges[used - 1].closed_high = true }
+                continue
+            }
+        }
+        ranges[used] = next
+        used += 1
+    }
+    ranges.truncate(used)
+}
+
+priv fn between(a: f64, b: f64) -> f64 {
+    if std.f64.is_infinite(a) {
+        if std.f64.is_infinite(b) { return 0.0 }
+        return b - std.f64.abs(b) - 1.0
+    }
+    if std.f64.is_infinite(b) { return a + std.f64.abs(a) + 1.0 }
+    (a + b) / 2.0
+}
+
+/// Split at poles, holes and changes of direction. Each interval maps to
+/// the interval between its one-sided limits. A finite limit at a hole is open.
+fn Quotient.analyze(q: Quotient) -> Analysis {
+    let result = Analysis { excluded: q.d.roots(), parity: q.parity(), asymptote: q.asymptote() }
+    for x in result.excluded {
+        if std.f64.is_infinite(q.limit(x, false)) { result.poles.push(x) }
+    }
+    if !q.d.vanishes(0.0) { result.intercept = .Some(q.n.at(0) / q.d.at(0)) }
+    for x in q.n.roots() { if !q.d.vanishes(x) { result.zeros.push(x) } }
+    let slope = q.n.derivative().times(q.d).plus(q.d.derivative().times(q.n), -1.0)
+    let curvature = slope.derivative().times(q.d).plus(slope.times(q.d.derivative()), -2.0)
+    let cuts = result.excluded.clone()
+    for x in slope.roots() {
+        if q.d.vanishes(x) { continue }
+        let (order, sign) = slope.multiplicity(x)
+        if order % 2 == 0 { continue }
+        let point = (x, q.limit(x, false))
+        if sign > 0.0 { result.minima.push(point) } else { result.maxima.push(point) }
+        cuts.push(x)
+    }
+    for x in curvature.roots() {
+        if !q.d.vanishes(x) && curvature.multiplicity(x).0 % 2 == 1 {
+            result.inflections.push((x, q.limit(x, false)))
+        }
+    }
+    cuts = [cuts[i] for i in win.sorted(cuts.len(), { a, b => cuts[a].cmp(cuts[b]) })]
+    cuts.push(std.f64.INFINITY)
+    let a = std.f64.NEG_INFINITY
+    for b in cuts {
+        if b <= a { continue }
+        let left = q.limit(a, false)
+        let right = q.limit(b, true)
+        let start = std.f64.is_finite(a) && !q.d.vanishes(a)
+        let end = std.f64.is_finite(b) && !q.d.vanishes(b)
+        let change = if left < right { 1i32 } else if left > right { -1i32 } else { 0i32 }
+        result.changes.push((Interval { low: a, high: b, closed_low: start, closed_high: end }, change))
+        let span = if change == 0 {
+            let v = q.limit(between(a, b), false)
+            Interval { low: v, high: v, closed_low: true, closed_high: true }
+        } else if change > 0 {
+            Interval { low: left, high: right, closed_low: start, closed_high: end }
+        } else {
+            Interval { low: right, high: left, closed_low: end, closed_high: start }
+        }
+        result.ranges.push(span)
+        a = b
+    }
+    union(mut result.ranges)
+    result
+}

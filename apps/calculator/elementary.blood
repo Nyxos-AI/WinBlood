@@ -1,0 +1,84 @@
+/// Recognise a single transformed function a·f(bx+c)+d. Both automatic
+/// framing and function analysis need the coefficients after substitution.
+namespace calculator
+
+@derive(Copy)
+struct Elementary {
+    op: Option<Unary> = .None
+    power: f64 = 1.0
+    a: f64 = 0.0
+    b: f64 = 1.0
+    c: f64 = 0.0
+    d: f64 = 0.0
+}
+
+fn Elementary.scale(e: Elementary, factor: f64) -> Elementary {
+    Elementary { a: e.a * factor, d: e.d * factor, ..e }
+}
+
+priv fn Elementary.apply(e: Elementary, op: Unary, angle: Angle) -> Option<Elementary> {
+    if op == .Negate { return .Some(e.scale(-1.0)) }
+    if e.a == 0.0 { return .Some(Elementary { d: op.sample(e.d, angle) }) }
+    if e.op.is_some() || e.power != 1.0 { return .None }
+    .Some(Elementary { op: .Some(op), a: 1.0, b: e.a, c: e.d })
+}
+
+priv fn Elementary.combine(l: Elementary, r: Elementary, op: Binary, angle: Angle) -> Option<Elementary> {
+    if l.a == 0.0 && r.a == 0.0 { return .Some(Elementary { d: op.sample(l.d, r.d) }) }
+    match op {
+        .Add | .Subtract => {
+            let other = if op == .Add { r } else { r.scale(-1.0) }
+            if l.a == 0.0 { return .Some(Elementary { d: l.d + other.d, ..other }) }
+            if other.a != 0.0 && (l.op != other.op || l.power != other.power || l.b != other.b || l.c != other.c) { return .None }
+            .Some(Elementary { a: l.a + other.a, d: l.d + other.d, ..l })
+        }
+        .Multiply if l.a == 0.0 => .Some(r.scale(l.d))
+        .Multiply if r.a == 0.0 => .Some(l.scale(r.d))
+        .Divide if r.a == 0.0 && r.d != 0.0 => .Some(l.scale(1.0 / r.d))
+        .Power if l.a == 0.0 && l.d > 0.0 => r.scale(std.f64.ln(l.d)).apply(.Exponential, angle)
+        .Power if r.a == 0.0 && r.d == 0.5 => l.apply(.SquareRoot, angle)
+        .Power if r.a == 0.0 && r.d == 1.0 / 3.0 => l.apply(.CubeRoot, angle)
+        .Power if r.a == 0.0 && l.op.is_none() && l.power == 1.0 => {
+            if r.d == 1.0 { return .Some(l) }
+            if r.d == 0.0 { return .Some(Elementary { d: 1.0 }) }
+            .Some(Elementary { a: 1.0, b: l.a, c: l.d, power: r.d })
+        }
+        .Root if r.a == 0.0 && r.d == 2.0 => l.apply(.SquareRoot, angle)
+        .Root if r.a == 0.0 && r.d == 3.0 => l.apply(.CubeRoot, angle)
+        .LogBase if l.a == 0.0 && l.d > 0.0 && l.d != 1.0 => {
+            let term = r.apply(.Ln, angle) ?? { return .None }
+            .Some(term.scale(1.0 / std.f64.ln(l.d)))
+        }
+        _ => .None
+    }
+}
+
+fn elementary_parts(code: [Instruction], params: Parameters) -> Option<Vec<Elementary>> {
+    let stack: Vec<Elementary> = []
+    for step in code {
+        let term = match step {
+            .X | .Y => Elementary { a: 1.0 }
+            .Literal(v) => Elementary { d: v }
+            .Parameter(i) => Elementary { d: params.values[i] }
+            .Unary(op) => {
+                let v = stack.pop() ?? { return .None }
+                v.apply(op, params.angle) ?? { return .None }
+            }
+            .Binary(op) => {
+                let r = stack.pop() ?? { return .None }
+                let l = stack.pop() ?? { return .None }
+                l.combine(r, op, params.angle) ?? { return .None }
+            }
+        }
+        stack.push(term)
+    }
+    for term in stack {
+        for v in [term.a, term.b, term.c, term.d, term.power] { if !std.f64.is_finite(v) { return .None } }
+    }
+    .Some(move stack)
+}
+
+fn Formula.elementary(f: Formula, params: Parameters) -> Option<Elementary> {
+    let terms = elementary_parts(f.code, params) ?? { return .None }
+    (try terms.pop()).ok()
+}

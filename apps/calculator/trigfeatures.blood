@@ -1,0 +1,194 @@
+namespace calculator
+
+fn quarter_turn(angle: Angle) -> f64 {
+    match angle { .Radians => std.f64.PI / 2.0, .Degrees => 90.0, .Grads => 100.0 }
+}
+
+fn periodic(step: f64, offset: f64, shift: f64 = 0.0) -> str {
+    let n = fraction_label(step / std.f64.PI, "πn1") ?? (fraction_label(step, "n1") ?? "${exact_label(step)}n1")
+    if shift == 0.0 { return "$n${signed_label(offset)}" }
+    if offset > 0.0 && shift > 0.0 { return "$n+${offset_label(exact_label(offset), shift)}" }
+    "$n${signed_label(offset)}${signed_label(shift)}"
+}
+
+priv fn Elementary.arc(e: Elementary, f: Function, angle: Angle) -> Option<Features> {
+    let quarter = quarter_turn(angle)
+    let target = -e.d / e.a
+    let x = exact_label(-e.c / e.b)
+    let y = exact_label(e.d)
+    let lo = exact_label((-1.0 - e.c) / e.b)
+    let hi = exact_label((1.0 - e.c) / e.b)
+    let up = if e.a > 0.0 { 1i32 } else { -1i32 }
+    let a = exact_label(e.d - std.f64.abs(e.a) * quarter)
+    let b = exact_label(e.d + std.f64.abs(e.a) * quarter)
+    let data = Features { range: "y∈($a;$b)", inflections: "($x,$y)" }
+    let intercept = e.a * Unary.Trig(f).sample(e.c, angle) + e.d
+    if std.f64.is_finite(intercept) { data.intercept = "y=${exact_label(intercept)}" }
+    if e.c == 0.0 && e.d == 0.0 && !(f.kind is .Cos | .Sec) { data.parity = .Odd }
+    let t = -quarter
+    let end = quarter
+    match f.kind {
+        .Sin | .Cos | .Sec | .Csc => {
+            data.domain = "x∈[$lo;$hi]"
+            let left = e.d - quarter * e.a
+            let right = e.d + quarter * e.a
+            if f.kind is .Cos | .Sec {
+                left = e.d + 2.0 * quarter * e.a
+                right = e.d
+                data.inflections = "($x,${exact_label(e.d + quarter * e.a)})"
+                t = 0.0
+                end = 2.0 * quarter
+            }
+            let low = exact_label(std.num.min(left, right))
+            let high = exact_label(std.num.max(left, right))
+            data.range = "y∈[$low;$high]"
+            data.minima = if left < right { "($lo,$low)" } else { "($hi,$low)" }
+            data.maxima = if left < right { "($hi,$high)" } else { "($lo,$high)" }
+            let direction = if left < right { 1i32 } else { -1i32 }
+            if f.kind is .Sec | .Csc {
+                let midway = exact_label((left + right) / 2.0)
+                data.domain = "x∈(-∞;$lo]∪[$hi;∞)"
+                data.range = "y∈[$low;$midway)∪($midway;$high]"
+                data.inflections = ""
+                data.horizontal = "y=$midway"
+                data.changes = [("($hi,∞)", -direction), ("(-∞,$lo)", -direction)]
+            } else { data.changes = [("($lo,$hi)", direction)] }
+        }
+        .Tan => {
+            data.horizontal = if up > 0 { "y=$b\ny=$a" } else { "y=$a\ny=$b" }
+            data.changes = [("(-∞,∞)", up)]
+        }
+        .Cot => {
+            data.domain = "x≠$x"
+            data.range = "y∈($a;$y)∪($y;$b)"
+            data.horizontal = "y=$y"
+            data.inflections = ""
+            data.changes = [("($x,∞)", -up), ("(-∞,$x)", -up)]
+        }
+    }
+    let reciprocal = f.kind is .Sec | .Csc | .Cot
+    if e.c == 0.0 && reciprocal { data.intercept = "∅" }
+    let missing = reciprocal && target == (t + end) / 2.0
+    if !missing && ((target > t && target < end) || (!(f.kind is .Tan | .Cot) && (target == t || target == end))) {
+        let v = Unary.Trig(Function { kind: f.kind }).sample(target, angle)
+        data.zeros = "x=${exact_label((v - e.c) / e.b)}"
+    }
+    .Some(data)
+}
+
+priv fn Elementary.hyperbolic(e: Elementary, f: Function, angle: Angle) -> Features {
+    let x = exact_label(-e.c / e.b)
+    let y = exact_label(e.d)
+    let data = Features { range: "", parity: .Unknown, complex: ["Range", "Parity", "HorizontalAsymptotes", "ObliqueAsymptotes", "Monotonicity"] }
+    let intercept = e.a * Unary.Trig(f).sample(e.c, angle) + e.d
+    if std.f64.is_finite(intercept) { data.intercept = "y=${exact_label(intercept)}" }
+    match f.kind {
+        .Sin => {
+            let at = Unary.Trig(Function { inverse: true, ..f }).sample(-e.d / e.a, angle)
+            data.zeros = "x=${exact_label((at - e.c) / e.b)}"
+            data.inflections = "($x,$y)"
+        }
+        .Cos => {
+            let point = "($x,${exact_label(e.d + e.a)})"
+            if e.a > 0.0 { data.minima = move point } else { data.maxima = move point }
+        }
+        _ => {
+            data.zeros = ""
+            data.complex = ["Range", "XIntercept", "Parity", "Minima", "Maxima", "InflectionPoints", "HorizontalAsymptotes", "ObliqueAsymptotes", "Monotonicity"]
+            if e.a == 1.0 && e.d == 0.0 { data.intercept = "y=${f.name()}(${exact_label(e.c)})" }
+        }
+    }
+    data
+}
+
+fn Elementary.trig_features(e: Elementary, f: Function, angle: Angle) -> Option<Features> {
+    if e.b < 0.0 {
+        let even = f.kind is .Cos | .Sec
+        let reflect = f.inverse && even
+        let d = if reflect { e.d + 2.0 * quarter_turn(angle) * e.a } else { e.d }
+        return Elementary { a: if even && !reflect { e.a } else { -e.a }, b: -e.b, c: -e.c, d }.trig_features(f, angle)
+    }
+    if f.hyperbolic { return .Some(e.hyperbolic(f, angle)) }
+    if f.inverse { return e.arc(f, angle) }
+    let q = quarter_turn(angle) / e.b
+    let h = 2.0 * q
+    let full = 2.0 * h
+    let shift = -e.c / e.b
+    let sine = f.kind is .Sin | .Csc
+    let cosine = f.kind is .Cos | .Sec
+    let reciprocal = f.kind is .Csc | .Sec
+    let step = if sine || cosine { full } else { h }
+    let data = Features { period: exact_label(step) }
+    if shift == 0.0 {
+        if cosine { data.parity = .Even }
+        else if e.d == 0.0 { data.parity = .Odd }
+    }
+    let intercept = e.a * Unary.Trig(f).sample(e.c, angle) + e.d
+    if std.f64.is_finite(intercept) {
+        data.intercept = "y=${exact_label(intercept)}"
+        if e.a == 1.0 && e.d == 0.0 && cosine && fraction_label(intercept).is_none() {
+            data.intercept = "y=${f.name()}(${exact_label(std.f64.abs(e.c))})"
+        }
+    }
+    let first_zero = if cosine || f.kind == .Cot { q } else { 0.0f64 }
+    let zero = periodic(h, first_zero - h * std.f64.floor((shift + first_zero) / h), shift)
+    let index = ";n1∈ℤ"
+    let sign = if e.a > 0.0 { 1i32 } else { -1i32 }
+    let initial = if sine { q } else { 0.0f64 }
+    let low = exact_label(e.d - std.f64.abs(e.a))
+    let high = exact_label(e.d + std.f64.abs(e.a))
+    if sine || cosine {
+        let crest = periodic(full, initial, shift)
+        let trough = periodic(full, initial + h, shift)
+        let (minimum, maximum) = if (e.a > 0.0) != reciprocal { (trough.clone(), crest.clone()) } else { (crest.clone(), trough.clone()) }
+        data.minima = "($minimum,${if reciprocal { high.clone() } else { low.clone() }})$index"
+        data.maxima = "($maximum,${if reciprocal { low.clone() } else { high.clone() }})$index"
+        if reciprocal {
+            data.domain = "x≠$zero;∀n1∈ℤ"
+            data.range = "y∈(-∞;$low]∪[$high;∞)"
+            let a = periodic(full, q, shift)
+            let b = periodic(full, h, shift)
+            let c = periodic(full, q + h, shift)
+            let d = periodic(full, full, shift)
+            data.changes = [("($a,$b)$index", sign), ("($c,$d)$index", -sign)]
+            data.complex = ["VerticalAsymptotes"]
+            if f.kind == .Sec {
+                let after = periodic(full, full + q, shift)
+                data.changes.push(("($b,$c)$index", -sign))
+                data.changes.push(("($d,$after)$index", sign))
+            } else {
+                let before = periodic(full, 0.0, shift)
+                data.changes.push(("($b,$c)$index", sign))
+                data.changes.push(("($before,$a)$index", -sign))
+            }
+        } else {
+            data.range = "y∈[$low;$high]"
+            data.inflections = "($zero,${exact_label(e.d)})$index"
+            let after = periodic(full, initial + full, shift)
+            let down = ("($crest,$trough)$index", -sign)
+            let up = ("($trough,$after)$index", sign)
+            data.changes = if sine { [down, up] } else { [up, down] }
+        }
+    } else {
+        let start = if f.kind == .Tan { q } else { 0.0f64 }
+        let pole = periodic(h, start, shift)
+        let next = periodic(h, start + h, shift)
+        data.domain = "x≠$pole;∀n1∈ℤ"
+        data.complex = ["InflectionPoints", "VerticalAsymptotes"]
+        data.changes = [("($pole,$next)$index", if f.kind == .Tan { sign } else { -sign })]
+    }
+    let target = -e.d / e.a
+    if target == 0.0 {
+        if !reciprocal { data.zeros = "x=$zero$index" }
+    } else if !(sine || cosine) || (if reciprocal { std.f64.abs(target) >= 1.0 } else { std.f64.abs(target) <= 1.0 }) {
+        let first = Unary.Trig(Function { inverse: true, ..f }).sample(target, angle) / e.b
+        let offset = first - step * std.f64.floor(first / step)
+        data.zeros = "x=${periodic(step, offset, shift)}"
+        if (sine || cosine) && std.f64.abs(target) != 1.0 {
+            let other = if sine { h - offset } else { -offset }
+            data.zeros.push(" or x=${periodic(step, other - step * std.f64.floor(other / step), shift)}")
+        }
+        data.zeros.push(index)
+    }
+    .Some(data)
+}

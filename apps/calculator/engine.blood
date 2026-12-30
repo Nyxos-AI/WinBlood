@@ -1,0 +1,365 @@
+namespace calculator
+
+@derive(Copy, Eq)
+enum Kind { Standard, Scientific, Programmer }
+
+@derive(Copy, Eq)
+enum Key {
+    Digit(u64), Point, Exponent, Back, Clear, ClearEntry, Equals, Open, Close,
+    Unary(Unary), Binary(Binary), Pi, Euler, Bit(u32)
+}
+
+@derive(Copy, Eq)
+enum Phase { Ready, Typing, Waiting, Applied, Group, Stored, Answer }
+
+struct Step { operand: Number, op: Binary }
+struct Line { prefix: str = "", pending: Vec<Step> = [] }
+
+/// Selecting a history item restores the calculation just before equals.
+/// Its answer stays on screen while the final operand is available to edit.
+struct Record {
+    expression: str
+    result: Number
+    line: Line
+    operand: Number
+    phase: Phase
+}
+
+/// The current operand is separate from pending operations. Each open parenthesis
+/// saves one line. The final reduction supplies the operand for another equals.
+struct Engine {
+    kind: Kind
+    value: Number
+    word: Word = Word {}
+    angle: Angle = .Degrees
+    scientific: bool = false
+    phase: Phase = .Ready
+    input: str = ""
+    shown: str = ""
+    caption: Option<str> = .None
+    recalled_result: str = ""
+    line: Line = Line {}
+    outer: Vec<Line> = []
+    repeat: Option<Step> = .None
+    percent_base: Option<Number> = .None
+    error: Option<Fault> = .None
+}
+
+fn Engine.new(kind: Kind) -> Engine { Engine { kind, value: num(0) } }
+
+fn Engine.clear(mut c: Engine) {
+    c = Engine { kind: c.kind, value: num(0), word: c.word, angle: c.angle, scientific: c.scientific }
+    c.word.carry = 0
+}
+
+fn Engine.precision(c: Engine) -> i32 { if c.kind == .Standard { 16 } else { 32 } }
+
+fn Engine.render(c: Engine, n: Number) -> str {
+    if c.kind == .Programmer { return c.word.format(n, c.word.radix) }
+    n.format(c.precision(), c.scientific)
+}
+
+fn Engine.display(c: Engine) -> str {
+    if c.recalled_result != "" { return c.recalled_result.clone() }
+    if c.phase == .Typing && c.kind != .Programmer { return c.input.clone() }
+    c.render(c.value)
+}
+
+fn Engine.expression(c: Engine) -> str {
+    if c.caption is .Some(text) { return text.clone() }
+    let out = ""
+    for line in c.outer {
+        out.push(line.prefix)
+        out.push("(")
+    }
+    out.push(c.line.prefix)
+    out.push(c.shown)
+    out
+}
+
+priv fn Engine.operand(c: Engine) -> str {
+    if c.phase == .Applied || c.phase == .Group { return c.shown.clone() }
+    c.render(c.value)
+}
+
+fn Engine.store(mut c: Engine, move n: Number) {
+    c.recalled_result = ""
+    c.phase = .Stored
+    c.input = ""
+    c.shown = ""
+    c.value = if c.kind == .Programmer { c.word.signed(c.word.raw(n)) } else { n }
+}
+
+/// Takes a number as if it had been typed as `text`.
+fn Engine.type_in(mut c: Engine, move n: Number, move text: str) {
+    c.store(n)
+    c.input = text
+    c.phase = .Typing
+}
+
+/// Moving to another page or using memory leaves the value and pending
+/// operation in place, but the next digit starts a new operand.
+fn Engine.finish_input(mut c: Engine) {
+    if c.phase == .Applied && c.repeat.is_some() { c.caption = .Some("") }
+    if c.phase == .Typing || c.phase == .Answer {
+        if c.phase == .Answer && c.repeat.is_none() { c.caption = .Some(c.shown.clone()) }
+        c.shown = ""
+        c.phase = .Stored
+    }
+}
+
+fn Engine.recall(mut c: Engine, record: Record) {
+    c.clear()
+    c.value = record.operand.clone()
+    c.line = record.line.clone()
+    c.phase = record.phase
+    if c.phase is .Applied | .Group {
+        let end = record.expression.len() - if record.expression.ends_with("=") { 1u64 } else { 0u64 }
+        c.shown = record.expression[c.line.prefix.len()..end].clone()
+    }
+    c.caption = .Some(record.expression.clone())
+    c.recalled_result = c.render(record.result)
+}
+
+fn Engine.radix(mut c: Engine, base: u64) {
+    c.word.radix = base
+    if c.phase == .Typing { c.phase = .Stored }
+}
+
+fn Engine.width(mut c: Engine, bits: u32) {
+    c.word.bits = bits
+    c.value = c.word.signed(c.word.raw(c.value))
+    if c.phase == .Typing { c.phase = .Stored }
+}
+
+/// Starting a new number finishes a lone unary operation even without equals.
+/// A unary operand inside another expression can still be replaced.
+priv fn Engine.begin_entry(mut c: Engine) -> Option<Record> {
+    if c.phase == .Answer { c.finish_input() }
+    if c.phase != .Applied { return .None }
+    if !c.line.pending.is_empty() || !c.outer.is_empty() {
+        c.caption = .None
+        return .None
+    }
+    if c.caption.is_none() && c.repeat.is_none() { c.caption = .Some(c.shown.clone()) }
+    .Some(Record { expression: c.shown.clone(), result: c.value.clone(), line: Line {}, operand: c.value.clone(), phase: .Applied })
+}
+
+priv fn Engine.edit(mut c: Engine, key: Key) {
+    let s = if c.phase == .Typing { c.input.clone() } else { "0" }
+    let programmer = c.kind == .Programmer
+    match key {
+        .Digit(d) => {
+            if d >= (if programmer { c.word.radix } else { 10u64 }) { return }
+            s = append_digit(s, d, if programmer { 64 } else { c.precision().to_u64() })
+        }
+        .Point => {
+            if programmer || s.contains(".") || s.contains("e") { return }
+            s.push(".")
+        }
+        .Exponent => {
+            if c.kind != .Scientific || s.contains("e") { return }
+            if !s.contains(".") { s.push(".") }
+            s.push("e+0")
+        }
+        .Back => {
+            if c.phase != .Typing { return }
+            s = erase_digit(s)
+        }
+        .Unary(.Negate) => { s = change_sign(s) }
+        _ => { return }
+    }
+    let parsed = if programmer { c.word.parse(s) } else { (try decimal(s)).ok() }
+    let .Some(n) = parsed else { return }
+    c.recalled_result = ""
+    c.value = n
+    c.input = s
+    c.phase = .Typing
+    c.shown = ""
+}
+
+priv fn Engine.percent(c: Engine) -> Number fails { Fault } {
+    let n = c.line.pending.len()
+    let ratio = c.value.over(num(100))?
+    if n == 0 {
+        let base = c.percent_base ?? { return num(0) }
+        return base.times(ratio).checked()?
+    }
+    let step = c.line.pending[n - 1]
+    if step.op == .Add || step.op == .Subtract { return step.operand.times(ratio).checked()? }
+    ratio
+}
+
+priv fn Engine.unary(mut c: Engine, op: Unary) fails { Fault } {
+    if op == .Negate && c.phase is .Typing | .Ready && (c.kind != .Programmer || c.word.radix == 10) {
+        if c.phase == .Typing { c.edit(.Unary(.Negate)) }
+        return
+    }
+    c.caption = .None
+    c.recalled_result = ""
+    let name = op.symbol(c.angle)
+    let operand = c.operand()
+    c.shown = if c.phase == .Group { "$name$operand" } else { "$name($operand)" }
+    c.phase = .Applied
+    c.value = match op {
+        .Not => c.word.signed(c.word.raw(c.value) ^ c.word.mask())
+        .RotateLeft | .RotateRight => c.word.rotate(c.value, op == .RotateLeft)
+        .Negate if c.kind == .Programmer => c.word.signed(c.word.raw(c.value.negated()))
+        _ => op.calculate(c.value, c.angle)?
+    }
+}
+
+priv fn Engine.run(c: Engine, op: Binary, a: Number, b: Number) -> Number fails { Fault } {
+    if c.kind == .Programmer { return c.word.calculate(op, a, b)? }
+    op.calculate(a, b)?
+}
+
+priv fn Engine.reduce(mut c: Engine, minimum: i32, remember: bool) fails { Fault } {
+    while !c.line.pending.is_empty() {
+        let i = c.line.pending.len() - 1
+        let op = c.line.pending[i].op
+        if op.precedence() < minimum { break }
+        let next = c.run(op, c.line.pending[i].operand, c.value)?
+        if remember { c.repeat = .Some(Step { op, operand: c.value.clone() }) }
+        c.value = next
+        c.line.pending.truncate(i)
+    }
+}
+
+priv fn Engine.complete(mut c: Engine, move expression: str, remember: bool) -> Record fails { Fault } {
+    let line = c.line.clone()
+    let operand = c.value.clone()
+    let phase = if c.phase is .Applied | .Group { c.phase } else { Phase.Stored }
+    c.reduce(0, remember)?
+    c.caption = .None
+    c.recalled_result = ""
+    Record { expression, result: c.value.clone(), line, operand, phase }
+}
+
+priv fn Engine.operator(c: Engine, op: Binary) -> str {
+    if c.kind == .Programmer && op == .Mod { return "%" }
+    op.symbol()
+}
+
+priv fn Engine.binary(mut c: Engine, op: Binary) -> Option<Record> fails { Fault } {
+    let history: Option<Record> = .None
+    c.caption = .None
+    c.recalled_result = ""
+    c.repeat = .None
+    let label = ""
+    if c.phase == .Waiting && !c.line.pending.is_empty() {
+        let i = c.line.pending.len() - 1
+        let end = c.line.prefix.len() - c.operator(c.line.pending[i].op).len() - 2
+        label = c.line.prefix[0..end].clone()
+        c.line.pending.truncate(i)
+    } else {
+        label = "${c.line.prefix}${c.operand()}"
+    }
+    if c.kind == .Standard && !c.line.pending.is_empty() {
+        history = .Some(c.complete("$label=", false)?)
+        label = c.render(c.value)
+    } else {
+        c.reduce(op.precedence(), false)?
+    }
+    c.line.prefix = "$label ${c.operator(op)} "
+    c.line.pending.push(Step { op, operand: c.value.clone() })
+    c.phase = .Waiting
+    c.shown = ""
+    history
+}
+
+priv fn Engine.open(mut c: Engine) fails { Fault } {
+    if c.outer.len() >= 25 || c.kind == .Standard { return }
+    if c.phase == .Waiting { c.value = num(0) }
+    else if c.phase is .Typing | .Applied | .Group | .Stored {
+        let _ = c.binary(.Multiply)?
+    }
+    let previous = std.mem.replace(mut c.line, Line {})
+    c.outer.push(previous)
+    c.repeat = .None
+    c.phase = .Ready
+    c.shown = ""
+}
+
+priv fn Engine.close(mut c: Engine) fails { Fault } {
+    if c.outer.is_empty() { return }
+    let group = "(${c.line.prefix}${c.operand()})"
+    c.reduce(0, false)?
+    c.line = c.outer.pop() ?? Line {}
+    c.shown = group
+    c.phase = .Group
+}
+
+priv fn Engine.equals(mut c: Engine) -> Record fails { Fault } {
+    while !c.outer.is_empty() { c.close()? }
+    if c.line.pending.is_empty() && c.repeat is .Some(step) {
+        c.line.prefix = "${c.operand()} ${c.operator(step.op)} "
+        c.line.pending.push(Step { op: step.op, operand: c.value.clone() })
+        c.store(step.operand.clone())
+    }
+    let expression = "${c.line.prefix}${c.operand()}="
+    let record = c.complete(move expression, true)?
+    if c.kind == .Standard {
+        let ratio = c.repeat is .Some(step) && step.op is .Multiply | .Divide
+        c.percent_base = .Some(if ratio { num(1) } else { c.value.clone() })
+    }
+    c.line.prefix = ""
+    c.shown = record.expression.clone()
+    c.phase = .Answer
+    record
+}
+
+priv fn Engine.accept(mut c: Engine, key: Key) -> Option<Record> fails { Fault } {
+    if c.error.is_some() {
+        if !(key is .Digit(_) | .Back | .Clear | .ClearEntry | .Equals) { return .None }
+        c.clear()
+        if !(key is .Digit(_)) { return .None }
+    }
+    let history = if key is .Digit(_) | .Point | .Exponent | .ClearEntry | .Pi | .Euler { c.begin_entry() } else { .None }
+    match key {
+        .Digit(_) | .Point | .Exponent => {
+            if c.phase == .Group && key is .Digit(_) { let _ = c.binary(.Multiply)? }
+            c.edit(key)
+        }
+        .Back => if c.phase == .Typing { c.edit(key) } else { c.finish_input() }
+        .Unary(.Percent) => {
+            c.value = c.percent()?
+            let saved = c.begin_entry()
+            c.caption = .None
+            c.recalled_result = ""
+            c.phase = .Applied
+            c.shown = c.render(c.value)
+            return saved
+        }
+        .Unary(op) => c.unary(op)?
+        .Binary(op) => { return c.binary(op)? }
+        .Equals => { return .Some(c.equals()?) }
+        .Open => c.open()?
+        .Close => c.close()?
+        .Clear => {
+            c.clear()
+            c.scientific = false
+        }
+        .ClearEntry => {
+            c.store(num(0))
+            c.phase = .Ready
+        }
+        .Pi => c.store(pi())
+        .Euler => c.store(euler())
+        .Bit(bit) => {
+            let changed = c.word.flip(c.value, bit)
+            c.store(changed)
+        }
+    }
+    history
+}
+
+fn Engine.press(mut c: Engine, key: Key) -> Option<Record> {
+    match try c.accept(key) {
+        .Ok(record) => record
+        .Err(reason) => {
+            c.error = .Some(reason)
+            .None
+        }
+    }
+}

@@ -1,0 +1,279 @@
+namespace calculator
+
+/// XAML rounds a star column, then divides the remaining pixels among the
+/// remaining columns. Splitting a column again starts with its rounded width.
+fn divisions(start: f32, size: f32, n: u64, scale: f32, tail: f32 = 0.0) -> [f32; 9] {
+    let edges: [f32; 9] = [0.0; 9]
+    let x = std.f32.round(start * scale)
+    let end = std.f32.round((start + size) * scale)
+    for i in 0..n {
+        edges[i] = x / scale
+        x += std.f32.round((end - x) / ((n - i).to_f32() + tail))
+    }
+    edges[n] = x / scale
+    edges
+}
+
+/// The memory row reserves a hundredth of a column for the gap before the
+/// last button. At the width limit the gap takes all the remaining space.
+fn memory_edges(width: f32, n: u64, scale: f32) -> [f32; 9] {
+    divisions(0.0, std.num.min(width, 80.0 * (n.to_f32() + 0.01)), n, scale, 0.01)
+}
+
+fn State.memory(mut s: State, mut p: pane.Pane<Spot>, at: pane.Rect, dock: bool) needs { pane.Ink } {
+    let list: [(Spot, str); 6] = [
+        (.Memorize(.Clear), "MC"), (.Memorize(.Recall), "MR")
+        (.Memorize(.Add), "M+"), (.Memorize(.Subtract), "M−")
+        (.Memorize(.Store), "MS"), (.Memories, "M⌄")
+    ]
+    let n = if dock { 5u64 } else { 6u64 }
+    let edges = memory_edges(at.w, n, p.scale)
+    if p.reading {
+        let area = if dock { pane.Rect { w: edges[n], ..at } } else { at }
+        s.group(mut p, area.within(1.0), "MemoryPanel", "Memory controls", "Speichersteuerelemente")
+    }
+    for i in 0..n {
+        let (id, text) = list[i]
+        let w = edges[i + 1] - edges[i]
+        let x = if i == 5 { at.w - w } else { edges[i] }
+        let r = pane.rect(at.x + x, at.y, w, at.h).within(1.0)
+        let enabled = (i == 5 || !s.shelf.open && s.pad.engine.error.is_none()) && (i >= 2 && i <= 4 || !s.pad.memory.is_empty())
+        let lit = s.button(mut p, r, id, enabled)
+        if p.reading { s.announce(mut p, r, id, enabled) }
+        s.theme.subtle_button(mut p, r, lit)
+        if s.theme.contrast is .Some(c) { p.ring(r, 4.0, if !enabled { c.grey } else if lit.over { c.mark } else { c.text }) }
+        label(mut p, r, text, fluent.BODY, if enabled { s.theme.text_of(lit) } else { s.theme.text_disabled() })
+        if enabled { s.tip(mut p, id) }
+    }
+}
+
+fn State.cap(s: State, mut p: pane.Pane<Spot>, at: pane.Rect, id: Spot, number: bool, accent: bool, enabled: bool) -> u32 {
+    let lit = s.button(mut p, at, id, enabled)
+    let t = s.theme
+    let ink = if !enabled { t.text_disabled() } else { t.text_of(lit) }
+    if accent {
+        // The number pad changes at once.
+        t.accent_control(mut p, at, pane.Lit { over: lit.over, down: lit.down }, true)
+        if t.contrast is .Some(c) { p.ring(at, 4.0, c.text) }
+        ink = t.text_on_accent()
+    } else {
+        let color = if !enabled { t.pick(0x20FFFFFF, 0x09FFFFFF) }
+            else if number {
+                if lit.down { t.pick(0x80FFFFFF, 0x09FFFFFF) } else if lit.over { t.pick(0xBFFFFFFF, 0x16FFFFFF) } else { t.pick(0xFFFFFFFF, 0x20FFFFFF) }
+            } else if lit.down { t.pick(0x20FFFFFF, 0x16FFFFFF) } else if lit.over { t.pick(0x40FFFFFF, 0x20FFFFFF) } else { t.pick(0x80FFFFFF, 0x16FFFFFF) }
+        p.inside(at, 4.0, color)
+        p.ring(at, 4.0, t.pick(0x0F000000, 0x12FFFFFF))
+        if t.dark && !lit.down { p.fill(pane.rect(at.x + 4.0, at.y, at.w - 8.0, 1.0), 0x06FFFFFF) }
+        if !t.dark && !lit.down { p.fill(pane.Rect { x: at.x + 4.0, w: at.w - 8.0, ..p.row(at, -1) }, 0x1B000000) }
+    }
+    ink
+}
+
+fn Spot.keypad(id: Spot) -> bool {
+    id is .Press(_) | .Dropdown(_) | .Second | .PanelKey(_, _) | .Shift(_) |
+        .Graph(.Sign(_)) | .Graph(.Variable(_)) | .Graph(.Enter)
+}
+
+/// Arrow keys follow the visible rows and columns. Disabled keys have no hit region.
+fn keypad_arrow(mut p: pane.Pane<Spot>, code: u32) -> bool {
+    let here = p.focus ?? { return false }
+    if here is .Base(radix) {
+        let bases = [16u64, 10, 8, 2]
+        for i in 0..4u64 {
+            if bases[i] == radix && fluent.dot_step(code, i, 4, true) is .Some(next) {
+                p.focus = .Some(.Base(bases[next]))
+            }
+        }
+        return true
+    }
+    if here is .Shift(_) { p.step(code == 37 || code == 38); return true }
+    if here is .Bits(on) { p.focus = .Some(.Bits(!on)); return true }
+    if !here.keypad() || here is .Press(.Bit(_)) { return false }
+    let a = p.box(p.place(here) ?? { return false })
+    let panel = here is .PanelKey(_, _)
+    let horizontal = code == 37 || code == 39
+    let best = here
+    let along = std.i32.MAX
+    let across = std.i32.MAX
+    for hit in p.hits() {
+        if !hit.id.keypad() || panel != (hit.id is .PanelKey(_, _)) { continue }
+        let b = hit.at
+        let distance = match code {
+            37u32 => a.l - b.r
+            38u32 => a.t - b.b
+            39u32 => b.l - a.r
+            _ => b.t - a.b
+        }
+        if distance < 0 || distance > along { continue }
+        let offset = if horizontal { a.t + a.b - b.t - b.b } else { a.l + a.r - b.l - b.r }
+        let width = if horizontal { a.h() + b.h() } else { a.w() + b.w() }
+        let gap = std.num.max(offset, -offset)
+        if gap >= width || distance == along && gap >= across { continue }
+        best = hit.id
+        along = distance
+        across = gap
+    }
+    p.focus = .Some(best)
+    true
+}
+
+struct KeyGrid {
+    x: [f32; 9]
+    y: [f32; 9]
+    size: f32
+    digit: f32
+}
+
+fn KeyGrid.cell(g: KeyGrid, row: u64, col: u64) -> pane.Rect {
+    pane.rect(g.x[col], g.y[row], g.x[col + 1] - g.x[col], g.y[row + 1] - g.y[row]).within(1.0)
+}
+
+/// The five operators form a column. The digits follow it in tab order.
+fn State.operators(mut s: State, mut p: pane.Pane<Spot>, g: KeyGrid, first: u64, col: u64) needs { pane.Ink } {
+    let keys: [Key; 5] = [.Binary(.Divide), .Binary(.Multiply), .Binary(.Subtract), .Binary(.Add), .Equals]
+    for i in 0..5u64 { s.keycap(mut p, g, first + i, col, keys[i]) }
+}
+
+fn State.numbers(mut s: State, mut p: pane.Pane<Spot>, g: KeyGrid, first: u64) needs { pane.Ink } {
+    let signed = if s.nav.page is .Converter(category) { category.signed() } else { true }
+    let before = s.nav.page is .Calculator(.Scientific) | .Graph
+    if before { s.keycap(mut p, g, first + 3, 0, .Unary(.Negate)) }
+    s.keycap(mut p, g, first + 3, 1, .Digit(0))
+    for d in 1..10u64 {
+        s.keycap(mut p, g, first + (9 - d) / 3, (d - 1) % 3, .Digit(d))
+    }
+    s.keycap(mut p, g, first + 3, 2, .Point)
+    if signed && !before { s.keycap(mut p, g, first + 3, 0, .Unary(.Negate)) }
+}
+
+fn State.keycap(mut s: State, mut p: pane.Pane<Spot>, g: KeyGrid, row: u64, col: u64, k: Key) needs { pane.Ink } {
+    let at = g.cell(row, col)
+    let (size, digit_size) = (g.size, g.digit)
+    if s.nav.page == .Graph && s.graph_cap(mut p, k, at) { return }
+    let number = k is .Digit(_) | .Point | .Unary(.Negate)
+    let enabled = s.pad.engine.error.is_none() || k is .Digit(_) | .Clear | .Back | .ClearEntry | .Equals
+    if s.nav.page is .Converter(category) {
+        enabled = !s.converter.units.is_empty()
+        if enabled && category == .Currency && k == .Point {
+            enabled = currency_places(s.converter.code(s.converter.active)) > 0
+        }
+    } else if s.nav.page == .Graph { enabled = true }
+    else if s.pad.engine.kind == .Programmer {
+        if k == .Point { enabled = false }
+        if k is .Digit(d) && d >= s.pad.engine.word.radix { enabled = false }
+    }
+    let ink = s.cap(mut p, at, .Press(k), number, k == .Equals, enabled)
+    if p.reading { s.announce(mut p, at, .Press(k), enabled) }
+    if k is .Digit(d) {
+        label(mut p, at, HEX[d..d + 1], pane.Font { face: 0, size: if d < 10 { digit_size } else { size } }, ink)
+        return
+    }
+    let icon = fluent.glyphs(size)
+    let body = pane.Font { size, ..fluent.BODY }
+    let (text, font) = match k {
+        .Clear => ("C", body)
+        .ClearEntry => ("CE", body)
+        .Back => ("\u{E94F}", icon)
+        .Point => (s.locale.point.clone(), pane.Font { size: digit_size, ..fluent.BODY })
+        .Unary(.Negate) => ("\u{E94D}", icon)
+        .Unary(.Percent) => ("\u{E94C}", icon)
+        .Unary(.Reciprocal) => ("¹⁄ₓ", body)
+        .Unary(.Square) => ("x²", body)
+        .Unary(.SquareRoot) => ("\u{E94B}", icon)
+        .Binary(.Divide) => ("\u{E94A}", icon)
+        .Binary(.Multiply) => ("\u{E947}", icon)
+        .Binary(.Subtract) => ("\u{E949}", icon)
+        .Binary(.Add) => ("\u{E948}", icon)
+        .Pi => ("π", body)
+        .Euler => ("e", body)
+        .Open => ("(", body)
+        .Close => (")", body)
+        .Exponent => ("exp", body)
+        .Binary(.Mod) => (if s.pad.engine.kind == .Programmer { "%" } else { "mod" }, body)
+        .Binary(.Left) | .Unary(.RotateLeft) => ("≪", body)
+        .Binary(.Right) | .Binary(.LogicalRight) | .Unary(.RotateRight) => ("≫", body)
+        .Binary(.Power) => ("xʸ", body)
+        .Binary(.Root) => ("ʸ√x", body)
+        .Binary(.LogBase) => ("logᵧx", body)
+        .Unary(.PowerTen) => ("10ˣ", body)
+        .Unary(.PowerTwo) => ("2ˣ", body)
+        .Unary(.Cube) => ("x³", body)
+        .Unary(.CubeRoot) => ("³√x", body)
+        .Unary(.Exponential) => ("eˣ", body)
+        .Unary(.Log) => ("log", body)
+        .Unary(.Ln) => ("ln", body)
+        .Unary(.Absolute) => ("|x|", body)
+        .Unary(.Factorial) => ("n!", body)
+        .Equals => ("\u{E94E}", icon)
+        _ => { return }
+    }
+    label(mut p, at, text, font, ink)
+    if k == .Open && s.nav.page != .Graph && !s.pad.engine.outer.is_empty() {
+        p.text("${s.pad.engine.outer.len()}", fluent.CAPTION, s.theme.text(), pane.rect(at.x + at.w / 2.0 + 6.0, at.y + at.h / 2.0, 23.0, 16.0))
+    }
+}
+
+fn State.calculator(mut s: State, mut p: pane.Pane<Spot>, width: f32, dock: bool) -> f32 needs { pane.Ink } {
+    if s.pad.engine.kind == .Programmer { return s.programmer(mut p, width, dock) }
+    let top = if s.compact {
+        let h = std.num.max(if p.h >= 261.0 { 72.0 } else { 20.0 }, p.snap((p.h - BAR) * 72.0 / 380.0))
+        s.display(mut p, pane.rect(6.0, BAR - 1.0, width - 12.0, h), if p.h >= 261.0 { 40.0 } else { 18.0 })
+        BAR - 1.0 + h
+    } else {
+        let scientific = s.pad.engine.kind == .Scientific
+        let short = scientific && p.h < 545.0
+        let share = if short { 42.0f32 } else { 72.0f32 }
+        let keys = if scientific { 276.0f32 } else { 308.0f32 }
+        let extra = if scientific { 32.0f32 } else { 0.0f32 }
+        let head = p.snap(TOP)
+        let pad = p.h - p.snap((p.h - head) * keys / (362.0 + share))
+        let result = std.num.max(if p.h >= 801.0 { 108.0 } else { share }, p.snap((pad - head) * share / (54.0 + share + extra)))
+        let rest = pad - head - result
+        let angle = p.snap(rest * extra / (54.0 + extra))
+        let height = p.snap((rest - angle) * 32.0 / 54.0)
+        let y = pad - height - angle - result
+        s.display(mut p, pane.rect(0.0, y, width, result), if p.h >= 801.0 { 72.0 } else if short { 26.0 } else { 46.0 })
+        if dock { s.records(mut p, width, 0.0) }
+        else { s.tool(mut p, pane.rect(p.w - 40.0, 41.0, 32.0, 32.0), .History, "\u{E81C}") }
+        let side = p.snap(3.0)
+        if scientific { s.angle_buttons(mut p, pane.rect(side, y + result, width - 2.0 * side, angle)) }
+        s.memory(mut p, pane.rect(side, pad - height, width - 2.0 * side, height), dock)
+        pad
+    }
+    if s.pad.engine.kind == .Scientific {
+        s.advanced(mut p, width, top)
+        return top
+    }
+    let side = p.snap(3.0)
+    let wide = width - 2.0 * side
+    let high = p.h - top - side
+    let (size, digit) = if wide >= 780.0 && high >= 814.0 { (34.0f32, 38.0f32) }
+        else if wide >= 468.0 && high >= 500.0 { (20.0f32, 24.0f32) }
+        else if p.h >= 260.0 { (14.0f32, 18.0f32) } else { (12.0f32, 12.0f32) }
+    let short = p.h < 395.0
+    let rows = if short { 5u64 } else { 6u64 }
+    let y = divisions(top, high, rows, p.scale)
+    let keys = divisions(side, wide, 4, p.scale)
+    let numbers = divisions(side, keys[3] - side, 3, p.scale)
+    if p.reading {
+        let first = if short { 0u64 } else { 1u64 }
+        s.group(mut p, pane.rect(keys[0], y[0], wide, y[1] - y[0]).within(1.0), "DisplayControls", "Display controls", "Anzeigesteuerelemente")
+        if !short { s.group(mut p, pane.rect(keys[0], y[1], keys[3] - keys[0], y[2] - y[1]).within(1.0), "StandardFunctions", "Standard functions", "Standardfunktionen") }
+        s.group(mut p, pane.rect(keys[3], y[first], keys[4] - keys[3], y[rows] - y[first]).within(1.0), "StandardOperators", "Standard operators", "Standardoperatoren")
+        s.group(mut p, pane.rect(keys[0], y[first + 1], keys[3] - keys[0], y[rows] - y[first + 1]).within(1.0), "NumberPad", "Number pad", "Zehnertastatur")
+    }
+    let g = KeyGrid { x: keys, y, size, digit }
+    if !short { s.keycap(mut p, g, 0, 0, .Unary(.Percent)) }
+    let start = if short { 0u64 } else { 1u64 }
+    s.keycap(mut p, g, 0, start, .ClearEntry)
+    s.keycap(mut p, g, 0, start + 1, .Clear)
+    s.keycap(mut p, g, 0, start + 2, .Back)
+    if !short {
+        s.keycap(mut p, g, 1, 0, .Unary(.Reciprocal))
+        s.keycap(mut p, g, 1, 1, .Unary(.Square))
+        s.keycap(mut p, g, 1, 2, .Unary(.SquareRoot))
+    }
+    s.operators(mut p, g, start, 3)
+    s.numbers(mut p, KeyGrid { x: numbers, ..g }, start + 1)
+    top
+}
