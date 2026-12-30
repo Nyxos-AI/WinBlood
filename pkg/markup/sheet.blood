@@ -1,0 +1,122 @@
+namespace markup
+
+@derive(Copy, Eq)
+pub enum Tool {
+    Pen, Highlighter
+    /// A highlighter whose nib is upright and a third as wide as high, and whose ink only darkens.
+    Chisel
+    Rectangle, Ellipse, Line, Arrow, Emoji, Mask
+}
+
+/// Image pixels, independent of the window, zoom and current crop.
+pub struct Mark {
+    tool: Tool
+    points: Vec<(f32, f32)>
+    color: u32 = 0xFF000000
+    fill: u32 = 0
+    size: f32 = 1.0
+    /// Radians about the centre, clockwise in image coordinates.
+    angle: f32 = 0.0
+    text: str = ""
+    hidden: bool = false
+}
+
+pub fn Mark.mask(b: pane.Box) -> Mark {
+    Mark { tool: .Mask, points: [(b.l.to_f32(), b.t.to_f32()), (b.r.to_f32(), b.b.to_f32())] }
+}
+
+/// A step remembers how many strokes there were, and which of the earlier ones were erased.
+struct Step { area: pane.Box, count: u64, erased: Vec<u64> }
+
+pub struct Sheet {
+    bounds: pane.Box
+    area: pane.Box
+    marks: Vec<Mark> = []
+    count: u64 = 0
+    /// Lets all but masks leave the picture, which [[Sheet.render]] makes as large as they need.
+    free: bool = false
+    priv initial: u64 = 0
+    priv steps: Vec<Step> = []
+    priv cursor: u64 = 0
+    priv saved: u64 = 0
+}
+
+pub fn Sheet.new(w: i32, h: i32) -> Sheet {
+    let area = pane.Box.new(0, 0, w, h)
+    Sheet { bounds: area, area }
+}
+
+/// Strokes from an earlier drawing session can be erased but are not undo steps.
+pub fn Sheet.resume(w: i32, h: i32, move marks: Vec<Mark>) -> Sheet {
+    let s = Sheet.new(w, h)
+    s.initial = marks.len()
+    s.count = s.initial
+    s.marks = move marks
+    s
+}
+
+pub fn Sheet.can_undo(s: Sheet) -> bool { s.cursor != 0 }
+pub fn Sheet.can_redo(s: Sheet) -> bool { s.cursor < s.steps.len() }
+pub fn Sheet.changed(s: Sheet) -> bool { s.cursor != s.saved }
+pub fn Sheet.saved(mut s: Sheet) { s.saved = s.cursor }
+
+/// One gesture can erase several strokes, replace a shape or cover a group of words.
+pub fn Sheet.edit(mut s: Sheet, move add: Vec<Mark>, remove: [u64]) {
+    if add.is_empty() && remove.len == 0 { return }
+    s.marks.truncate(s.count)
+    for m in move add { s.marks.push(move m) }
+    let area = s.area
+    s.commit(area, remove)
+}
+
+pub fn Sheet.crop(mut s: Sheet, to: pane.Box) {
+    let area = to.meet(s.bounds)
+    if area == s.area || area.is_empty() { return }
+    s.marks.truncate(s.count)
+    s.commit(area, [])
+}
+
+/// Takes another part of what the picture came from, `to` as this one counts. The strokes stay where they are.
+pub fn Sheet.recut(mut s: Sheet, to: pane.Box) {
+    for i in 0..s.marks.len() {
+        for j in 0..s.marks[i].points.len() {
+            let (x, y) = s.marks[i].points[j]
+            s.marks[i].points[j] = (x - to.l.to_f32(), y - to.t.to_f32())
+        }
+    }
+    s.bounds = pane.Box.new(0, 0, to.w(), to.h())
+    s.area = s.bounds
+    for step in mut s.steps { step.area = s.bounds }
+}
+
+priv fn Sheet.commit(mut s: Sheet, area: pane.Box, remove: [u64]) {
+    if s.saved > s.cursor { s.saved = std.u64.MAX }
+    s.steps.truncate(s.cursor)
+    let erased: Vec<u64> = []
+    for i in remove {
+        if i >= s.count || s.marks[i].hidden { continue }
+        s.marks[i].hidden = true
+        erased.push(i)
+    }
+    s.count = s.marks.len()
+    s.area = area
+    s.steps.push(Step { area, count: s.count, erased })
+    s.cursor += 1
+}
+
+pub fn Sheet.undo(mut s: Sheet) {
+    if !s.can_undo() { return }
+    s.cursor -= 1
+    for i in s.steps[s.cursor].erased { s.marks[i].hidden = false }
+    if s.cursor == 0 { s.area = s.bounds; s.count = s.initial }
+    else { s.area = s.steps[s.cursor - 1].area; s.count = s.steps[s.cursor - 1].count }
+}
+
+pub fn Sheet.redo(mut s: Sheet) {
+    if !s.can_redo() { return }
+    let step = s.steps[s.cursor]
+    for i in step.erased { s.marks[i].hidden = true }
+    s.area = step.area
+    s.count = step.count
+    s.cursor += 1
+}

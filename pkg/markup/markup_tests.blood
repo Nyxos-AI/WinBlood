@@ -1,0 +1,148 @@
+namespace markup
+
+test "undo restores erasures and the crop together, a new stroke after undo discards the saved branch" {
+    let a = pane.Box.new(10, 10, 5, 5)
+    let b = pane.Box.new(20, 20, 10, 10)
+    let s = Sheet.new(64, 64)
+    s.edit([Mark.mask(a), Mark.mask(b)], [])
+    s.crop(a)
+    s.edit([], [0, 0, 1])
+    s.saved()
+    s.undo()
+    assert s.changed() && s.area == a && !s.marks[0].hidden && !s.marks[1].hidden
+    s.redo()
+    assert !s.changed() && s.marks[1].hidden
+    s.undo()
+    s.undo()
+    assert s.area == s.bounds
+    s.undo()
+    assert !s.can_undo() && s.count == 0
+    s.edit([Mark.mask(b)], [])
+    s.crop(b)
+    s.edit([], [0])
+    assert !s.can_redo() && s.marks.len() == 1 && s.changed()
+}
+
+test "undoing the first erasure keeps the drawing that was already there" {
+    let s = Sheet.resume(24, 24, [Mark.mask(pane.Box.new(3, 5, 6, 8))])
+    assert !s.can_undo() && !s.changed()
+    s.edit([], [0])
+    assert s.marks[0].hidden
+    s.undo()
+    assert s.count == 1 && !s.marks[0].hidden && !s.changed()
+}
+
+test "erase checks the whole stroke and only the ink of a hollow shape" {
+    let line = Mark { tool: .Pen, points: [(12.0, 13.0), (62.0, 63.0)], size: 5.0 }
+    assert line.hit(35.0, 36.0, 1.0)
+    assert !line.hit(74.0, 75.0, 1.0)
+    let oval = Mark { tool: .Ellipse, points: [(12.0, 13.0), (62.0, 63.0)], size: 5.0 }
+    assert !oval.hit(12.0, 13.0, 2.0)
+    assert !oval.hit(37.0, 38.0, 2.0)
+    assert oval.hit(37.0, 13.0, 2.0)
+    oval.fill = 0xFFFF0000
+    assert oval.hit(37.0, 38.0, 2.0)
+    let bar = Mark { tool: .Rectangle, fill: 0xFFFF0000, points: [(5.0, 15.0), (35.0, 25.0)], angle: 1.5707963 }
+    assert bar.hit(20.0, 9.0, 0.0)
+    assert !bar.hit(9.0, 20.0, 0.0)
+}
+
+test "a filled arrowhead can be picked and erased through its centre" {
+    let m = Mark { tool: .Arrow, points: [(3.0, 15.0), (93.0, 15.0)], size: 4.0, color: 0xFFFF0000 }
+    assert m.hit(78.0, 20.0, 0.0) && m.hit(79.0, 15.0, 0.0)
+    assert !m.hit(70.0, 20.0, 0.0) && m.hit(70.0, 20.0, 4.0)
+    provide { std.Unsafe } { provide { pane.Gdi, pane.Write, win.Sys, win.Ordinals } {
+        let p: pane.Pane<u32> = pane.Pane.new([])
+        let v = pane.View { x: 0.0, y: 0.0, scale: 1.0 }
+        let out = p.render(100, 30, { mut p => m.paint(mut p, v, 0) })
+        assert out.pixels[2078] == m.color && out.pixels[1579] == m.color && out.pixels[2070] == 0
+    } }
+}
+
+test "the saved emoji turns about its centre and undo restores the upright glyph" {
+    provide { std.Unsafe } { provide { pane.Gdi, pane.Write, win.Sys, win.Ordinals } {
+        let p: pane.Pane<u32> = pane.Pane.new([pane.Face { family: "Segoe UI Emoji" }])
+        p.keep(1, win.Image { w: 100, h: 100, pixels: Vec.filled(10000, 0u32) })
+        let s = Sheet.new(100, 100)
+        let heart = Mark { tool: .Emoji, text: "❤", points: [(18.0, 18.0), (82.0, 82.0)] }
+        s.edit([heart.clone()], [])
+        let up = s.render(mut p, 1, 0)
+        heart.angle = 1.57079633
+        s.edit([heart], [0])
+        let turned = s.render(mut p, 1, 0)
+        assert up.pixels[5050] != 0 && turned.pixels[5050] != 0
+        assert up.pixels[3428] != 0 && up.pixels[6628] == 0
+        assert turned.pixels[2865] != 0 && turned.pixels[2833] == 0
+        s.undo()
+        assert s.render(mut p, 1, 0).pixels == up.pixels
+    } }
+}
+
+test "a saved redaction has no trace of the pixels underneath, even when cropped" {
+    provide { std.Unsafe } { provide { pane.Gdi, pane.Write, win.Sys, win.Ordinals } {
+        let p: pane.Pane<u32> = pane.Pane.new([])
+        p.keep(1, win.Image { w: 5, h: 2, pixels: Vec.filled(10, 0xFFABCDEFu32) })
+        let s = Sheet.new(5, 2)
+        s.edit([Mark.mask(pane.Box.new(1, 0, 3, 1))], [])
+        s.crop(pane.Box.new(2, 0, 3, 2))
+        let out = s.render(mut p, 1, 0)
+        assert out.pixels == [0xFF000000, 0xFF000000, 0xFFABCDEF, 0xFFABCDEF, 0xFFABCDEF, 0xFFABCDEF]
+    } }
+}
+
+test "a free sheet grows with its strokes but not with a redaction beside the crop" {
+    provide { std.Unsafe } { provide { pane.Gdi, pane.Write, win.Sys, win.Ordinals } {
+        let p: pane.Pane<u32> = pane.Pane.new([])
+        p.keep(1, win.Image { w: 40, h: 20, pixels: Vec.filled(800, 0xFFABCDEFu32) })
+        let s = Sheet.new(40, 20)
+        s.free = true
+        s.edit([Mark.mask(pane.Box.new(0, 0, 10, 10))], [])
+        s.crop(pane.Box.new(20, 0, 20, 20))
+        let out = s.render(mut p, 1, 0)
+        assert out.w == 20 && out.h == 20
+        s.edit([Mark { tool: .Pen, size: 4.0, color: 0xFFFF0000, points: [(10.0, -5.0), (30.0, -5.0)] }], [])
+        let grown = s.render(mut p, 1, 0)
+        assert grown.w == 33 && grown.h == 28
+        assert grown.pixels[0] == 0 && grown.pixels[3 * 33 + 13] == 0xFFFF0000 && grown.pixels[8 * 33 + 13] == 0xFFABCDEF && grown.pixels[8 * 33 + 12] == 0
+    } }
+}
+
+test "a sheet cut anew leaves its strokes where they were and undo keeps the new cut" {
+    let s = Sheet.new(40, 30)
+    s.edit([Mark { tool: .Pen, points: [(10.0, 10.0), (20.0, 15.0)] }], [])
+    s.recut(pane.Box { l: -5, t: 2, r: 60, b: 30 })
+    assert s.marks[0].points == [(15.0, 8.0), (25.0, 13.0)] && s.area == pane.Box.new(0, 0, 65, 28)
+    s.undo()
+    assert s.area == pane.Box.new(0, 0, 65, 28)
+    s.redo()
+    assert s.area == pane.Box.new(0, 0, 65, 28) && s.count == 1
+}
+
+test "a stroke starts where the pen does, follows it with a lag and rounds its corners" {
+    let pen = Mark { tool: .Pen, points: [(i.to_f32() * 12.0, 0.0) for i in 0..21] }
+    let line = pen.smoothed().points
+    assert line[0] == (0.0, 0.0)
+    let (x, y) = line[line.len() - 1]
+    assert std.f32.abs(x - 226.2) < 0.5 && y == 0.0
+    pen.points = [(if i < 10 { i.to_f32() * 12.0 } else { 120.0 }, if i < 10 { 0.0 } else { (i.to_f32() - 10.0) * 12.0 }) for i in 0..21]
+    for (x, y) in pen.smoothed().points { assert x < 118.0 || y > 2.0 }
+    pen.points.truncate(2)
+    assert pen.smoothed().points == pen.points
+}
+
+test "a chisel darkens what is under it, once however often it passes, and is found where its nib went" {
+    provide { std.Unsafe } { provide { win.Sys, win.Ordinals, pane.Gdi, pane.Write } {
+        let sheet = Sheet.new(48, 48)
+        let mark = Mark { tool: .Chisel, color: 0xFFFFE600, size: 12.0, points: [(8.0, 8.0), (40.0, 8.0), (40.0, 40.0), (40.0, 8.0)] }
+        assert mark.hit(42.5, 24.0, 1.0) && !mark.hit(44.0, 24.0, 1.0) && mark.hit(24.0, 14.5, 1.0)
+        sheet.edit([mark.clone()], [])
+        let p = pane.Pane.new<u32>([pane.Face { family: "Segoe UI" }])
+        p.keep(1, win.Image { w: 48, h: 48, pixels: Vec.filled(2304, 0xFF4169E1u32) })
+        let pic = sheet.render(mut p, 1, 0)
+        for (x, y) in [(24u64, 8u64), (40, 8), (40, 24)] { assert pic.pixels[y * 48 + x] == 0xFF416900 }
+        for (x, y) in [(24u64, 16u64), (36, 24)] { assert pic.pixels[y * 48 + x] == 0xFF4169E1 }
+        sheet.free = true
+        sheet.edit([Mark { points: [(24.0, -20.0)], ..mark }], [])
+        assert sheet.render(mut p, 1, 0).pixels[7 * 48 + 24] == 0xFFFFE600
+    } }
+}

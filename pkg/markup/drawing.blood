@@ -1,0 +1,194 @@
+namespace markup
+
+pub fn Mark.frame(m: Mark) -> pane.Rect {
+    let ((a, b), (x, y)) = (m.points[0], m.points[m.points.len() - 1])
+    pane.rect(std.num.min(x, a), std.num.min(y, b), std.f32.abs(x - a), std.f32.abs(y - b))
+}
+
+pub fn Mark.shape(m: Mark) -> bool {
+    m.tool == .Rectangle || m.tool == .Ellipse || m.tool == .Line || m.tool == .Arrow || m.tool == .Emoji
+}
+
+pub fn Mark.turn(m: Mark, x: f32, y: f32, back: bool = false) -> (f32, f32) {
+    if m.angle == 0.0 { return (x, y) }
+    let b = m.frame()
+    let (u, v) = (b.x + b.w * 0.5, b.y + b.h * 0.5)
+    let a = if back { -m.angle } else { m.angle }
+    let (c, s) = (std.f32.cos(a), std.f32.sin(a))
+    (u + (x - u) * c - (y - v) * s, v + (x - u) * s + (y - v) * c)
+}
+
+priv fn Mark.outline(m: Mark) -> Vec<(f32, f32)> {
+    let r = m.frame()
+    let x = r.x + r.w
+    let y = r.y + r.h
+    if m.tool is .Rectangle | .Emoji { return [(r.x, r.y), (x, r.y), (x, y), (r.x, y), (r.x, r.y)] }
+    if m.tool == .Ellipse {
+        let n = std.num.clamp((r.w + r.h).to_u64(), 24, 256)
+        let path: Vec<(f32, f32)> = []
+        for i in 0..n + 1 {
+            let a = (i % n).to_f32() * 6.2831853 / n.to_f32()
+            path.push((r.x + (1.0 + std.f32.cos(a)) * r.w / 2.0, r.y + (1.0 + std.f32.sin(a)) * r.h / 2.0))
+        }
+        return path
+    }
+    if m.tool == .Arrow && m.points.len() == 2 {
+        let ((ax, ay), (bx, by)) = (m.points[0], m.points[1])
+        let (dx, dy) = (bx - ax, by - ay)
+        let length = std.f32.sqrt(dx * dx + dy * dy)
+        if length > 0.0 {
+            let f = std.num.min(length * 0.45, 7.0 + m.size * 3.0) / length
+            let (x, y) = (bx - f * dx, by - f * dy)
+            let (u, v) = (dy * m.size * 0.5 / length, -dx * m.size * 0.5 / length)
+            let (a, b) = (dy * f * 0.55, -dx * f * 0.55)
+            return [(ax + u, ay + v), (x + u, y + v), (x + a, y + b), (bx, by),
+                    (x - a, y - b), (x - u, y - v), (ax - u, ay - v), (ax + u, ay + v)]
+        }
+    }
+    m.points.clone()
+}
+
+/// The pixels it needs, one more around what is drawn by hand.
+priv fn Mark.bounds(m: Mark) -> pane.Box {
+    let (l, t, r, b) = (1.0e9f32, 1.0e9f32, -1.0e9f32, -1.0e9f32)
+    for (x, y) in m.outline() {
+        let (u, v) = m.turn(x, y)
+        l = std.num.min(l, u); r = std.num.max(r, u)
+        t = std.num.min(t, v); b = std.num.max(b, v)
+    }
+    let tall = if m.tool is .Arrow | .Emoji { 0.0 } else { m.size * 0.5 }
+    let wide = if m.tool == .Chisel { tall / 3.0 } else { tall }
+    // An error in the last digit takes no other pixel.
+    let (wide, tall) = (wide - 0.01, tall - 0.01)
+    let box = pane.Box { l: std.f32.floor(l - wide).to_i32(), t: std.f32.floor(t - tall).to_i32(), r: std.f32.ceil(r + wide).to_i32(), b: std.f32.ceil(b + tall).to_i32() }
+    if m.shape() { box } else { box.grown(1) }
+}
+
+/// The stroke as Windows' own ink rounds it: a spring follows the points, and a B-spline follows the spring.
+pub fn Mark.smoothed(m: Mark) -> Mark {
+    let n = m.points.len()
+    let out = m.clone()
+    if n < 3 || m.shape() { return out }
+    let (x, y) = m.points[0]
+    let (dx, dy) = (0.0f32, 0.0f32)
+    let path: Vec<(f32, f32)> = [(x, y)]
+    // The spring gets the last point twice.
+    for i in 0..n + 1 {
+        let (u, v) = m.points[std.num.min(i, n - 1)]
+        dx = 0.515 * dx + 0.1625 * (u - x)
+        dy = 0.515 * dy + 0.1625 * (v - y)
+        x += dx; y += dy
+        path.push((x, y))
+    }
+    path.push((x, y))
+    path.push((x, y))
+    out.points = [path[0]]
+    for i in 3..path.len() {
+        let ((ax, ay), (bx, by), (cx, cy), (dx, dy)) = (path[i - 3], path[i - 2], path[i - 1], path[i])
+        let steps = std.num.clamp((std.f32.abs(cx - bx) + std.f32.abs(cy - by)).to_u64() / 2, 1, 8)
+        for k in 0..steps {
+            let t = k.to_f32() / steps.to_f32()
+            let r = 1.0 - t
+            let (a, b, c, d) = (r * r * r / 6.0, (3.0 * t * t * t - 6.0 * t * t + 4.0) / 6.0, (3.0 * r * r * r - 6.0 * r * r + 4.0) / 6.0, t * t * t / 6.0)
+            out.points.push((a * ax + b * bx + c * cx + d * dx, a * ay + b * by + c * cy + d * dy))
+        }
+    }
+    out.points.push((x, y))
+    out
+}
+
+pub fn Mark.hit(m: Mark, px: f32, py: f32, reach: f32) -> bool {
+    if m.points.is_empty() || m.hidden { return false }
+    let (x, y) = m.turn(px, py, true)
+    if m.tool == .Mask || m.tool == .Emoji || m.tool == .Rectangle && m.fill != 0 { return m.frame().within(-reach).contains(x, y) }
+    if m.tool == .Ellipse && m.fill != 0 {
+        let r = m.frame().within(-reach)
+        let (u, v) = ((x - r.x) * 2.0 / r.w - 1.0, (y - r.y) * 2.0 / r.h - 1.0)
+        return u * u + v * v <= 1.0
+    }
+    let radius = if m.tool is .Arrow | .Chisel { reach } else { reach + m.size * 0.5 }
+    let inside = false
+    let path = m.outline()
+    let (ax, ay) = path[0]
+    for (bx, by) in path {
+        let (dx, dy) = (bx - ax, by - ay)
+        let den = dx * dx + dy * dy
+        let t = if den > 0.0 { std.num.clamp(((x - ax) * dx + (y - ay) * dy) / den, 0.0, 1.0) } else { 0.0 }
+        let (u, v) = (x - ax - t * dx, y - ay - t * dy)
+        if m.tool == .Chisel {
+            u = std.num.max(std.f32.abs(u) - m.size / 6.0, 0.0)
+            v = std.num.max(std.f32.abs(v) - m.size / 2.0, 0.0)
+        }
+        if u * u + v * v <= radius * radius { return true }
+        if m.tool == .Arrow && (ay > y) != (by > y) && ax + (y - ay) * dx / dy > x { inside = !inside }
+        ax = bx; ay = by
+    }
+    inside
+}
+
+pub fn Mark.paint<S: std.Copy + std.Eq + std.Storable>(m: Mark, mut p: pane.Pane<S>, v: pane.View, emoji: u8) needs { pane.Ink } {
+    if m.hidden || m.points.is_empty() { return }
+    p.as_is({ mut p => m.draw(mut p, v, emoji) })
+}
+
+priv fn Mark.draw<S: std.Copy + std.Eq + std.Storable>(m: Mark, mut p: pane.Pane<S>, v: pane.View, emoji: u8) needs { pane.Ink } {
+    let size = m.size * v.scale
+    if m.tool == .Mask || m.tool == .Emoji {
+        let r = m.frame()
+        let (x, y) = v.point(r.x, r.y)
+        let at = pane.rect(x, y, r.w * v.scale, r.h * v.scale)
+        if m.tool == .Mask { p.fill(at, 0xFF000000) }
+        else {
+            let side = std.num.min(at.h, at.w)
+            // Supersample small turned glyphs so the second pass does not soften their edges.
+            let k = if m.angle != 0.0 && side * p.scale < 128.0 { 2.0f32 } else { 1.0 }
+            let dim = side * k
+            let square = pane.rect(x + (at.w - side) * 0.5, y + (at.h - side) * 0.5, dim, dim)
+            p.layer(square, 1.0, { mut p =>
+                let line = pane.rect(-dim, -dim * 0.227, dim * 3.0, dim * 1.5)
+                p.text(m.text, pane.Font { face: emoji, size: dim }, m.color, line, .Middle, true)
+            }, 1.0 / k, m.angle)
+        }
+        return
+    }
+    let points = m.outline()
+    for at in mut points {
+        let (x, y) = m.turn(at.0, at.1)
+        at = v.point(x, y)
+    }
+    if (m.tool == .Rectangle || m.tool == .Ellipse) && m.fill != 0 { p.shape(points, m.fill) }
+    if size <= 0.0 { return }
+    if m.tool == .Arrow { p.shape(points, m.color) }
+    else if m.tool == .Chisel { p.nib(points, size / 3.0, size, m.color) }
+    else if points.len() == 1 {
+        let (x, y) = points[0]
+        p.round(pane.rect(x - size / 2.0, y - size / 2.0, size, size), size / 2.0, m.color)
+    } else if m.tool == .Highlighter || m.tool == .Rectangle { p.line(points, size, m.color) }
+    else { p.stroke(points, size, m.color) }
+}
+
+pub fn Sheet.paint<S: std.Copy + std.Eq + std.Storable>(s: Sheet, mut p: pane.Pane<S>, v: pane.View, image: u32, emoji: u8, omit: [u64]) needs { pane.Ink } {
+    p.within(v.rect(s.area), { mut p => p.image(image, v.rect(s.bounds)) })
+    for i in 0..s.count { if !omit.any({ id => id == i }) { s.draw(mut p, s.marks[i], v, emoji) } }
+}
+
+/// Paints a mark as far as the sheet lets it go.
+pub fn Sheet.draw<S: std.Copy + std.Eq + std.Storable>(s: Sheet, mut p: pane.Pane<S>, m: Mark, v: pane.View, emoji: u8) needs { pane.Ink } {
+    if s.leaves(m) { m.paint(mut p, v, emoji) } else { p.within(v.rect(s.area), { mut p => m.paint(mut p, v, emoji) }) }
+}
+
+priv fn Sheet.leaves(s: Sheet, m: Mark) -> bool { s.free && m.tool != .Mask && !m.hidden }
+
+/// What [[Sheet.render]] shows.
+pub fn Sheet.extent(s: Sheet) -> pane.Box {
+    let at = s.area
+    for i in 0..s.count { if s.leaves(s.marks[i]) { at = at.join(s.marks[i].bounds()) } }
+    at
+}
+
+/// Draw the same marks on the same pixels at 1:1, however zoomed the window was.
+pub fn Sheet.render<S: std.Copy + std.Eq + std.Storable>(s: Sheet, mut p: pane.Pane<S>, image: u32, emoji: u8) -> win.Image needs { pane.Ink } {
+    let at = s.extent()
+    let v = pane.View { x: -at.l.to_f32(), y: -at.t.to_f32(), scale: 1.0 }
+    p.render(at.w(), at.h(), { mut p => s.paint(mut p, v, image, emoji, []) })
+}
