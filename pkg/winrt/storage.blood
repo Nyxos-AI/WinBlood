@@ -1,0 +1,153 @@
+namespace winrt
+
+/// Open a StorageFile by its absolute path. Wake hwnd when the operation finishes.
+pub fn file(path: str, hwnd: u64 = 0) -> Option<Operation> needs { win.Sys, win.Ordinals, Runtime, std.Unsafe } {
+    let files = factory("Windows.Storage.StorageFile", [0x43C8DAF25984C710, 0x3FD0CFEAD3A4B48B]) ?? { return .None }
+    let operation = open_file(files, 6, path.replace("/", "\\"))?
+    // IAsyncOperationCompletedHandler<StorageFile>
+    if hwnd != 0 && !operation.wake(hwnd, [0x59462C26E521C894, 0xED018D185E2B619E]) { operation.close(); return .None }
+    .Some(operation)
+}
+
+/// Only an app with package identity can redeem a SharedStorageAccessManager token.
+pub fn redeem(token: str) -> Option<Operation> needs { win.Sys, win.Ordinals, Runtime } { open_file(lender()?, 7, token) }
+
+/// The token with which another app can open this StorageFile, or nothing.
+pub fn lend(file: win.Object) -> str needs { win.Sys, win.Ordinals, Runtime } {
+    let manager = lender() ?? { return "" }
+    defer manager.release()
+    let at = 0u64
+    if manager.ask(6, file.at, mut at) == 0 { text(at) } else { "" }
+}
+
+priv fn lender() -> Option<win.Object> needs { win.Sys, win.Ordinals, Runtime } { factory("Windows.ApplicationModel.DataTransfer.SharedStorageAccessManager", [0x484934B1C6132ADA, 0xC55831EE9FD05FBD]) }
+
+priv fn open_file(files: win.Object, method: u64, value: str) -> Option<Operation> needs { win.Sys, win.Ordinals, Runtime } {
+    defer files.release()
+    let h = string(value)
+    defer { let _ = Runtime.free(h) }
+    let at = 0u64
+    if files.ask(method, h, mut at) != 0 { return .None }
+    Operation.take(at)
+}
+
+/// A storage provider need not offer a file system path.
+pub fn path(file: win.Object) -> Option<str> needs { win.Sys, win.Ordinals, Runtime } {
+    let item = file.cast([0x42F7CA2F4207A996, 0x307F7A45108BE8BD]) ?? { return .None }
+    defer item.release()
+    let at = 0u64
+    if item.get(12, mut at) != 0 { return .None }
+    let name = text(at)
+    if name == "" { .None } else { .Some(name) }
+}
+
+/// Add just the chosen files, read-only. Windows takes an IIterable<IStorageItem>.
+pub fn set_files(package: win.Object, files: [win.Object]) -> bool needs { Sharing } {
+    if files.len == 0 { return false }
+    let block = win.Sys.alloc(0x40, (files.len + 1) * 8)
+    if block == 0 { return false }
+    let methods = [Transfer.inspect().raw(), Transfer.inspect().raw(), Transfer.inspect().raw(), Transfer.first().raw()]
+    let list = win.handler([0x544B65D1BB8B8418, 0x738C562F176D83B0], block, methods, Transfer.release_files().raw()) ?? {
+        let _ = win.Sys.global_free(block)
+        return false
+    }
+    defer list.release()
+    let items = std.ffi.MutPtr.from_raw<u64>(block)
+    for i in 0..files.len {
+        let item = files[i].cast([0x42F7CA2F4207A996, 0x307F7A45108BE8BD]) ?? { return false }
+        items.write_at(i + 1, item.at)
+        items.write(i + 1)
+    }
+    package.call(22, list.at) == 0
+}
+
+@c_fn("winrt_release_files")
+pub fn release_files(block: u64) {
+    provide { std.Unsafe } { provide { win.Sys, win.Ordinals } {
+        let items = std.ffi.Ptr.from_raw<u64>(block)
+        for i in 0..items.read() { win.Object { at: items.read_at(i + 1) }.release() }
+        let _ = win.Sys.global_free(block)
+    } }
+}
+
+@c_fn("winrt_inspect")
+pub fn inspect(_at: u64) -> i32 { -2147467263 }
+
+/// Each iterator holds its own cursor and a reference to the immutable list.
+@c_fn("winrt_first")
+pub fn first(at: u64, out: std.ffi.MutPtr<u64>) -> i32 {
+    provide { std.Unsafe } { provide { win.Sys, win.Ordinals, Transfer } {
+        out.write(0)
+        let block = win.Sys.alloc(0x40, 24)
+        if block == 0 { return -2147024882 }
+        let methods = [Transfer.inspect().raw(), Transfer.inspect().raw(), Transfer.inspect().raw(),
+            Transfer.current().raw(), Transfer.has().raw(), Transfer.advance().raw(), Transfer.many().raw()]
+        let cursor = win.handler([0x5D3C383005B487C2, 0xBD2D5411FA25DA98], block, methods, Transfer.release_cursor().raw()) ?? {
+            let _ = win.Sys.global_free(block)
+            return -2147024882
+        }
+        let _ = win.Object { at }.call(1)
+        std.ffi.MutPtr.from_raw<u64>(block + 8).write(at)
+        out.write(cursor.at)
+        0
+    } }
+}
+
+@c_fn("winrt_release_cursor")
+pub fn release_cursor(block: u64) {
+    provide { std.Unsafe } { provide { win.Sys, win.Ordinals } {
+        win.Object { at: std.ffi.Ptr.from_raw<u64>(block + 8).read() }.release()
+        let _ = win.Sys.global_free(block)
+    } }
+}
+
+priv fn read_items(at: u64, count: u64, out: u64, advance: bool) -> u64 needs { std.Unsafe, win.Sys, win.Ordinals } {
+    let block = win.context(at)
+    let list = win.context(std.ffi.Ptr.from_raw<u64>(block + 8).read())
+    let items = std.ffi.Ptr.from_raw<u64>(list)
+    let cursor = std.ffi.MutPtr.from_raw<u64>(block + 16)
+    win.Sys.lock(block)
+    let first = cursor.read()
+    let n = std.num.min(items.read() - first, count)
+    if advance { cursor.write(first + n) }
+    win.Sys.unlock(block)
+    if out == 0 { return items.read() - first - n }
+    for i in 0..n {
+        let item = items.read_at(first + i + 1)
+        let _ = win.Object { at: item }.call(1)
+        std.ffi.MutPtr.from_raw<u64>(out).write_at(i, item)
+    }
+    n
+}
+
+@c_fn("winrt_current")
+pub fn current(at: u64, out: std.ffi.MutPtr<u64>) -> i32 {
+    provide { std.Unsafe } { provide { win.Sys, win.Ordinals } {
+        out.write(0)
+        if read_items(at, 1, out.raw(), false) == 0 { -2147483637 } else { 0 }
+    } }
+}
+
+@c_fn("winrt_has")
+pub fn has(at: u64, out: std.ffi.MutPtr<u8>) -> i32 {
+    provide { std.Unsafe } { provide { win.Sys, win.Ordinals } {
+        out.write(if read_items(at, 0, 0, false) != 0 { 1 } else { 0 })
+    } }
+    0
+}
+
+@c_fn("winrt_advance")
+pub fn advance(at: u64, out: std.ffi.MutPtr<u8>) -> i32 {
+    provide { std.Unsafe } { provide { win.Sys, win.Ordinals } {
+        out.write(if read_items(at, 1, 0, true) != 0 { 1 } else { 0 })
+    } }
+    0
+}
+
+@c_fn("winrt_many")
+pub fn many(at: u64, count: u32, out: std.ffi.MutPtr<u64>, read: std.ffi.MutPtr<u32>) -> i32 {
+    provide { std.Unsafe } { provide { win.Sys, win.Ordinals } {
+        read.write(if count == 0 { 0 } else { read_items(at, count.to_u64(), out.raw(), true).to_u32() })
+    } }
+    0
+}

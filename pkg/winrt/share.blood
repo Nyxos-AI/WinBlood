@@ -1,0 +1,108 @@
+namespace winrt
+
+pub shareable extern service Transfer {
+    @indirect fn window(f: u64, factory: u64, hwnd: u64, @ptr iid: [u64], mut at: u64) -> i32;
+    @indirect fn insert(f: u64, map: u64, key: u64, value: u64, mut replaced: u8) -> i32;
+    @c_symbol("winrt_requested") fn requested() -> std.ffi.CFn<fn(u64, u64, u64) -> i32>;
+    @c_symbol("winrt_release_data") fn release_data() -> std.ffi.CFn<fn(u64) -> ()>;
+    @c_symbol("winrt_inspect") fn inspect() -> std.ffi.CFn<fn(u64) -> i32>;
+    @c_symbol("winrt_first") fn first() -> std.ffi.CFn<fn(u64, std.ffi.MutPtr<u64>) -> i32>;
+    @c_symbol("winrt_current") fn current() -> std.ffi.CFn<fn(u64, std.ffi.MutPtr<u64>) -> i32>;
+    @c_symbol("winrt_has") fn has() -> std.ffi.CFn<fn(u64, std.ffi.MutPtr<u8>) -> i32>;
+    @c_symbol("winrt_advance") fn advance() -> std.ffi.CFn<fn(u64, std.ffi.MutPtr<u8>) -> i32>;
+    @c_symbol("winrt_many") fn many() -> std.ffi.CFn<fn(u64, u32, std.ffi.MutPtr<u64>, std.ffi.MutPtr<u32>) -> i32>;
+    @c_symbol("winrt_release_files") fn release_files() -> std.ffi.CFn<fn(u64) -> ()>;
+    @c_symbol("winrt_release_cursor") fn release_cursor() -> std.ffi.CFn<fn(u64) -> ()>;
+}
+
+pub bundle Sharing = { win.Sys, win.Ordinals, std.Unsafe, Runtime, Transfer }
+
+/// Keep the request handler until the next share or until this window closes.
+pub struct Share { manager: win.Object, token: u64 }
+
+pub fn Share.close(s: Share) needs { win.Sys, win.Ordinals } {
+    let _ = s.manager.call(7, s.token)
+    s.manager.release()
+}
+
+/// Windows may ask for the data even after the caller has gone back to editing.
+@c_fn("winrt_requested")
+pub fn requested(at: u64, _manager: u64, args: u64) -> i32 {
+    provide { std.Unsafe } { provide { win.Sys, win.Ordinals } {
+        let request = 0u64
+        let event = win.Object { at: args }
+        let hr = event.get(6, mut request)
+        if hr != 0 { return hr }
+        let obj = win.Object { at: request }
+        defer obj.release()
+        obj.call(7, win.context(at))
+    } }
+}
+
+@c_fn("winrt_release_data")
+pub fn release_data(at: u64) { provide { std.Unsafe } { provide { win.Sys, win.Ordinals } { win.Object { at }.release() } } }
+
+/// A Windows data package. The caller releases its own reference after [[share]].
+pub fn data(title: str, description: str = "") -> Option<win.Object> needs { win.Sys, win.Ordinals, Runtime } {
+    let package = activate("Windows.ApplicationModel.DataTransfer.DataPackage", [0x4346EFEA61EBF5C7, 0xFE8F197E1D985495]) ?? { return .None }
+    let at = 0u64
+    if package.get(7, mut at) != 0 { package.release(); return .None }
+    let properties = win.Object { at }
+    defer properties.release()
+    if put_string(properties, 7, title) != 0 { package.release(); return .None }
+    if description != "" { let _ = put_string(properties, 9, description) }
+    .Some(package)
+}
+
+/// An HTML fragment with clipboard byte offsets. [[text]] or Runtime.free consumes the HSTRING.
+pub fn html_format(fragment: str) -> Option<u64> needs { Runtime, win.Sys, win.Ordinals } {
+    let api = factory("Windows.ApplicationModel.DataTransfer.HtmlFormatHelper", [0x446FDD70E22E7749, 0x5E659FE5CE61FCAE]) ?? { return .None }
+    defer api.release()
+    let input = string(fragment)
+    defer { let _ = Runtime.free(input) }
+    let html = 0u64
+    if api.ask(7, input, mut html) == 0 { .Some(html) } else { .None }
+}
+
+/// Adds an HTML fragment to a Windows data package.
+pub fn set_html(package: win.Object, fragment: str) -> bool needs { Runtime, win.Sys, win.Ordinals } {
+    let html = html_format(fragment) ?? { return false }
+    defer { let _ = Runtime.free(html) }
+    package.call(18, html) == 0
+}
+
+/// Adds an encoded picture from an IStream. A named picture is also the preview and an HTML resource.
+pub fn set_bitmap(package: win.Object, stream: win.Object, name: str = "") -> bool needs { Runtime, Transfer, win.Sys, win.Ordinals } {
+    let at = 0u64
+    let bitmap = stream_reference(stream) ?? { return false }
+    defer bitmap.release()
+    if package.call(21, bitmap.at) != 0 { return false }
+    if name == "" { return true }
+    if package.get(7, mut at) != 0 { return false }
+    let properties = win.Object { at }
+    defer properties.release()
+    if properties.call(11, bitmap.at) != 0 || package.get(19, mut at) != 0 { return false }
+    let map = win.Object { at }
+    defer map.release()
+    let key = string(name)
+    defer { let _ = Runtime.free(key) }
+    let replaced = 0u8
+    Transfer.insert(map.method(10), map.at, key, bitmap.at, mut replaced) == 0
+}
+
+/// Shows the Windows share sheet. Only the user chooses the destination.
+pub fn share(hwnd: u64, package: win.Object) -> Option<Share> needs { Sharing } {
+    let api = factory("Windows.ApplicationModel.DataTransfer.DataTransferManager", [0x43DC3EAB3A3DCD6C, 0xC800E81C6745DEBC]) ?? { return .None }
+    defer api.release()
+    let at = 0u64
+    if Transfer.window(api.method(3), api.at, hwnd, [0x49D18708A5CAEE9B, 0x0CA08D5AD267368D], mut at) != 0 { return .None }
+    let manager = win.Object { at }
+    let callback = win.handler([0x5E0E46D0EC6F9CC8, 0xA037AE73777DD2B4], package.at, [Transfer.requested().raw()], Transfer.release_data().raw()) ?? { manager.release(); return .None }
+    let _ = package.call(1)
+    defer callback.release()
+    let token = 0u64
+    if manager.ask(6, callback.at, mut token) != 0 { manager.release(); return .None }
+    let s = Share { manager, token }
+    if api.call(4, hwnd) != 0 { s.close(); return .None }
+    .Some(s)
+}

@@ -1,0 +1,144 @@
+namespace winrt
+
+pub shareable extern service Runtime {
+    @c_symbol("winrt_completed") fn completed() -> std.ffi.CFn<fn(u64, u64, i32) -> i32>;
+    fn start(model: u32) -> i32 = "RoInitialize";
+    fn stop() = "RoUninitialize";
+    fn create(@ptr units: [u16], n: u32, mut out: u64) -> i32 = "WindowsCreateString";
+    fn units(handle: u64, mut n: u32) -> u64 = "WindowsGetStringRawBuffer";
+    fn read(@ptr mut to: [u16], from: u64, bytes: u64) -> u64 = "memmove";
+    fn free(handle: u64) -> i32 = "WindowsDeleteString";
+    fn factory(name: u64, @ptr iid: [u64], mut out: u64) -> i32 = "RoGetActivationFactory";
+    fn activate(name: u64, mut out: u64) -> i32 = "RoActivateInstance";
+    fn stream(source: u64, options: u32, @ptr iid: [u64], mut at: u64) -> i32 = "CreateRandomAccessStreamOverStream";
+}
+
+/// An HSTRING to give back with Runtime.free after the call.
+pub fn string(text: str) -> u64 needs { Runtime } {
+    let units = std.utf16.utf8_to_utf16(text)
+    let out = 0u64
+    let _ = Runtime.create(units, units.len().to_u32(), mut out)
+    out
+}
+
+/// Sets a property that takes an HSTRING.
+pub fn put_string(o: win.Object, method: u64, value: str) -> i32 needs { Runtime, win.Sys, win.Ordinals } {
+    let h = string(value)
+    defer { let _ = Runtime.free(h) }
+    o.call(method, h)
+}
+
+/// Takes over an HSTRING returned by Windows.
+pub fn text(handle: u64) -> str needs { Runtime } {
+    if handle == 0 { return "" }
+    defer { let _ = Runtime.free(handle) }
+    let n = 0u32
+    let at = Runtime.units(handle, mut n)
+    let units = Vec.filled(n.to_u64(), 0u16)
+    let _ = Runtime.read(mut units, at, n.to_u64() * 2)
+    std.utf16.utf16_to_utf8_strict(units) ?? ""
+}
+
+/// The static methods of a Windows Runtime class.
+pub fn factory(name: str, iid: [u64; 2]) -> Option<win.Object> needs { Runtime } {
+    let h = string(name)
+    defer { let _ = Runtime.free(h) }
+    let at = 0u64
+    if Runtime.factory(h, iid, mut at) == 0 { .Some(win.Object { at }) } else { .None }
+}
+
+/// An instance with the requested interface.
+pub fn activate(name: str, iid: [u64; 2]) -> Option<win.Object> needs { Runtime, win.Sys, win.Ordinals } {
+    let h = string(name)
+    defer { let _ = Runtime.free(h) }
+    let at = 0u64
+    if Runtime.activate(h, mut at) != 0 { return .None }
+    let obj = win.Object { at }
+    defer obj.release()
+    obj.cast(iid)
+}
+
+/// A Buffer of `n` bytes and the address of them.
+pub fn buffer(n: u64, mut data: u64) -> Option<win.Object> needs { Runtime, win.Sys, win.Ordinals } {
+    let buffers = factory("Windows.Storage.Streams.Buffer", [0x484BC10F71AF914D, 0x273A3B62BC1450BC]) ?? { return .None }
+    defer buffers.release()
+    let at = 0u64
+    if buffers.ask(6, n, mut at) != 0 { return .None }
+    let buffer = win.Object { at }
+    let bytes = buffer.cast([0x11DFBC53905A0FEF, 0xDA86C64F1E00498C]) ?? { buffer.release(); return .None }
+    defer bytes.release()
+    if bytes.get(3, mut data) == 0 && buffer.call(8, n) == 0 { return .Some(buffer) }
+    buffer.release()
+    .None
+}
+
+/// A RandomAccessStreamReference to the contents of an IStream.
+pub fn stream_reference(stream: win.Object) -> Option<win.Object> needs { Runtime, win.Sys, win.Ordinals } {
+    let at = 0u64
+    if Runtime.stream(stream.at, 0, [0x11DFBC53905A0FE1, 0xDA86C64F1E00498C], mut at) != 0 { return .None }
+    let source = win.Object { at }
+    defer source.release()
+    let reference = factory("Windows.Storage.Streams.RandomAccessStreamReference", [0x4E7D3FBF857309DC, 0x64A9071A3BEF6F98]) ?? { return .None }
+    defer reference.release()
+    if reference.ask(8, source.at, mut at) == 0 { .Some(win.Object { at }) } else { .None }
+}
+
+/// An IAsyncAction or an IAsyncOperation.
+pub struct Operation { priv action: win.Object, priv info: win.Object }
+
+/// Takes the reference returned by an asynchronous method.
+pub fn Operation.take(at: u64) -> Option<Operation> needs { win.Sys, win.Ordinals } {
+    if at == 0 { return .None }
+    let action = win.Object { at }
+    let info = action.cast([0x36, 0x46000000000000C0]) ?? { action.release(); return .None }
+    .Some(Operation { action, info })
+}
+
+/// Wake a window on completion. The handler's IID depends on the operation's result type.
+pub fn Operation.wake(o: Operation, hwnd: u64, iid: [u64; 2]) -> bool needs { Runtime, win.Sys, win.Ordinals, std.Unsafe } {
+    let callback = win.handler(iid, hwnd, [Runtime.completed().raw()]) ?? { return false }
+    defer callback.release()
+    // put_Completed can run the handler before returning.
+    o.action.call(6, callback.at) == 0
+}
+
+@c_fn("winrt_completed")
+pub fn completed(at: u64, _operation: u64, _status: i32) -> i32 {
+    provide { std.Unsafe } { provide { win.Sys } { win.wake(win.context(at)) } }
+    0
+}
+
+priv fn Operation.status(o: Operation) -> u64 needs { win.Sys, win.Ordinals } {
+    let status = 0u64
+    if o.info.get(7, mut status) == 0 { status } else { 3 }
+}
+
+pub fn Operation.busy(o: Operation) -> bool needs { win.Sys, win.Ordinals } { o.status() == 0 }
+
+/// Waits at most `ms` milliseconds for the end, where no window could be woken. True if Windows completed the action successfully.
+pub fn Operation.wait(o: Operation, ms: u64) -> bool needs { win.Sys, win.Ordinals } {
+    let end = std.perf.now_ns() + ms * 1000000
+    while o.busy() && std.perf.now_ns() < end { win.Sys.sleep(5) }
+    o.succeeded()
+}
+
+/// Whether Windows completed the action successfully.
+pub fn Operation.succeeded(o: Operation) -> bool needs { win.Sys, win.Ordinals } { o.status() == 1 }
+
+/// The object returned by an IAsyncOperation.
+pub fn Operation.result(o: Operation) -> Option<win.Object> needs { win.Sys, win.Ordinals } {
+    let at = 0u64
+    if o.action.get(8, mut at) == 0 && at != 0 { .Some(win.Object { at }) } else { .None }
+}
+
+/// The 32-bit value returned by an IAsyncOperation of an unsigned integer or enum.
+pub fn Operation.number(o: Operation) -> Option<u32> needs { win.Sys, win.Ordinals } {
+    let n = 0u64
+    if o.action.get(8, mut n) == 0 { .Some(n.to_u32()) } else { .None }
+}
+
+pub fn Operation.close(o: Operation) needs { win.Sys, win.Ordinals } {
+    if o.busy() { let _ = o.info.call(9) }
+    o.info.release()
+    o.action.release()
+}

@@ -1,0 +1,69 @@
+namespace winrt
+
+/// Offer an open StorageFile to the Windows share sheet. The caller still owns its reference.
+pub fn share_file(hwnd: u64, storage: win.Object, title: str, description: str = "") -> Option<Share> needs { Sharing } {
+    let package = data(title, description) ?? { return .None }
+    defer package.release()
+    if !set_files(package, [storage]) { return .None }
+    share(hwnd, package)
+}
+
+/// A window that needs WinRT only to share its saved file can start it on demand.
+pub struct FileShare {
+    priv started: bool = false
+    priv opening: Option<Operation> = .None
+    priv sheet: Option<Share> = .None
+    priv title: str = ""
+    priv description: str = ""
+}
+
+pub fn FileShare.new() -> FileShare { FileShare {} }
+
+pub fn FileShare.cancel(mut s: FileShare) needs { win.Sys, win.Ordinals } {
+    if s.opening.take() is .Some(op) { op.close() }
+}
+
+pub fn FileShare.open(mut s: FileShare, hwnd: u64, path: str, title: str, description: str = "") -> bool needs { Sharing } {
+    if !s.started {
+        if Runtime.start(0) < 0 { return false }
+        s.started = true
+    }
+    s.cancel()
+    s.title = title.clone()
+    s.description = description.clone()
+    s.opening = file(path, hwnd)
+    s.opening.is_some()
+}
+
+/// Call on a wake from Windows. An unrelated wake needs no work.
+pub fn FileShare.offer(mut s: FileShare, hwnd: u64) -> bool needs { Sharing } {
+    let op = s.opening.take() ?? { return true }
+    if op.busy() { s.opening = .Some(op); return true }
+    defer op.close()
+    let storage = op.result() ?? { return false }
+    defer storage.release()
+    if s.sheet.take() is .Some(old) { old.close() }
+    s.sheet = share_file(hwnd, storage, s.title, s.description)
+    s.sheet.is_some()
+}
+
+pub fn FileShare.close(mut s: FileShare) needs { Sharing } {
+    s.cancel()
+    if s.sheet.take() is .Some(sheet) { sheet.close() }
+    if s.started { Runtime.stop(); s.started = false }
+}
+
+test "leaving a file cancels the pending share even if the request has already finished" {
+    provide { std.Unsafe } { provide { Runtime, Transfer, win.Sys, win.Ordinals, std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("share")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("Selected.txt")?
+        std.sys.write_text(path, "Test")?
+        let action = FileShare.new()
+        defer action.close()
+        assert action.open(0, path, "Selected") && action.opening.is_some()
+        action.cancel()
+        assert action.opening.is_none() && action.offer(0) && action.sheet.is_none()
+        assert action.open(0, path, "Selected again")
+    } }
+}

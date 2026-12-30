@@ -1,0 +1,118 @@
+namespace winrt
+
+/// Results arrive as [[win.Event.Signal]] even when the shell calls on another thread.
+pub const ACTIVATED: u64 = 0x5401
+pub const DISMISSED: u64 = 0x5402
+pub const FAILED: u64 = 0x5403
+
+pub shareable extern service Events {
+    @c_symbol("winrt_activated") fn activated() -> std.ffi.CFn<fn(u64, u64, u64) -> i32>;
+    @c_symbol("winrt_dismissed") fn dismissed() -> std.ffi.CFn<fn(u64, u64, u64) -> i32>;
+    @c_symbol("winrt_failed") fn failed() -> std.ffi.CFn<fn(u64, u64, u64) -> i32>;
+}
+
+@c_fn("winrt_activated")
+pub fn activated(at: u64, _sender: u64, _args: u64) -> i32 {
+    provide { std.Unsafe } { provide { win.Sys } { win.signal(win.context(at), ACTIVATED) } }
+    0
+}
+
+@c_fn("winrt_dismissed")
+pub fn dismissed(at: u64, _sender: u64, _args: u64) -> i32 {
+    provide { std.Unsafe } { provide { win.Sys } { win.signal(win.context(at), DISMISSED) } }
+    0
+}
+
+@c_fn("winrt_failed")
+pub fn failed(at: u64, _sender: u64, _args: u64) -> i32 {
+    provide { std.Unsafe } { provide { win.Sys } { win.signal(win.context(at), FAILED) } }
+    0
+}
+
+pub struct Toast { item: win.Object, tokens: Vec<u64> = [] }
+
+/// Text in XML and HTML, including double-quoted attributes.
+pub fn escape(s: str) -> str {
+    s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace("\"", "&quot;")
+}
+
+priv fn content(heading: str, body: str, picture: str, launch: str, protocol: bool = false, button: str = "") -> str {
+    let source = if picture == "" { "" } else {
+        let path = picture.replace("\\", "/").replace("%", "%25").replace("#", "%23").replace(" ", "%20")
+        "<image placement=\"hero\" src=\"file:///${escape(path)}\"/>"
+    }
+    let activation = if protocol { " activationType=\"protocol\"" } else { "" }
+    let actions = if button == "" { "" } else { "<actions><action$activation content=\"${escape(button)}\" arguments=\"${escape(launch)}\"/></actions>" }
+    "<toast$activation launch=\"${escape(launch)}\"><visual><binding template=\"ToastGeneric\"><text>${escape(heading)}</text><text>${escape(body)}</text>$source</binding></visual>$actions</toast>"
+}
+
+fn document(xml: str) -> Option<win.Object> needs { Runtime, win.Sys, win.Ordinals } {
+    let io = activate("Windows.Data.Xml.Dom.XmlDocument", [0x4489EE656CD0E74E, 0x37A67BE843CABF9E]) ?? { return .None }
+    defer io.release()
+    let h = string(xml)
+    defer { let _ = Runtime.free(h) }
+    if io.call(6, h) != 0 { return .None }
+    io.cast([0x42D61E87F7F3A506, 0x9454FA09C8B8FBBC])
+}
+
+fn make_toast(xml: str) -> Option<Toast> needs { Runtime, win.Sys, win.Ordinals } {
+    let doc = document(xml) ?? { return .None }
+    defer doc.release()
+    let api = factory("Windows.UI.Notifications.ToastNotification", [0x422982C604124B20, 0x532B66D49EFD09B1]) ?? { return .None }
+    defer api.release()
+    let at = 0u64
+    if api.ask(6, doc.at, mut at) != 0 { return .None }
+    .Some(Toast { item: win.Object { at } })
+}
+
+fn notifier(app: str) -> Option<win.Object> needs { Runtime, win.Sys, win.Ordinals } {
+    let api = factory("Windows.UI.Notifications.ToastNotificationManager", [0x4598D23550AC103F, 0xD43A1A4DFE98EFBB]) ?? { return .None }
+    defer api.release()
+    let h = string(app)
+    defer { let _ = Runtime.free(h) }
+    let at = 0u64
+    if api.ask(7, h, mut at) != 0 { return .None }
+    .Some(win.Object { at })
+}
+
+priv fn disabled(api: win.Object) -> bool needs { win.Sys, win.Ordinals } {
+    let setting = 0u64
+    api.get(8, mut setting) == 0 && setting != 0
+}
+
+/// Whether Windows has turned off notifications for this app.
+pub fn Toast.disabled(app: str) -> bool needs { Runtime, win.Sys, win.Ordinals } {
+    let api = notifier(app) ?? { return false }
+    defer api.release()
+    disabled(api)
+}
+
+/// Uses the AppUserModelID of the app's Start shortcut. A protocol launch can outlive the sender.
+/// The `button` does what a click on the notification does.
+pub fn Toast.show(hwnd: u64, app: str, heading: str, body: str, picture: str = "", launch: str = "", protocol: bool = false, button: str = "") -> Option<Toast> needs { std.Unsafe, Runtime, Events, win.Sys, win.Ordinals } {
+    let api = notifier(app) ?? { return .None }
+    defer api.release()
+    let toast = make_toast(content(heading, body, picture, launch, protocol, button)) ?? { return .None }
+    if disabled(api) {
+        win.signal(hwnd, DISMISSED)
+        return .Some(move toast)
+    }
+    for (iid, method) in [
+        ([0x5A180ED061C2402Fu64, 0x68A399AAF45969AB], Events.dismissed().raw())
+        ([0x552897D9AB54DE2Du64, 0x306515FE5A10ADB6], Events.activated().raw())
+        ([0x5E3AC96995E3E803u64, 0x339A2AD22AEA5397], Events.failed().raw())
+    ] {
+        let callback = win.handler(iid, hwnd, [method]) ?? { toast.close(); return .None }
+        defer callback.release()
+        let token = 0u64
+        if toast.item.ask(9 + toast.tokens.len() * 2, callback.at, mut token) != 0 { toast.close(); return .None }
+        toast.tokens.push(token)
+    }
+    if api.call(6, toast.item.at) != 0 { toast.close(); return .None }
+    .Some(move toast)
+}
+
+pub fn Toast.close(t: Toast) needs { win.Sys, win.Ordinals } {
+    for i in 0..t.tokens.len() { let _ = t.item.call(10 + 2 * i, t.tokens[i]) }
+    t.item.release()
+}

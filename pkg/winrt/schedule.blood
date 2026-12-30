@@ -1,0 +1,103 @@
+/// Scheduled notifications are delivered by Windows after the application has closed.
+namespace winrt
+
+pub shareable extern service Schedule {
+    @indirect fn create(f: u64, api: u64, xml: u64, ticks: i64, mut at: u64) -> i32;
+}
+
+pub bundle Scheduling = { Runtime, Schedule, std.Unsafe, win.Sys, win.Ordinals }
+
+/// A unique tag within the group (1–16 characters), a Windows UTC timestamp in 100 ns units and the toast XML.
+@derive(Eq)
+pub struct Delivery { tag: str, ticks: i64, xml: str }
+
+priv fn properties(item: win.Object) -> Option<win.Object> needs { win.Sys, win.Ordinals } {
+    item.cast([0x43B031B4A66EA09C, 0xB16353E8407ADDB5])
+}
+
+fn Delivery.make(d: Delivery, group: str) -> Option<win.Object> needs { Scheduling } {
+    let doc = document(d.xml) ?? { return .None }
+    defer doc.release()
+    let api = factory("Windows.UI.Notifications.ScheduledToastNotification", [0x41890BB9E7BED191, 0xD76F471B76319483]) ?? { return .None }
+    defer api.release()
+    let at = 0u64
+    if Schedule.create(api.method(6), api.at, doc.at, d.ticks, mut at) != 0 { return .None }
+    let item = win.Object { at }
+    let props = properties(item) ?? { item.release(); return .None }
+    defer props.release()
+    if put_string(item, 10, d.tag) != 0 || put_string(props, 6, d.tag) != 0 || put_string(props, 8, group) != 0 {
+        item.release()
+        return .None
+    }
+    .Some(item)
+}
+
+fn Delivery.read(item: win.Object, group: str) -> Option<Delivery> needs { Runtime, win.Sys, win.Ordinals } {
+    let props = properties(item) ?? { return .None }
+    defer props.release()
+    let at = 0u64
+    if props.get(9, mut at) != 0 || text(at) != group || props.get(7, mut at) != 0 { return .None }
+    let tag = text(at)
+    // Snooze creates a notification with our tag and group but without our scheduled Id.
+    if item.get(11, mut at) != 0 || text(at) != tag { return .None }
+    let ticks = 0u64
+    if item.get(7, mut ticks) != 0 || item.get(6, mut at) != 0 { return .None }
+    let doc = win.Object { at }
+    defer doc.release()
+    let serializer = doc.cast([0x4991E6DD5CC5B382, 0x0CBDE7D2D806EFAB]) ?? { return .None }
+    defer serializer.release()
+    if serializer.get(6, mut at) != 0 { return .None }
+    .Some(Delivery { tag, ticks: ticks.to_i64(), xml: text(at) })
+}
+
+/// A new desktop ID has no notification channel (ERROR_NOT_FOUND). Windows
+/// accepts its schedule but drops every delivery until the first Show.
+priv fn ready(api: win.Object, app: str) -> bool needs { Runtime, win.Sys, win.Ordinals } {
+    let setting = 0u64
+    let hr = api.get(8, mut setting)
+    if hr != -2147023728 { return hr == 0 && setting == 0 }
+    let xml = "<toast><visual><binding template=\"ToastGeneric\"><text>${escape(app)}</text></binding></visual><audio silent=\"true\"/></toast>"
+    let first = make_toast(xml) ?? { return false }
+    defer first.close()
+    let props = first.item.cast([0x490E143A9DFB9FD1, 0xE72D13A7FBB9BF90]) ?? { return false }
+    defer props.release()
+    if props.call(10, 1) != 0 || api.call(6, first.item.at) != 0 { return false }
+    let _ = api.call(7, first.item.at)
+    api.get(8, mut setting) == 0 && setting == 0
+}
+
+/// Replace future notifications in this group. Windows can still be delivering
+/// an item after its due time, so leave those due by `through` (UTC ticks) alone.
+pub fn Toast.schedule(app: str, group: str, wanted: [Delivery], through: i64 = 0) -> bool needs { Scheduling } {
+    let api = notifier(app) ?? { return false }
+    defer api.release()
+    let at = 0u64
+    if api.get(11, mut at) != 0 { return false }
+    let list = win.Object { at }
+    defer list.release()
+    let n = 0u64
+    if list.get(7, mut n) != 0 { return false }
+    let kept = Vec.filled(wanted.len, false)
+    let ok = wanted.len == 0 || ready(api, app)
+    for i in 0..n {
+        if list.ask(6, i, mut at) != 0 { ok = false; continue }
+        let item = win.Object { at }
+        defer item.release()
+        let old = Delivery.read(item, group) ?? { continue }
+        if old.ticks <= through { continue }
+        let keep = for j in 0..wanted.len {
+            if !kept[j] && wanted[j] == old {
+                kept[j] = true
+                break true
+            }
+        } else { false }
+        if !keep && api.call(10, item.at) != 0 { ok = false }
+    }
+    for i in 0..wanted.len {
+        if kept[i] { continue }
+        let item = wanted[i].make(group) ?? { ok = false; continue }
+        defer item.release()
+        if api.call(9, item.at) != 0 { ok = false }
+    }
+    ok
+}
