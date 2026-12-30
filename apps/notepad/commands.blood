@@ -1,0 +1,200 @@
+/// What the user can do, and with which keys.
+namespace notepad
+
+@derive(Copy, Eq)
+pub enum Do {
+    NewTab, LastTab, NewWindow, NewMarkdown, Open, Recent(u32), Forget, Save, SaveAs, SaveAll, PageSetup, Print, CloseTab, CloseWindow, Exit
+    Undo, Redo, Cut, Copy, Paste, PastePlain, Delete, Plain, Bing, Find, FindNext, FindPrevious, Replace, GoTo, SelectAll, Date, Font
+    ZoomIn, ZoomOut, ZoomReset, Foot, Wrap, Formatted, Syntax
+    /// Closes a tab, by its id, all others or those on its right.
+    Shut(u32), ShutOthers(u32), ShutRight(u32), Settings
+    /// Shows the next or previous tab, or one by its number from 0 on.
+    Turn(bool), Show(u64)
+    Exact, Around, Next, Previous, ReplaceAll
+    /// Presses a key together with Ctrl for the box the keyboard is in.
+    Press(u32)
+    /// Turns a style on or off, and makes lines headings or items of a list, or moves those in or out.
+    Style(u8), Head(u8), List(Kind), Indent(bool), Link, Unlink
+    InsertTable, AddTable(u32, u32), Reshape(TablePart), Select(TablePart)
+    /// Turns the spell check of a document on or off, writes what may have been meant, and lets a word pass here or everywhere.
+    Spelling, Correct(u32), Pass, PassAll, Learn, Unlearn
+    /// Turns the reading order around, shows the signs that control writing or not, and writes one.
+    Mirror, Signs, Sign(u32)
+    /// Turns a code into its letter or back.
+    Code
+}
+
+const CTRL: u32 = 1
+const SHIFT: u32 = 2
+const ALT: u32 = 4
+
+/// The keys for a command: which are held, the `VK_` number of the last one and what menus call it.
+const KEYS: [(Do, u32, u32, str); 44] = [
+    (.NewTab, CTRL, 0x4E, "N"), (.NewTab, CTRL, 0x54, ""), (.NewWindow, 3, 0x4E, "N"), (.Open, CTRL, 0x4F, "O"), (.Save, CTRL, 0x53, "S"), (.SaveAs, 3, 0x53, "S"), (.SaveAll, 5, 0x53, "S")
+    (.Print, CTRL, 0x50, "P"), (.CloseTab, CTRL, 0x57, "W"), (.CloseTab, CTRL, 0x73, ""), (.CloseWindow, 3, 0x57, "W")
+    (.Undo, CTRL, 0x5A, "Z"), (.Undo, 3, 0x5A, ""), (.Redo, CTRL, 0x59, "Y"), (.Cut, CTRL, 0x58, "X"), (.Copy, CTRL, 0x43, "C"), (.Paste, CTRL, 0x56, "V"), (.PastePlain, 3, 0x56, ""), (.Delete, 0, 0x2E, "Del"), (.Bing, CTRL, 0x45, "E")
+    (.Find, CTRL, 0x46, "F"), (.FindNext, 0, 0x72, "F3"), (.FindPrevious, SHIFT, 0x72, "F3"), (.Replace, CTRL, 0x48, "H"), (.GoTo, CTRL, 0x47, "G"), (.SelectAll, CTRL, 0x41, "A"), (.SelectAll, CTRL, 0x4D, ""), (.Date, 0, 0x74, "F5")
+    (.ZoomIn, CTRL, 0xBB, ""), (.ZoomIn, CTRL, 0x6B, ""), (.ZoomOut, CTRL, 0xBD, ""), (.ZoomReset, CTRL, 0x30, "0")
+    (.Style(STRONG), CTRL, 0x42, ""), (.Style(ITALIC), CTRL, 0x49, ""), (.Style(STRIKE), 3, 0x58, ""), (.Link, CTRL, 0x4B, ""), (.Plain, CTRL, 0x20, ""), (.Spelling, ALT, 0x76, "F7")
+    (.Code, ALT, 0x58, ""), (.Undo, ALT, 8, ""), (.Cut, SHIFT, 0x2E, ""), (.Copy, CTRL, 0x2D, ""), (.Paste, SHIFT, 0x2D, ""), (.Paste, 3, 0x2D, "")
+]
+
+/// The command for keys that are pressed.
+fn command(code: u32, keys: win.Keys) -> Option<Do> {
+    let held = if keys.ctrl { CTRL } else { 0 } | if keys.shift { SHIFT } else { 0 } | if keys.alt { ALT } else { 0 }
+    for (what, with, key, _) in KEYS { if with == held && key == code { return .Some(what) } }
+    if held == CTRL && code == 0x6D { return .Some(.ZoomOut) }
+    if held == CTRL && code == 0x60 { return .Some(.ZoomReset) }
+    if held & CTRL != 0 && held & ALT == 0 && code == 9 { return .Some(.Turn(!keys.shift)) }
+    if held == CTRL && code > 0x30 && code < 0x3A { return .Some(.Show((code - 0x31).to_u64())) }
+    .None
+}
+
+/// Does what was chosen.
+fn State.run(mut s: State, what: Do, mut p: pane.Pane<Spot>, w: win.Window) needs { All } {
+    let i = s.front
+    let was = (s.docs[i].editor.at, s.docs[i].editor.changes)
+    if in_bar(p.focus) { p.focus = .Some(.Text) }
+    s.tray = false
+    s.close_hints(mut p)
+    match what {
+        .NewTab | .LastTab => s.add(s.blank(), what == .NewTab)
+        .NewMarkdown => {
+            let d = Document { markdown: true, ..s.blank() }
+            s.fill(mut d, [], true)
+            s.add(d, true)
+        }
+        .NewWindow => {
+            s.settings.place = s.place.clone()
+            s.settings.save()
+            win.launch(win.program())
+        }
+        .Open => s.choose(mut p, w)
+        .Recent(k) => {
+            let path = s.settings.recent[k.to_u64()].clone()
+            s.load(mut p, path)
+        }
+        .Forget => s.settings.recent.clear()
+        .Save => { let _ = s.save(i, false, mut p, w) }
+        .SaveAs => { let _ = s.save(i, true, mut p, w) }
+        .SaveAll => for k in 0..s.docs.len() { if s.docs[k].is_changed() && !s.save(k, false, mut p, w) { break } }
+        .CloseTab => s.shut([s.docs[i].id], false, mut p)
+        .Shut(id) => s.shut([id], false, mut p)
+        .ShutOthers(id) => s.shut([d.id for d in s.docs if d.id != id], false, mut p)
+        .ShutRight(id) => if s.index_of(id) is .Some(k) { s.shut([d.id for d in s.docs[k + 1..s.docs.len()]], false, mut p) }
+        // Only the last window comes back, or all if they end together.
+        .CloseWindow => if s.settings.resumes && win.siblings(CLASS, w.hwnd).is_empty() { s.stay() } else { s.shut([d.id for d in s.docs], true, mut p) }
+        .Turn(on) => s.front = (i + if on { 1 } else { s.docs.len() - 1 }) % s.docs.len()
+        // The ninth is the last, however many there are.
+        .Show(k) => if k == 8 { s.front = s.docs.len() - 1 } else if k < s.docs.len() { s.front = k }
+        .Exit => {
+            for other in win.siblings(CLASS, w.hwnd) { if s.settings.resumes { win.end(other) } else { win.close(other) } }
+            if s.settings.resumes { s.stay() } else { s.shut([d.id for d in s.docs], true, mut p) }
+        }
+        .Find => s.open_find(mut p, false)
+        .Replace => s.open_find(mut p, true)
+        .FindNext | .Next => s.find(mut p, true)
+        .FindPrevious | .Previous => s.find(mut p, false)
+        .ReplaceAll => s.replace_all(mut p)
+        .Exact => s.settings.exact = !s.settings.exact
+        .Around => s.settings.around = !s.settings.around
+        .GoTo => {
+            s.inputs[0].set("${s.docs[i].caret().0}")
+            s.ask(mut p, .GoTo)
+        }
+        .Press(code) => {
+            let keys = win.Keys { ctrl: true, ..win.NO_KEYS }
+            let _ = match p.focus ?? Spot.Text {
+                .FindWhat => s.finder.what.press(code, keys, w.hwnd)
+                .FindWith => s.finder.with.press(code, keys, w.hwnd)
+                .Input(k) => s.inputs[k].press(code, keys, w.hwnd)
+                .Address => s.inputs[0].press(code, keys, w.hwnd)
+                .Box(_) => {
+                    s.options.whole = false
+                    s.option_key(code, keys, mut p, w)
+                }
+                _ => false
+            }
+        }
+        .Undo => s.docs[i].editor.undo(mut p.letters)
+        .Redo => s.docs[i].editor.redo(mut p.letters)
+        .Cut | .Copy => {
+            if s.docs[i].editor.at.is_empty() { return }
+            s.docs[i].editor.hand_out(w.hwnd, s.docs[i].end, s.settings)
+            if what == .Cut { s.docs[i].editor.delete(mut p.letters, .Letter, true) }
+        }
+        .Paste | .PastePlain => s.paste(mut p, w.hwnd, what == .PastePlain)
+        .Code => s.docs[i].editor.code(mut p.letters)
+        .Delete => s.docs[i].editor.delete(mut p.letters, .Letter, true)
+        .SelectAll => {
+            s.docs[i].editor.select_all(mut p.letters)
+            s.docs[i].editor.reveal(mut p.letters)
+        }
+        .Date => s.docs[i].editor.insert(mut p.letters, now_text(), [])
+        .Bing => win.search_online(s.docs[i].editor.wanted())
+        .ZoomIn => s.settings.zoom = std.num.min(s.settings.zoom + 10, 500)
+        .ZoomOut => s.settings.zoom = std.num.max(s.settings.zoom - 10, 10)
+        .ZoomReset => s.settings.zoom = 100
+        .Font => s.open_options(true, mut p)
+        .Settings => s.open_options(false, mut p)
+        .Syntax => s.convert(i, true)
+        .Formatted => if s.docs[i].syntax {
+            if read_markdown(s.docs[i].kept_text()).lost { s.ask(mut p, .Convert(s.docs[i].id)) } else { s.convert(i, false) }
+        }
+        .Style(_) | .Head(_) | .List(_) | .Indent(_) | .Link | .Unlink | .Plain | .InsertTable | .AddTable(_, _) | .Reshape(_) | .Select(_) => if s.settings.formats && !s.docs[i].syntax { s.format(i, what, mut p) }
+        .Spelling => s.docs[i].checks = .Some(!s.docs[i].is_checked(s.settings))
+        .Correct(_) | .Pass | .PassAll | .Learn => {
+            let (from, to, again) = s.docs[i].editor.fault(mut s.words) ?? { return }
+            let word = s.docs[i].editor.text.text(from, to)
+            s.docs[i].editor.go(to, false)
+            match what {
+                .Correct(_) if again => s.docs[i].editor.mend(mut p.letters, s.docs[i].editor.blank(from), to, "")
+                .Correct(k) => s.docs[i].editor.mend(mut p.letters, from, to, s.words.suggest(word)[k.to_u64()].clone())
+                .Pass => s.docs[i].editor.ignored.push((from, to))
+                _ => s.words.accept(word, what == .Learn)
+            }
+        }
+        .Unlearn => s.words.forget(s.docs[i].editor.wanted())
+        .Mirror => s.docs[i].back = !s.docs[i].back
+        .Signs => s.docs[i].signs = !s.docs[i].signs
+        .Sign(c) => s.docs[i].editor.insert(mut p.letters, win.narrow([c.to_u16()]), [])
+        .Foot => s.settings.status = !s.settings.status
+        .Wrap => s.docs[i].wraps = !s.docs[i].wraps
+        .PageSetup => s.set_up(mut p, w)
+        .Print => {
+            s.settle(mut p, w)
+            let _ = s.print(mut p, w, s.paper.choose(w.hwnd))
+        }
+    }
+    match what {
+        .Undo | .Redo | .Delete => s.docs[i].editor.reveal_from(mut p.letters, was)
+        .Style(_) | .Head(_) | .List(_) | .Indent(_) | .Plain => s.docs[i].editor.reveal(mut p.letters, s.docs[i].editor.changes != was.1)
+        .Cut | .Paste | .PastePlain | .Date | .Unlink | .AddTable(_, _) | .Reshape(_) => s.docs[i].editor.reveal(mut p.letters)
+        _ => {}
+    }
+}
+
+/// Shows Markdown as it is written, or with its formats.
+fn State.convert(mut s: State, i: u64, syntax: bool) { if s.docs[i].syntax != syntax { s.show_again(i, syntax) } }
+
+/// Turns formats on or off. Without them Markdown shows as it is written, and other texts lose theirs for good.
+fn State.turn_formats(mut s: State, mut p: pane.Pane<Spot>) needs { pane.Ink } {
+    s.settings.formats = !s.settings.formats
+    for i in 0..s.docs.len() {
+        if s.docs[i].markdown || s.docs[i].syntax { s.show_again(i, !s.settings.formats || read_markdown(s.docs[i].written(s.docs[i].markdown)).lost) } else { s.docs[i].editor.flatten(mut p.letters) }
+        if !s.docs[i].markdown { s.docs[i].syntax = false }
+    }
+}
+
+priv fn State.show_again(mut s: State, i: u64, syntax: bool) {
+    if !s.docs[i].is_rich() { return }
+    let changed = s.docs[i].editor.is_changed()
+    s.docs[i].show_as(if s.settings.formats { s.docs[i].kept_text() } else { s.docs[i].written(s.docs[i].markdown) }, syntax, s.page())
+    if changed { s.docs[i].editor.differ() }
+}
+
+/// The time and the date, as the user writes them.
+fn now_text() -> str needs { win.Sys } {
+    let time = win.local_time()
+    "${win.clock(time)} ${win.date(time[0], time[1], time[3])}"
+}

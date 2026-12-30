@@ -1,0 +1,751 @@
+/// How lines of text break into rows, and where their letters are. All measures are in pixels.
+namespace notepad
+
+/// How a document is laid out: in what font, how many typographic points that is large without a zoom, and whether lines end where the room for them does.
+@derive(Copy, Eq)
+pub struct Page {
+    font: pane.Font
+    points: u32
+    wraps: bool
+    /// Whether it is read from right to left. Then all places on it count from the right.
+    back: bool = false
+    /// How long a typographic point of its text is, and one of the window.
+    point: f32 = 0.0
+    unit: f32 = 0.0
+    /// The free space above and in front of the text, the room for a row, and where tables start and how wide they are.
+    margin: f32 = 0.0
+    side: f32 = 0.0
+    width: f32 = 0.0
+    rim: f32 = 0.0
+    table: f32 = 0.0
+    /// How far a row of only the first letters of Unicode reaches above and below the line they stand on, and how wide the widest one is.
+    up: f32 = 0.0
+    down: f32 = 0.0
+    widest: f32 = 0.0
+    tab: f32 = 0.0
+    /// Whether its font has Hebrew and Arabic letters, and Chinese ones, and which it is written in otherwise.
+    eastern: bool = true
+    han: bool = true
+    asian: u8 = CHINESE
+    /// Whether the document has Hebrew or Arabic letters, or had some.
+    mixed: bool = false
+    /// Whether it has formats, or had some. Then Chinese and Japanese are in other fonts, and Thai is larger.
+    formal: bool = false
+    /// Whether its lines end in two characters.
+    pairs: bool = false
+}
+
+/// How a line is set: its look, where its rows start, where the first of them does, and the room for them. `turns` are the ends and levels of its parts that run in one direction, unless all of it runs along the page, and `fonts` the ends of those that aren't all in the font of the document, and how far their faces are from its.
+pub struct Shape { look: Look = Look {}, x: f32 = 0.0, first: f32 = 0.0, w: f32, turns: Vec<(u64, u8)> = [], fonts: Vec<(u64, u8)> = [] }
+
+/// A part of a line, in bytes from its start, and where it starts. `over` is how far a sign in front of it reaches above its letters.
+@derive(Copy)
+pub struct Row { from: u64, to: u64, x: f32, up: f32, down: f32, over: f32 = 0.0 }
+
+/// A part of a row with one look, or a tab, in bytes from the start of its line.
+@derive(Copy)
+pub struct Piece { from: u64, to: u64, tab: bool, font: pane.Font, style: u8, link: u32, level: u8 = 0, x: f32 = 0.0, w: f32 = 0.0 }
+
+/// Bytes that belong together, and whether a row can start with them. A `soft` hyphen can only end one that has room for it.
+@derive(Copy)
+struct Atom { n: u32, w: f32, blank: bool = false, tab: bool = false, begins: bool = false, ends: bool = false, soft: bool = false }
+
+/// How much larger than text the headings are.
+const HEADS: [f32; 7] = [1.0, 2.5, 2.25, 2.0, 1.75, 1.5, 1.25]
+fn scaled(points: f32, head: u8) -> f32 { std.f32.round(points * HEADS[head.to_u64()]) }
+
+/// The same page for a window that is `w` wide, some of which a scroll bar may take.
+pub fn Page.sized(p: Page, mut l: pane.Letters, w: f32, bar: bool) -> Page needs { pane.Ink } {
+    let eastern = l.owns(0x5D0, p.font) && l.owns(0x627, p.font)
+    let han = l.owns(0x6F22, p.font)
+    // A table leaves the room for a space, as wide as that is without a zoom and then enlarged.
+    let plain = pane.Font { size: p.points.to_f32() * 4.0 / 3.0, ..p.font }
+    let space = l.width(" ", plain) * l.scale * p.font.size / plain.size
+    let a = l.alphabets[l.alphabet(p.font)]
+    let widest: f32 = 0.0
+    for c in 32..127u64 { widest = std.num.max(widest, a.wide[c]) }
+    let less = [std.f32.round(x * l.scale) for x in [16.0f32, if bar { 33.0 } else { 16.0 }, if p.back { 25.0 } else { 16.0 }]]
+    let point = p.font.size * l.scale / p.points.to_f32()
+    Page { point, unit: l.scale, margin: less[0], width: std.num.max(w - less[1], 1.0), side: less[0], rim: less[2], table: std.num.max(std.f32.round(w - 33.0 * l.scale - space), 1.0), up: a.up, down: a.down, widest, tab: 8.0 * a.wide[32], eastern, han, ..p }
+}
+
+pub fn Page.tall(p: Page) -> u32 { (p.up + p.down).to_u32() }
+
+/// The font for a style in a line. Those for bold and italic text follow the plain one.
+fn Page.font_for(p: Page, look: Look, style: u8) -> pane.Font {
+    let points = p.points.to_f32()
+    let size = if look.head == 0 { p.font.size } else { p.font.size / points * scaled(points, look.head) }
+    pane.Font { face: p.font.face + (style & (STRONG | ITALIC)), size }
+}
+/// The font for the sign in front of an item.
+fn Page.bullet(p: Page, look: Look) -> pane.Font { pane.Font { face: SYMBOLS, size: p.font_for(look, 0).size } }
+
+/// How far the text of an item is from the one around it, at any zoom.
+const INDENT: f32 = 26.67
+const BULLET: str = "⦁"
+/// How far the text of a cell is from its lines and how thick those are, in typographic points. A row of a table is at least `LEAST` high.
+const PAD: f32 = 9.0
+const LINE: f32 = 0.75
+const LEAST: f32 = 30.0
+
+/// How a line of a document with these looks is set.
+pub fn Page.shape(p: Page, mut l: pane.Letters, looks: [Look], i: u64) -> Shape needs { pane.Ink } {
+    if looks.len == 0 { return Shape { w: p.width } }
+    let look = looks[i].clone()
+    if look.kind == .Cell { return Shape { look, w: std.f32.round(p.column(looks, i).1 - (2.0 * PAD - LINE) * p.point) } }
+    let sign = p.sign_at(look)
+    let x = if look.depth == 0 { 0.0 } else { std.f32.round(sign + INDENT * p.unit) }
+    // A sign that takes more room moves the text behind it.
+    let taken = match look.kind {
+        .Number => l.width("${item_number(looks, i)}. ", p.font_for(look, 0)) * l.scale
+        .Bullet => l.width("$BULLET ", p.bullet(look)) * l.scale
+        _ => 0.0
+    }
+    let first = std.num.max(x, sign + taken)
+    Shape { look, x, first, w: p.width - x }
+}
+
+/// In which directions the parts of a line run, if not all of it runs along the page.
+pub fn Page.turns(p: Page, mut l: pane.Letters, line: str) -> Vec<(u64, u8)> needs { pane.Ink } {
+    if line == "" || !p.back && !can_turn(line) { return [] }
+    let units = std.utf16.utf8_to_utf16(line)
+    // Breaks and separators are as neutral as a tab.
+    for i in 0..units.len() { if units[i] is 11 | 12 | 0x1C | 0x1D | 0x1E | 0x1F { units[i] = 9 } }
+    let (out, at, from): (Vec<(u64, u8)>, u64, u64) = ([], 0, 0)
+    for (to, level) in l.turns(units, pane.Font { back: p.back, ..p.font }) {
+        at += std.utf16.utf16_to_utf8_lossy(units[from..to]).len()
+        from = to
+        out.push((at, level))
+    }
+    out
+}
+
+/// Signs that RichEdit takes from a font of their own even if the document's has them, from one to another. The gaps are in others, such as pictures in colour.
+const DRAWN: [(u64, u64); 58] = [
+    (0x2011, 0x2011), (0x2045, 0x2057), (0x2095, 0x209C), (0x2100, 0x2101), (0x2103, 0x2106), (0x2108, 0x2109), (0x2116, 0x2117), (0x211E, 0x2121), (0x2123, 0x2123), (0x2125, 0x2125), (0x2129, 0x212B), (0x212E, 0x212E), (0x2139, 0x213B), (0x2140, 0x2141), (0x2143, 0x2144), (0x2148, 0x2149)
+    (0x2195, 0x2199), (0x21A9, 0x21AA), (0x2300, 0x2304), (0x2307, 0x2307), (0x230C, 0x2319), (0x2320, 0x2321), (0x2324, 0x2328), (0x2330, 0x233C), (0x233E, 0x233E), (0x2340, 0x23AF), (0x23B2, 0x23E0), (0x23ED, 0x23EF), (0x23F1, 0x23F2), (0x23F8, 0x23FA), (0x25A0, 0x25FC), (0x2600, 0x2612)
+    (0x2618, 0x2647), (0x265F, 0x267E), (0x2692, 0x2692), (0x2694, 0x26A0), (0x26A2, 0x26A9), (0x26B0, 0x26B1), (0x26C7, 0x26C8), (0x26CF, 0x26D3), (0x26DD, 0x26E9), (0x26F0, 0x26F1), (0x26F4, 0x26F4), (0x26F7, 0x26F9), (0x2701, 0x2704), (0x2708, 0x2709), (0x270C, 0x2721), (0x2731, 0x274B)
+    (0x2763, 0x277F), (0x27A1, 0x27A1), (0x2934, 0x2935), (0x2B05, 0x2B07), (0x2B12, 0x2B1A), (0x2B51, 0x2B52), (0x3030, 0x3030), (0x303D, 0x303D), (0x1F004, 0x1F19A), (0x1F201, 0x1F251)
+]
+
+/// Whether a character has a font as such a sign.
+priv fn is_drawn(c: u64) -> bool {
+    if c >= 0x2011 && (c <= 0x303D || c >= 0x1F004 && c <= 0x1F251) { for (from, to) in DRAWN { if c >= from && c <= to { return true } } }
+    false
+}
+
+/// The font of another sign or picture, or a Thai letter, that the document's doesn't have, or 0 to leave it to DirectWrite.
+priv fn Page.lender(p: Page, mut l: pane.Letters, c: u64) -> u8 needs { pane.Ink } {
+    let thai = c >= 0xE00 && c < 0xE80
+    if c < 0x2000 && !thai || c >= 0x3000 && c < 0x1F000 || c >= 0x20000 || l.owns(c.to_u32(), p.font) { return 0 }
+    if thai { return THAI - TEXT }
+    for face in [MATH, PICTURES, SYMBOLS, p.asian] { if (face != MATH || !(c is 0x231A | 0x231B)) && l.owns(c.to_u32(), pane.Font { face, ..p.font }) { return face - TEXT } }
+    0
+}
+
+/// Whether a character makes a picture of the one in front of it: a selector, a joiner, a key or the colour of a skin.
+fn ties(c: u64) -> bool { c == 0xFE0F || c == 0x200D || c == 0x20E3 || c >= 0x1F3FB && c <= 0x1F3FF }
+
+/// The font of a character that is only Japanese or only Korean, or 0.
+fn asian_of(c: u64) -> u8 {
+    if c >= 0x3041 && c < 0x3100 || c >= 0x31F0 && c < 0x3200 || c >= 0xFF66 && c < 0xFFA0 { JAPANESE } else if c >= 0x1100 && c < 0x1200 || c >= 0x3130 && c < 0x3190 || c >= 0xAC00 && c < 0xD7A4 { KOREAN } else { 0 }
+}
+
+/// Whether a text has Hebrew or Arabic letters.
+fn has_eastern(text: [u8]) -> bool {
+    let i = std.bytes.find_non_ascii(text, 0, text.len)
+    while i < text.len {
+        if text[i] >= 0xD6 && (text[i] < 0xE0 || text[i] == 0xE0 && text[i + 1] < 0xA4) { return true }
+        i = std.bytes.find_non_ascii(text, i + 1, text.len)
+    }
+    false
+}
+
+/// Whether a line has letters or signs that may be in another font than the document's, besides those.
+priv fn foreign(line: [u8]) -> bool {
+    let i = std.bytes.find_non_ascii(line, 0, line.len)
+    while i < line.len {
+        if line[i] >= 0xE0 && line[i] != 0xEE { return true }
+        i = std.bytes.find_non_ascii(line, i + 1, line.len)
+    }
+    false
+}
+
+/// Whether a line has only the letters, digits and signs of ASCII.
+priv fn is_plain(line: [u8]) -> bool {
+    let at: u64 = 0
+    while at + 16 <= line.len {
+        let c = std.simd.u8x16.load_slice(line, at)
+        if ((c < 32) | (c >= 0x80)).bitmask() != 0 { return false }
+        at += 16
+    }
+    for c in line[at..] { if c < 32 || c >= 0x80 { return false } }
+    true
+}
+
+/// In which fonts the parts of a line are written, if not all of it is in that of the document. `rest` is what follows the line.
+pub fn Page.fonts(p: Page, mut l: pane.Letters, line: [u8], rest: [u8], look: Look) -> Vec<(u64, u8)> needs { pane.Ink } {
+    let out: Vec<(u64, u8)> = []
+    if !foreign(line) && (p.eastern || !p.mixed || !has_eastern(line)) { return out }
+    // What follows Hebrew or Arabic goes on in its font until a letter comes, or a digit right behind one of its own.
+    let (at, font, last, after) = (0u64, 0u8, 0u8, false)
+    // Letters of East Asia go on in the font of the first one, which for a Chinese character is that of a Korean or else a Japanese one among the next ten up to a picture, in a formatted document only of the same look. Only Korean ones have their own. In a document with Hebrew or Arabic the signs behind them do too, but tabs only behind Korean.
+    // They don't if there is a sign of the document's font at the start of what is in one script. In other documents a sign goes on in any other font that has it, but not a basic one, a picture or one with a font of its own.
+    let (asian, script, led) = (0u8, 0u8, false)
+    // Behind a digit on a key the text of the same look goes on in the font of the pictures up to here, or to a sign that others have.
+    let keyed: u64 = 0
+    let (text, before) = ("${std.text.from_utf8_slice(line) ?? ""}${std.text.from_utf8_slice(rest) ?? ""}", 0u64)
+    while at < line.len {
+        // Behind a letter all goes on in the font of the document up to a tab or a letter beyond ASCII.
+        if script == TEXT && font == 0 && asian == 0 && !after && last == 0 && at >= keyed {
+            let to = std.bytes.find_byte(line, at, std.bytes.find_non_ascii(line, at, line.len), 9)
+            if to > at + 1 { at = to - 1 }
+        }
+        let c = code_at(text, at)
+        let behind = at + long(c.to_u32()).to_u64()
+        let east = !p.eastern && c >= 0x590 && c < 0x900
+        let own = c >= 'A' && c <= 'Z' || c >= 'a' && c <= 'z' || c >= 0xC0 && !(c >= 0x2000 && c < 0x2C00) && c != 0xFE0F || after && c >= '0' && c <= '9'
+        if east { font = EASTERN - TEXT } else if own { font = 0 }
+        let next = if behind < line.len { code_at(text, behind) } else { 0 }
+        let pictured = ties(next) && (c >= 0x203C || c == '#' || c == '*' || c >= '0' && c <= '9' || c == 0xA9 || c == 0xAE)
+        let goes_on = last == PICTURES - TEXT && (ties(c) || before == 0x200D)
+        let (kind, letter) = (asian_of(c), c >= 0x3400 && c < 0xA000 || c >= 0xF900 && c < 0xFB00 || c >= 0x20000 && c < 0x32000)
+        let basic = c < 0x80 || c >= 0xA0 && c < 0x100 && c != 0xD7 && c != 0xF7 || c >= 0x370 && c < 0x530 || c >= 0x2018 && c < 0x201E || c is 0x20AB | 0x20AC | 0x2122
+        // Numbers in circles only do behind another font.
+        let drawn = is_drawn(c) || c >= 0x2460 && c < 0x2500 && (last != 0 || !l.owns(c.to_u32(), p.font))
+        let follows = last != 0 && !basic && (!drawn || c < 0x2100) && !(p.mixed && last is 12 | 20 | 28) && l.owns(c.to_u32(), pane.Font { face: TEXT + last, ..p.font }) && (c < 0x231A || p.lender(mut l, c) != PICTURES - TEXT)
+        let far = !p.han && (kind != 0 || letter || c >= 0x2E80 && c < 0x3400 || c >= 0xFF01 && c < 0xFFE7)
+        let now = if letter { CHINESE } else if kind != 0 { kind } else if own || east { TEXT } else { 0 }
+        if c == 9 { script = 0 } else if now == 0 { led = script == 0 && !far || script != 0 && led } else {
+            led = led && (script == 0 || script == now)
+            script = now
+        }
+        if !far { if own || !p.mixed { asian = 0 } } else if kind == KOREAN { asian = KOREAN } else if asian == 0 {
+            asian = kind
+            if letter {
+                let (left, i, room) = (10u64, behind, if p.formal { std.num.min(look.at(at).to.to_u64(), line.len) } else { text.len() })
+                while i < room && asian != KOREAN {
+                    let c = code_at(text, i)
+                    if c == 10 && p.pairs && left > 0 { left -= 1 }
+                    if left == 0 || c >= 0x1F000 && c < 0x20000 { break }
+                    asian = std.num.max(asian, asian_of(c))
+                    left -= 1
+                    i += long(c.to_u32()).to_u64()
+                }
+            }
+            if asian == 0 { asian = p.asian }
+        }
+        if c == 0x20E3 && last == PICTURES - TEXT { keyed = look.at(at).to.to_u64() }
+        let lent = at < keyed && (c < 0x80 || c >= 0x2013 && c <= 0x2030 || c >= 0x2190 && c <= 0x2195)
+        if c >= 0x80 && !ties(c) && !(c >= 0x2018 && c <= 0x201D) { keyed = 0 }
+        // A tab is as wide as the Thai in front of it says.
+        let face = if c == 9 && last == THAI - TEXT { last } else if next == 0xFE0E || c == 0xFE0E { SYMBOLS - TEXT } else if pictured || goes_on || lent || c == 0x3297 || c == 0x3299 { PICTURES - TEXT } else if follows { last } else if drawn { SYMBOLS - TEXT } else if far { asian - TEXT } else if asian == 0 || led || c == 9 && asian != KOREAN { if font != 0 { font } else { p.lender(mut l, c) } } else if asian != JAPANESE { asian - TEXT } else { BETWEEN - TEXT }
+        if face != last && at > 0 { out.push((at, last)) }
+        last = face
+        after = east
+        before = c
+        at = behind
+    }
+    out.push((at, last))
+    if p.formal { for x in mut out { x.1 = match x.1 { 16 => FORMAL - TEXT, 20 => BETWEEN - TEXT, k => k } } }
+    out
+}
+
+priv fn code_at(text: str, at: u64) -> u64 { std.text.decode_char(text, at).c.to_u64() }
+
+/// Whether a line may have letters or signs that make it run from right to left.
+priv fn can_turn(line: str) -> bool {
+    let bytes: [u8] = line
+    let i = std.bytes.find_non_ascii(bytes, 0, bytes.len)
+    while i < bytes.len {
+        let c = bytes[i]
+        if c >= 0xD6 && c < 0xE0 || c == 0xE0 && bytes[i + 1] < 0xA4 || controls(line, i) > 0 || c == 0xEF && bytes[i + 1] >= 0xAC && bytes[i + 1] < 0xBC || c == 0xF0 && bytes[i + 1] is 0x90 | 0x9E { return true }
+        i = std.bytes.find_non_ascii(bytes, i + 1, bytes.len)
+    }
+    false
+}
+
+/// How wide what ends a line is where it is selected.
+pub fn Page.mark(p: Page, mut l: pane.Letters, s: Shape) -> f32 needs { pane.Ink } { l.width("x", p.font_for(s.look, 0)) * l.scale }
+
+/// Where the dot or the number of an item is.
+fn Page.sign_at(p: Page, look: Look) -> f32 { std.f32.round((std.num.max(look.depth, 1) - 1).to_f32() * INDENT * p.unit) }
+
+/// Where the line in front of a cell is and how wide the cell is, up to its other line.
+pub fn Page.cell(p: Page, looks: [Look], i: u64) -> (f32, f32) {
+    let (k, wide) = p.column(looks, i)
+    let x = std.f32.round(k * wide)
+    (x, std.f32.round((k + 1.0) * wide) - x)
+}
+
+/// How many cells of its row are in front of a cell, and how wide each of them is: a whole number of twentieths of a point, and with the others at most 22 inches.
+priv fn Page.column(p: Page, looks: [Look], i: u64) -> (f32, f32) {
+    let (first, end, part) = (i, i + 1, 20.0 / p.point)
+    while looks[first - 1].kind == .Cell { first -= 1 }
+    while looks[end].kind == .Cell { end += 1 }
+    ((i - first).to_f32(), std.f32.floor(std.f32.round(std.num.min(p.table * part, 31680.0)) / (end - first).to_f32()) / part)
+}
+
+/// How many UTF-16 units RichEdit puts into a row if it wraps, whatever room there is.
+const MOST: u64 = 1000
+
+/// Whether a line of a text without looks is surely one row in the font of the document.
+pub fn Page.is_tall(p: Page, line: [u8]) -> bool { (!p.wraps || line.len <= MOST && line.len.to_f32() * p.widest <= p.width) && is_plain(line) }
+
+/// How high line `i` is. That of a row of a table is as high as the row, with its lines, and those of its cells aren't: `most` is how high the highest so far is.
+pub fn Page.high(p: Page, mut l: pane.Letters, line: [u8], rest: [u8], looks: [Look], i: u64, mut most: u32) -> u32 needs { pane.Ink } {
+    let kind = if looks.len == 0 { Kind.Text } else { looks[i].kind }
+    if kind == .End { return std.num.max(std.f32.round(LEAST * p.point).to_u32(), most + if looks[i + 1].kind == .Row { 1 } else { 2 }) }
+    let s = p.shape(mut l, looks, i)
+    s.fonts = p.fonts(mut l, line, rest, s.look)
+    let h = if kind == .Row { 0 } else { p.height(mut l, line, s) }
+    if kind is .Text | .Bullet | .Number { return h }
+    most = if kind == .Row { 0 } else { std.num.max(most, h) }
+    0
+}
+
+/// How high the text of a line is.
+pub fn Page.height(p: Page, mut l: pane.Letters, line: [u8], s: Shape) -> u32 needs { pane.Ink } {
+    if s.look.kind is .Text | .Cell && s.look.head == 0 && s.look.spans.is_empty() && (!p.wraps && s.look.kind != .Cell || line.len <= MOST && line.len.to_f32() * p.widest <= s.w) && is_plain(line) { return p.tall() }
+    let h: f32 = 0.0
+    for r in p.rows(mut l, std.text.from_utf8_slice(line) ?? "", s) { h += r.up + r.down }
+    h.to_u32()
+}
+
+/// How long what ends a row at a place is, or 0: a line or page break or the separators of Unicode.
+fn ends_row(line: str, i: u64) -> u64 {
+    if i >= line.len() { return 0 }
+    match line.byte(i) { 11 | 12 => 1, 0xE2 => if line.byte(i + 1) == 0x80 && line.byte(i + 2) is 0xA8 | 0xA9 { 3 } else { 0 }, _ => 0 }
+}
+
+/// The sign at a place that controls how the text around it is written, or 0.
+fn controls(line: str, i: u64) -> u32 {
+    if i >= line.len() || line.byte(i) != 0xE2 || !(line.byte(i + 1) is 0x80 | 0x81) { return 0 }
+    let code = 0x2000 + (line.byte(i + 1) & 1).to_u32() * 64 + (line.byte(i + 2) & 63).to_u32()
+    if code >= 0x200C && code < 0x2010 || code >= 0x202A && code < 0x202F || code >= 0x206A && code < 0x2070 { code } else { 0 }
+}
+
+/// The first place from `i` on, or `to`, where a tab is or a row ends.
+priv fn next_end(line: str, i: u64, to: u64) -> u64 {
+    let bytes: [u8] = line
+    let at = i
+    while at < to {
+        while at + 16 <= to {
+            let c = std.simd.u8x16.load_slice(bytes, at)
+            let found = ((c > 8) & (c < 13) | (c == 0xE2)).bitmask()
+            if found != 0 {
+                at += found.trailing_zeros().to_u64()
+                break
+            }
+            at += 16
+        }
+        if at < to && (bytes[at] == 9 || ends_row(line, at) > 0) { break }
+        at = std.num.min(at + 1, to)
+    }
+    at
+}
+
+priv fn has_rows(line: str) -> bool {
+    let i = next_end(line, 0, line.len())
+    while i < line.len() && line.byte(i) == 9 { i = next_end(line, i + 1, line.len()) }
+    i < line.len()
+}
+
+/// The parts of a line with one look and its tabs, without places.
+priv fn Page.parts_of(p: Page, line: str, s: Shape, from: u64, to: u64) -> Vec<Piece> {
+    let (out, at, k, n): (Vec<Piece>, u64, u64, u64) = ([], from, 0, s.fonts.len())
+    while k < n {
+        let i = (k + n) / 2
+        if s.fonts[i].0 <= from { k = i + 1 } else { n = i }
+    }
+    while at < to {
+        let span = s.look.at(at)
+        let (i, end, font) = (at, std.num.min(span.to.to_u64(), to), p.font_for(s.look, span.style))
+        while k < s.fonts.len() && s.fonts[k].0 <= at { k += 1 }
+        if k < s.fonts.len() {
+            end = std.num.min(end, s.fonts[k].0)
+            font.face += s.fonts[k].1
+            if p.formal && s.fonts[k].1 == THAI - TEXT { font.size *= 1.4 }
+        }
+        i = next_end(line, i, end)
+        if i == at { i += std.num.max(ends_row(line, i), 1) }
+        out.push(Piece { from: at, to: i, tab: line.byte(at) == 9 || ends_row(line, at) > 0, font, style: span.style, link: span.link })
+        at = i
+    }
+    out
+}
+
+/// Whether all of a line looks like most of the text.
+fn Shape.is_plain(s: Shape) -> bool { s.look.kind is .Text | .Cell && s.look.head == 0 && s.look.align == .Left && s.look.spans.is_empty() && s.fonts.is_empty() && s.turns.is_empty() }
+
+/// How many bytes of a line are looked at in one go.
+const SOME: u64 = 4096
+
+/// Between which places a line of `n` bytes may have other rows than when it had `old` bytes and these fonts, if what is between `first` and `last` came in place of something else.
+pub fn Shape.differs(s: Shape, n: u64, was: Shape, old: u64, first: u64, last: u64) -> (u64, u64) {
+    let (a, b): (Vec<(u64, u8)>, Vec<(u64, u8)>) = (if was.fonts.is_empty() { [(old, 0)] } else { was.fonts.clone() }, if s.fonts.is_empty() { [(n, 0)] } else { s.fonts.clone() })
+    let (i, k, most) = (0u64, 0u64, std.num.min(a.len(), b.len()) - 1)
+    while i < most && a[i] == b[i] { i += 1 }
+    let same = if a[i].1 == b[i].1 { std.num.min(a[i].0, b[i].0) } else { start_of(b, i) }
+    let (from, to) = (std.num.min(first, same), n)
+    while k <= most {
+        let (i, j) = (a.len() - 1 - k, b.len() - 1 - k)
+        if a[i].1 != b[j].1 { break }
+        let (x, y) = (start_of(a, i) + n, start_of(b, j) + old)
+        to = std.num.max(x, y) - old
+        if x != y { break }
+        k += 1
+    }
+    (from, std.num.max(last, to))
+}
+
+priv fn start_of(parts: [(u64, u8)], i: u64) -> u64 { if i == 0 { 0 } else { parts[i - 1].0 } }
+
+/// The rows of a line. `known` are those it had before what is between `first` and `last` came in place of something else, if it had any.
+pub fn Page.rows(p: Page, mut l: pane.Letters, line: str, s: Shape, known: [Row] = [], first: u64 = 0, last: u64 = 0) -> Vec<Row> needs { pane.Ink } {
+    // Most lines are plain and need only one row.
+    if s.is_plain() && (!p.wraps && s.look.kind != .Cell || line.len() <= MOST) {
+        let k = l.alphabet(p.font)
+        let w = l.alphabets[k].width(line)
+        if w != pane.NONE && (s.first + w - s.x <= s.w || !p.wraps && s.look.kind != .Cell) { return [Row { from: 0, to: line.len(), x: s.first, up: l.alphabets[k].up, down: l.alphabets[k].down }] }
+    }
+    let out: Vec<Row> = []
+    // What the change can't reach stays: the rows in front of it except for the last one, which may have room for more now.
+    let (kept, old) = (0u64, if known.len == 0 { 0 } else { known[known.len - 1].to })
+    while kept + 1 < known.len && known[kept + 1].to < first {
+        out.push(known[kept])
+        kept += 1
+    }
+    // Where the row starts, and the last place where it can end, each with the width up to there.
+    let from = if kept == 0 { 0 } else { known[kept].from }
+    let (end, x, end_x) = (from, 0.0f32, 0.0f32)
+    let (at, left, wraps) = (from, if kept == 0 { s.first } else { s.x }, p.wraps || s.look.kind == .Cell)
+    let (tab, turn, before, more, soft) = (p.tab_of(mut l, line, s), 0u64, Stand.Space, wraps || has_rows(line), false)
+    while more && at < line.len() {
+        // Nothing joins with a letter of ASCII.
+        let to = std.num.min(at + SOME, line.len())
+        while to < line.len() && line.byte(to) >= 0x80 { to += 1 }
+        for a in p.atoms(mut l, line, s, at, to, mut before) {
+            while turn < s.turns.len() && s.turns[turn].0 <= at { turn += 1 }
+            if a.ends {
+                out.push(p.row(mut l, line, s, from, at, left))
+                at += a.n.to_u64()
+                left = s.x
+                from = at
+                end = at
+                x = 0.0
+                end_x = 0.0
+                continue
+            }
+            let w = if a.tab { tab_after(tab, left + x) } else { a.w }
+            // A tab goes to the next row if there is no room for it, and from right to left a space does too.
+            let moves = a.tab || a.blank && p.back
+            if moves || a.begins && (!soft || left - s.x + x + l.width("-", p.font_for(s.look, s.look.at(at).style)) * l.scale <= s.w) {
+                end = at
+                end_x = x
+            }
+            // One within text that runs against the page needs room too, but then the word in front of it moves.
+            let hangs = a.blank && !moves && (turn == s.turns.len() || s.turns[turn].1 & 1 == 0)
+            let row: [u8] = line[from..at]
+            let full = row.len >= MOST && units_in(row) >= MOST
+            if wraps && (full || left - s.x + x + w > s.w && !hangs) && at > from {
+                if full || end == from {
+                    end = at
+                    end_x = x
+                }
+                out.push(p.row(mut l, line, s, from, end, left))
+                x -= end_x
+                left = s.x
+                from = end
+                if a.tab { w = tab_after(tab, left + x) }
+                // Behind the change the rows go on as they did.
+                while kept < known.len && known[kept].from + line.len() < from + old { kept += 1 }
+                if from >= last && kept < known.len && known[kept].from + line.len() == from + old {
+                    for r in known[kept..] { out.push(Row { from: r.from + line.len() - old, to: r.to + line.len() - old, ..r }) }
+                    return out
+                }
+            }
+            x += w
+            at += a.n.to_u64()
+            soft = a.soft
+        }
+    }
+    out.push(p.row(mut l, line, s, from, line.len(), left))
+    out
+}
+
+/// How far apart the places are that tabs of a line lead to: eight spaces in the font and size of its first one.
+priv fn Page.tab_of(p: Page, mut l: pane.Letters, line: str, s: Shape) -> f32 needs { pane.Ink } {
+    if s.fonts.is_empty() && s.look.head == 0 && s.look.spans.is_empty() { return p.tab }
+    let i = std.bytes.find_byte(line, 0, line.len(), 9)
+    if i == line.len() { return p.tab }
+    let font = p.font_for(s.look, s.look.at(i).style)
+    for (to, face) in s.fonts {
+        if i >= to { continue }
+        font.face += face
+        break
+    }
+    8.0 * l.alphabets[l.alphabet(font)].wide[32]
+}
+
+/// How wide a tab is that starts at `x`.
+priv fn tab_after(tab: f32, x: f32) -> f32 { (std.f32.floor(x / tab) + 1.0) * tab - x }
+
+priv fn Page.row(p: Page, mut l: pane.Letters, line: str, s: Shape, from: u64, to: u64, x: f32) -> Row needs { pane.Ink } {
+    let k = l.alphabet(p.font_for(s.look, 0))
+    if s.is_plain() && l.alphabets[k].has(line[from..to]) { return Row { from, to, x, up: l.alphabets[k].up, down: l.alphabets[k].down } }
+    let a = l.alphabets[k]
+    let parts = p.parts_of(line, s, from, to)
+    // What ends a line is written like the Hebrew or Arabic in front of it, too.
+    let last = if parts.is_empty() { TEXT } else { parts[parts.len() - 1].font.face }
+    let own = last < EASTERN || last >= MATH
+    let r = Row { from, to, x, up: if own { a.up } else { 0.0 }, down: if own { a.down } else { 0.0 } }
+    for part in parts {
+        // Spaces in other fonts don't make a row higher.
+        if line[part.from..part.to].trim() == "" && !part.tab { continue }
+        let (up, down) = reach(mut l, line[part.from..part.to], part)
+        // RichEdit gives fonts of East Asia more room above and below, unless they are for windows.
+        let more = if p.formal && part.font.face >= CHINESE && !(part.font.face >= MATH && part.font.face < FORMAL) { std.f32.round((up + down) * 0.15) } else { 0.0 }
+        r.up = std.num.max(r.up, up + more)
+        r.down = std.num.max(r.down, down + more)
+    }
+    if s.look.kind == .Bullet && from == 0 {
+        let b = l.alphabets[l.alphabet(p.bullet(s.look))]
+        r.over = std.num.max(b.up - r.up, 0.0)
+        r.up += r.over
+        r.down = std.num.max(r.down, b.down)
+    }
+    if s.look.align != .Left {
+        let end = to
+        while end > from && line.byte(end - 1) == ' ' { end -= 1 }
+        let free = s.w - (p.end_of(mut l, line, s, Row { to: end, ..r }) - x)
+        r.x += std.f32.floor(if s.look.align == .Middle { free / 2.0 } else { free })
+    }
+    r
+}
+
+/// How far a part of a row reaches above and below the line its letters stand on.
+fn reach(mut l: pane.Letters, text: str, part: Piece) -> (f32, f32) needs { pane.Ink } {
+    let i = l.alphabet(part.font)
+    let own = (l.alphabets[i].up, l.alphabets[i].down)
+    if part.tab || l.alphabets[i].has(text) { return own }
+    let (up, down) = l.reach(text, part.font)
+    // Only what comes from other fonts is rounded up.
+    if std.f32.abs(up - own.0) <= 0.5 && std.f32.abs(down - own.1) <= 0.5 { own } else { (std.f32.ceil(up), std.f32.ceil(down)) }
+}
+
+/// What stands between two places in a line. `last` is what does in front of them, and then what does at their end.
+priv fn Page.atoms(p: Page, mut l: pane.Letters, line: str, s: Shape, from: u64, to: u64, mut last: Stand) -> Vec<Atom> needs { pane.Ink } {
+    let out: Vec<Atom> = []
+    for part in p.parts_of(line, s, from, to) {
+        let text = line[part.from..part.to]
+        if part.tab {
+            out.push(Atom { n: text.len().to_u32(), w: 0.0, tab: text == "\t", ends: text != "\t" })
+            last = .Space
+            continue
+        }
+        let i = l.alphabet(part.font)
+        if l.knows(i, text, part.font) {
+            for c in text.chars() {
+                let now = stand(c)
+                out.push(Atom { n: long(c), w: l.wide(i, c), blank: c == 32, begins: parts(last, now), soft: c == pane.HYPHEN })
+                last = if c >= 0x10000 { .Closes } else { now }
+            }
+            continue
+        }
+        let units = std.utf16.utf8_to_utf16(text)
+        let (at, begins) = (0u64, false)
+        for c in text.chars() {
+            if at == 0 { begins = parts(last, stand(c)) }
+            at += 1
+            last = if c >= 0x10000 { .Closes } else { stand(c) }
+        }
+        at = 0
+        for c in l.clusters(units, part.font) {
+            let n: u32 = 0
+            for u in units[at..at + c.n.to_u64()] { n += if u < 0x80 { 1u32 } else if u < 0x800 || u >= 0xD800 && u < 0xE000 { 2u32 } else { 3u32 } }
+            out.push(Atom { n, w: c.w, blank: c.blank, begins, soft: units[at + c.n.to_u64() - 1] == pane.HYPHEN.to_u16() })
+            begins = c.breaks
+            at += c.n.to_u64()
+        }
+    }
+    out
+}
+
+/// How many bytes a character takes.
+priv fn long(c: u32) -> u32 { if c < 0x80 { 1 } else if c < 0x800 { 2 } else if c < 0x10000 { 3 } else { 4 } }
+
+/// What a sign is where a row can end beside it. `Far` are the letters of East Asia, `Small` those that don't start a row, `Point` also what is in numbers, and `Fixed` sticks to both sides. `Share` and `Stroke` are like `Calls` and `Point` except behind a space.
+@derive(Copy)
+enum Stand { Letter, Digit, Sign, Value, Opens, Closes, Calls, Share, Point, Stroke, Far, Small, Fixed, Space }
+
+/// The signs beyond ASCII that are like + and *, from one to another.
+const PLAIN: [(u32, u32); 34] = [
+    (0xA6, 0xA9), (0xAC, 0xAC), (0xAE, 0xB1), (0xB4, 0xB8), (0xD7, 0xD7), (0xF7, 0xF7), (0x2044, 0x2044), (0x2100, 0x2108), (0x2114, 0x2118), (0x211E, 0x2123), (0x2190, 0x23E7), (0x2400, 0x244A), (0x249C, 0x24E9), (0x2500, 0x26BC), (0x2701, 0x2704), (0x2706, 0x2709), (0x270C, 0x2727), (0x2729, 0x274B), (0x2758, 0x275E), (0x2764, 0x2767)
+    (0x2794, 0x2794), (0x2798, 0x27BE), (0x27F0, 0x2982), (0x29FE, 0x2B54), (0x2E80, 0x2FFB), (0x3004, 0x3013), (0x3020, 0x3020), (0x3200, 0x33FF), (0xFF0B, 0xFF0B), (0xFF1C, 0xFF1E), (0xFF3E, 0xFF3E), (0xFF40, 0xFF40), (0xFF5C, 0xFF5E), (0xFFE2, 0xFFEE)
+]
+
+priv fn stand(c: u32) -> Stand {
+    if c >= '0' && c <= '9' || c >= 0x3021 && c < 0x302A || c >= 0xFF10 && c < 0xFF1A { return .Digit }
+    if c >= 'A' && c <= 'Z' || c >= 'a' && c <= 'z' { return .Letter }
+    match c {
+        ' ' | 0x2002 | 0x2003 | 0x3000 => { return .Space }
+        '"' | '\'' | 0xA0 | 0x2011 | '’' | '〟' | '＂' | '＇' => { return .Fixed }
+        '$' | '\\' | '£' | '¤' | '¥' | '€' | '＄' | '￡' | '￥' | '￦' => { return .Value }
+        '(' | '<' | '[' | '{' | '¡' | '«' | '¿' | '‘' | '‚' | '“' | '„' | '‹' | '〈' | '《' | '「' | '『' | '【' | '〔' | '〖' | '〘' | '〚' | '〝' | '（' | '［' | '｛' | '｢' => { return .Opens }
+        ')' | '-' | '>' | ']' | '}' | '»' | '‐' | '–' | '—' | '”' | '‧' | '›' | '〉' | '》' | '」' | '』' | '】' | '〕' | '〗' | '〙' | '〛' | '〞' | '）' | '，' | '］' | '｝' | '｣' | '､' => { return .Closes }
+        '!' | '?' | '‼' | '！' | '：' | '；' | '？' => { return .Calls }
+        '%' | '¢' | '°' | '·' | '‰' | '′' | '″' | '℃' | '℉' | '・' | '％' | '･' | '￠' => { return .Share }
+        ',' | '.' | ':' | ';' | '、' | '。' | '．' | '｡' => { return .Point }
+        '/' => { return .Stroke }
+        0xAD | '々' | 'ゝ' | 'ゞ' | 'ー' | 'ヽ' | 'ヾ' | 'ヵ' | 'ヶ' => { return .Small }
+        '〇' => { return .Digit }
+        '〆' => { return .Far }
+        _ => {}
+    }
+    // The small ones among the letters of Japan.
+    if c >= 0x3041 && c < 0x3100 && (c - if c > 0x30A0 { 0x60 } else { 0 }) is 'ぁ' | 'ぃ' | 'ぅ' | 'ぇ' | 'ぉ' | 'っ' | 'ゃ' | 'ゅ' | 'ょ' | 'ゎ' || c >= 0xFF67 && c < 0xFF71 { return .Small }
+    for (from, to) in PLAIN { if c >= from && c <= to { return .Sign } }
+    if c < 0x80 { .Sign } else if c >= 0x10000 { .Opens } else if c >= 0x3031 && c < 0x3100 || c >= 0x3131 && c < 0xE000 || c >= 0xF900 && c < 0xFB00 || c >= 0xFF01 { .Far } else { .Letter }
+}
+
+/// Whether a row can end between two signs, as RichEdit has it.
+priv fn parts(a: Stand, b: Stand) -> bool {
+    if a is .Space { return !(b is .Space | .Closes | .Calls | .Point) }
+    match b {
+        .Letter => a is .Closes | .Calls | .Share | .Far | .Small
+        .Digit => a is .Sign | .Calls | .Share | .Far | .Small
+        .Sign => a is .Digit | .Point | .Stroke | .Calls | .Share | .Far | .Small
+        .Value => !(a is .Value | .Opens | .Closes | .Fixed)
+        .Opens => a is .Closes | .Far | .Small
+        .Far => !(a is .Value | .Opens | .Fixed)
+        _ => false
+    }
+}
+
+/// What a row consists of, in the order in which it is read across the page.
+pub fn Page.pieces(p: Page, mut l: pane.Letters, line: str, s: Shape, r: Row) -> Vec<Piece> needs { pane.Ink } {
+    let (out, x, tab) = (p.parts_of(line, s, r.from, r.to), r.x, p.tab_of(mut l, line, s))
+    if !s.turns.is_empty() { out = ordered(out, s.turns, if p.back { 1 } else { 0 }) }
+    for q in mut out {
+        q.x = x
+        q.w = if q.tab { tab_after(tab, x) } else { l.width(line[q.from..q.to], q.font) * l.scale }
+        x += q.w
+    }
+    out
+}
+
+/// Takes parts of a row apart where the direction changes, and turns around what runs against the page, as Unicode's rule L2 has it. `base` is the level of the page.
+priv fn ordered(parts: [Piece], turns: [(u64, u8)], base: u8) -> Vec<Piece> {
+    let (out, k, most): (Vec<Piece>, u64, u8) = ([], 0, 0)
+    for part in parts {
+        let from = part.from
+        while from < part.to {
+            while turns[k].0 <= from { k += 1 }
+            let (to, level) = (std.num.min(part.to, turns[k].0), turns[k].1)
+            out.push(Piece { from, to, level, font: pane.Font { back: level & 1 != 0, ..part.font }, ..part })
+            most = std.num.max(most, level)
+            from = to
+        }
+    }
+    while most > base {
+        let i: u64 = 0
+        while i < out.len() {
+            let end = i
+            while end < out.len() && out[end].level >= most { end += 1 }
+            for k in 0..(end - i) / 2 { out.swap(i + k, end - 1 - k) }
+            i = std.num.max(end, i + 1)
+        }
+        most -= 1
+    }
+    out
+}
+
+/// How far into a piece, along the way its letters run, a byte of it is.
+priv fn into(mut l: pane.Letters, line: str, q: Piece, at: u64) -> f32 needs { pane.Ink } {
+    if at == q.from { return 0.0 }
+    if at == q.to || q.tab { return q.w }
+    let text = line[q.from..q.to]
+    let before = line[q.from..at]
+    let i = l.alphabet(q.font)
+    if l.knows(i, text, q.font) { return l.width(before, q.font) * l.scale }
+    let x = l.place_of(std.utf16.utf8_to_utf16(text), q.font, std.utf16.utf8_to_utf16(before).len())
+    if q.font.back { q.w - x } else { x }
+}
+
+/// Whether a piece runs against the page.
+priv fn Page.turned(p: Page, q: Piece) -> bool { q.font.back != p.back }
+
+/// The part of a long piece that is between two places on the page.
+pub fn Page.part_of(p: Page, mut l: pane.Letters, line: str, q: Piece, left: f32, right: f32) -> Piece needs { pane.Ink } {
+    let text = line[q.from..q.to]
+    let i = l.alphabet(q.font)
+    if text.len() < SOME || p.turned(q) || !l.knows(i, text, q.font) { return q }
+    let (from, x) = l.letter_at(i, text, left - q.x)
+    let (to, end) = l.letter_at(i, text, right - q.x)
+    let to = if to == text.len() { to } else { to + long(code_at(text, to).to_u32()).to_u64() }
+    Piece { from: q.from + from, to: q.from + to, x: q.x + x, w: end - x, ..q }
+}
+
+/// Where on the page a byte of a piece is.
+pub fn Page.spot(p: Page, mut l: pane.Letters, line: str, q: Piece, at: u64) -> f32 needs { pane.Ink } {
+    let x = into(mut l, line, q, at)
+    q.x + if p.turned(q) { q.w - x } else { x }
+}
+
+/// Where the caret in front of a byte of a row is: where a Latin letter would come that is typed there.
+pub fn Page.place(p: Page, mut l: pane.Letters, line: str, s: Shape, r: Row, at: u64) -> f32 needs { pane.Ink } {
+    if at <= r.from { return r.x }
+    let all = p.pieces(mut l, line, s, r)
+    let own: u8 = if p.back { 2 } else { 0 }
+    for q in all {
+        if at <= q.from || at > q.to && q.to < r.to { continue }
+        if q.level == own || s.turns.is_empty() { return p.spot(mut l, line, q, std.num.min(at, q.to)) }
+        if at >= r.to { break }
+        for next in all { if next.from == at && next.level == own && !(line.byte(at) >= '0' && line.byte(at) <= '9') { return p.spot(mut l, line, next, at) } }
+        return p.spot(mut l, line, q, at)
+    }
+    p.end_of(mut l, line, s, r)
+}
+
+/// Where a row ends.
+pub fn Page.end_of(p: Page, mut l: pane.Letters, line: str, s: Shape, r: Row) -> f32 needs { pane.Ink } {
+    let x = r.x
+    for q in p.pieces(mut l, line, s, r) { x = q.x + q.w }
+    x
+}
+
+/// The byte in front of which the caret goes for a place in a row.
+pub fn Page.byte_at(p: Page, mut l: pane.Letters, line: str, s: Shape, r: Row, x: f32) -> u64 needs { pane.Ink } {
+    if x < r.x { return r.from }
+    for q in p.pieces(mut l, line, s, r) {
+        if x >= q.x + q.w { continue }
+        if q.tab { return if x <= q.x + q.w / 2.0 { q.from } else { q.to } }
+        let text = line[q.from..q.to]
+        let x = if p.turned(q) { q.w - x + q.x } else { x - q.x }
+        let i = l.alphabet(q.font)
+        if l.knows(i, text, q.font) {
+            let (at, from) = l.letter_at(i, text, x)
+            if at == text.len() { return q.to }
+            let c = code_at(text, at).to_u32()
+            return q.from + at + if x <= from + l.wide(i, c) / 2.0 { 0 } else { long(c).to_u64() }
+        }
+        let units = std.utf16.utf8_to_utf16(text)
+        return q.from + std.utf16.utf16_to_utf8_lossy(units[0..l.unit_at(units, q.font, if q.font.back { q.w - x } else { x })]).len()
+    }
+    r.to
+}
+
+/// The parts of a row that some of its bytes cover, as places and widths: several where writing changes its direction.
+pub fn Page.parts(p: Page, mut l: pane.Letters, line: str, s: Shape, r: Row, from: u64, to: u64) -> Vec<(f32, f32)> needs { pane.Ink } {
+    let (out, last): (Vec<(f32, f32)>, f32) = ([], 0.0)
+    for q in p.pieces(mut l, line, s, r) {
+        let (a, b) = (std.num.max(from, q.from), std.num.min(to, q.to))
+        if a >= b { continue }
+        let (one, two) = (p.spot(mut l, line, q, a), p.spot(mut l, line, q, b))
+        let (x, w) = (std.num.min(one, two), std.f32.abs(two - one))
+        if out.len() > 0 && last == x { out[out.len() - 1].1 += w } else { out.push((x, w)) }
+        last = x + w
+    }
+    out
+}

@@ -1,0 +1,228 @@
+/// The bar to find and replace text.
+namespace notepad
+
+pub struct Finder {
+    open: bool = false
+    replaces: bool = false
+    what: pane.Field
+    with: pane.Field
+    /// What the last search had to say.
+    note: str = ""
+    /// What in it had the keyboard last.
+    at: Option<Spot> = .None
+}
+
+/// How the bar comes and goes.
+const COMES: pane.Motion = pane.Motion { ms: 300.0, size: 0.01, curve: [0.1, 0.9, 0.2, 1.0] }
+const GOES: pane.Motion = pane.Motion { ms: 200.0, size: 0.01, curve: [0.7, 0.0, 1.0, 0.5] }
+
+/// Below this width there is no room for all buttons.
+const SLIM: f32 = 384.0
+
+/// Where the bar is.
+priv fn State.find_bar(s: State, p: pane.Pane<Spot>) -> pane.Rect {
+    let w = p.w * 0.65
+    w = if w < SLIM { 305.0 } else { std.num.min(w, 860.0) }
+    pane.rect((p.w - w) / 2.0, PAGE + 12.0, w, if s.finder.replaces { 90.0 } else { 50.0 })
+}
+
+/// How much of the top of the text the bar hides, in points.
+fn State.covered(s: State) -> f32 { if s.finder.open { if s.finder.replaces { 116.0 } else { 76.0 } } else { 0.0 } }
+
+fn State.draw_find(mut s: State, mut p: pane.Pane<Spot>) needs { win.Sys, pane.Ink } {
+    let t = s.theme
+    let at = s.find_bar(p)
+    let still = pane.Motion {}
+    if s.finder.open {
+        p.part()
+        p.act(.Finder, at, if t.animated { COMES } else { still }, if t.animated { GOES } else { still }, { mut p =>
+            t.pinned(mut p, at)
+            let _ = p.spot(at, .Finder)
+            let margin = 9.0f32
+            let (left, top, end) = (at.x + margin, at.y + margin, at.x + at.w - margin)
+            let slim = at.w == 305.0
+            let x = end - if slim { 80.0 } else { 160.0 }
+            let hint = s.texts.get("FindText")
+            if in_finder(p.focus) { s.finder.at = p.focus }
+            // Its box keeps the cross while another part of the window has the keyboard.
+            let away = s.menus.is_open() && !p.asked || !in_finder(p.focus)
+            let (from, to) = (away && s.finder.at == .Some(.FindWhat), away && s.finder.at == .Some(.FindWith))
+            let field = left + 40.0
+            t.text_box(mut p, pane.rect(field, top, x - field, 32.0), mut s.finder.what, hint, .FindWhat, .ClearWhat, fluent.BoxOptions { rest: 30.0, lends: from })
+            let lens = pane.rect(x - 32.0, top + 4.0, 28.0, 24.0)
+            let lit = p.spot(lens, .FindNext)
+            t.subtle(mut p, lens, lit)
+            p.text("\u{E721}", fluent.glyphs(12.0), if p.focus == .Some(.FindWhat) && !away { t.text_secondary() } else { t.text_of(lit) }, pane.rect(lens.x, lens.y + 6.0, 28.0, 12.0), .Middle)
+            if s.finder.replaces {
+                let hint = s.texts.get("ReplaceText")
+                let y = top + 40.0
+                let wide = 90.0f32
+                let next = end - if slim { 106.0 } else { 2.0 * wide + 10.0 }
+                t.text_box(mut p, pane.rect(field, y, next - field - 10.0, 32.0), mut s.finder.with, hint, .FindWith, .ClearWith, fluent.BoxOptions { lends: to })
+                if slim { s.split_button(mut p, pane.rect(next, y, 106.0, 32.0), hint) } else {
+                    let all = s.texts.get("ReplaceAllText")
+                    for (x, label, id) in [(next, hint, Spot.Replace), (end - wide, all, Spot.ReplaceAll)] { t.button(mut p, pane.rect(x, y, wide, 32.0), label, id) }
+                }
+            }
+            if slim { s.find_button(mut p, pane.rect(x + 10.0, top, 30.0, 30.0), .FindSlim, "\u{E712}", "MoreOptionsTip") } else {
+                s.find_button(mut p, pane.rect(x + 10.0, top + 1.0, 30.0, 30.0), .FindDown, "\u{E74B}", "SearchDownTip")
+                s.find_button(mut p, pane.rect(x + 50.0, top + 1.0, 30.0, 30.0), .FindUp, "\u{E74A}", "SearchUpTip")
+                s.find_button(mut p, pane.rect(x + 90.0, top + 1.0, 30.0, 30.0), .FindOptions, "\u{E9E9}", "MoreOptionsTip")
+            }
+            s.find_button(mut p, pane.rect(end - 30.0, top + 1.0, 30.0, 30.0), .FindClose, "\u{E711}", "ExitFindAndReplaceTip")
+            s.find_button(mut p, pane.rect(left, top + 1.0, 30.0, 30.0), .FindMore, if s.finder.replaces { "\u{E70D}" } else { "\u{E70E}" }, if s.finder.replaces { "CollapseReplaceTip" } else { "ExpandReplaceTip" })
+        })
+    }
+    if s.finder.note != "" { s.draw_note(mut p, if s.finder.open { at.y + at.h + 8.0 } else { PAGE + 16.0 }) }
+}
+
+/// Whether the keyboard is in the bar.
+fn in_finder(focus: Option<Spot>) -> bool { focus is .Some(.FindMore) | .Some(.FindWhat) | .Some(.FindSlim) | .Some(.FindDown) | .Some(.FindUp) | .Some(.FindOptions) | .Some(.FindClose) | .Some(.FindWith) | .Some(.Replace) | .Some(.ReplaceAll) | .Some(.ReplaceMenu) }
+
+priv fn State.find_button(mut s: State, mut p: pane.Pane<Spot>, at: pane.Rect, id: Spot, icon: str, tip: str) needs { win.Sys, pane.Ink } {
+    let lit = p.spot(at, id)
+    s.theme.subtle_button(mut p, at, lit)
+    p.text(icon, fluent.glyphs(if id == .FindMore { 14.0 } else { 16.0 }), s.theme.text_of(lit), pane.rect(at.x, at.y + if id == .FindMore { 8.0 } else { 7.0 }, at.w, 16.0), .Middle)
+    s.theme.stop(mut p, at, id)
+    s.explain(mut p, id, tip)
+}
+
+/// Says what the last search found, for as long as nothing else happens.
+priv fn State.draw_note(s: State, mut p: pane.Pane<Spot>, y: f32) needs { pane.Ink } {
+    let t = s.theme
+    let w = std.f32.ceil(p.width(s.finder.note, fluent.BODY)) + 34.0
+    let at = pane.rect(std.f32.round((p.w - w) / 2.0), y, w, 52.0)
+    t.popup(mut p, at, at, 1.0, { mut p => p.text(s.finder.note, fluent.BODY, t.text(), pane.rect(at.x + 17.0, at.y + 16.0, w, 20.0)) })
+}
+
+/// Opens the bar with what is selected, of several lines with the first one.
+fn State.open_find(mut s: State, mut p: pane.Pane<Spot>, replaces: bool) {
+    let i = s.front
+    if s.docs[i].editor.first_picked() is .Some(line) { s.finder.what.set(line) }
+    s.finder.what.select_all()
+    s.finder.open = true
+    s.finder.replaces = replaces
+    s.finder.note = ""
+    p.focus = .Some(.FindWhat)
+}
+
+fn State.close_find(mut s: State, mut p: pane.Pane<Spot>) {
+    s.finder.open = false
+    s.finder.note = ""
+    p.focus = .Some(.Text)
+}
+
+/// Selects the next place of the text in the bar, or the one before.
+fn State.find(mut s: State, mut p: pane.Pane<Spot>, forward: bool) needs { win.Sys, pane.Ink } {
+    if s.finder.what.text == "" { return s.open_find(mut p, s.finder.replaces) }
+    let i = s.front
+    let (what, exact, (first, last), n) = (s.finder.what.text.clone(), s.settings.exact, s.docs[i].editor.chosen(), s.docs[i].editor.text.len())
+    s.finder.note = ""
+    s.settings.sought = what.clone()
+    let text = s.docs[i].editor.text.whole()
+    let found = seek(text, what, exact, if forward { last } else { 0 }, if forward { n } else { first }, forward)
+    let again = found.is_none() && s.settings.around
+    if again { found = seek(text, what, exact, 0, n, forward) }
+    let (from, to) = found ?? {
+        s.finder.note = s.texts.name("CannotFindString", what)
+        return
+    }
+    if again { s.finder.note = s.texts.get(if forward { "StatusBarWrappedEnd" } else { "StatusBarWrappedBegin" }) }
+    s.docs[i].editor.select(from, to)
+    s.docs[i].editor.reveal(mut p.letters)
+}
+
+priv fn seek(text: [u8], what: str, exact: bool, from: u64, to: u64, forward: bool) -> Option<(u64, u64)> {
+    if !forward { return last_place(text, what, exact, from, to) }
+    let first = places(text, what, exact, from, to, false)
+    if first.is_empty() { .None } else { .Some(first[0]) }
+}
+
+/// Replaces what was found and goes on to the next.
+fn State.replace(mut s: State, mut p: pane.Pane<Spot>) needs { win.Sys, pane.Ink } {
+    let i = s.front
+    s.settings.replacement = s.finder.with.text.clone()
+    let (from, to) = s.docs[i].editor.chosen()
+    let same = places(s.docs[i].editor.text.whole(), s.finder.what.text, s.settings.exact, from, to, false)
+    if same == [(from, to)] { s.docs[i].editor.insert(mut p.letters, s.finder.with.text.clone(), []) }
+    s.find(mut p, true)
+}
+
+fn State.replace_all(mut s: State, mut p: pane.Pane<Spot>) needs { win.Sys, pane.Ink } {
+    let i = s.front
+    s.settings.sought = s.finder.what.text.clone()
+    s.settings.replacement = s.finder.with.text.clone()
+    let n = s.docs[i].editor.text.len()
+    let all = places(s.docs[i].editor.text.whole(), s.finder.what.text, s.settings.exact, 0, n, true)
+    if all.is_empty() { return }
+    // One change from the first place to the last.
+    let (from, to) = (all[0].0, all[all.len() - 1].1)
+    let (out, last) = (std.bytes.Bytes.new(), from)
+    for (a, b) in all {
+        out.push_str(s.docs[i].editor.text.text(last, a))
+        out.push_str(s.finder.with.text)
+        last = b
+    }
+    s.docs[i].editor.select(from, to)
+    s.docs[i].editor.insert(mut p.letters, std.bytes.Bytes.into_str(move out) ?? "", [])
+    s.docs[i].editor.select(0, 0)
+    s.docs[i].editor.reveal(mut p.letters, true)
+}
+
+/// Takes a key while the bar is open. Whether it means something here.
+fn State.find_key(mut s: State, code: u32, keys: win.Keys, mut p: pane.Pane<Spot>, w: win.Window) -> bool needs { win.Sys, pane.Ink } {
+    if !s.finder.open { return false }
+    if code == 0x1B {
+        s.close_find(mut p)
+        return true
+    }
+    let focus = p.focus ?? Spot.Text
+    if focus == .Text { return false }
+    if code == 9 && !keys.ctrl && !keys.alt {
+        p.step(keys.shift)
+        return true
+    }
+    match focus {
+        .FindWhat => {
+            if code == 13 {
+                s.find(mut p, true)
+                return true
+            }
+            s.finder.what.press(code, keys, w.hwnd)
+        }
+        .FindWith => s.finder.with.press(code, keys, w.hwnd)
+        _ => false
+    }
+}
+
+fn State.find_options(mut s: State, mut p: pane.Pane<Spot>) needs { win.Sys, pane.Ink } {
+    let at = s.find_bar(p)
+    let items: Vec<fluent.Item<Do>> = []
+    s.add_options(mut items, 0)
+    s.menus.show(items, fluent.Anchor { x: at.x + at.w - 64.0, below: at.y + 41.0, above: at.y + 6.0, side: .Middle, rises: true }, 198.0)
+    s.opener = .Some(.FindOptions)
+}
+
+/// What stands for the buttons that have no room.
+fn State.find_slim(mut s: State, mut p: pane.Pane<Spot>) needs { win.Sys, pane.Ink } {
+    let at = s.find_bar(p)
+    let items: Vec<fluent.Item<Do>> = [fluent.Item { text: s.texts.get("FindOptions"), icon: 0xE9E9 }]
+    s.add_options(mut items, 1)
+    items.push(fluent.Item { text: s.texts.get("MoveUp"), choice: .Some(.Previous), icon: 0xE74A })
+    items.push(fluent.Item { text: s.texts.get("MoveDown"), choice: .Some(.Next), icon: 0xE74B })
+    s.menus.show(items, fluent.Anchor { x: at.x + at.w - 64.0, below: at.y + 41.0, above: at.y + 5.0, side: .Middle })
+    s.opener = .Some(.FindSlim)
+}
+
+/// The button to replace and, on its right, to choose to replace all.
+priv fn State.split_button(mut s: State, mut p: pane.Pane<Spot>, at: pane.Rect, label: str) needs { pane.Ink } {
+    let t = s.theme
+    let (left, right) = (pane.Rect { w: at.w - 35.0, ..at }, pane.Rect { x: at.x + at.w - 35.0, w: 35.0, ..at })
+    let (one, other) = (p.spot(left, .Replace), p.spot(right, .ReplaceMenu))
+    p.within(left, { mut p => t.control(mut p, at, one) })
+    p.within(right, { mut p => t.control(mut p, at, other) })
+    p.fill(pane.rect(right.x, at.y + 1.0, 1.0, at.h - 2.0), t.divider())
+    p.text(label, fluent.BODY, t.text_of(one), pane.rect(at.x + 11.0, at.y + 6.0, left.w - 11.0, 20.0))
+    t.drop_sign(mut p, right.x + 17.0, at.y + 16.0, other)
+    t.stop(mut p, left, .Replace)
+}

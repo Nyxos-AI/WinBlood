@@ -1,0 +1,392 @@
+/// UI Automation counts UTF-16 units. The editor uses UTF-8 bytes.
+namespace notepad
+
+/// Sparse correspondences on each side of the edit, measured from the nearer
+/// end of the buffer. Typing moves neither list, even at the start of a file.
+/// With list marks, which only a screen reader's text has, all are `before`.
+struct PageIndex {
+    tab: u32 = 0
+    syntax: bool = false
+    version: u64 = 0
+    changes: u64 = 0
+    bytes: u64 = 0
+    units: u64 = 0
+    marked: bool = false
+    before: Vec<(u64, u64)> = []
+    after: Vec<(u64, u64)> = []
+}
+
+/// Coalesce all edits between two frames. The first end refers to the previous
+/// frame, the second to the buffer as it is now.
+fn Editor.note_edit(mut e: Editor, from: u64, to: u64, n: u64) {
+    let (a, old, end) = e.last_edit ?? { return }
+    if (a, old, end) == (0, 0, 0) { e.last_edit = .Some((from, to, from + n)); return }
+    let last = std.num.max(to, end)
+    e.last_edit = .Some((std.num.min(from, a), old + (last - end), from + n + (last - to)))
+}
+
+test "a burst can edit either side of the previous replacement before the next frame" {
+    let page = Page { font: pane.Font { face: TEXT, size: 14.0 }, points: 11, wraps: true }
+    let e = Editor.new([], page)
+    e.last_edit = .Some((0, 0, 0))
+    e.note_edit(6, 8, 3)
+    e.note_edit(9, 9, 1)
+    assert e.last_edit == .Some((6, 8, 10))
+    e.note_edit(2, 4, 1)
+    assert e.last_edit == .Some((2, 8, 9))
+    e.note_edit(7, 11, 0)
+    assert e.last_edit == .Some((2, 10, 7))
+    e.note_edit(1, 8, 2)
+    assert e.last_edit == .Some((1, 11, 3))
+}
+
+/// The nearest correspondence in front of a place, and at which byte the next one is.
+priv fn PageIndex.previous(ix: PageIndex, pos: u64, byte: bool) -> (u64, u64, u64) {
+    let (a, b) = (0u64, ix.before.len() + ix.after.len())
+    let best = (0u64, 0u64)
+    let next = ix.bytes
+    while a < b {
+        let i = a + (b - a) / 2
+        let pair = if i < ix.before.len() { ix.before[i] } else {
+            let (n, u) = ix.after[ix.before.len() + ix.after.len() - 1 - i]
+            (ix.bytes - n, ix.units - u)
+        }
+        if (if byte { pair.0 } else { pair.1 }) <= pos { a = i + 1; best = pair }
+        else { b = i; next = pair.0 }
+    }
+    (best.0, best.1, next)
+}
+
+priv fn PageIndex.offset(ix: PageIndex, b: Buffer, at: u64) -> u32 {
+    if ix.bytes == ix.units && !ix.marked { return at.to_u32() }
+    let (start, pos, _) = ix.previous(at, true)
+    (pos + units_in(b.text(start, at))).to_u32()
+}
+
+priv fn PageIndex.byte(ix: PageIndex, b: Buffer, offset: u32) -> u64 {
+    let end = offset.to_u64()
+    if ix.bytes == ix.units && !ix.marked { return std.num.min(b.units, end) }
+    let (at, pos, next) = ix.previous(end, false)
+    while pos < end && at < next {
+        let c = b.byte(at)
+        pos += if c >= 0xF0 { 2 } else { 1 }
+        if pos > end { break }
+        at += 1
+        while at < b.len() && b.byte(at) & 0xC0 == 0x80 { at += 1 }
+    }
+    at
+}
+
+priv fn PageIndex.update(mut ix: PageIndex, b: Buffer, start: u64, old: u64, end: u64) {
+    while ix.before.len() > 0 && ix.before[ix.before.len() - 1].0 > start {
+        let (n, u) = ix.before.pop() ?? { break }
+        ix.after.push((ix.bytes - n, ix.units - u))
+    }
+    while ix.after.len() > 0 && ix.bytes - ix.after[ix.after.len() - 1].0 <= old {
+        let (n, u) = ix.after.pop() ?? { break }
+        if ix.bytes - n <= start { ix.before.push((ix.bytes - n, ix.units - u)) }
+    }
+    ix.bytes = b.len()
+    ix.units = b.units
+    ix.reach(b, end)
+}
+
+/// Where a line starts, in front of its mark.
+priv fn PageIndex.line(ix: PageIndex, b: Buffer, start: u64) -> u32 { if start == 0 { 0 } else { ix.offset(b, start - 1) + 1 } }
+
+/// Adds what is missing in front of a byte.
+priv fn PageIndex.reach(mut ix: PageIndex, b: Buffer, end: u64) {
+    let (n, u) = if ix.before.is_empty() { (0u64, 0u64) } else { ix.before[ix.before.len() - 1] }
+    while n + 2048 <= end {
+        let at = n + 2048
+        while at < end && b.byte(at) & 0xC0 == 0x80 { at += 1 }
+        u += if ix.units == ix.bytes { at - n } else { units_in(b.text(n, at)) }
+        ix.before.push((at, u))
+        n = at
+    }
+}
+
+/// The text with the marks of lists, and where they are.
+priv fn PageIndex.mark(mut ix: PageIndex, b: Buffer, marks: [(u64, str)]) -> str {
+    let (text, from, units) = ("", 0u64, 0u64)
+    ix.bytes = b.len()
+    ix.units = b.units
+    for (at, mark) in marks {
+        let part = b.text(from, at)
+        units += units_in(part) + mark.len()
+        text.push(part)
+        text.push(mark)
+        ix.reach(b, at)
+        ix.before.push((at, units))
+        from = at
+    }
+    ix.reach(b, b.len())
+    text.push(b.text(from, b.len()))
+    text
+}
+
+/// What RichEdit tells of the marks of lists: numbers as they are and a space for each dot.
+priv fn Editor.marks(e: Editor) -> Vec<(u64, str)> {
+    // The list a line is in and how many items it has so far, for each depth.
+    let (out, lists): (Vec<(u64, str)>, Vec<(u32, u32)>) = ([], [])
+    for i in 0..e.looks.len() {
+        let (kind, start, depth) = (e.looks[i].kind, e.looks[i].start, e.looks[i].depth.to_u64())
+        while lists.len() > depth { let _ = lists.pop() ?? { break } }
+        while lists.len() < depth { lists.push((0, 0)) }
+        if !(kind is .Bullet | .Number) { continue }
+        let (first, n) = lists[depth - 1]
+        if first != start || kind == .Bullet { n = 0 }
+        lists[depth - 1] = (start, if kind == .Bullet { 0 } else { n + 1 })
+        out.push((e.text.start(i), if kind == .Bullet { " " } else { "${start + n}. " }))
+    }
+    out
+}
+
+test "a screen reader hears the numbers of items, and each place in the text has one in what it hears" {
+    let e = Editor.of(read_markdown("9. é\n   - a\n10. b\n\nc\n\n1. d"), Page { font: pane.Font { face: TEXT, size: 14.0 }, points: 11, wraps: true })
+    let marks = e.marks()
+    assert [m.1.clone() for m in marks] == ["9. ", " ", "10. ", "1. "]
+    for m in 0..marks.len() { if marks[m].1 != " " { assert marks[m].1 == "${item_number(e.looks, e.text.line_at(marks[m].0))}. " } }
+    let ix = PageIndex { marked: true }
+    let text = ix.mark(e.text, marks)
+    assert text == "9. é\n a\n10. b\nc\n1. d"
+    let starts = [0u32, 5, 8, 14, 16]
+    for i in 0..e.text.line_count() {
+        let start = e.text.start(i)
+        let (from, at) = (ix.line(e.text, start), ix.offset(e.text, start))
+        assert from == starts[i]
+        for u in from..at + 1 { assert ix.byte(e.text, u) == start }
+    }
+}
+
+priv fn PageIndex.read(mut ix: PageIndex, d: Document, last: Option<u64>) -> win.Story {
+    let e = d.editor
+    let b = e.text
+    let story = win.Story {}
+    let same = last == .Some(ix.version) && ix.tab == d.id && ix.syntax == d.syntax && e.last_edit.is_some()
+    if !same || ix.changes != e.changes || ix.bytes != b.len() || ix.units != b.units {
+        let (from, old, end) = e.last_edit ?? (0, 0, 0)
+        let marks = e.marks()
+        let patch = same && !ix.marked && marks.is_empty() && e.changes > ix.changes && from <= old && old <= ix.bytes && from <= end && end <= b.len() && ix.bytes - old == b.len() - end
+        if !patch { from = 0; old = ix.bytes; end = b.len(); ix.before = []; ix.after = [] }
+        ix.marked = !marks.is_empty()
+        story.text = std.utf16.utf8_to_utf16(if ix.marked { ix.mark(b, marks) } else { b.text(from, end) })
+        // RichEdit exposes each paragraph end as one CR, whatever is in the file.
+        for c in mut story.text { if c == 10 { c = 13 } }
+        if patch {
+            let a = ix.offset(b, from)
+            let z = a.to_u64() + story.text.len() + ix.units - b.units
+            story.replaces = .Some((a, z.to_u32()))
+        }
+        if !ix.marked { ix.update(b, from, old, end) }
+        ix.tab = d.id
+        ix.syntax = d.syntax
+        ix.changes = e.changes
+        ix.version += 1
+    }
+    story.version = ix.version
+    let (from, to) = e.chosen()
+    // At the end of a row that goes on, a screen reader finds the caret in front of the last letter, and so in that row.
+    if from == to && e.at.ends { from = e.before(from); to = from }
+    let (a, z) = (ix.offset(b, from), ix.offset(b, to))
+    story.selection = .Some(if e.at.anchor > e.at.caret { (z, a) } else { (a, z) })
+    story
+}
+
+test "UI Automation offsets survive edits on both sides of non-ASCII text" {
+    let index = PageIndex {}
+    let letters = "café🐧日本\n"
+    let text = ""
+    for _ in 0..800u64 { text.push(letters) }
+    let b = Buffer.new(std.bytes.of_str(text), 18)
+    index.update(b, 0, 0, b.len())
+    for i in [338u64, 712, 4, 560, 0] {
+        let at = b.start(i)
+        let _ = b.replace(at, at + 5, "ɛ")
+        index.update(b, at, at + 5, at + 2)
+        for k in [0u64, 1, 200, 400, 799] {
+            let n = b.start(k)
+            let u = units_in(b.text(0, n)).to_u32()
+            assert index.offset(b, n) == u && index.byte(b, u) == n
+        }
+        let u = index.offset(b, at)
+        assert index.byte(b, u + 2) == at + 2 && index.byte(b, u + 3) == at + 6
+    }
+}
+
+/// IValueProvider replaces the whole document in one undoable edit.
+fn State.replace_text(mut s: State, mut p: pane.Pane<Spot>, w: win.Window) needs { win.Sys, pane.Ink, std.Unsafe } {
+    let i = s.front
+    if s.reading.tab != s.docs[i].id || s.dialog.is_some() || s.options.open { return }
+    let text = w.replacement().replace("\r\n", "\n").replace("\r", "\n")
+    let n = s.docs[i].editor.text.len()
+    s.docs[i].editor.select(0, n)
+    s.docs[i].editor.insert(mut p.letters, move text, [])
+    s.docs[i].editor.go(0, false)
+    s.docs[i].editor.reveal(mut p.letters)
+    s.finder.note = ""
+    s.busy = s.now
+    p.stale = true
+}
+
+fn State.read_request(mut s: State, mut p: pane.Pane<Spot>) needs { pane.Ink } {
+    while p.text_request(.Text) is .Some(request) {
+        let i = s.front
+        if s.reading.tab != s.docs[i].id || s.reading.changes != s.docs[i].editor.changes { continue }
+        let from = s.reading.byte(s.docs[i].editor.text, request.from)
+        let to = s.reading.byte(s.docs[i].editor.text, request.to)
+        s.docs[i].editor.read_at(mut p.letters, from, to, request.action)
+        let y = s.docs[i].editor.top
+        s.docs[i].scroll = fluent.Scroll { from: y, to: y }
+    }
+}
+
+priv fn Editor.read_at(mut e: Editor, mut l: pane.Letters, from: u64, to: u64, action: win.TextAction) needs { pane.Ink } {
+    if action == .Select {
+        e.select(from, to)
+        e.reveal(mut l)
+        return
+    }
+    let bottom = action == .Bottom
+    let pos = if bottom { to } else { from }
+    let saved = e.at
+    e.at = Selection { caret: pos, anchor: pos, ends: bottom && from != to }
+    let (x, y, h, _) = e.caret(mut l)
+    e.at = saved
+    let left = std.num.clamp(e.left, x - e.w + 1.0, x)
+    let top = if bottom { y + h - e.h } else if pos == 0 { 0.0f32 } else { y - e.covered }
+    e.scroll_to(mut l, left, top)
+}
+
+fn State.read_page(mut s: State, mut p: pane.Pane<Spot>) needs { pane.Ink } {
+    let d = s.docs[s.front]
+    let story = s.reading.read(d, p.story_version(.Text))
+    story.style.color = s.theme.ink()
+    d.editor.read_layout(mut p.letters, s.reading, mut story)
+    p.story(.Text, move story)
+    s.docs[s.front].editor.last_edit = .Some((0, 0, 0))
+}
+
+priv fn Editor.read_layout(e: Editor, mut l: pane.Letters, ix: PageIndex, mut story: win.Story) needs { pane.Ink } {
+    let face = l.faces[TEXT.to_u64()]
+    story.family = face.family.clone()
+    story.alternatives = [l.faces[k.to_u64()].family.clone() for k in [SYMBOLS, PICTURES, EASTERN, CHINESE, JAPANESE, KOREAN, BETWEEN, MATH, THAI, FORMAL]]
+    story.style = win.TextStyle { size: e.page.points.to_f64(), weight: face.weight, italic: face.italic, ..story.style }
+    let i = e.text.line_below(std.num.max(e.top - e.page.margin, 0.0).to_u32())
+    if e.kind_of(i) == .End { i = e.first_row(i) }
+    if !e.looks.is_empty() { for k in 0..i { e.read_formats(l, ix, mut story, k, []) } }
+    while i < e.text.line_count() && e.top_of(i) < e.top + e.h {
+        if e.kind_of(i) is .Row | .End { e.read_formats(l, ix, mut story, i, []) } else {
+            let q = e.paragraph(mut l, i)
+            e.read_formats(l, ix, mut story, i, q.shape.fonts)
+            for row in q.rows {
+                let bottom = q.y + row.up + row.down
+                if bottom > e.top + e.covered && q.y < e.top + e.h { e.read_row(mut l, ix, mut story, q, row) }
+                q.y = bottom
+            }
+        }
+        i += 1
+    }
+    if !e.looks.is_empty() { for k in i..e.looks.len() { e.read_formats(l, ix, mut story, k, []) } }
+}
+
+/// Formatting is known for the entire file. Font substitution and wrapping are
+/// part of layout, which the editor only does for the rows currently in view.
+priv fn Editor.read_formats(e: Editor, l: pane.Letters, ix: PageIndex, mut story: win.Story, i: u64, fonts: [(u64, u8)]) {
+    let look = if e.looks.is_empty() { Look {} } else { e.looks[i].clone() }
+    let start = e.text.start(i)
+    let n = e.text.end_of(i) - start
+    let (a, k) = (0u64, 0u64)
+    while true {
+        let span = look.at(a)
+        let end = std.num.min(n, span.to.to_u64())
+        let font = e.page.font_for(look, span.style)
+        while k < fonts.len && fonts[k].0 <= a { k += 1 }
+        if k < fonts.len { end = std.num.min(end, fonts[k].0); font.face += fonts[k].1 }
+        let face = l.faces[font.face.to_u64()]
+        let previous = if story.styles.is_empty() { story.style } else { story.styles[story.styles.len() - 1] }
+        let points = std.f32.round(font.size / e.page.font.size * e.page.points.to_f32())
+        let style = win.TextStyle {
+            at: previous.at, family: ((font.face - TEXT) / 4).to_u32(), size: points.to_f64()
+            weight: face.weight, italic: face.italic, color: story.style.color, strike: span.style & STRIKE != 0, underline: span.link != 0
+            mark: match look.kind { .Bullet => .Dot, .Number => .Number, _ => .None }
+            align: match look.align { .Left => .Left, .Middle => .Middle, .Right => .Right }
+            indent: 20.0 * look.depth.to_f64(), first: if look.kind is .Bullet | .Number { -20.0 } else { 0.0 }
+        }
+        if style != previous {
+            style.at = if a == 0 { ix.line(e.text, start) } else { ix.offset(e.text, start + a) }
+            story.styles.push(style)
+        }
+        if end >= n || end <= a { break }
+        a = end
+    }
+}
+
+priv fn Editor.read_x(e: Editor, x: f32) -> f32 { if e.page.back { e.all_w - x + e.left } else { x - e.left } }
+
+/// RichEdit counts a combining sequence or a glyph in a fallback font as
+/// a separate format run, even when the surrounding attributes are the same.
+priv fn read_cluster(mut story: win.Story, from: u32, to: u32, first: u16) {
+    let i = story.styles.len()
+    while i > 0 && story.styles[i - 1].at > from { i -= 1 }
+    if i < story.styles.len() && story.styles[i].at < to { return }
+    let base = if i == 0 { story.style } else { story.styles[i - 1] }
+    if i == story.styles.len() || story.styles[i].at > to {
+        story.styles.insert(i, win.TextStyle { at: to, ..base }) ?? {}
+    }
+    let emoji = first >= 0xD83C && first <= 0xD83E
+    let family = if emoji { ((PICTURES - TEXT) / 4).to_u32() } else { base.family }
+    let style = win.TextStyle { at: from, family, ..base }
+    if i > 0 && base.at == from { story.styles[i - 1] = style }
+    else { story.styles.insert(i, style) ?? {} }
+}
+
+priv fn Editor.read_row(e: Editor, mut l: pane.Letters, ix: PageIndex, mut story: win.Story, para: Paragraph, row: Row) needs { pane.Ink } {
+    let Paragraph { i, start, text: line, shape, x, y, .. } = para
+    let from = if row.from == 0 { ix.line(e.text, start) } else { ix.offset(e.text, start + row.from) }
+    let to = ix.offset(e.text, start + row.to)
+    let first = story.stops.len()
+    let edge = x + row.x
+    for q in e.page.pieces(mut l, line, shape, row) {
+        let offset = ix.offset(e.text, start + q.from)
+        let ink = e.read_x(x + q.x + if q.font.back != e.page.back { q.w } else { 0.0 })
+        let by = if q.font.back { -1.0f32 } else { 1.0f32 }
+        if q.from == 0 && from < offset { story.stops.push(win.TextStop { x: ink, offset: from }) }
+        story.stops.push(win.TextStop { x: ink, offset })
+        let word = line[q.from..q.to]
+        let index = l.alphabet(q.font)
+        if q.tab {
+            story.stops.push(win.TextStop { x: ink + by * q.w, offset: offset + units_in(word).to_u32() })
+        } else if l.alphabets[index].has(word) {
+            for c in word.chars() {
+                offset += 1
+                ink += by * l.alphabets[index].wide[c.to_u64()]
+                story.stops.push(win.TextStop { x: ink, offset })
+            }
+        } else {
+            let units = std.utf16.utf8_to_utf16(word)
+            let start = offset
+            for cluster in l.clusters(units, q.font) {
+                if cluster.n > 1 { read_cluster(mut story, offset, offset + cluster.n.to_u32(), units[(offset - start).to_u64()]) }
+                offset += cluster.n.to_u32()
+                ink += by * cluster.w
+                story.stops.push(win.TextStop { x: ink, offset })
+            }
+        }
+        edge = x + q.x + q.w
+    }
+    if first == story.stops.len() { story.stops.push(win.TextStop { x: e.read_x(edge), offset: from }) }
+    if row.to == line.len() && i + 1 < e.text.line_count() || ends_row(line, row.to) > 0 {
+        to += 1
+        edge += e.page.mark(mut l, shape)
+        story.stops.push(win.TextStop { x: e.read_x(edge), offset: to })
+    }
+    let (left, right) = (e.read_x(x + row.x), e.read_x(edge))
+    let origin = std.f32.round(PAGE * l.scale)
+    let top = if start + row.from == 0 { 0.0f32 } else { y - e.top }
+    let at = win.Rect {
+        left: std.f32.round(std.num.min(left, right)).to_i32(), right: std.f32.round(std.num.max(left, right)).to_i32()
+        top: std.f32.round(origin + std.num.max(e.covered, top)).to_i32(), bottom: std.f32.round(origin + y + row.up + row.down - e.top).to_i32()
+    }
+    story.rows.push(win.TextRow { from, to, at, first: first.to_u32(), count: (story.stops.len() - first).to_u32() })
+}

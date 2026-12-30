@@ -1,0 +1,204 @@
+/// Opening and saving documents.
+namespace notepad
+
+const ENCODINGS: [str; 5] = ["FileTypeANSI", "FileTypeUnicode", "FileTypeUnicodeBigEndian", "FileTypeUTF8", "FileTypeUTF8WithBOM"]
+
+/// The file that was meant by the words the program was started with, after `/a` for ANSI or `/w` for UTF-16 if one of them says how it is written, or `""`.
+fn wanted(words: Vec<str>) -> str needs { win.Sys } {
+    let how = if words.len() > 1 { words[0].lower() } else { "" }
+    if how == "/a" || how == "/w" { return "$how ${wanted(words.slice(1, words.len()))}" }
+    let path = std.text.join(words, " ")
+    if path == "" { return "" }
+    let whole = win.full_path(path)
+    if win.extension(path) != "" || win.Entry.at(whole).is_some() { whole } else { "$whole.txt" }
+}
+
+/// Opens what [[wanted]] has found.
+fn State.open(mut s: State, mut p: pane.Pane<Spot>, file: str) needs { win.Sys, pane.Ink } {
+    let encoding: Option<Encoding> = if file.starts_with("/a ") { .Some(.Ansi) } else if file.starts_with("/w ") { .Some(.Utf16) } else { .None }
+    s.load(mut p, if encoding.is_some() { file[3..file.len()].clone() } else { file.clone() }, encoding)
+}
+
+/// Opens a file, or goes to its tab if it is open already. One that isn't there can be made, unless a link led there.
+fn State.load(mut s: State, mut p: pane.Pane<Spot>, path: str, encoding: Option<Encoding> = .None, linked: bool = false) needs { win.Sys, pane.Ink } {
+    s.busy = win.now()
+    for i in 0..s.docs.len() {
+        if s.docs[i].path.lower() == path.lower() {
+            s.front = i
+            return
+        }
+    }
+    let d = s.read(path, encoding, false) ?? {
+        let why = win.Sys.last_error()
+        s.ask(mut p, if why == 2 && !linked { .Make(path.clone()) } else { .Say(s.texts.get("NotepadName"), s.reason(path, why)) })
+        return
+    }
+    d.id = s.fresh()
+    let n = d.editor.text.len()
+    if d.editor.text.text(0, std.num.min(n, 4)) == ".LOG" {
+        // A diary, which gets a new entry each time.
+        d.editor.go(n, false)
+        d.editor.insert(mut p.letters, "\n${now_text()}\n", [])
+        d.editor.reveal(mut p.letters)
+    }
+    s.add(d)
+    s.remember(path)
+}
+
+/// What to say about a file that can't be read because of an error of Windows.
+priv fn State.reason(mut s: State, path: str, why: u32) -> str needs { win.Sys } {
+    match why {
+        2 => s.texts.name("FileNotFoundErrorNoAsking", path)
+        5 => s.texts.name("AccessDeniedError", path)
+        123 => s.texts.get("InvalidFilenameError")
+        _ => "${win.error_text(why)}\n"
+    }
+}
+
+/// Makes a document of a file.
+priv fn State.read(s: State, path: str, encoding: Option<Encoding>, syntax: bool) -> Option<Document> needs { win.Sys } {
+    let seen = written_at(path)
+    let (text, encoding, end) = decode(win.file_bytes(path, std.u32.MAX) ?? { return .None }, encoding)
+    let d = Document { id: 0, editor: Editor.new([], s.page()), wraps: s.settings.wraps, path: path.clone(), seen, encoding, end, markdown: is_markdown(path) }
+    s.fill(mut d, move text, syntax)
+    .Some(d)
+}
+
+fn written_at(path: str) -> u64 needs { win.Sys } { if win.Entry.at(path) is .Some(file) { file.modified } else { 0 } }
+
+/// Reads the file of the document in front again if another program has written it, but asks if that would lose something.
+fn State.look_after(mut s: State, mut p: pane.Pane<Spot>) needs { win.Sys } {
+    let i = s.front
+    let (id, path, seen) = (s.docs[i].id, s.docs[i].path.clone(), s.docs[i].seen)
+    let at = if path == "" { 0 } else { written_at(path) }
+    if at == seen { return }
+    let changed = s.docs[i].is_changed()
+    s.docs[i].seen = at
+    p.stale = true
+    if at == 0 {
+        if changed { return }
+        s.docs[i].editor = Editor { changes: s.docs[i].editor.changes + 1, ..Editor.new([], s.page()) }
+        s.ask(mut p, .Gone(id, s.reason(path, 2)))
+    } else if changed { s.ask(mut p, .Both(id)) } else if !s.read_again(i) {
+        let why = win.Sys.last_error()
+        // Another program may still write what is open here already.
+        if seen == UNREAD { s.ask(mut p, .Gone(id, s.reason(path, why))) } else { s.docs[i].seen = seen }
+    }
+}
+
+/// Reads the file of a document again if it can, and leaves the caret where it was.
+fn State.read_again(mut s: State, i: u64) -> bool needs { win.Sys } {
+    let new = s.read(s.docs[i].path, .None, s.docs[i].syntax) ?? { return false }
+    let (at, n) = (s.docs[i].editor.at, new.editor.text.len())
+    new.editor.changes = s.docs[i].editor.changes + 1
+    new.sourced = new.editor.changes
+    new.editor.select(std.num.min(at.anchor, n), std.num.min(at.caret, n))
+    s.docs[i] = Document { id: s.docs[i].id, wraps: s.docs[i].wraps, back: s.docs[i].back, signs: s.docs[i].signs, checks: s.docs[i].checks, ..new }
+    true
+}
+
+/// Puts text into a document. What only shows as it is written is shown like that.
+fn State.fill(s: State, mut d: Document, move text: Vec<u8>, syntax: bool) {
+    if d.markdown && s.settings.formats {
+        let text = std.text.from_utf8_slice(text) ?? ""
+        d.show_as(text, syntax || read_markdown(text).lost, s.page())
+    } else { d.editor = Editor.new(move text, s.page()) }
+}
+
+/// Lets the user choose files to open.
+fn State.choose(mut s: State, mut p: pane.Pane<Spot>, w: win.Window) needs { All } {
+    s.settle(mut p, w)
+    let entries: Vec<str> = [s.texts.get("FileTypeAutoDetect")]
+    for name in ENCODINGS { entries.push(s.texts.get(name)) }
+    let d = win.FileDialog { title: s.texts.get("FileOpenDialogTitle"), kinds: s.kinds(true), label: s.texts.get("EncodingComboBoxLabel"), entries }
+    let (chosen, n) = (d.show(w.hwnd) ?? { return }, s.docs.len())
+    for path in chosen.paths { s.load(mut p, path, if chosen.entry == 0 { .None } else { .Some(ENCODING[chosen.entry.to_u64() - 1]) }) }
+    // A new one stays in front of those that were open already.
+    if s.docs.len() > n { s.front = s.docs.len() - 1 }
+}
+
+const ENCODING: [Encoding; 5] = [.Ansi, .Utf16, .Utf16Big, .Utf8, .Utf8Marked]
+
+/// The types of files a dialog offers. Only what is Markdown can be saved as such.
+priv fn State.kinds(mut s: State, markdown: bool) -> Vec<(str, str)> needs { win.Sys } {
+    [(s.texts.get(name), pattern.clone()) for (name, pattern) in [("FileOpenTextFileFilter", "*.txt"), ("FileOpenMDFileFilter", "*.md"), ("FileOpenAllFilesFilter", "*.*")] if markdown || pattern != "*.md"]
+}
+
+fn is_markdown(path: str) -> bool { path.lower().ends_with(".md") || path.lower().ends_with(".markdown") }
+
+/// Saves a document, also in another place if it has none or `elsewhere`. Without an answer or while a question is open it isn't saved.
+fn State.save(mut s: State, i: u64, elsewhere: bool, mut p: pane.Pane<Spot>, w: win.Window) -> bool needs { All } {
+    if s.docs[i].is_formatted() {
+        s.ask(mut p, .Keep(s.docs[i].id, elsewhere, .None))
+        return false
+    }
+    s.save_as(i, elsewhere, s.docs[i].markdown, mut p, w)
+}
+
+/// Saves a document as Markdown or as text.
+fn State.save_as(mut s: State, i: u64, elsewhere: bool, markdown: bool, mut p: pane.Pane<Spot>, w: win.Window) -> bool needs { All } {
+    if !elsewhere && s.docs[i].path != "" {
+        let (path, encoding) = (s.docs[i].path.clone(), s.docs[i].encoding)
+        if s.write(i, path, encoding, false, mut p) { return true }
+        if s.dialog.is_some() { return false }
+    }
+    s.front = i
+    s.settle(mut p, w)
+    let entries: Vec<str> = []
+    for name in ENCODINGS { entries.push(s.texts.get(name)) }
+    let name = s.docs[i].name(s.untitled)
+    if markdown != s.docs[i].markdown { name = "${name[0..name.rfind(".") ?? name.len()]}${ending(markdown)}" }
+    let ask = win.FileDialog { title: s.texts.get("FileSaveDialogTitle"), saves: true, folder: win.folder_of(s.docs[i].path), name, kinds: s.kinds(markdown), kind: if markdown { 2 } else { 1 }, extension: "txt", label: s.texts.get("EncodingComboBoxLabel"), entries, entry: number_of(s.docs[i].encoding).to_u32() }
+    let chosen = ask.show(w.hwnd) ?? { return false }
+    if chosen.paths.is_empty() { return false }
+    let (path, encoding) = (chosen.paths[0].clone(), ENCODING[chosen.entry.to_u64()])
+    if s.docs[i].markdown && !is_markdown(path) {
+        s.ask(mut p, .Keep(s.docs[i].id, true, .Some((path, encoding))))
+        return false
+    }
+    s.write(i, path, encoding, false, mut p)
+}
+
+fn number_of(e: Encoding) -> u64 {
+    for i in 0..ENCODING.len() { if ENCODING[i] == e { return i } }
+    0
+}
+
+/// Writes a document to a file, which it then belongs to. It is asked first if letters are lost, unless that `may` be.
+fn State.write(mut s: State, i: u64, path: str, encoding: Encoding, may: bool, mut p: pane.Pane<Spot>) -> bool needs { win.Sys, win.Ordinals, pane.Ink, Desk } {
+    let (markdown, rich) = (is_markdown(path), s.docs[i].is_rich())
+    let text = s.docs[i].written(markdown)
+    let (bytes, lost) = encode(text, encoding, s.docs[i].end)
+    if lost && !may {
+        s.ask(mut p, .Lose(s.docs[i].id, path.clone(), encoding))
+        return false
+    }
+    if !win.overwrite(path, bytes) { return false }
+    s.docs[i].path = path.clone()
+    s.docs[i].seen = written_at(path)
+    s.docs[i].encoding = encoding
+    s.docs[i].markdown = markdown
+    if !markdown && rich {
+        if s.docs[i].syntax { s.docs[i].show_as(text, true, s.page()) } else { s.docs[i].editor.flatten(mut p.letters) }
+        s.docs[i].syntax = false
+    }
+    s.docs[i].source = if markdown { .Some(move text) } else { .None }
+    s.docs[i].sourced = s.docs[i].editor.changes
+    s.docs[i].editor.keep()
+    if lost {
+        // Shows what is left of the text.
+        let _ = s.read_again(i)
+        s.docs[i].encoding = encoding
+        s.docs[i].editor.select(0, 0)
+    }
+    s.remember(path)
+    true
+}
+
+/// Puts a file in front of those that were used recently.
+fn State.remember(mut s: State, path: str) {
+    if !s.settings.remembers { return }
+    let recent: Vec<str> = [path.clone()]
+    for one in s.settings.recent { if one.lower() != path.lower() && recent.len() < 10 { recent.push(one.clone()) } }
+    s.settings.recent = move recent
+}

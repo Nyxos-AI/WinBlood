@@ -1,0 +1,165 @@
+/// Tables in a document, and how they are changed.
+namespace notepad
+
+/// A table taken apart: its lines, the texts and looks of its cells, and which of them the caret is in.
+struct Grid { first: u64, end: u64, rows: Vec<Vec<(str, Look)>>, row: u64 = 0, col: u64 = 0 }
+
+/// The line of the caret or where the selection starts: in front of the cells of a table's row or behind them, the nearest one.
+fn Editor.line_here(e: Editor) -> u64 {
+    let i = e.text.line_at(e.chosen().0)
+    match e.kind_of(i) { .Row => i + 1, .End => i - 1, _ => i }
+}
+
+/// The table the caret is in.
+fn Editor.grid(e: Editor) -> Option<Grid> {
+    let line = e.line_here()
+    if e.kind_of(line) != .Cell { return .None }
+    let first = e.first_table(line)
+    let g = Grid { first, end: first, rows: [] }
+    while e.in_table(g.end) {
+        let i = g.end
+        match e.looks[i].kind {
+            .Row => g.rows.push([])
+            .Cell => {
+                if i == line {
+                    g.row = g.rows.len() - 1
+                    g.col = g.rows[g.row].len()
+                }
+                g.rows[g.rows.len() - 1].push((e.line_text(i), e.looks[i].clone()))
+            }
+            _ => {}
+        }
+        g.end += 1
+    }
+    .Some(g)
+}
+
+/// The lines of a table.
+priv fn Grid.lines(g: Grid) -> (str, Vec<Look>) {
+    let (text, looks): (Vec<str>, Vec<Look>) = ([], [])
+    for row in g.rows {
+        text.push(ROW.clone())
+        looks.push(edge(.Row))
+        for (cell, look) in row {
+            text.push(cell.clone())
+            looks.push(look.clone())
+        }
+        text.push(END.clone())
+        looks.push(edge(.End))
+    }
+    (std.text.join(text, "\n"), looks)
+}
+
+/// The look of a line around cells, as documents have it that were read.
+priv fn edge(kind: Kind) -> Look { Look { kind, spans: [Span { to: 3 }] } }
+
+/// Puts a changed table in the place of the old one, and the caret into its cell.
+priv fn Editor.put_grid(mut e: Editor, mut l: pane.Letters, g: Grid) needs { pane.Ink } {
+    e.begin()
+    let from = e.text.start(g.first)
+    if g.rows.is_empty() || g.rows[0].is_empty() {
+        e.splice(mut l, from, e.text.start(g.end), "", [])
+        e.at = Selection { anchor: from, caret: from }
+        return e.go(from, false)
+    }
+    let (text, looks) = g.lines()
+    e.change(mut l, from, e.text.end_of(g.end - 1), text, looks)
+    let row = std.num.min(g.row, g.rows.len() - 1)
+    e.go(e.text.start(g.first + row * (g.rows[0].len() + 2) + 1 + std.num.min(g.col, g.rows[0].len() - 1)), false)
+}
+
+/// Puts a new table below the paragraph of the caret, or in its place if it is empty, and an empty paragraph below that.
+pub fn Editor.add_table(mut e: Editor, mut l: pane.Letters, cols: u64, rows: u64) needs { pane.Ink } {
+    let i = e.line_here()
+    if e.kind_of(i) == .Cell { return }
+    e.begin()
+    let (start, end) = (e.text.start(i), e.text.end_of(i))
+    let g = Grid { first: 0, end: 0, rows: [[("", Look { kind: .Cell }) for _ in 0..cols] for _ in 0..rows] }
+    let (text, looks) = g.lines()
+    // Another table in front stays apart.
+    let replaces = start == end && !(i > 0 && e.kind_of(i - 1) == .End)
+    text.push("\n")
+    looks.push(Look {})
+    if !replaces {
+        text = "\n$text"
+        let _ = looks.insert(0, e.looks[i].clone()) ?? {}
+    }
+    e.change(mut l, end, end, text, looks)
+    e.go(e.text.start(if replaces { i + 1 } else { i + 2 }), false)
+}
+
+/// What can be done with the table the caret is in.
+@derive(Copy, Eq)
+pub enum TablePart { Left, Right, Above, Below, Table, Column, Row }
+
+/// Adds a column or a row beside the caret, or takes away what the caret is in.
+pub fn Editor.reshape(mut e: Editor, mut l: pane.Letters, what: TablePart) needs { pane.Ink } {
+    let g = e.grid() ?? { return }
+    let (was, end) = (e.at.caret, e.text.start(e.end_row(e.line_here())))
+    match what {
+        .Left | .Right => {
+            if what == .Right { g.col += 1 }
+            let col = g.col
+            for row in mut g.rows { let _ = row.insert(col, ("", Look { kind: .Cell })) ?? {} }
+            g.row = 0
+        }
+        .Above | .Below => {
+            if what == .Below { g.row += 1 }
+            let _ = g.rows.insert(g.row, [("", Look { kind: .Cell, align: cell.1.align }) for cell in g.rows[0]]) ?? {}
+            g.col = 0
+        }
+        .Table => g.rows.clear()
+        .Column => for i in 0..g.rows.len() { let _ = g.rows[i].remove(g.col) ?? { return } }
+        .Row => {
+            let _ = g.rows.remove(g.row) ?? { return }
+            g.col = 0
+        }
+    }
+    e.put_grid(mut l, g)
+    if g.rows.is_empty() || g.rows[0].is_empty() { return }
+    // Without its first row the caret is in front of the table, without its last one or a column behind it.
+    if what == .Row && g.row == 0 { e.go(e.text.end_of(g.first - 1), false) } else if what == .Column || what == .Row && g.row == g.rows.len() { e.go(e.text.start(g.first + g.rows.len() * (g.rows[0].len() + 2)), false) }
+    let i = e.done.len() - 1
+    let (at, gone, came) = (e.done[i].at, e.done[i].gone.len(), e.done[i].came.len())
+    let columns = what is .Left | .Right | .Column
+    // Taken back, a change of the columns selects all of the table.
+    if columns { e.done[i].from = Selection { anchor: at, caret: at + gone + 1 } } else if what == .Below { e.done[i].from = Selection { anchor: end, caret: end } }
+    e.done[i].to = .Some(if columns { at + came + 1 } else if what == .Above { was + came - gone } else { e.at.caret })
+}
+
+/// Selects the table, the column or the row the caret is in.
+pub fn Editor.pick(mut e: Editor, what: TablePart) {
+    let g = e.grid() ?? { return }
+    if what == .Column {
+        let i = g.first + 1 + g.col
+        e.select(e.text.start(i), e.text.end_of(i))
+        e.column = true
+        return
+    }
+    let wide = g.rows[0].len() + 2
+    let (first, end) = if what == .Table { (g.first, g.end) } else { (g.first + g.row * wide, g.first + g.row * wide + wide) }
+    e.grain = .Row
+    e.span(e.text.start(first), e.text.start(end))
+}
+
+/// Leaves only the text of the first cell selected if whole cells of one row or column are. Text behind the row doesn't matter.
+pub fn Editor.narrow(mut e: Editor) {
+    let i = e.text.line_at(e.picked()[0].0)
+    if !e.column && e.cells().is_none() {
+        if e.at.is_empty() || e.kind_of(i) != .Row { return }
+        let next = e.end_row(i) + 1
+        if e.kind_of(next) == .Row && e.chosen().1 > e.text.start(next) { return }
+        i += 1
+    }
+    e.select(e.text.start(i), e.text.end_of(i))
+}
+
+/// Goes to the next cell or the one before and selects its text. Behind the last one there is a new row.
+pub fn Editor.next_cell(mut e: Editor, mut l: pane.Letters, forward: bool) -> bool needs { pane.Ink } {
+    let i = e.line_here()
+    if e.kind_of(i) != .Cell { return false }
+    let to = if forward { i + 1 } else { i - 1 }
+    while e.kind_of(to) is .Row | .End { to = if forward { to + 1 } else if to == 0 { return true } else { to - 1 } }
+    if e.kind_of(to) == .Cell { e.select(e.text.start(to), e.text.end_of(to)) } else if forward { e.reshape(mut l, .Below) }
+    true
+}

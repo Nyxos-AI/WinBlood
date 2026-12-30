@@ -1,0 +1,119 @@
+/// Printing documents, and the dialog for the paper.
+namespace notepad
+
+/// Asks for the paper, the margins, and what is above and below the text of a page.
+fn State.set_up(mut s: State, mut p: pane.Pane<Spot>, w: win.Window) needs { All } {
+    s.settle(mut p, w)
+    let t = win.Template.new(0x90C800C4, [0, 0, 356, 196], s.texts.get("PageSetupDialogTitle"))
+    // How Windows' own code finds the controls, and where they are.
+    for (class, id, name, at, style) in [
+        ("Button", 1073u16, "PageSetupDialogPaperGroupTitle", [8u16, 8, 224, 56], 0x20007u32), ("Static", 1089, "PageSetupDialogPaperSizeLabel", [16, 24, 36, 8], 0x20000), ("ComboBox", 1137, "", [64, 23, 160, 160], 0x230103)
+        ("Static", 1090, "PageSetupDialogPaperSourceLabel", [16, 45, 36, 8], 0x20000), ("ComboBox", 1138, "", [64, 42, 160, 160], 0x230103), ("Button", 1072, "PageSetupDialogOrientationGroupTitle", [8, 69, 64, 56], 0x20007)
+        ("Button", 1056, "PageSetupDialogOrientationPortraitLabel", [16, 82, 52, 12], 0x30009), ("Button", 1057, "PageSetupDialogOrientationLandscapeLabel", [16, 103, 52, 12], 9), ("Button", 1075, "PageSetupDialogMarginsGroupTitle", [80, 69, 152, 56], 0x20007)
+        ("Static", 1102, "PageSetupDialogMarginLeftLabel", [88, 85, 32, 8], 0x20000), ("Edit", 1155, "", [120, 82, 28, 12], 0x830000), ("Static", 1103, "PageSetupDialogMarginRightLabel", [164, 85, 32, 8], 0x20000), ("Edit", 1157, "", [196, 82, 28, 12], 0x830000)
+        ("Static", 1104, "PageSetupDialogMarginTopLabel", [88, 104, 32, 8], 0x20000), ("Edit", 1156, "", [120, 103, 28, 12], 0x830000), ("Static", 1105, "PageSetupDialogMarginBottomLabel", [164, 104, 32, 8], 0x20000), ("Edit", 1158, "", [196, 103, 28, 12], 0x830000)
+        ("Static", 32, "PageSetupDialogMarginHeaderLabel", [8, 135, 29, 8], 0x20000), ("Edit", 30, s.settings.sheet.header.clone(), [56, 134, 174, 12], 0x810080), ("Static", 33, "PageSetupDialogMarginFooterLabel", [8, 154, 29, 8], 0x20000), ("Edit", 31, s.settings.sheet.footer.clone(), [56, 153, 174, 12], 0x810080)
+        ("SysLink", 43, "PageSetupDialogInputValuesLink", [56, 170, 153, 8], 0x10000), ("Button", 1, "PageSetupDialogOKButton", [190, 174, 50, 14], 0x30001), ("Button", 2, "PageSetupDialogCancelButton", [244, 174, 50, 14], 0x10000), ("Button", 1026, "PageSetupDialogPrinterButton", [298, 174, 50, 14], 0x10000)
+        ("Button", 34, "PageSetupDialogPreviewGroupTitle", [240, 8, 108, 158], 7), ("Static", 1080, "", [254, 46, 80, 80], 6), ("Static", 1081, "", [334, 50, 4, 80], 5), ("Static", 1082, "", [262, 122, 80, 4], 5)
+    ] {
+        t.add(class, id, if class == "Edit" || name == "" { name.clone() } else { s.texts.get(name) }, at, style)
+    }
+    let sheet = s.settings.sheet.clone()
+    if s.paper.set_up(w.hwnd, t, s.texts.get("PageSetupDialogMarginsGroupTitle"), "https://go.microsoft.com/fwlink/p/?linkid=838060", mut sheet) { s.settings.sheet = move sheet }
+}
+
+/// Prints the document at the front on a printer. Tells whether nothing went wrong.
+fn State.print(mut s: State, mut p: pane.Pane<Spot>, w: win.Window, move printer: Option<win.Print>) -> bool needs { All } {
+    let job = printer ?? {
+        s.ask(mut p, .Say(s.texts.get("NotepadName"), s.texts.get("PrintDialogInitializationError")))
+        return false
+    }
+    if job.dc == 0 { return true }
+    let name = s.docs[s.front].name(s.untitled)
+    let t = win.Template.new(0x90C800C0, [20, 20, 200, 64], s.texts.get("NowPrintingDialogTitle"))
+    for (class, id, text, at, style) in [("Button", 2u16, s.texts.get("NowPrintingDialogCancelButton"), [84u16, 44, 32, 14], 0x30001u32), ("Static", 22, s.texts.get("NowPrintingDialogText"), [0, 8, 200, 8], 0x20001), ("Static", 20, name.clone(), [0, 18, 200, 8], 0x28001), ("Static", 21, "", [0, 28, 200, 8], 0x20001)] {
+        t.add(class, id, text.clone(), at, style)
+    }
+    let dialog = t.open(w.hwnd)
+    let wrong = s.print_on(mut job, dialog, name, mut p)
+    p.letters.trim(w.scale())
+    win.close_dialog(dialog)
+    job.close()
+    if wrong != "" { s.ask(mut p, .Say(s.texts.get("NotepadName"), s.texts.name(wrong, name))) }
+    wrong == ""
+}
+
+/// Prints it page by page until all are there or the user has closed the dialog. Gives the name of the text for what went wrong.
+priv fn State.print_on(mut s: State, mut job: win.Print, dialog: u64, name: str, mut p: pane.Pane<Spot>) -> str needs { All } {
+    let (i, sheet, scale) = (s.front, s.settings.sheet.clone(), job.across.to_f32() / 96.0)
+    // In twentieths of a point, as RichEdit has them.
+    let ends = [std.f32.ceil(std.f32.round(sheet.margins[i].to_f32() * 1440.0 / 2540.0) * (if i % 2 == 0 { job.across } else { job.down }).to_f32() / 1440.0) for i in 0..4u64]
+    let (left, top, right, bottom) = (ends[0] - job.left.to_f32(), ends[1] - job.top.to_f32(), (job.wide - job.left).to_f32() - ends[2], (job.high - job.top).to_f32() - ends[3])
+    if right <= left { return "ErrorFontTooBig" }
+    p.letters.trim(scale)
+    // The document is laid out like in a window whose text is as wide as that of the sheet.
+    let page = s.page_of(s.docs[i], 100)
+    page.font = pane.Font { size: std.f32.floor(page.font.size * scale) / scale, ..page.font }
+    let e = Editor.of(Paper { text: s.docs[i].editor.text.text(0, s.docs[i].editor.text.len()), looks: s.docs[i].editor.looks.clone(), links: s.docs[i].editor.links.clone() }, page)
+    e.fit(mut p.letters, page, right - left + std.f32.round(18.0 * scale), 1.0e9)
+    let (font, row) = (page.font, e.page.up + e.page.down)
+    let (words, from, count, (_, end)) = (Words.new(), e.page.margin, 1u64, e.size())
+    // What is above and below the text takes the first and the last row.
+    let above = if sheet.header == "" { 0.0 } else { row }
+    let room = bottom - top - above - (if sheet.footer == "" { 0.0 } else { row })
+    if room < row { return "ErrorFontTooBig" }
+    let time = win.local_time()
+    if !job.start(name) { return "CannotPrintError" }
+    while from < end {
+        if win.ended(dialog) { return "" }
+        let _ = win.Sys.set_title(win.Sys.control(dialog, 21), win.wide(s.texts.fill("CurrentPageNumber", [count])))
+        let to = e.edge(mut p.letters, from + room, false)
+        if to <= from { to = from + room }
+        let ok = job.page({ =>
+            e.top = from
+            e.h = to - from
+            p.print(job.dc, job.w, job.h, scale, { mut p =>
+                e.draw(mut p, left - e.page.side, top + above, Colors { back: 0, text: 0xFF000000, chosen: 0, link: 0xFF000000, line: 0xFF000000 }, false, false, false, mut words)
+                for (text, y) in [(sheet.header.clone(), top), (sheet.footer.clone(), bottom - row)] {
+                    let parts = caption(text, name, count, time)
+                    for (i, align) in [(0u64, pane.Align.Left), (1, .Middle), (2, .Right)] { p.text(parts[i], font, 0xFF000000, pane.rect(left / scale, y / scale, (right - left) / scale, row / scale), align) }
+                }
+            })
+            true
+        })
+        if !ok { return "CannotPrintError" }
+        from = to
+        count += 1
+    }
+    if job.send() { "" } else { "CannotPrintError" }
+}
+
+/// What is above or below a page: on the left, in the middle and on the right. `&` and a letter choose one of those or stand for something.
+fn caption(text: str, name: str, page: u64, time: [u16; 8]) -> [str; 3] needs { win.Sys } {
+    let (out, at, parts, i): ([str; 3], u64, Vec<str>, u64) = (["", "", ""], 1, text.split("&"), 1)
+    out[1].push(parts[0])
+    while i < parts.len() {
+        let part = parts[i].clone()
+        let n: u64 = 1
+        match if part == "" { '&' } else { part.byte(0) | 32 } {
+            'l' => at = 0
+            'c' => at = 1
+            'r' => at = 2
+            'f' => out[at].push(win.stem(name))
+            'p' => out[at].push("$page")
+            'd' => out[at].push(win.long_date(time))
+            't' => out[at].push(win.clock(time, true))
+            '&' => {
+                // Two of them stand for one.
+                out[at].push("&")
+                i += 1
+                part = if i < parts.len() { parts[i].clone() } else { "" }
+                n = 0
+            }
+            _ => n = 0
+        }
+        out[at].push(part[n..part.len()])
+        i += 1
+    }
+    out
+}

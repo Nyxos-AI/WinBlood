@@ -1,0 +1,236 @@
+/// The dialogs, and what follows from their answers.
+namespace notepad
+
+@derive(Eq)
+pub enum Question {
+    GoTo
+    /// A message below a title.
+    Say(str, str)
+    /// Whether to save a document that is about to be closed.
+    Save(u32)
+    /// Whether to make a file that isn't there.
+    Make(str)
+    /// Whether to save a document to a file in an encoding that loses letters.
+    Lose(u32, str, Encoding)
+    /// Whether to save a text with formats as Markdown, and that in another place, or as text, for which there can be a file and its encoding already.
+    Keep(u32, bool, Option<(str, Encoding)>)
+    /// Whether to show Markdown with its formats although some of it has none here.
+    Convert(u32)
+    /// Whether to keep changes to a document although another program has changed its file.
+    Both(u32)
+    /// A message why the file of a document can't be shown any more, which closes it.
+    Gone(u32, str)
+    /// Whether to do without formats.
+    Unformat
+    /// How large a new table is to be.
+    Table
+    /// What a link from here to there is to say, and where it leads.
+    Link(u64, u64)
+    /// Whether to open a link.
+    Follow(str)
+    /// Whether to open the file that a link leads to.
+    Read(str)
+    /// A message that a link leads to nothing that can be opened.
+    Refuse
+    /// Whose work is in here.
+    Thanks
+}
+
+fn State.ask(mut s: State, mut p: pane.Pane<Spot>, move q: Question) {
+    if s.dialog.is_none() { s.before = p.focus ?? .Text }
+    p.focus = .Some(match q { .GoTo | .Table => .Input(0), .Link(_, _) => .Input(if s.inputs[0].text == "" { 0 } else { 1 }), .Follow(_) | .Read(_) => .Answer(1), .Thanks => .Notices, _ => .Answer(0) })
+    if q is .GoTo | .Table { for k in 0..2u64 { s.inputs[k].select_all() } }
+    if q is .Follow(url) { s.inputs[0].set(url) }
+    s.dialog = .Some(move q)
+}
+
+fn State.draw_question(mut s: State, mut p: pane.Pane<Spot>) needs { win.Sys, pane.Ink } {
+    let q = s.dialog.clone() ?? { return }
+    let t = s.theme
+    // The boxes to write in: what is above them, and in them while they are empty.
+    let boxes: Vec<(str, str)> = match q {
+        .GoTo => [(s.texts.get("GoToLineDialogLineNumberLabel"), "1234")]
+        .Table => [(s.texts.get("NumberOfColumns"), ""), (s.texts.get("NumberOfRows"), "")]
+        .Link(_, _) => [(s.texts.get("LinkDialogDisplayTextboxHeader"), s.texts.get("LinkDialogDisplayTextboxPlaceholder")), (s.texts.get("LinkDialogAddressTextboxHeader"), s.texts.get("LinkDialogAddressTextboxPlaceholder"))]
+        _ => []
+    }
+    let body = std.num.max(boxes.len().to_f32() * 71.0 - 12.0, 0.0)
+    let ask = match q {
+        .GoTo => fluent.Ask { title: s.texts.get("GoToLineDialogTitle"), buttons: s.buttons(["GoToLineDialogGoToButton", "GoToLineDialogCancelButton"]), body, wide: 312.0 }
+        .Say(title, text) => fluent.Ask { title: title.clone(), text: text.clone(), buttons: s.buttons(["MessageDialogOKButtonTitle"]) }
+        .Save(id) => {
+            let i = s.index_of(id) ?? { return }
+            let name = if s.docs[i].path != "" { s.docs[i].path.clone() } else { s.docs[i].name(s.untitled) }
+            fluent.Ask { title: s.texts.get("NotepadName"), text: s.texts.name("SaveChangesPrompt", name), buttons: s.buttons(["SavePromptSaveButton", "SavePromptDontSaveButton", "MessageDialogCancelButtonTitle"]) }
+        }
+        .Make(path) => fluent.Ask { title: s.texts.get("NotepadName"), text: s.texts.name("FileNotFoundError", path), buttons: s.buttons(["MessageDialogYesButtonTitle", "MessageDialogNoButtonTitle"]) }
+        .Lose(_, path, _) => fluent.Ask { title: s.texts.get("NotepadName"), text: s.texts.name("SaveUnicodeAsANSIWarning", path), buttons: s.buttons(["MessageDialogOKButtonTitle", "MessageDialogCancelButtonTitle"]) }
+        .Keep(_, _, _) => fluent.Ask { title: s.texts.get("SaveMdForFormattingTitle"), text: s.texts.get("SaveMdForFormattingDescNormalPart"), bold: s.texts.get("SaveMdForFormattingDescBoldPart"), buttons: s.buttons(["SaveMdForFormattingButtonMd", "SaveMdForFormattingButtonTxt", "MessageDialogCancelButtonTitle"]) }
+        .Both(id) => fluent.Ask { title: s.texts.get("DlpRestoreConflictDialogTitle"), text: s.texts.name("DlpRestoreConflictPrompt", s.docs[s.index_of(id) ?? { return }].path), buttons: s.buttons(["DlpRestoreConflictDialogPrimary", "DlpRestoreConflictDialogSecondary", "DlpRestoreConflictDialogClose"]) }
+        .Gone(_, why) => fluent.Ask { title: s.texts.get("NotepadName"), text: why.clone(), buttons: s.buttons(["MessageDialogOKButtonTitle"]) }
+        .Convert(_) => fluent.Ask { title: s.texts.get("SwitchModeWarningTitle"), text: s.texts.get("SwitchModeWarningDescription"), buttons: s.buttons(["ContinueButtonText", "MessageDialogCancelButtonTitle"]) }
+        .Unformat => fluent.Ask { title: s.texts.get("TurnOffFormattingWarningTitle"), text: s.texts.get("TurnOffFormattingWarningDescription"), buttons: s.buttons(["TurnOffText", "MessageDialogCancelButtonTitle"]) }
+        .Table => fluent.Ask { title: s.texts.get("InsertTableText"), buttons: s.buttons(["InsertText", "MessageDialogCancelButtonTitle"]), first: if s.ready() { .Enter } else { .Waits }, body, wide: 272.0 }
+        .Link(_, _) => fluent.Ask { title: s.texts.get("LinkDialogTitle"), buttons: s.buttons(["LinkDialogInsertButton", "LinkDialogCancelButton"]), first: if s.ready() { .Enter } else { .Waits }, body, wide: 280.0 }
+        .Follow(url) => fluent.Ask { title: s.texts.get("UnsafeLinkAlertTitle"), text: s.texts.get("UnsafeLinkAlertDescription"), buttons: s.buttons(["UnsafeLinkOpenLink", "CancelText"]), first: .Plain, body: 28.0, wide: std.num.min(std.f32.ceil(p.width(url, fluent.CAPTION)), fluent.DIALOG_TEXT), smoke: false }
+        .Read(_) => fluent.Ask { title: s.texts.get("OpenLinkAsTextTitle"), text: s.texts.get("OpenLinkAsTextContent"), buttons: s.buttons(["MessageDialogOKButtonTitle", "CancelText"]), first: .Plain }
+        .Refuse => fluent.Ask { title: s.texts.get("UnsupportedLinkTitle"), text: s.texts.get("UnsupportedLinkContent"), buttons: s.buttons(["MessageDialogOKButtonTitle"]), first: .Plain }
+        .Thanks => fluent.Ask { title: s.texts.get("ThirdPartySoftwareAcknowledgments"), text: suite.NOTICES, buttons: s.buttons(["Close"]) }
+    }
+    if q is .Thanks { return t.scroll_dialog(mut p, ask, { smoke => .Dialog(smoke) }, mut s.notices, { part => .NoticeBar(part) }, .Some(.Notices)) }
+    t.dialog_box(mut p, ask, { smoke => .Dialog(smoke) }, { mut p, at =>
+        for k in 0..boxes.len() {
+            let y = at.y + k.to_f32() * 71.0
+            p.text(boxes[k].0, fluent.BODY, t.pick(0xFF000000, 0xFFFFFFFF), pane.rect(at.x, y, at.w, 20.0))
+            t.text_box(mut p, pane.rect(at.x, y + 27.0, at.w, 32.0), mut s.inputs[k], boxes[k].1, .Input(k), .ClearInput(k))
+        }
+        if q is .Follow(_) { s.draw_address(mut p, pane.rect(at.x, at.y + 13.0, at.w, 16.0)) }
+    })
+}
+
+/// Where the link leads. It can be selected, and a tip shows all of it if it is cut off.
+priv fn State.draw_address(mut s: State, mut p: pane.Pane<Spot>, at: pane.Rect) needs { pane.Ink } {
+    let (t, text, (a, b)) = (s.theme, s.inputs[0].text.clone(), s.inputs[0].chosen())
+    let _ = p.spot(at, .Address)
+    if a == b { p.text(text, fluent.CAPTION, t.text_secondary(), at) } else { s.inputs[0].draw(mut p, at, fluent.CAPTION, t.text_secondary(), true, t.accents[3]) }
+    if p.width(text, fluent.CAPTION) > at.w { if p.explains(.Address) is .Some(seen) { t.tip(mut p, .Address, seen, .Above, text) } }
+}
+
+priv fn State.buttons(mut s: State, names: [str]) -> Vec<(str, Spot)> needs { win.Sys } {
+    let out: Vec<(str, Spot)> = []
+    for i in 0..names.len { out.push((s.texts.get(names[i]), .Answer(i.to_u32()))) }
+    out
+}
+
+/// Does what a key is for while a dialog is open, if it is for anything but writing.
+fn State.dialog_key(mut s: State, code: u32, keys: win.Keys, mut p: pane.Pane<Spot>, w: win.Window) -> bool needs { All } {
+    let box: Option<u64> = if p.focus is .Some(.Input(k)) { .Some(k) } else { .None }
+    // Escape only hides the letters.
+    if s.keeps_tips(code) && code == 0x1B || p.focus == .Some(.Notices) && s.notices.key(code, s.now) { return true }
+    match code {
+        9u32 => {
+            p.step(keys.shift)
+            if p.focus is .Some(.Input(k)) { s.inputs[k].select_all() }
+        }
+        0x1Bu32 => s.answer(9, mut p, w)
+        _ if p.focus == .Some(.Address) && keys.ctrl && code is 0x41 | 0x43 => { let _ = s.inputs[0].press(code, keys, w.hwnd) }
+        13u32 if box.is_some() || p.focus == .Some(.Notices) => if s.ready() { s.answer(0, mut p, w) }
+        _ if s.dialog is .Some(.Save(_)) => for (id, _, key) in s.keyed_answers(p) {
+            if key != code { continue }
+            if id is .Answer(n) { s.answer(n, mut p, w) }
+            break
+        }
+        _ => return if box is .Some(k) { s.inputs[k].press(code, keys, w.hwnd) } else { true }
+    }
+    true
+}
+
+/// Goes on after a button was pressed, the first of which is 0. Any other number leaves everything as it is.
+fn State.answer(mut s: State, n: u32, mut p: pane.Pane<Spot>, w: win.Window) needs { All } {
+    let q = s.dialog.clone() ?? { return }
+    s.dialog = .None
+    p.focus = .Some(s.before)
+    match q {
+        .GoTo => if n == 0 {
+            let i = s.front
+            let line = std.num.parse_u64(s.inputs[0].text) ?? { return }
+            let at = s.docs[i].line_start(line) ?? { return s.ask(mut p, .Say(s.texts.get("LineNumberError"), s.texts.get("LineNumberOutOfRangeError"))) }
+            s.docs[i].editor.go(at, false)
+            s.docs[i].editor.reveal(mut p.letters)
+        }
+        .Table => if n == 0 { s.run(.AddTable(number_in(s.inputs[0]), number_in(s.inputs[1])), mut p, w) }
+        .Link(from, to) => if n == 0 {
+            let i = s.front
+            let url = s.inputs[1].text.clone()
+            s.docs[i].editor.put_link(mut p.letters, from, to, if s.inputs[0].text == "" { url.clone() } else { s.inputs[0].text.clone() }, url)
+            s.docs[i].editor.reveal(mut p.letters)
+        }
+        .Follow(url) => if n == 0 { win.launch(url) }
+        .Read(path) => if n == 0 { s.load(mut p, path, .None, true) }
+        .Both(id) => if n == 1 { for d in mut s.docs { if d.is_changed() { d.seen = written_at(d.path) } } } else if n == 2 { let _ = s.read_again(s.index_of(id) ?? { return }) }
+        .Gone(id, _) => {
+            if s.docs.len() == 1 { s.add(s.blank()) }
+            s.close(s.index_of(id) ?? { return })
+        }
+        .Say(_, _) | .Refuse | .Thanks => {}
+        .Unformat => if n == 0 { s.turn_formats(mut p) }
+        .Convert(id) => if n == 0 { s.convert(s.index_of(id) ?? { return }, false) }
+        .Save(id) => {
+            let i = s.index_of(id) ?? { return }
+            if n == 1 || n == 0 && s.save(i, false, mut p, w) { s.close(i) } else if s.dialog.is_none() { s.closing.clear() }
+            s.go_on(mut p)
+        }
+        .Keep(id, elsewhere, file) => {
+            let i = s.index_of(id) ?? { return }
+            let saved = if n > 1 { false } else if n == 1 && file is .Some((path, encoding)) { s.write(i, path, encoding, false, mut p) } else { s.save_as(i, elsewhere || n == 0, n == 0, mut p, w) }
+            if !saved { if s.dialog.is_none() { s.closing.clear() } } else if s.closing.contains(id) { s.close(i) }
+            s.go_on(mut p)
+        }
+        .Make(path) => if n == 0 {
+            if win.overwrite(path, []) { s.load(mut p, path) }
+        }
+        .Lose(id, path, encoding) => {
+            let i = s.index_of(id) ?? { return }
+            if n != 0 || !s.write(i, path, encoding, true, mut p) { s.closing.clear() } else if s.closing.contains(id) { s.close(i) }
+            s.go_on(mut p)
+        }
+    }
+}
+
+/// Whether everything is written that a dialog needs.
+priv fn State.ready(s: State) -> bool {
+    match s.dialog { .Some(.Table) => s.inputs[0].text != "" && s.inputs[1].text != "", .Some(.Link(_, _)) => s.inputs[1].text != "", _ => true }
+}
+
+/// Takes a letter for the box of a dialog, of which most are for numbers.
+fn State.type_input(mut s: State, k: u64, c: u16) {
+    let digit = c >= 0x30 && c <= 0x39
+    if !digit && !(s.dialog is .Some(.Link(_, _))) || !s.inputs[k].type(c) || s.dialog != .Some(.Table) { return }
+    let n = number_in(s.inputs[k])
+    let fits = std.num.clamp(n, 1, if k == 0 { 52 } else { 32767 })
+    if fits == n { return }
+    s.inputs[k].set("$fits")
+    s.inputs[k].caret = 0
+    s.inputs[k].anchor = 0
+}
+
+priv fn number_in(f: pane.Field) -> u32 { std.num.parse_u32(f.text) ?? 0 }
+
+/// Closes documents one after the other, and then the window if it is `leaving`.
+fn State.shut(mut s: State, move ids: Vec<u32>, leaving: bool, mut p: pane.Pane<Spot>) {
+    s.closing = move ids
+    s.leaving = leaving
+    s.go_on(mut p)
+}
+
+/// Asks before a link is followed: Windows opens addresses in the web and for mail, a file is read as text, and what is anything else stays shut.
+fn State.follow_link(mut s: State, mut p: pane.Pane<Spot>, link: str) needs { win.Sys } {
+    let url = win.address(link)
+    match url[0..url.find(":") ?? 0] {
+        "http" | "https" | "mailto" => s.ask(mut p, .Follow(url))
+        "file" => s.read_link(mut p, win.address_path(url))
+        "" if !url.starts_with("//") && s.docs[s.front].path != "" => s.read_link(mut p, win.full_path("${win.folder_of(s.docs[s.front].path)}${win.address_text(url)}"))
+        _ => s.ask(mut p, .Refuse)
+    }
+}
+
+priv fn State.read_link(mut s: State, mut p: pane.Pane<Spot>, path: str) needs { win.Sys } {
+    if win.Entry.at(path) is .Some(file) && file.attributes & 16 != 0 { return }
+    s.ask(mut p, .Read(path.clone()))
+}
+
+priv fn State.go_on(mut s: State, mut p: pane.Pane<Spot>) {
+    if s.closing.is_empty() || s.dialog.is_some() { return }
+    while s.closing.len() > 0 {
+        let id = s.closing[0]
+        if s.index_of(id) is .Some(i) {
+            if s.docs[i].is_changed() {
+                s.front = i
+                return s.ask(mut p, .Save(id))
+            }
+            s.close(i)
+        }
+        let _ = s.closing.remove(0) ?? { return }
+    }
+    if s.leaving { s.over = true }
+}

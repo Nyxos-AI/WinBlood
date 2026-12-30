@@ -1,0 +1,212 @@
+/// The text of a document and where its lines are, quick to change anywhere.
+namespace notepad
+
+/// Where a line starts, in bytes and in pixels.
+@derive(Copy, Eq)
+pub struct Line { start: u32, top: u32 }
+
+/// UTF-8 in which `\n` ends a line. Text and lines each have a gap where they were changed last, and lines behind theirs are measured from the end, so that typing moves nothing.
+pub struct Buffer {
+    priv bytes: Vec<u8> = []
+    priv gap: u64 = 0
+    priv rest: u64 = 0
+    priv lines: Vec<Line> = []
+    priv line_gap: u64 = 0
+    priv line_rest: u64 = 0
+    /// How high all lines are together.
+    height: u32 = 0
+    /// How many characters it has, as Windows counts them.
+    units: u64 = 0
+}
+
+/// Takes over valid UTF-8. All lines are `tall`.
+pub fn Buffer.new(move text: Vec<u8>, tall: u32) -> Buffer {
+    let b = Buffer { units: units_in(text) }
+    b.lines.push(Line { start: 0, top: 0 })
+    let n = text.len()
+    let i: u64 = 0
+    while i < n {
+        i = std.bytes.find_byte(text, i, n, 10)
+        if i == n { break }
+        i += 1
+        b.lines.push(Line { start: i.to_u32(), top: b.lines.len().to_u32() * tall })
+    }
+    b.height = b.lines.len().to_u32() * tall
+    b.gap = n
+    b.rest = n
+    b.line_gap = b.lines.len()
+    b.line_rest = b.line_gap
+    b.bytes = move text
+    b
+}
+
+pub fn Buffer.len(b: Buffer) -> u64 { b.bytes.len() - (b.rest - b.gap) }
+pub fn Buffer.line_count(b: Buffer) -> u64 { b.lines.len() - (b.line_rest - b.line_gap) }
+
+/// Where a line starts, or where the text ends if there is none.
+pub fn Buffer.line(b: Buffer, i: u64) -> Line {
+    if i < b.line_gap { return b.lines[i] }
+    let k = i + b.line_rest - b.line_gap
+    if k >= b.lines.len() { return Line { start: b.len().to_u32(), top: b.height } }
+    Line { start: b.len().to_u32() - b.lines[k].start, top: b.height - b.lines[k].top }
+}
+
+/// Where a line starts, in bytes.
+pub fn Buffer.start(b: Buffer, i: u64) -> u64 { b.line(i).start.to_u64() }
+
+/// Where a line ends, in front of its `\n`.
+pub fn Buffer.end_of(b: Buffer, i: u64) -> u64 {
+    if i + 1 < b.line_count() { b.start(i + 1) - 1 } else { b.len() }
+}
+
+/// The line a byte is in.
+pub fn Buffer.line_at(b: Buffer, at: u64) -> u64 { b.last_line({ l => l.start.to_u64() <= at }) }
+/// The line at a height.
+pub fn Buffer.line_below(b: Buffer, y: u32) -> u64 { b.last_line({ l => l.top <= y }) }
+
+priv fn Buffer.last_line(b: Buffer, holds: (Line) -> bool) -> u64 {
+    let (low, high) = (0u64, b.line_count())
+    while low + 1 < high {
+        let middle = (low + high) / 2
+        if holds(b.line(middle)) { low = middle } else { high = middle }
+    }
+    low
+}
+
+pub fn Buffer.byte(b: Buffer, at: u64) -> u8 { if at < b.gap { b.bytes[at] } else { b.bytes[at + b.rest - b.gap] } }
+
+/// A part of the text.
+pub fn Buffer.text(b: Buffer, from: u64, to: u64) -> str {
+    let out = std.bytes.Bytes.with_capacity(to - from)
+    if from < b.gap { out.push_bytes(b.bytes[from..std.num.min(to, b.gap)]) }
+    if to > b.gap { out.push_bytes(b.bytes[std.num.max(from, b.gap) + b.rest - b.gap..to + b.rest - b.gap]) }
+    std.bytes.Bytes.into_str(move out) ?? ""
+}
+
+/// Where some characters behind `at` end.
+pub fn Buffer.soon(b: Buffer, at: u64) -> u64 {
+    let to = std.num.min(at + 41, b.len())
+    while to < b.len() && b.byte(to) & 0xC0 == 0x80 { to += 1 }
+    to
+}
+
+/// All of the text, in one piece.
+pub fn Buffer.whole(mut b: Buffer) -> [u8] {
+    b.gather(b.len())
+    b.bytes[0..b.gap]
+}
+
+/// Moves the gap to `at`.
+priv fn Buffer.gather(mut b: Buffer, at: u64) {
+    if at < b.gap {
+        let n = b.gap - at
+        b.bytes.copy_within(b.rest - n, at, n)
+        b.gap -= n
+        b.rest -= n
+    } else if at > b.gap {
+        let n = at - b.gap
+        b.bytes.copy_within(b.gap, b.rest, n)
+        b.gap += n
+        b.rest += n
+    }
+}
+
+/// Replaces a part of the text and tells which lines are new or changed. Those have to be measured again.
+pub fn Buffer.replace(mut b: Buffer, from: u64, to: u64, with: str) -> (u64, u64) {
+    let (first, last) = (b.line_at(from), b.line_at(to))
+    let came: [u8] = with
+    b.gather(from)
+    b.units -= units_in(b.bytes[b.rest..b.rest + to - from])
+    b.units += units_in(came)
+    // What follows is measured from the end, so nothing else changes with the length.
+    b.part_lines(first + 1)
+    let top = b.lines[first].top
+    let after = b.line(last + 1).top
+    b.height -= after - top
+    b.line_rest += last - first
+    b.rest += to - from
+    if came.len > b.rest - b.gap {
+        // A list that grows on its own doubles.
+        let more = came.len + std.num.max(b.len() / 16, 4096)
+        let all = std.bytes.Bytes.with_capacity(b.bytes.len() + more)
+        all.push_bytes(b.bytes[0..b.gap])
+        all.push_bytes(Vec.filled(b.rest - b.gap + more, 0u8))
+        all.push_bytes(b.bytes[b.rest..b.bytes.len()])
+        b.bytes = all.into_vec()
+        b.rest += more
+    }
+    b.bytes.copy_from_slice(b.gap, came, 0, came.len)
+    b.gap += came.len
+    let n: u64 = 0
+    for i in 0..came.len {
+        if came[i] != 10 { continue }
+        n += 1
+        if b.line_gap == b.line_rest { b.widen_lines() }
+        b.lines[b.line_gap] = Line { start: (from + i + 1).to_u32(), top }
+        b.line_gap += 1
+    }
+    (first, first + n + 1)
+}
+
+/// Says how high a line is.
+pub fn Buffer.set_height(mut b: Buffer, i: u64, h: u32) {
+    let old = b.line(i + 1).top - b.line(i).top
+    if old == h { return }
+    b.part_lines(i + 1)
+    b.height = b.height - old + h
+}
+
+/// Moves the gap between lines in front of line `to`.
+priv fn Buffer.part_lines(mut b: Buffer, to: u64) {
+    let n = b.len().to_u32()
+    while b.line_gap > to {
+        b.line_gap -= 1
+        b.line_rest -= 1
+        let l = b.lines[b.line_gap]
+        b.lines[b.line_rest] = Line { start: n - l.start, top: b.height - l.top }
+    }
+    while b.line_gap < to {
+        let l = b.lines[b.line_rest]
+        b.lines[b.line_gap] = Line { start: n - l.start, top: b.height - l.top }
+        b.line_gap += 1
+        b.line_rest += 1
+    }
+}
+
+priv fn Buffer.widen_lines(mut b: Buffer) {
+    let (old, more) = (b.lines.len(), std.num.max(b.lines.len() / 16, 64))
+    b.lines.append_copy(Vec.filled(more, Line { start: 0, top: 0 }))
+    let i = old
+    while i > b.line_rest {
+        i -= 1
+        b.lines[i + more] = b.lines[i]
+    }
+    b.line_rest += more
+}
+
+/// How many UTF-16 units a text has.
+@overflow(wrap)
+pub fn units_in(text: [u8]) -> u64 {
+    let (n, at) = (0u64, 0u64)
+    while at + 16 <= text.len {
+        let c = std.simd.u8x16.load_slice(text, at)
+        n += (c & 0xC0 != 0x80).bitmask().popcount().to_u64() + (c >= 0xF0).bitmask().popcount().to_u64()
+        at += 16
+    }
+    for c in text[at..] { n += (if c & 0xC0 != 0x80 { 1u64 } else { 0u64 }) + if c >= 0xF0 { 1u64 } else { 0u64 } }
+    n
+}
+
+/// Measures all lines.
+pub fn Buffer.measure(mut b: Buffer, p: Page, mut l: pane.Letters, looks: [Look]) needs { pane.Ink } {
+    b.gather(b.len())
+    b.part_lines(b.line_count())
+    let (top, most) = (0u32, 0u32)
+    for i in 0..b.line_gap {
+        let end = if i + 1 < b.line_gap { b.lines[i + 1].start.to_u64() - 1 } else { b.gap }
+        b.lines[i].top = top
+        let start = b.lines[i].start.to_u64()
+        top += if looks.len == 0 && p.is_tall(b.bytes[start..end]) { p.tall() } else { p.high(mut l, b.bytes[start..end], b.bytes[end..b.soon(end)], looks, i, mut most) }
+    }
+    b.height = top
+}

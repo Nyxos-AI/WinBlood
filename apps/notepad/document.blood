@@ -1,0 +1,154 @@
+/// An open document.
+namespace notepad
+
+const UNREAD: u64 = std.u64.MAX
+
+pub struct Document {
+    id: u32
+    editor: Editor
+    wraps: bool = true
+    /// The file it is in, or `""`.
+    path: str = ""
+    /// When that was written last, as far as it is known, or 0. It is [[UNREAD]] if it could not be read again.
+    seen: u64 = 0
+    encoding: Encoding = .Utf8
+    end: LineEnd = .Windows
+    /// Whether it is Markdown, and shows as it is written.
+    markdown: bool = false
+    syntax: bool = false
+    /// The Markdown its editor was made from, and how often it had been changed then.
+    source: Option<str> = .None
+    sourced: u64 = 0
+    /// Whether it is read from right to left, and the signs that control writing show.
+    back: bool = false
+    signs: bool = false
+    /// Whether its spelling is checked, if the user said so.
+    checks: Option<bool> = .None
+    scroll: fluent.Scroll = fluent.Scroll {}
+    /// How often it had been changed when its text was kept.
+    kept: Option<u64> = .None
+}
+
+/// How long it follows the wheel, in milliseconds.
+const GLIDE: f32 = 280.0
+
+/// What of its page is at the top `now`, on the way to where the wheel has turned it.
+fn Document.passes(d: Document, now: u64) -> f32 {
+    let left = 1.0 - (now - d.scroll.at).to_f32() / GLIDE
+    if left <= 0.0 || d.scroll.to != d.editor.top { return d.editor.top }
+    std.f32.round(d.scroll.to + (d.scroll.from - d.scroll.to) * left)
+}
+
+/// What of a notch the wheel has turned, how many notches have come without a rest, when the last of them did, whether it went up, and when the page was at its top last.
+@derive(Copy)
+struct Wheel { part: f32 = 0.0, quick: u32 = 0, at: u64 = 0, up: bool = false, left: u64 = 0 }
+
+/// How many rows a notch turns now, if one alone turns `rows`.
+fn Wheel.turn(mut w: Wheel, rows: f32, up: bool, moves: bool, now: u64) -> f32 {
+    let rests = now - w.at >= 900 && (up != w.up || !moves)
+    w.quick = if rests { 0 } else { w.quick + 1 }
+    if !rests { w.at = now }
+    w.up = up
+    if w.quick > 10 { rows * 2.0 } else if w.quick > 5 { rows + 1.0 } else { rows }
+}
+
+/// Its text as it is in a file for Markdown or one for text.
+pub fn Document.written(d: Document, markdown: bool) -> str {
+    if markdown || !d.is_rich() { return d.kept_text() }
+    plain(if d.syntax { read_markdown(d.kept_text()).text } else { d.editor.text.text(0, d.editor.text.len()) })
+}
+
+/// Its text with all of its formats.
+fn Document.kept_text(d: Document) -> str {
+    let e = d.editor
+    let text = e.text.text(0, e.text.len())
+    if e.looks.is_empty() { return text }
+    if d.source is .Some(source) { if d.sourced == e.changes { return source.clone() } }
+    if d.markdown || d.is_formatted() { write_markdown(text, e.looks, e.links) } else { plain(text) }
+}
+
+/// Makes an editor for its text.
+pub fn Document.show_as(mut d: Document, text: str, syntax: bool, page: Page) {
+    let changes = d.editor.changes + 1
+    d.syntax = syntax
+    d.editor = if syntax { Editor.new(std.bytes.of_str(text), page) } else { Editor.of(read_markdown(text), page) }
+    d.editor.changes = changes
+    d.source = .Some(text.clone())
+    d.sourced = changes
+}
+
+/// Which of the `KINDS` its file is. Others are for programs to read.
+pub fn Document.kind(d: Document) -> Option<str> {
+    let ending = win.extension(d.path).lower()
+    if ending == "" { return .Some(KINDS[if d.markdown { 1u64 } else { 0 }]) }
+    for kind in KINDS { if kind.split(" / ").contains(ending) { return .Some(kind.clone()) } }
+    .None
+}
+
+/// Whether misspelt words are marked.
+pub fn Document.is_checked(d: Document, s: Settings) -> bool { d.checks ?? (s.checks && if d.kind() is .Some(kind) { !s.unchecked.contains(kind) } else { false }) }
+
+/// The name of the file, or how the text begins.
+pub fn Document.title(d: Document, untitled: str) -> str {
+    if d.path != "" { return win.file_name(d.path) }
+    let (text, out) = (d.editor.text.text(0, std.num.min(d.editor.text.end_of(0), 1024)).trim(), "")
+    let (i, n) = (0u64, 0u64)
+    while i < text.len() {
+        let from = i
+        i += 1
+        while i < text.len() && text.byte(i) & 0xC0 == 0x80 { i += 1 }
+        let letter = text[from..i]
+        if "<>:\"/\\?*".contains(letter) { continue }
+        n += units_in(std.bytes.of_str(letter))
+        if n > 35 { break }
+        out.push(letter)
+    }
+    if out.trim() == "" { untitled.clone() } else { out.trim() }
+}
+
+/// The name for its file, also if it has none yet.
+pub fn Document.name(d: Document, untitled: str) -> str { if d.path != "" { win.file_name(d.path) } else { "${d.title(untitled)}${ending(d.markdown)}" } }
+
+fn ending(markdown: bool) -> str { if markdown { ".md" } else { ".txt" } }
+
+/// Whether it shows with formats or as Markdown is written.
+pub fn Document.is_rich(d: Document) -> bool { d.markdown || d.is_formatted() }
+
+/// Whether it is a text that got formats, which its file can't keep. It stays one without them.
+pub fn Document.is_formatted(d: Document) -> bool { !d.markdown && (d.syntax || !d.editor.looks.is_empty()) }
+
+/// Whether there is something to lose.
+pub fn Document.is_changed(d: Document) -> bool { d.editor.is_changed() && (d.path != "" || d.editor.text.len() > 0) }
+
+/// The line and column where the caret is, or where what is selected ends, from 1 on, as Windows counts letters. What breaks a line inside of a paragraph counts too.
+pub fn Document.caret(d: Document) -> (u64, u64) {
+    let e = d.editor
+    let (_, at) = e.last_picked()
+    let line = e.text.line_at(at)
+    let before = e.text.text(e.text.start(line), at)
+    let breaks: u64 = 0
+    if !e.looks.is_empty() {
+        for i in 0..at { if e.text.byte(i) == 11 { breaks += 1 } }
+        for part in before.split(BREAK) { before = part.clone() }
+    }
+    (line + breaks + 1, units_in(std.bytes.of_str(before)) + if e.at.beyond { 2 } else { 1 })
+}
+
+/// Where the line with a number begins, if there is one.
+pub fn Document.line_start(d: Document, n: u64) -> Option<u64> {
+    let e = d.editor
+    let line = 1u64
+    if n <= 1 { return .Some(0) }
+    if e.looks.is_empty() { return if n <= e.text.line_count() { .Some(e.text.start(n - 1)) } else { .None } }
+    for i in 0..e.text.len() {
+        if e.text.byte(i) is 10 | 11 { line += 1 }
+        if line == n { return .Some(i + 1) }
+    }
+    .None
+}
+
+/// How many letters are selected and how many there are, as Windows counts them: in front of what a link says stands where it leads.
+pub fn Document.count(d: Document) -> (u64, u64) {
+    let (from, to) = d.editor.last_picked()
+    (units_in(std.bytes.of_str(d.editor.text.text(from, to))) + d.editor.hidden(from, to), d.editor.text.units + d.editor.hidden(0, d.editor.text.len()))
+}

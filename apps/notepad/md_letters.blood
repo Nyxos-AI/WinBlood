@@ -1,0 +1,392 @@
+/// Reads Markdown inside of paragraphs: styles and links.
+namespace notepad
+
+/// A part of a text: letters with one look, or `n` signs that may turn out to mark a style.
+priv struct Node { text: str, style: u8 = 0, link: u32 = 0, sign: u8 = 0, n: u64 = 0, all: u64 = 0, opens: bool = false, closes: bool = false }
+
+/// A `[` that a link may start with: its node, where the text behind it starts, and whether it is for an image.
+@derive(Copy)
+priv struct Bracket { node: u64, at: u64, image: bool, usable: bool }
+
+priv fn Node.is_style(n: Node) -> bool { n.sign is '*' | '_' | '~' }
+
+/// Reads the text of a line, and what its letters look like into `look`.
+fn Reader.letters(mut r: Reader, text: str, mut look: Look) {
+    let nodes: Vec<Node> = []
+    let brackets: Vec<Bracket> = []
+    let (i, n) = (0u64, text.len())
+    while i < n {
+        let c = text.byte(i)
+        let rest = text[i..n]
+        i += 1
+        match c {
+            '\\' => if i < n && is_sign(text.byte(i)) {
+                add_text(mut nodes, text[i..i + 1].clone())
+                i += 1
+            } else if i < n && text.byte(i) == 10 { add_text(mut nodes, "  ") } else { add_text(mut nodes, "\\") }
+            10u8 => {
+                // Two spaces in front of it make it a break that Markdown keeps.
+                let k = nodes.len()
+                if k > 0 && nodes[k - 1].sign == 0 && nodes[k - 1].style == 0 {
+                    let kept = nodes[k - 1].text.trim_end()
+                    if nodes[k - 1].text.len() > kept.len() + 1 { kept.push("  ") }
+                    nodes[k - 1].text = kept
+                }
+                add_text(mut nodes, BREAK.clone())
+            }
+            '`' => {
+                let k = repeats(rest, '`')
+                let end = code_end(text, i - 1 + k, k)
+                if end == 0 { add_text(mut nodes, rest[0..k].clone()) } else { nodes.push(Node { text: text[i - 1..end].clone().replace("\n", " "), style: RAW }) }
+                i = if end == 0 { i - 1 + k } else { end }
+            }
+            '*' | '_' | '~' => {
+                let k = repeats(rest, c)
+                let (from, to) = (i - 1, i - 1 + k)
+                // The signs of struck out text are nothing beside others.
+                while c != '~' && from > 0 && text.byte(from - 1) == '~' { from -= 1 }
+                while c != '~' && to < n && text.byte(to) == '~' { to += 1 }
+                let (before, after) = (sort_before(text, from), sort_at(text, to))
+                let left = after != .Space && (after == .Letter || before != .Letter)
+                let right = before != .Space && (before == .Letter || after != .Letter)
+                i += k - 1
+                if c == '~' && k > 2 { add_text(mut nodes, rest[0..k].clone()) } else {
+                    nodes.push(Node { text: "", sign: c, n: k, all: k, opens: left && (c != '_' || !right || before == .Sign), closes: right && (c != '_' || !left || after == .Sign) })
+                }
+            }
+            '[' | '!' if c == '[' || i < n && text.byte(i) == '[' => {
+                let image = c == '!'
+                if image { i += 1 }
+                brackets.push(Bracket { node: nodes.len(), at: i, image, usable: true })
+                nodes.push(Node { text: if image { "![" } else { "[" }, sign: '[' })
+            }
+            ']' => {
+                let b = brackets.pop() ?? {
+                    add_text(mut nodes, "]")
+                    continue
+                }
+                let found: Option<(str, u64)> = if b.usable { r.target(text, i, text[b.at..i - 1]) } else { .None }
+                let (url, end) = found ?? {
+                    nodes[b.node].sign = 0
+                    add_text(mut nodes, "]")
+                    continue
+                }
+                i = end
+                if b.image {
+                    nodes.truncate(b.node)
+                    nodes.push(Node { text: text[b.at - 2..end].clone().replace("\n", " "), style: RAW })
+                    r.out.lost = true
+                    continue
+                }
+                emphasize(mut nodes, b.node + 1)
+                if b.node + 1 == nodes.len() { nodes.push(Node { text: url.clone() }) }
+                nodes[b.node] = Node { text: "" }
+                r.out.links.push(move url)
+                for k in b.node + 1..nodes.len() { nodes[k].link = r.out.links.len().to_u32() }
+                for k in 0..brackets.len() { if !brackets[k].image { brackets[k].usable = false } }
+            }
+            '<' => {
+                if address(rest) is .Some((url, end)) {
+                    r.out.links.push(url.clone())
+                    nodes.push(Node { text: rest[1..end - 1].clone(), link: r.out.links.len().to_u32() })
+                    i += end - 1
+                    continue
+                }
+                let end = tag_end(rest) ?? {
+                    add_text(mut nodes, "<")
+                    continue
+                }
+                i += end - 1
+                let tag = rest[0..end].lower()
+                match tag {
+                    "<br>" | "<br/>" | "<br />" => {
+                        if tag != "<br />" { r.out.lost = true }
+                        add_text(mut nodes, if look.kind == .Cell { BREAK.clone() } else { "  $BREAK" })
+                    }
+                    "<b>" | "<i>" | "<del>" => nodes.push(Node { text: rest[0..end].clone(), sign: '<' })
+                    _ => {
+                        let start: Option<u64> = .None
+                        if tag is "</b>" | "</i>" | "</del>" { for k in 0..nodes.len() { if nodes[k].sign == '<' && nodes[k].text.lower() == tag.replace("/", "") { start = .Some(k) } } }
+                        if start is .Some(k) {
+                            nodes[k] = Node { text: "" }
+                            for j in k..nodes.len() { nodes[j].style |= match tag { "</b>" => STRONG, "</i>" => ITALIC, _ => STRIKE } }
+                        } else {
+                            nodes.push(Node { text: rest[0..end].clone().replace("\n", " "), style: RAW })
+                            r.out.lost = true
+                        }
+                    }
+                }
+            }
+            '&' => {
+                let (letter, end) = entity(rest) ?? {
+                    add_text(mut nodes, "&")
+                    continue
+                }
+                if letter == "" { nodes.push(Node { text: rest[0..end].clone(), style: RAW }) } else { add_text(mut nodes, move letter) }
+                i += end - 1
+            }
+            _ => {
+                while i < n && (text.byte(i) >= 0x80 || text.byte(i) == ' ' || is_alnum(text.byte(i))) { i += 1 }
+                add_text(mut nodes, text[i - (rest.len() - (n - i))..i].clone())
+            }
+        }
+    }
+    emphasize(mut nodes, 0)
+    let at: u64 = 0
+    for node in nodes {
+        let part = if node.is_style() { signs(node) } else { node.text.clone() }
+        look.add(at, part.len(), if node.sign == '<' { RAW } else { node.style }, node.link)
+        at += part.len()
+        r.out.text.push(part)
+    }
+}
+
+/// Adds letters without a look of their own.
+priv fn add_text(mut nodes: Vec<Node>, move text: str) {
+    let k = nodes.len()
+    if k > 0 && nodes[k - 1].sign == 0 && nodes[k - 1].style == 0 && nodes[k - 1].link == 0 { nodes[k - 1].text.push(text) } else { nodes.push(Node { text }) }
+}
+
+/// The signs that are left of those that could have marked a style.
+priv fn signs(node: Node) -> str {
+    let out = ""
+    for _ in 0..node.n { out.push(std.text.from_utf8_slice([node.sign]) ?? "") }
+    out
+}
+
+/// Finds out which signs from `from` on belong together, and gives what is between them its style.
+priv fn emphasize(mut nodes: Vec<Node>, from: u64) {
+    let c = from
+    while c < nodes.len() {
+        if !nodes[c].is_style() || !nodes[c].closes || nodes[c].n == 0 {
+            c += 1
+            continue
+        }
+        let sign = nodes[c].sign
+        let start: Option<u64> = .None
+        let o = c
+        while o > from && start.is_none() {
+            o -= 1
+            if nodes[o].sign != sign || !nodes[o].opens || nodes[o].n == 0 { continue }
+            let fits = if sign == '~' { nodes[o].n == nodes[c].n } else { !(nodes[o].closes || nodes[c].opens) || (nodes[o].all + nodes[c].all) % 3 != 0 || nodes[o].all % 3 == 0 }
+            if fits { start = .Some(o) }
+        }
+        if start is .Some(o) {
+            let k = if sign == '~' { nodes[c].n } else if nodes[o].n > 1 && nodes[c].n > 1 { 2 } else { 1 }
+            for j in o + 1..c {
+                nodes[j].style |= if sign == '~' { STRIKE } else if k == 2 { STRONG } else { ITALIC }
+                nodes[j].opens = false
+                nodes[j].closes = false
+            }
+            nodes[o].n -= k
+            nodes[c].n -= k
+        } else { c += 1 }
+    }
+    for k in from..nodes.len() {
+        nodes[k].opens = false
+        nodes[k].closes = false
+    }
+}
+
+/// Where a link leads whose text ends in front of `at`, and where it ends itself.
+priv fn Reader.target(r: Reader, text: str, at: u64, name: str) -> Option<(str, u64)> {
+    let n = text.len()
+    if at < n && text.byte(at) == '(' {
+        let i = skip(text, at + 1)
+        if i < n && text.byte(i) == ')' { return .None }
+        if destination(text, i) is .Some((url, end)) {
+            i = skip(text, end)
+            if i > end && title(text, i) is .Some(after) { i = skip(text, after) }
+            if i < n && text.byte(i) == ')' { return .Some((url, i + 1)) }
+        }
+    }
+    let (key, end) = (key_of(name), at)
+    if at < n && text.byte(at) == '[' {
+        let to = text.find_from("]", at) ?? n
+        if to < n {
+            if to > at + 1 { key = key_of(text[at + 1..to]) }
+            end = to + 1
+        }
+    }
+    let url = r.names.get(key) ?? { return .None }
+    .Some((url, end))
+}
+
+/// Names are the same in other cases and with other spaces.
+priv fn key_of(name: str) -> str { std.text.join([w.clone() for w in name.replace("\n", " ").replace("\t", " ").lower().split(" ") if w != ""], " ") }
+
+/// The name of a link that a paragraph starts with the definition of, where it leads and where the definition ends.
+fn definition(text: str) -> Option<(str, str, u64)> {
+    let to: u64 = 1
+    while to < text.len() && text.byte(to) != ']' { to += if text.byte(to) == '\\' { 2 } else { 1 } }
+    if to + 1 >= text.len() || text.byte(to + 1) != ':' || text[1..to].trim() == "" { return .None }
+    let (url, end) = destination(text, skip(text, to + 2)) ?? { return .None }
+    let last = end_of_line(text, end)
+    if title(text, skip(text, end)) is .Some(after) && skip(text, end) > end && text[after..end_of_line(text, after)].trim() == "" { return .Some((key_of(text[1..to]), url, end_of_line(text, after))) }
+    if text[end..last].trim() == "" { .Some((key_of(text[1..to]), url, last)) } else { .None }
+}
+
+priv fn end_of_line(text: str, from: u64) -> u64 { text.find_from("\n", from) ?? text.len() }
+
+/// Goes on behind spaces.
+priv fn skip(text: str, from: u64) -> u64 {
+    let i = from
+    while i < text.len() && text.byte(i) is ' ' | 9 | 10 { i += 1 }
+    i
+}
+
+/// An address in the text, and where it ends.
+priv fn destination(text: str, from: u64) -> Option<(str, u64)> {
+    let (i, n) = (from, text.len())
+    if i >= n { return .None }
+    if text.byte(i) == '<' {
+        i += 1
+        while i < n && text.byte(i) != '>' {
+            if text.byte(i) is '<' | 10 { return .None }
+            i += if text.byte(i) == '\\' { 2 } else { 1 }
+        }
+        return if i >= n { .None } else { .Some((unescape(text[from + 1..i]), i + 1)) }
+    }
+    let depth: u64 = 0
+    while i < n && text.byte(i) > 32 {
+        let c = text.byte(i)
+        if c == '(' { depth += 1 }
+        if c == ')' {
+            if depth == 0 { break }
+            depth -= 1
+        }
+        i = std.num.min(i + if c == '\\' { 2 } else { 1 }, n)
+    }
+    if i == from || depth > 0 { .None } else { .Some((unescape(text[from..i]), i)) }
+}
+
+/// Where a title in quotes ends.
+priv fn title(text: str, from: u64) -> Option<u64> {
+    if from >= text.len() { return .None }
+    let end: u8 = match text.byte(from) { '"' => '"', '\'' => '\'', '(' => ')', _ => return .None }
+    let i = from + 1
+    while i < text.len() && text.byte(i) != end { i += if text.byte(i) == '\\' { 2 } else { 1 } }
+    if i < text.len() { .Some(i + 1) } else { .None }
+}
+
+/// A text without what keeps signs from having a meaning.
+priv fn unescape(text: str) -> str {
+    let (out, i) = ("", 0u64)
+    while i < text.len() {
+        let from = i
+        if text.byte(i) == '\\' && i + 1 < text.len() && is_sign(text.byte(i + 1)) {
+            out.push(text[i + 1..i + 2])
+            i += 2
+            continue
+        }
+        if text.byte(i) == '&' && entity(text[i..text.len()]) is .Some((letter, n)) && letter != "" {
+            out.push(letter)
+            i += n
+            continue
+        }
+        i += 1
+        while i < text.len() && text.byte(i) & 0xC0 == 0x80 { i += 1 }
+        out.push(text[from..i])
+    }
+    out
+}
+
+/// Where code that starts with `k` ticks in front of `from` ends, or 0.
+fn code_end(text: str, from: u64, k: u64) -> u64 {
+    let i = from
+    while i < text.len() {
+        let m = repeats(text[i..text.len()], '`')
+        if m == k { return i + k }
+        i = text.floor_char_boundary(i + std.num.max(m, 1))
+        while i < text.len() && text.byte(i) != '`' { i += 1 }
+    }
+    0
+}
+
+/// Where the address in `<` and `>` leads that a text starts with, and where it ends.
+priv fn address(text: str) -> Option<(str, u64)> {
+    let end = text.find(">") ?? { return .None }
+    let inner = text[1..end]
+    for c in [" ", "<", "\n", "\t"] { if inner.contains(c) { return .None } }
+    let i: u64 = 0
+    while i < inner.len() && (is_alnum(inner.byte(i)) || inner.byte(i) is '+' | '.' | '-') { i += 1 }
+    if i > 1 && i < 33 && i < inner.len() && inner.byte(i) == ':' && !(inner.byte(0) >= '0' && inner.byte(0) <= '9') { return .Some((text[1..end].clone(), end + 1)) }
+    let at = inner.find("@") ?? { return .None }
+    if at == 0 || at + 1 == inner.len() || inner.contains(":") || inner.contains("/") { .None } else { .Some(("mailto:$inner", end + 1)) }
+}
+
+/// Where the tag or comment of HTML ends that a text starts with.
+fn tag_end(rest: str) -> Option<u64> {
+    let n = rest.len()
+    for (start, end) in [("<!--", "-->"), ("<?", "?>"), ("<!", ">")] { if rest.starts_with(start) { return if (try rest.find(end)) is .Ok(at) { .Some(at + end.len()) } else { .None } } }
+    let i: u64 = if rest.starts_with("</") { 2 } else { 1 }
+    if i >= n || rest.byte(i) >= '0' && rest.byte(i) <= '9' || !is_alnum(rest.byte(i)) { return .None }
+    while i < n && (is_alnum(rest.byte(i)) || rest.byte(i) == '-') { i += 1 }
+    if i < n && !(rest.byte(i) is ' ' | 9 | 10 | '/' | '>') { return .None }
+    while i < n && rest.byte(i) != '>' {
+        if rest.byte(i) == '<' { return .None }
+        if rest.byte(i) is '"' | '\'' {
+            let quote = rest.byte(i)
+            i += 1
+            while i < n && rest.byte(i) != quote { i += 1 }
+        }
+        i += 1
+    }
+    if i < n { .Some(i + 1) } else { .None }
+}
+
+const NAMES: str = " amp=& lt=< gt=> quot=\" apos=' nbsp=\u{A0} copy=© reg=® trade=™ hellip=… ndash=– mdash=— lsquo=‘ rsquo=’ sbquo=‚ ldquo=“ rdquo=” bdquo=„ laquo=« raquo=» euro=€ pound=£ yen=¥ cent=¢ sect=§ para=¶ middot=· bull=• deg=° plusmn=± times=× divide=÷ frac12=½ frac14=¼ frac34=¾ sup1=¹ sup2=² sup3=³ micro=µ iexcl=¡ iquest=¿ larr=← uarr=↑ rarr=→ darr=↓ harr=↔ ne=≠ le=≤ ge=≥ infin=∞ minus=− auml=ä ouml=ö uuml=ü Auml=Ä Ouml=Ö Uuml=Ü szlig=ß eacute=é egrave=è ecirc=ê euml=ë agrave=à acirc=â aacute=á aring=å atilde=ã aelig=æ ccedil=ç iacute=í igrave=ì icirc=î iuml=ï ntilde=ñ oacute=ó ograve=ò ocirc=ô otilde=õ oslash=ø uacute=ú ugrave=ù ucirc=û "
+
+/// The letter that a text starts with the name or number of, and where that ends. Without a letter if it isn't known.
+fn entity(text: str) -> Option<(str, u64)> {
+    let end = text.find(";") ?? { return .None }
+    let name = text[1..end]
+    if name == "" || end > 32 { return .None }
+    if name.starts_with("#") {
+        let hex = name.len() > 1 && name.byte(1) is 'x' | 'X'
+        let digits = name[if hex { 2 } else { 1 }..name.len()]
+        if digits.len() > 7 { return .None }
+        let code = number(digits, if hex { 16 } else { 10 }) ?? { return .None }
+        return .Some((letter(if code == 0 { 0xFFFD } else { code }), end + 1))
+    }
+    for c in name.chars() { if c > 127 || !is_alnum(c.to_u8()) { return .None } }
+    let from = (NAMES.find(" $name=") ?? { return .Some(("", end + 1)) }) + name.len() + 2
+    .Some((NAMES[from..NAMES.find_from(" ", from) ?? from].clone(), end + 1))
+}
+
+/// The number that is written in digits.
+fn number(digits: str, base: u64) -> Option<u64> {
+    if digits == "" { return .None }
+    let n: u64 = 0
+    for c in digits.lower().chars() {
+        let d = if c >= '0' && c <= '9' { c - '0' } else if base == 16 && c >= 'a' && c <= 'f' { c - 'a' + 10 } else { return .None }
+        n = n * base + d.to_u64()
+    }
+    .Some(n)
+}
+
+/// The letter with a number, or the sign for one that doesn't exist.
+fn letter(code: u64) -> str { win.narrow(if code > 0x10FFFF || code >= 0xD800 && code < 0xE000 { [0xFFFDu16, 0] } else if code < 0x10000 { [code.to_u16(), 0] } else { [(0xD7C0 + (code >> 10)).to_u16(), (0xDC00 | code & 0x3FF).to_u16()] }) }
+
+/// What a letter counts as beside signs that may mark a style.
+@derive(Copy, Eq)
+enum Sort { Space, Sign, Letter }
+
+fn is_sign(c: u8) -> bool { c > 32 && c < 127 && !is_alnum(c) }
+
+fn sort_at(text: str, at: u64) -> Sort {
+    if at >= text.len() { return .Space }
+    let c = std.text.decode_char(text, at).c + 0
+    if c <= 32 { return .Space }
+    if c < 128 { return if is_sign(c.to_u8()) { .Sign } else { .Letter } }
+    for (from, to) in [(0xA0u32, 0xA0u32), (0x2000, 0x200A), (0x202F, 0x202F), (0x205F, 0x205F), (0x3000, 0x3000)] { if c >= from && c <= to { return .Space } }
+    for (from, to) in [(0xA1u32, 0xA9u32), (0xAB, 0xB4), (0xB6, 0xB9), (0xBB, 0xBF), (0xD7, 0xD7), (0xF7, 0xF7), (0x2010, 0x2BFF), (0x3001, 0x3003), (0x3008, 0x3020), (0x1F000, 0x1FAFF)] { if c >= from && c <= to { return .Sign } }
+    .Letter
+}
+
+fn sort_before(text: str, at: u64) -> Sort {
+    if at == 0 { return .Space }
+    let i = at - 1
+    while i > 0 && text.byte(i) & 0xC0 == 0x80 { i -= 1 }
+    sort_at(text, i)
+}

@@ -1,0 +1,103 @@
+/// Selected text that is dragged to another place, and text from elsewhere.
+namespace notepad
+
+/// How near to an edge of the page text has to be held to scroll there, and how often it does, in pixels and milliseconds.
+const NEAR: f32 = 11.0
+const OFTEN: u64 = 50
+
+@derive(Copy, Eq)
+enum Lift { None, Armed, Away }
+
+/// Whether something is selected that can be moved: no parts of tables.
+fn Editor.is_loose(e: Editor) -> bool {
+    let (from, to) = e.chosen()
+    for i in e.text.line_at(from)..e.text.line_at(to) + 1 { if e.in_table(i) { return false } }
+    from < to
+}
+
+/// Whether a place on the page is on selected text that can be moved.
+fn Editor.holds(e: Editor, mut l: pane.Letters, x: f32, y: f32) -> bool needs { pane.Ink } {
+    if !e.is_loose() { return false }
+    let ((from, to), (at, ends)) = (e.chosen(), e.place_at(mut l, x, y))
+    let (line, text, s, row, left, top) = e.row_of(mut l, at, ends)
+    let start = e.text.start(line)
+    let (a, b) = (std.num.max(from, start + row.from), std.num.min(to, start + row.to))
+    if a >= b || y < top || y >= top + row.up + row.down { return false }
+    e.page.parts(mut l, text, s, row, a - start, b - start).any({ part => x >= left + part.0 && x < left + part.0 + part.1 })
+}
+
+/// The looks of the lines of a part of the text.
+fn Editor.looks_of(e: Editor, from: u64, to: u64) -> Vec<Look> {
+    let out: Vec<Look> = []
+    if e.looks.is_empty() { return out }
+    for i in e.text.line_at(from)..e.text.line_at(to) + 1 {
+        let start = e.text.start(i)
+        let look = Look { spans: [], ..e.looks[i].clone() }
+        look.add_part(0, e.looks[i], from.saturating_sub(start), std.num.min(to, e.text.end_of(i)) - start)
+        out.push(move look)
+    }
+    out
+}
+
+/// Moves what is selected to another place, or copies it there, and selects it again.
+fn Editor.bring(mut e: Editor, mut l: pane.Letters, to: u64, copies: bool) needs { pane.Ink } {
+    let ((a, b), to) = (e.chosen(), e.room(to))
+    if to >= a && to <= b { return e.go(to, false) }
+    let (at, text, looks) = (to, e.text.text(a, b), e.looks_of(a, b))
+    e.group += 1
+    if !copies {
+        let n = e.text.len()
+        e.splice(mut l, a, b, "", [])
+        if at > a { at -= n - e.text.len() }
+    }
+    let end = e.place_own(mut l, at, at, move text, move looks)
+    e.select(at, end)
+}
+
+/// Lets the selected text go with the pointer once that has moved far enough.
+fn State.lift(mut s: State, dx: f32, dy: f32, mut p: pane.Pane<Spot>, w: win.Window) needs { win.Sys, win.Ordinals, std.Unsafe } {
+    if fluent.drag_distance(dx, dy, p.scale, w) < 1.0 { return }
+    let i = s.front
+    w.carry(s.docs[i].end.put(s.docs[i].editor.selected()))
+    s.lift = .Away
+    p.held = .None
+}
+
+/// Shows where text that is held over the page would be dropped, and scrolls at its edges. Text from elsewhere goes before the letter under the pointer.
+fn State.hold(mut s: State, mut p: pane.Pane<Spot>) needs { pane.Ink } {
+    let i = s.front
+    s.docs[i].editor.drop = .None
+    let (x, y) = s.held ?? { return }
+    let y = y.to_f32() - std.f32.round(PAGE * p.scale)
+    // Tabs are held over the bar.
+    if y < 0.0 { return }
+    let rows: f32 = if y < NEAR { -1.0 } else if y >= s.docs[i].editor.h - NEAR { 1.0 } else { 0.0 }
+    if rows != 0.0 {
+        if s.now >= s.turned + OFTEN {
+            s.turned = s.now
+            s.docs[i].editor.turn(mut p.letters, rows)
+        }
+        p.later(OFTEN.to_u32())
+    }
+    s.docs[i].editor.drop = .Some(s.docs[i].editor.place_at(mut p.letters, s.docs[i].editor.across(x.to_f32()), y + s.docs[i].editor.top, s.lift != .Away))
+}
+
+/// Takes text that was dropped.
+fn State.drop(mut s: State, move text: str, x: i32, y: i32, copies: bool, mut p: pane.Pane<Spot>) needs { pane.Ink } {
+    let i = s.front
+    s.held = .Some((x, y))
+    s.hold(mut p)
+    s.held = .None
+    let (at, _) = s.docs[i].editor.drop ?? { return }
+    if s.lift == .Away { s.docs[i].editor.bring(mut p.letters, at, copies) } else {
+        s.docs[i].editor.go(at, false)
+        s.put(move text, mut p)
+    }
+    s.docs[i].editor.reveal(mut p.letters)
+    p.focus = .Some(.Text)
+}
+
+/// Puts text from elsewhere where the selection is.
+fn State.put(mut s: State, move text: str, mut p: pane.Pane<Spot>) needs { pane.Ink } {
+    if text != "" { s.docs[s.front].editor.insert(mut p.letters, text.replace("\r\n", "\n").replace("\r", "\n"), []) }
+}

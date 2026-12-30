@@ -1,0 +1,111 @@
+/// Tabs that are dragged to another place in the bar, into another window or out of all windows.
+namespace notepad
+
+/// How long the other tabs take to fade, in milliseconds.
+const FADES: f32 = 240.0
+
+/// A tab that is dragged: its document, which one it was, where in it the pointer is, since when, and the window whose tabs it is over, or 0.
+@derive(Copy)
+struct Pull { id: u32, from: u64, x: f32, y: f32, since: u64, over: u64 = 0 }
+
+fn State.pull(mut s: State, id: u32, dx: f32, dy: f32, p: pane.Pane<Spot>, w: win.Window) needs { win.Sys } {
+    // WinUI waits for twice the distance.
+    if s.pulled.is_some() || fluent.drag_distance(dx, dy, p.scale, w) <= 2.0 { return }
+    let (i, r, (x, y)) = (s.index_of(id) ?? { return }, s.strip(p.w), p.mouse())
+    s.mates = win.siblings(CLASS, w.hwnd)
+    s.pulled = .Some(Pull { id, from: i, x: x - dx - r.x - i.to_f32() * r.pitch, y: y - dy - TAB_TOP, since: s.now })
+}
+
+priv fn State.bar_under(s: State, p: pane.Pane<Spot>, w: win.Window) -> u64 needs { win.Sys } {
+    fluent.tab_window(fluent.tab_pointer(p, w), w.hwnd, s.mates, TABS - 5.0, BAR)
+}
+
+/// Makes room for a tab that is held over this window's tabs, and tells another window if it is over those there.
+fn State.follow(mut s: State, mut p: pane.Pane<Spot>, w: win.Window) needs { win.Sys } {
+    let (held, r): (Option<(u64, f32)>, fluent.TabStrip) = (.None, s.strip(p.w))
+    if s.pulled is .Some(q) {
+        let over = s.bar_under(p, w)
+        if q.over != over && q.over != 0 && q.over != w.hwnd { win.hold_over(q.over, .None) }
+        if over != 0 && over != w.hwnd { win.hold_over(over, .Some(fluent.tab_pointer(p, w))) }
+        let (i, x) = (s.index_of(q.id) ?? 0, p.mouse().0)
+        // Elsewhere the others return to where they were.
+        if over == w.hwnd && r.holds(x) { held = .Some((i, x)) } else { s.arrange(i, q.from) }
+        s.pulled = .Some(Pull { over, ..q })
+    } else if s.held is .Some((x, y)) && y < win.px(BAR, p.scale) {
+        let x = x.to_f32() / p.scale
+        // Beside the tabs it needs no room.
+        s.guest = if r.holds(x) { .Some(s.guest ?? s.docs.len()) } else { .None }
+        if s.guest is .Some(gap) { held = .Some((gap, x)) }
+    } else { s.guest = .None }
+    if s.tab_hover.place(r, held, s.now, mut s.tab_scroll, mut p) is .Some((gap, to)) {
+        if s.pulled.is_some() { s.arrange(gap, to) } else { s.guest = .Some(to) }
+    }
+}
+
+/// Moves a document to another place among the tabs.
+priv fn State.arrange(mut s: State, from: u64, to: u64) {
+    let front = s.docs[s.front].id
+    let d = s.docs.remove(from) ?? { return }
+    s.docs.insert(to, move d) ?? {}
+    s.front = s.index_of(front) ?? 0
+}
+
+/// Lets go of a dragged tab. Out of all bars, or if it `leaves`, it gets a window of its own.
+fn State.release(mut s: State, leaves: bool, mut p: pane.Pane<Spot>, w: win.Window) needs { All } {
+    let q = s.pulled ?? { return }
+    let i = s.index_of(q.id) ?? { return }
+    let over = if leaves { 0 } else { s.bar_under(p, w) }
+    s.pulled = .None
+    s.tab_hover = fluent.TabHover {}
+    s.revealed = .None
+    p.held = .None
+    if over == w.hwnd {
+        let (x, r) = (p.mouse().0, s.strip(p.w))
+        let to = if x >= r.x + r.n.to_f32() * r.pitch { r.n - 1 } else { r.place_at(x, i) ?? i }
+        s.arrange(i, to)
+        s.front = to
+        return
+    }
+    let name = s.hand_over(i) ?? { return }
+    if over != 0 { win.give(over, "$RESUME $name") } else {
+        let at = fluent.tab_pointer(p, w)
+        win.launch(win.program(), "$RESUME $name ${at.x - win.px(155.0, p.scale)} ${at.y - win.px(24.0, p.scale)}")
+    }
+    s.close(i)
+}
+
+/// Takes a tab that another window gives away.
+fn State.adopt(mut s: State, name: str, mut p: pane.Pane<Spot>) needs { win.Sys, std.sys.Env } {
+    let at = s.docs.len()
+    if s.held is .Some((x, _)) && s.guest is .Some(gap) { at = s.strip(p.w).place_at(x.to_f32() / p.scale, gap) ?? gap }
+    s.held = .None
+    s.guest = .None
+    s.tab_hover = fluent.TabHover {}
+    if s.take_in(name, at) { forget(name) }
+}
+
+/// Draws a dragged tab at the pointer, and what happens where it is dropped.
+fn State.draw_pulled(mut s: State, mut p: pane.Pane<Spot>, w: win.Window) needs { win.Sys, pane.Ink } {
+    let q = s.pulled ?? { return }
+    let (i, r, t, (x, y)) = (s.index_of(q.id) ?? { return }, s.strip(p.w), s.theme, p.mouse())
+    let at = pane.rect(x - q.x, y - q.y, r.pitch, TAB_HIGH)
+    p.float(at, { mut p => s.draw_tab(mut p, i, at, true) })
+    if q.over == w.hwnd && x < r.x + r.n.to_f32() * r.pitch { return }
+    let text = if q.over != 0 { s.move_text() } else { "" }
+    let (wide, high): (f32, f32) = if q.over != 0 { (std.f32.round(p.width(text, fluent.BODY)) + 40.0, 37.0) } else { (32.0, 32.0) }
+    let note = pane.rect(std.f32.floor(x - wide / 2.0), y - 11.0 - high, wide, high)
+    p.float(note, { mut p =>
+        p.round(note, 5.0, t.pick(0xFFFCFCFC, 0xFF2C2C2C))
+        p.ring(note, 5.0, 0x22000000)
+        if q.over != 0 {
+            p.text("\u{E8AD}", fluent.glyphs(15.0), t.text_secondary(), pane.rect(note.x + 9.0, note.y + 11.0, 15.0, 15.0))
+            p.text(text, fluent.BODY, t.text(), pane.rect(note.x + 31.0, note.y + 9.0, wide, 20.0))
+        } else { p.text("\u{F140}", fluent.glyphs(16.0), t.text(), pane.rect(note.x, note.y + 7.0, 32.0, 16.0), .Middle) }
+    })
+}
+
+/// What Windows calls it when something is moved.
+priv fn State.move_text(mut s: State) -> str needs { win.Sys } {
+    if s.moving == "" { s.moving = win.Resources.open("windows.ui.xaml.dll").text(5249) }
+    s.moving.clone()
+}

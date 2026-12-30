@@ -1,0 +1,351 @@
+/// Giving text a format.
+namespace notepad
+
+/// The look of the letters from `from` to `to` of a line with `n` bytes changed: styles are added and taken away, and the link if there is a new one.
+fn Look.changed(l: Look, n: u64, from: u64, to: u64, on: u8, off: u8, link: Option<u32> = .None) -> Look {
+    let (out, at) = (l.bare(), from)
+    out.add_part(0, l, 0, from)
+    while at < to {
+        let s = l.at(at)
+        let end = std.num.min(s.to.to_u64(), to)
+        out.add(at, end - at, s.style & (off ^ 0xFF) | on, link ?? s.link)
+        at = end
+    }
+    out.add_part(to, l, to, n)
+    out
+}
+
+/// The same with another style for what ends it.
+fn Look.ended(move l: Look, on: u8, off: u8) -> Look { Look { mark: l.mark & (off ^ 0xFF) | on, ..l } }
+
+/// Begins a change that is taken back as one.
+fn Editor.begin(mut e: Editor) {
+    e.group += 1
+    e.doing = .Nothing
+    if e.looks.is_empty() { e.looks = [Look {} for _ in 0..e.text.line_count()] }
+}
+
+/// Gives lines from the `first` one on other looks.
+fn Editor.paint(mut e: Editor, mut l: pane.Letters, first: u64, move looks: Vec<Look>) needs { pane.Ink } {
+    let at = e.text.start(first)
+    for i in 0..looks.len() { if looks[i] != e.looks[first + i] { return e.change(mut l, at, at, "", move looks) } }
+}
+
+/// The parts of the text that are selected: several if it is a column of a table or some cells of a row.
+pub fn Editor.picked(e: Editor) -> Vec<(u64, u64)> {
+    if e.cells() is .Some((a, b)) { return [(e.text.start(i), e.text.end_of(i)) for i in a..b] }
+    if !e.column { return [e.chosen()] }
+    let (out, line): (Vec<(u64, u64)>, u64) = ([], e.text.line_at(e.at.caret))
+    let col = line - e.first_row(line)
+    let row = e.first_table(line)
+    while e.kind_of(row) == .Row {
+        out.push((e.text.start(row + col), e.text.end_of(row + col)))
+        row = e.end_row(row) + 1
+    }
+    out
+}
+
+/// The first line of what is selected.
+pub fn Editor.first_picked(e: Editor) -> Option<str> {
+    let (from, to) = e.picked()[0]
+    if from == to { .None } else { .Some(e.text.text(from, std.num.min(to, e.text.end_of(e.text.line_at(from))))) }
+}
+
+/// What is selected, of a column only the last cell.
+pub fn Editor.last_picked(e: Editor) -> (u64, u64) {
+    if !e.column { return e.chosen() }
+    let parts = e.picked()
+    parts[parts.len() - 1]
+}
+
+/// The first and the last line of what is selected. One that is only touched at its start doesn't count.
+fn Editor.chosen_lines(e: Editor) -> (u64, u64) {
+    let (from, to) = e.chosen()
+    let (a, b) = (e.text.line_at(from), e.text.line_at(to))
+    (a, if b > a && to == e.text.start(b) { b - 1 } else { b })
+}
+
+/// Whether some of the lines that a command is for are those of a table.
+fn Editor.has_table(e: Editor) -> bool {
+    let (a, b) = e.chosen_lines()
+    if !e.looks.is_empty() { for i in a..b + 1 { if e.looks[i].kind is .Row | .Cell | .End { return true } } }
+    false
+}
+
+/// The styles that all letters of a part of the text have, if there are some.
+priv fn Editor.styles(e: Editor, from: u64, to: u64) -> u8 {
+    let (out, some) = (STRONG | ITALIC | STRIKE, false)
+    for i in e.text.line_at(from)..e.text.line_at(to) + 1 {
+        if e.kind_of(i) is .Row | .End { continue }
+        let start = e.text.start(i)
+        let (at, end) = (std.num.max(from, start) - start, std.num.min(to, e.text.end_of(i)) - start)
+        while at < end {
+            some = true
+            out &= e.looks[i].at(at).style
+            at = e.looks[i].at(at).to.to_u64()
+        }
+        if out == 0 { break }
+    }
+    if some { out } else { 0 }
+}
+
+/// The styles that are on for what is selected, or for what is typed next.
+pub fn Editor.style(e: Editor) -> u8 {
+    if e.looks.is_empty() { return if e.pen is .Some(s) { s.style } else { 0 } }
+    let (parts, out) = (e.picked(), 0xFFu8)
+    for (from, to) in parts { if from < to { out &= e.styles(from, to) } }
+    if out == 0xFF { e.span_at(parts[0].0, parts[0].1).style } else { out }
+}
+
+/// Gives the selection a style, or takes it from it if all of it has that. Without a selection it is for the word around the caret, or else for what is typed next and for the end of the line if that is there.
+pub fn Editor.toggle(mut e: Editor, mut l: pane.Letters, style: u8) needs { pane.Ink } {
+    let parts = e.picked()
+    e.begin()
+    if e.at.is_empty() {
+        let ((from, to), at) = (e.word(e.at.caret), e.at.caret)
+        if from == at || to == at {
+            let (i, s) = (e.text.line_at(at), e.span_at(at, at))
+            if at == e.text.end_of(i) { e.paint(mut l, i, [e.looks[i].clone().ended((s.style ^ style) & style, style)]) }
+            e.pen = .Some(Span { style: s.style ^ style, ..s })
+            return
+        }
+        parts = [(from, to)]
+    }
+    let on = false
+    for (from, to) in parts { if from < to && e.styles(from, to) & style == 0 { on = true } }
+    for (from, to) in parts { e.restyle(mut l, from, to, if on { style } else { 0 }, style) }
+}
+
+/// Changes the look of a part of the text.
+fn Editor.restyle(mut e: Editor, mut l: pane.Letters, from: u64, to: u64, on: u8, off: u8, link: Option<u32> = .None) needs { pane.Ink } {
+    let (a, out): (u64, Vec<Look>) = (e.text.line_at(from), [])
+    for i in a..e.text.line_at(to) + 1 {
+        let (start, end) = (e.text.start(i), e.text.end_of(i))
+        if e.kind_of(i) is .Row | .End || to < start { out.push(e.looks[i].clone()) } else {
+            let look = e.looks[i].changed(end - start, std.num.max(from, start) - start, std.num.min(to, end) - start, on, off, link)
+            out.push(if to > end || e.at.beyond && to == e.text.len() { look.ended(on, off) } else { look })
+        }
+    }
+    e.paint(mut l, a, move out)
+}
+
+/// Takes all formats away. Of a table its texts stay, with tabs between them.
+pub fn Editor.clear(mut e: Editor, mut l: pane.Letters) needs { pane.Ink } {
+    if e.looks.is_empty() { return }
+    e.begin()
+    let n = e.text.len()
+    if e.looks.any({ look => look.kind == .Row }) {
+        let text = plain(e.text.text(0, n))
+        let looks: Vec<Look> = [Look {} for _ in 0..line_ends(text) + 1]
+        e.change(mut l, 0, n, text, looks)
+        e.go(0, false)
+    } else { e.change(mut l, 0, 0, "", [Look {} for _ in e.looks]) }
+    e.pen = .None
+}
+
+/// Makes it a text without formats, of which nothing can be taken back.
+pub fn Editor.flatten(mut e: Editor, mut l: pane.Letters) needs { pane.Ink } {
+    if e.looks.is_empty() { return }
+    let changed = e.is_changed()
+    e.clear(mut l)
+    e.looks = []
+    e.links = []
+    e.done.clear()
+    e.undone.clear()
+    e.saved = if changed { .None } else { .Some(0) }
+}
+
+/// Makes the selected lines headings, or text again if `head` is 0.
+pub fn Editor.set_head(mut e: Editor, mut l: pane.Letters, head: u8) needs { pane.Ink } {
+    e.begin()
+    let (a, b) = e.chosen_lines()
+    e.paint(mut l, a, [if e.in_table(i) { e.looks[i].clone() } else { Look { head, ..e.looks[i].clone() } } for i in a..b + 1])
+}
+
+/// Makes the selected lines items of a list, or takes them out of it if they are.
+pub fn Editor.set_list(mut e: Editor, mut l: pane.Letters, kind: Kind) needs { pane.Ink } {
+    e.begin()
+    let (a, b) = e.chosen_lines()
+    let has = true
+    for i in a..b + 1 { if e.kind_of(i) != kind { has = false } }
+    e.relist(mut l, { _, depth => if has { (Kind.Text, 0) } else { (kind, std.num.max(depth, 1)) } })
+}
+
+/// Moves the selected items into a list inside of theirs, or out of it.
+pub fn Editor.indent(mut e: Editor, mut l: pane.Letters, more: bool) needs { pane.Ink } {
+    e.begin()
+    e.relist(mut l, { kind, depth => (kind, if depth == 0 { 0 } else if more { depth + 1 } else { std.num.max(depth, 2) - 1 }) })
+}
+
+/// The same for a caret in front of an item's text, and tells whether it is there.
+pub fn Editor.shift(mut e: Editor, mut l: pane.Letters, more: bool) -> bool needs { pane.Ink } {
+    let i = e.text.line_at(e.at.caret)
+    if !e.at.is_empty() || !(e.kind_of(i) is .Bullet | .Number) || e.at.caret != e.text.start(i) { return false }
+    e.indent(mut l, more)
+    true
+}
+
+/// Changes the lists the selected lines are in. A number goes on with the list in front of it.
+priv fn Editor.relist(mut e: Editor, mut l: pane.Letters, to: (Kind, u32) -> (Kind, u32)) needs { pane.Ink } {
+    let ((a, b), out) = (e.chosen_lines(), e.looks.clone())
+    for i in a..b + 1 {
+        if out[i].kind is .Row | .Cell | .End { continue }
+        let (kind, depth) = to(out[i].kind, out[i].depth)
+        if kind == .Number && (depth != out[i].depth || out[i].kind != .Number) {
+            let k = i
+            while k > 0 && out[k - 1].depth > depth { k -= 1 }
+            out[i].start = if k > 0 && out[k - 1].kind == .Number && out[k - 1].depth == depth { out[k - 1].start } else { 1 }
+        }
+        out[i].kind = kind
+        out[i].depth = depth
+    }
+    e.paint(mut l, a, [out[i].clone() for i in a..b + 1])
+}
+
+/// Takes a line out of its list, if it is in one.
+fn Editor.unlist(mut e: Editor, mut l: pane.Letters, i: u64) -> bool needs { pane.Ink } {
+    if e.looks.is_empty() || e.looks[i].depth == 0 { return false }
+    e.begin()
+    e.paint(mut l, i, [Look { kind: .Text, depth: 0, ..e.looks[i].clone() }])
+    true
+}
+
+/// Starts a new line, as the look of this one wants it, or only a new row of it.
+pub fn Editor.enter(mut e: Editor, mut l: pane.Letters, row: bool) needs { pane.Ink } {
+    let (from, to) = e.chosen()
+    let i = e.text.line_at(from)
+    if e.looks.is_empty() { return e.type(mut l, "\n") }
+    let (start, end, look) = (e.text.start(i), e.text.end_of(i), e.looks[i].bare())
+    // The last cell selected as a whole while it is empty is like the place behind its row.
+    if e.kind_of(i) == .End || start == end && to == end + 1 && e.kind_of(i + 1) == .End { return e.reshape(mut l, .Below) }
+    if !row && look.kind == .Cell && i == 1 && from == start && from == to {
+        // Nothing else leads in front of a table that begins the document.
+        e.begin()
+        e.change(mut l, 0, 0, "\n\n", [Look {}, Look {}, e.looks[0].clone()])
+        return e.go(1, false)
+    }
+    if e.cells().is_some() {
+        e.delete(mut l, .Letter, true)
+        e.doing = .Typing
+    }
+    if row || look.kind == .Cell { return e.type(mut l, BREAK.clone()) }
+    if start == end && look.depth > 0 {
+        // An empty item leaves its list.
+        if look.depth == 1 { let _ = e.unlist(mut l, i) } else { e.indent(mut l, false) }
+        return
+    }
+    let style = e.span_at(from, to).style & (STRONG | ITALIC | STRIKE)
+    e.type(mut l, "\n")
+    if look.head > 0 && from > start && to == end { e.paint(mut l, i + 1, [Look { head: 0, ..e.looks[i + 1].clone() }]) }
+    e.pen = .Some(Span { to: 0, style })
+}
+
+/// Makes a list if what is in front of the caret says so when a space is typed.
+pub fn Editor.lists(mut e: Editor, mut l: pane.Letters) -> bool needs { pane.Ink } {
+    let i = e.text.line_at(e.at.caret)
+    let start = e.text.start(i)
+    if !e.at.is_empty() || e.kind_of(i) != .Text || e.at.caret > start + 2 { return false }
+    let kind: Kind = match e.text.text(start, e.at.caret) { "-" | "*" | "+" => .Bullet, "1." => .Number, _ => return false }
+    let to = e.at.caret
+    e.begin()
+    e.splice(mut l, start, to, "", [])
+    e.go(start, false)
+    e.relist(mut l, { _, depth => (kind, std.num.max(depth, 1)) })
+    true
+}
+
+/// The link around the caret or the selection: where it is and its number.
+pub fn Editor.link(e: Editor) -> Option<(u64, u64, u32)> {
+    let (from, to) = e.chosen()
+    let i = e.text.line_at(from)
+    if e.looks.is_empty() || to > e.text.end_of(i) { return .None }
+    let start = e.text.start(i)
+    let at = from
+    for s in e.looks[i].spans {
+        let end = start + s.to.to_u64()
+        if s.link > 0 && at <= from && end > from && to <= end { return .Some(e.link_at(i, s.link, from - start)) }
+        at = end
+    }
+    .None
+}
+
+/// How many letters Windows keeps for where the links lead that are in a part of the text.
+fn Editor.hidden(e: Editor, from: u64, to: u64) -> u64 {
+    let out: u64 = 0
+    if e.links.is_empty() || from == to { return out }
+    for i in e.text.line_at(from)..e.text.line_at(to) + 1 {
+        let (start, at, last) = (e.text.start(i), 0u64, 0u32)
+        for s in e.looks[i].spans {
+            if s.link > 0 && s.link != last && start + at >= from && e.link_at(i, s.link, at).1 <= to { out += 12 + units_in(std.bytes.of_str(e.links[(s.link - 1).to_u64()])) }
+            last = s.link
+            at = s.to.to_u64()
+        }
+    }
+    out
+}
+
+/// The link at a place on the page: its number, and what of it is there.
+pub fn Editor.link_under(e: Editor, mut l: pane.Letters, x: f32, y: f32) -> Option<(u32, pane.Rect)> needs { pane.Ink } {
+    if e.links.is_empty() { return .None }
+    let i = e.text.line_at(e.place_at(mut l, x, y).0)
+    if !e.looks[i].spans.any({ s => s.link > 0 }) { return .None }
+    let Paragraph { text, shape, rows, x: left, y: top, .. } = e.paragraph(mut l, i)
+    for r in rows {
+        let h = r.up + r.down
+        if y >= top && y < top + h { for part in e.page.pieces(mut l, text, shape, r) { if part.link > 0 && x >= left + part.x && x < left + part.x + part.w { return .Some((part.link, pane.rect(left + part.x, top, part.w, h))) } } }
+        top += h
+    }
+    .None
+}
+
+/// All of a link of which a letter of line `i` is part.
+fn Editor.link_at(e: Editor, i: u64, link: u32, at: u64) -> (u64, u64, u32) {
+    let (start, n) = (e.text.start(i), e.text.end_of(i) - e.text.start(i))
+    let (from, to) = (at, at)
+    while from > 0 && e.looks[i].at(from - 1).link == link { from -= 1 }
+    while to < n && e.looks[i].at(to).link == link { to += 1 }
+    (start + from, start + to, link)
+}
+
+/// The link of the letter at a place.
+fn Editor.link_on(e: Editor, at: u64) -> Option<(u64, u64, u32)> {
+    let i = e.text.line_at(at)
+    let k = at - e.text.start(i)
+    if e.looks.is_empty() || at >= e.text.end_of(i) { return .None }
+    let link = e.looks[i].at(k).link
+    if link > 0 { .Some(e.link_at(i, link, k)) } else { .None }
+}
+
+/// Where the link leads that the caret and all of the selection are within.
+fn Editor.link_within(e: Editor) -> Option<str> {
+    let (from, to, link) = e.link_on(e.at.caret)?
+    if e.at.caret > from && e.at.anchor >= from && e.at.anchor <= to { .Some(e.links[(link - 1).to_u64()].clone()) } else { .None }
+}
+
+/// Where a link ends that starts at a place.
+fn Editor.link_from(e: Editor, at: u64) -> Option<u64> {
+    let (from, to, _) = e.link_on(at) ?? { return .None }
+    if from == at { .Some(to) } else { .None }
+}
+
+/// The link that goes on behind a place.
+fn Editor.link_around(e: Editor, at: u64) -> Option<(u64, u64, u32)> {
+    let found = e.link_on(at) ?? { return .None }
+    if found.0 < at { .Some(found) } else { .None }
+}
+
+/// Whether a link begins or ends inside of a line.
+fn Editor.splits(e: Editor, at: u64) -> bool {
+    let i = e.text.line_at(at)
+    let k = at - e.text.start(i)
+    !e.looks.is_empty() && k > 0 && at < e.text.end_of(i) && e.looks[i].at(k - 1).link != e.looks[i].at(k).link
+}
+
+/// Puts a link in the place of a part of the text.
+pub fn Editor.put_link(mut e: Editor, mut l: pane.Letters, from: u64, to: u64, move text: str, move url: str) needs { pane.Ink } {
+    e.begin()
+    e.links.push(url)
+    let (n, style) = (text.len(), e.span_at(from, to).style)
+    e.splice(mut l, from, to, move text, [Look { spans: [Span { to: n.to_u32(), style, link: e.links.len().to_u32() }] }])
+    e.go(from + n, false)
+}

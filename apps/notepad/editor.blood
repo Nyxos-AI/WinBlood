@@ -1,0 +1,1396 @@
+/// A document as the user works with it: caret, selection, changes and what can be seen. Places are bytes of the text, measures are pixels.
+namespace notepad
+
+/// A change that can be taken back: of the text, and of the looks of the lines it is in and maybe of some behind them. Those of a `group` are taken back together. What was selected before is selected again then, and where the caret goes once it is made again is behind what came or at `to`.
+struct Change { at: u64, gone: str, came: str, old: Vec<Look>, new: Vec<Look>, from: Selection, to: Option<u64> = .None, group: u32 }
+
+/// What is selected, from `anchor` to `caret`, or where the caret stands. `ends` tells that it is at the end of a row or behind what ends a line, not at the start of the next.
+@derive(Copy, Eq)
+pub struct Selection {
+    anchor: u64
+    caret: u64
+    ends: bool = false
+    /// Whether what ends the last paragraph is selected too.
+    beyond: bool = false
+    /// Whether the caret at a link's start came there from inside.
+    within: bool = false
+}
+
+pub fn Selection.is_empty(s: Selection) -> bool { s.anchor == s.caret }
+
+@derive(Copy, Eq)
+pub enum Step { Letter, Word, Row, Page, Edge, Paragraph, All }
+
+/// What a selection grows by while the pointer is dragged.
+@derive(Copy, Eq)
+pub enum Grain { Letter, Word, Cell, Row, Line }
+
+@derive(Copy, Eq)
+enum Doing { Nothing, Typing, Erasing }
+
+/// What an input method puts together, where that is, and how the next letter would be typed without it.
+struct Composed { what: win.Composition = win.Composition {}, from: u64 = 0, pen: Option<Span> = .None, doing: Doing = .Nothing }
+
+/// A long line as it was set last.
+struct Set { i: u64, shape: Shape, rows: Vec<Row> }
+/// From how many bytes on a line is long.
+const LONG: u64 = 4096
+
+pub struct Editor {
+    text: Buffer
+    page: Page
+    /// The long lines that can be seen or have the caret, as it takes a while to set them.
+    priv sets: Vec<Set> = []
+    /// The looks of its lines, unless nothing in it ever had a format, and where its links lead.
+    looks: Vec<Look> = []
+    links: Vec<str> = []
+    /// The look of what is typed next, if it isn't that of the letters around.
+    pen: Option<Span> = .None
+    /// Whether all of the column of a table is selected in which the caret is.
+    column: bool = false
+    at: Selection = Selection { anchor: 0, caret: 0 }
+    /// Where text would be dropped that is held over it, and whether that is the end of a row.
+    drop: Option<(u64, bool)> = .None
+    /// What can be seen of it, how large that part is, and the room for it together with the scroll bars that take some.
+    top: f32 = 0.0
+    left: f32 = 0.0
+    w: f32 = 0.0
+    h: f32 = 0.0
+    all_w: f32 = 0.0
+    all_h: f32 = 0.0
+    /// How much of that is hidden at the top.
+    covered: f32 = 0.0
+    /// How far the longest line reaches if they don't wrap.
+    priv wide: f32 = 0.0
+    /// Whether the word at the caret is still being written, what is marked unless the text wasn't drawn since its last change, and which words the user lets pass.
+    writing: bool = false
+    marks: Option<Vec<(u64, u64)>> = .Some([])
+    /// Whether letters take the place of those after the caret.
+    over: bool = false
+    ignored: Vec<(u64, u64)> = []
+    /// Where the caret wants to be while it moves up and down.
+    priv goal: Option<f32> = .None
+    priv done: Vec<Change> = []
+    priv undone: Vec<Change> = []
+    priv group: u32 = 0
+    priv doing: Doing = .Nothing
+    priv composed: Composed = Composed {}
+    /// What was selected when dragging began, and by what it grows.
+    priv start: Selection = Selection { anchor: 0, caret: 0 }
+    priv grain: Grain = .Letter
+    /// How many changes were made when it was saved, unless those are gone.
+    priv saved: Option<u64> = .Some(0)
+    /// How often the text was changed.
+    changes: u64 = 0
+    /// The span changed since a screen reader last saw the text, if any.
+    last_edit: Option<(u64, u64, u64)> = .None
+    /// When the caret became visible.
+    priv lit: u64 = 0
+}
+
+pub fn Editor.new(move text: Vec<u8>, page: Page) -> Editor {
+    let mixed = has_eastern(text)
+    Editor { text: Buffer.new(move text, page.tall()), page: Page { mixed, ..page } }
+}
+/// A document with formats.
+pub fn Editor.of(move p: Paper, page: Page) -> Editor { Editor { looks: p.looks, links: p.links, ..Editor.new(std.bytes.of_str(p.text), page) } }
+
+/// Lays the document out anew if the room for it or its look has changed.
+pub fn Editor.fit(mut e: Editor, mut l: pane.Letters, page: Page, w: f32, h: f32) needs { pane.Ink } {
+    let (bar, wraps) = (e.has_bar(), e.page.wraps)
+    let follows = page.font.size != e.page.font.size && e.shows_caret(mut l)
+    e.w = w
+    e.h = h
+    e.all_w = w
+    e.all_h = h
+    e.lay_out(mut l, page)
+    // The bar takes room, and with less of that it is needed all the more.
+    if e.has_bar() != bar { e.lay_out(mut l, page) }
+    if !page.wraps {
+        let ((all, high), bar) = (e.size(), std.f32.round(17.0 * l.scale))
+        if high > h || all > w && high > h - bar { e.w = w - bar }
+        if all > e.w { e.h = h - bar }
+    }
+    if page.wraps != wraps { e.scroll_to(mut l, 0.0, std.num.min(e.top, 0.0)) } else { e.scroll_to(mut l, e.left, e.top) }
+    if page.wraps != wraps || follows { e.reveal(mut l) }
+    let (top, end, own) = (e.text.line_below(std.num.max(e.top - e.page.margin, 0.0).to_u32()), std.num.max(e.top + h - e.page.margin, 0.0).to_u32(), e.text.line_at(e.at.caret))
+    let (sets, i) = (std.mem.take(mut e.sets), top)
+    sets.retain({ k => k.i == own || k.i >= top && e.text.line(k.i).top < end })
+    e.sets = sets
+    while i < e.text.line_count() && e.text.line(i).top < end {
+        e.keep_set(mut l, i)
+        i += 1
+    }
+    e.keep_set(mut l, own)
+}
+
+priv fn Editor.keep_set(mut e: Editor, mut l: pane.Letters, i: u64) needs { pane.Ink } { if e.is_long(i) && !e.sets.any({ k => k.i == i }) { let _ = e.set(mut l, i) } }
+
+/// Sets a long line, of which only what is between two places changed if it was set like `old`, and tells how high it is.
+priv fn Editor.set(mut e: Editor, mut l: pane.Letters, i: u64, old: Option<Set> = .None, from: u64 = 0, to: u64 = 0) -> u32 needs { pane.Ink } {
+    let (text, start, (shape, _, _)) = (e.line_text(i), e.text.start(i), e.frame(mut l, i))
+    // The first tab tells how wide all are.
+    let rows = if old is .Some(k) && k.shape.turns.is_empty() && shape.turns.is_empty() && (k.shape.fonts.is_empty() && shape.fonts.is_empty() || !text.contains("\t")) {
+        let (first, last) = shape.differs(text.len(), k.shape, k.rows[k.rows.len() - 1].to, from - start, to - start)
+        e.page.rows(mut l, text, shape, k.rows, first, last)
+    } else { e.page.rows(mut l, text, shape) }
+    let h: f32 = 0.0
+    for r in rows { h += r.up + r.down }
+    e.sets.push(Set { i, shape, rows })
+    h.to_u32()
+}
+
+/// Whether a line outside of a table is long.
+priv fn Editor.is_long(e: Editor, i: u64) -> bool { e.text.end_of(i) - e.text.start(i) >= LONG && !e.in_table(i) }
+
+priv fn Editor.has_bar(e: Editor) -> bool { e.size().1 > e.h }
+
+priv fn Editor.lay_out(mut e: Editor, mut l: pane.Letters, page: Page) needs { pane.Ink } {
+    let page = Page { mixed: page.mixed || e.page.mixed, formal: e.page.formal || !e.looks.is_empty(), ..page.sized(mut l, e.w, e.has_bar()) }
+    if page != e.page {
+        e.sets.clear()
+        // The first row that can be seen stays.
+        let y = std.num.max(e.top - e.page.margin, 0.0).to_u32()
+        let line = e.text.line_below(y)
+        let into = y - e.text.line(line).top
+        e.page = page
+        e.text.measure(page, mut l, e.looks)
+        e.wide = if page.wraps { 0.0 } else { e.reach(mut l, 0, e.text.line_count()) }
+        if e.top > e.page.margin { e.top = e.page.margin + (e.text.line(line).top + std.num.min(into, e.text.line(line + 1).top - e.text.line(line).top)).to_f32() }
+    }
+}
+
+/// How large all of it is.
+pub fn Editor.size(e: Editor) -> (f32, f32) { (if e.page.wraps { e.w } else { e.wide + std.f32.round(8.0 * e.page.unit) }, e.text.height.to_f32() + e.page.margin) }
+
+/// How far down a line is on the page.
+fn Editor.top_of(e: Editor, i: u64) -> f32 { e.page.margin + e.text.line(i).top.to_f32() }
+
+/// How far the longest of some lines reaches if they don't wrap.
+priv fn Editor.reach(e: Editor, mut l: pane.Letters, from: u64, to: u64) -> f32 needs { pane.Ink } {
+    let far = e.page.side
+    for i in from..to {
+        // Only a line that could be the longest is measured. Nothing in a text takes more room than a tab.
+        let n = (e.text.end_of(i) - e.text.start(i)).to_f32()
+        if e.looks.is_empty() && e.page.side + n * std.num.max(e.page.tab, e.page.widest) <= far { continue }
+        if e.looks.is_empty() && e.page.side + n * e.page.widest <= far && !e.line_text(i).contains("\t") { continue }
+        let q = e.paragraph(mut l, i)
+        for r in q.rows { far = std.num.max(far, q.x + e.page.end_of(mut l, q.text, q.shape, r)) }
+    }
+    far
+}
+
+/// Scrolls the document, at most until a row starts where the last page does. Without turning the page, room below the last row stays.
+pub fn Editor.scroll_to(mut e: Editor, mut l: pane.Letters, left: f32, top: f32) needs { pane.Ink } {
+    let (w, h) = e.size()
+    e.left = std.f32.round(std.num.clamp(left, 0.0, std.num.max(w - e.w, 0.0)))
+    let last = if h <= e.h { 0.0 } else if top == e.top { top } else { e.edge(mut l, h - e.h, true) }
+    e.top = std.f32.round(std.num.max(std.num.min(top, last), e.highest()))
+}
+
+/// Turns the page by rows of its font, down if there are more than none.
+pub fn Editor.turn(mut e: Editor, mut l: pane.Letters, rows: f32) needs { pane.Ink } {
+    // The room above the text goes as a whole, and what of it is out of view already goes twice.
+    let above = if e.top >= e.page.margin { e.page.margin } else if rows > 0.0 { e.highest() } else { e.top }
+    let top = e.top - above + rows * (e.page.up + e.page.down)
+    e.scroll_to(mut l, e.left, if top > 0.0 { std.num.min(top + e.page.margin, e.size().1 - e.h) } else { -e.covered })
+}
+
+/// Turns to the next page, which starts with the row that this one cuts off, or to the one before.
+priv fn Editor.page_to(mut e: Editor, mut l: pane.Letters, forward: bool) needs { pane.Ink } {
+    let y = if forward { e.top + e.h } else { e.top - e.h }
+    let to = if y > e.page.margin { e.edge(mut l, y, !forward) } else { -e.covered }
+    // A row can be higher than the page.
+    if to > e.top != forward { to = y }
+    e.scroll_to(mut l, e.left, if forward { std.num.max(std.num.min(to, e.size().1 - e.h), e.top) } else { to })
+}
+
+/// How far up the page goes, so that nothing hides its first row.
+fn Editor.highest(e: Editor) -> f32 { std.num.min(e.page.margin - e.covered, 0.0) }
+
+/// Where rows meet at a place on the page or `below` it, or otherwise above it.
+fn Editor.edge(e: Editor, mut l: pane.Letters, y: f32, below: bool) -> f32 needs { pane.Ink } {
+    let i = e.text.line_below(std.num.max(y - e.page.margin, 0.0).to_u32())
+    let at = e.top_of(i)
+    // The rows of tables stay whole.
+    let rows: Vec<f32> = if e.in_table(i) { [(e.text.line(i + 1).top - e.text.line(i).top).to_f32()] } else { [r.up + r.down for r in e.paragraph(mut l, i).rows] }
+    for h in rows {
+        // Nobody scrolls to the first row without the room above it.
+        if at >= y && at > e.page.margin || !below && at + h > y { break }
+        at += h
+    }
+    at
+}
+
+pub fn Editor.line_text(e: Editor, i: u64) -> str { e.text.text(e.text.start(i), e.text.end_of(i)) }
+
+/// The start of what follows a line.
+priv fn Editor.rest(e: Editor, i: u64) -> str { e.text.text(e.text.end_of(i), e.text.soon(e.text.end_of(i))) }
+
+/// What a line is.
+fn Editor.kind_of(e: Editor, i: u64) -> Kind { if i < e.looks.len() { e.looks[i].kind } else { .Text } }
+fn Editor.in_table(e: Editor, i: u64) -> bool { e.kind_of(i) is .Row | .Cell | .End }
+
+/// A line as it is on the page: where it starts in the text, how and in what rows it is set, and where its text starts there.
+pub struct Paragraph { i: u64, start: u64, text: str, shape: Shape, rows: Vec<Row>, x: f32, y: f32 }
+
+fn Editor.paragraph(e: Editor, mut l: pane.Letters, i: u64) -> Paragraph needs { pane.Ink } {
+    let (text, start) = (e.line_text(i), e.text.start(i))
+    for k in e.sets { if k.i == i { return Paragraph { i, start, text, shape: k.shape.clone(), rows: k.rows.clone(), x: e.page.side, y: e.top_of(i) } } }
+    let (shape, x, y) = e.frame(mut l, i)
+    let rows = e.page.rows(mut l, text, shape)
+    Paragraph { i, start, text, shape, rows, x, y }
+}
+
+/// How a line is set, and where its text starts on the page.
+fn Editor.frame(e: Editor, mut l: pane.Letters, i: u64) -> (Shape, f32, f32) needs { pane.Ink } {
+    let (s, y) = (e.page.shape(mut l, e.looks, i), e.top_of(i))
+    s.turns = e.page.turns(mut l, e.line_text(i))
+    s.fonts = e.page.fonts(mut l, e.line_text(i), e.rest(i), s.look)
+    if !(e.kind_of(i) is .Cell | .End) { return (s, e.page.side, y) }
+    let end = e.end_row(i)
+    let free = e.text.line(end + 1).top - e.text.line(end).top - e.page.height(mut l, std.bytes.of_str(e.line_text(i)), s)
+    (s, e.page.rim + if i == end { e.right(end) + 1.0 } else { e.page.cell(e.looks, i).0 + std.f32.round(PAD * e.page.point) }, y + (free / 2).to_f32())
+}
+
+/// Where the last line of a table's row is, of which this is the end.
+priv fn Editor.right(e: Editor, end: u64) -> f32 {
+    let (x, w) = e.page.cell(e.looks, end - 1)
+    x + w
+}
+
+/// The lines in front of the cells of a table's row and behind them.
+fn Editor.first_row(e: Editor, i: u64) -> u64 {
+    let k = i
+    while e.looks[k].kind != .Row { k -= 1 }
+    k
+}
+/// The first line of a table.
+fn Editor.first_table(e: Editor, i: u64) -> u64 {
+    let k = e.first_row(i)
+    while k > 0 && e.looks[k - 1].kind == .End { k = e.first_row(k - 1) }
+    k
+}
+fn Editor.end_row(e: Editor, i: u64) -> u64 {
+    let k = i
+    while e.looks[k].kind != .End { k += 1 }
+    k
+}
+
+/// The row a place is in: its line, that line's text and how it is set, and where the text of the line and the row are on the page.
+fn Editor.row_of(e: Editor, mut l: pane.Letters, at: u64, ends: bool) -> (u64, str, Shape, Row, f32, f32) needs { pane.Ink } {
+    let line = e.text.line_at(at)
+    if ends && line > 0 && at == e.text.start(line) { line -= 1 }
+    let Paragraph { start, text, shape, rows, x, y, .. } = e.paragraph(mut l, line)
+    let i: u64 = 0
+    while i + 1 < rows.len() && at - start >= rows[i + 1].from && !(ends && at - start == rows[i].to) {
+        y += rows[i].up + rows[i].down
+        i += 1
+    }
+    (line, text, shape, rows[i], x, y)
+}
+
+/// Where the caret is on the page, how high its row is, and how much of that is above the caret.
+pub fn Editor.caret(e: Editor, mut l: pane.Letters) -> (f32, f32, f32, f32) needs { pane.Ink } { e.caret_at(mut l, e.at.caret, e.at.ends) }
+fn Editor.caret_at(e: Editor, mut l: pane.Letters, at: u64, ends: bool) -> (f32, f32, f32, f32) needs { pane.Ink } {
+    let (line, text, s, row, x, y) = e.row_of(mut l, at, ends)
+    let at = at - e.text.start(line)
+    (x + e.page.place(mut l, text, s, row, at) + if at > text.len() { e.page.mark(mut l, s) } else { 0.0 }, y, row.up + row.down, row.over)
+}
+
+/// How far from where the page starts to be read a place in the window is.
+pub fn Editor.across(e: Editor, x: f32) -> f32 { (if e.page.back { e.all_w - x } else { x }) + e.left }
+
+/// Where a part of the page is in the window, in points.
+pub fn Editor.part(e: Editor, x: f32, y: f32, w: f32, h: f32, scale: f32) -> pane.Rect { pane.rect((if e.page.back { e.w - x - w + e.left } else { x - e.left }) / scale, (y - e.top) / scale, w / scale, h / scale) }
+
+/// Where the caret would be painted.
+priv fn Editor.bar(e: Editor, mut l: pane.Letters, at: u64, ends: bool, scale: f32) -> pane.Rect needs { pane.Ink } {
+    let (x, y, h, over) = e.caret_at(mut l, at, ends)
+    e.part(x - if e.page.back { 1.0 } else { 0.0 }, y + over, 1.0, h - over, scale)
+}
+
+fn Editor.shows_caret(e: Editor, mut l: pane.Letters) -> bool needs { pane.Ink } {
+    let (_, y, h, _) = e.caret(mut l)
+    y >= e.top && y + h <= e.top + e.h
+}
+
+/// Scrolls just far enough to show the caret, down to where a row starts, and in the first one also as high as that goes if `rises`.
+pub fn Editor.reveal(mut e: Editor, mut l: pane.Letters, rises: bool = false) needs { pane.Ink } {
+    let (x, y, h, _) = e.caret(mut l)
+    let (left, top) = (e.left, e.top)
+    if y < top || rises && y == e.page.margin { top = if y == e.page.margin { e.highest() } else { y } } else if y + h > top + e.h { top = e.edge(mut l, y + h - e.h, true) }
+    if x < left + e.page.side { left = x - e.page.side } else if x > left + e.w - 1.0 { left = x - e.w + 1.0 }
+    e.scroll_to(mut l, left, top)
+    e.lit = win.now()
+}
+
+/// The same after a key, unless it has done nothing since the caret and the changes were like this.
+pub fn Editor.reveal_from(mut e: Editor, mut l: pane.Letters, was: (Selection, u64)) needs { pane.Ink } { if (e.at, e.changes) != was { e.reveal(mut l) } }
+
+/// The place in the text nearest to a place on the page, or before the letter that is there, and whether it is the end of a row.
+pub fn Editor.place_at(e: Editor, mut l: pane.Letters, x: f32, y: f32, before: bool = false) -> (u64, bool) needs { pane.Ink } {
+    let line = e.text.line_below(std.num.clamp(y - e.page.margin, 0.0, std.num.max(e.text.height.to_f32() - 1.0, 0.0)).to_u32())
+    if e.kind_of(line) == .End {
+        let end = line
+        if x - e.page.rim > e.right(end) { return (e.text.start(end), false) }
+        line = e.first_row(end) + 1
+        while line + 1 < end && x - e.page.rim >= e.page.cell(e.looks, line + 1).0 { line += 1 }
+    }
+    let Paragraph { start, text, shape, rows, x: left, y: top, .. } = e.paragraph(mut l, line)
+    let i: u64 = 0
+    while i + 1 < rows.len() && y >= top + rows[i].up + rows[i].down {
+        top += rows[i].up + rows[i].down
+        i += 1
+    }
+    let at = e.page.byte_at(mut l, text, shape, rows[i], x - left)
+    if before && at > rows[i].from && x < left + e.page.place(mut l, text, shape, rows[i], at) { at = e.before(start + at) - start }
+    (start + at, i + 1 < rows.len() && at == rows[i + 1].from)
+}
+
+/// Puts the caret somewhere, or also selects what is between.
+pub fn Editor.go(mut e: Editor, to: u64, selecting: bool, ends: bool = false) {
+    // The text may have become shorter since the caret was put there.
+    let (to, came, within) = (e.settled(to, selecting), std.num.min(e.at.caret, e.text.len()), e.at.within)
+    e.at = Selection { anchor: if selecting { e.at.anchor } else { to }, caret: to, ends, within: !selecting && came > to && e.link_from(to).is_some() }
+    if selecting { e.take_links(came) }
+    if selecting && within && to <= e.at.anchor && e.link_from(e.at.anchor) is .Some(end) { e.at.anchor = end }
+    if e.writing && e.ended(std.num.min(to, came), std.num.max(to, came)) { e.writing = false }
+    e.goal = .None
+    e.pen = .None
+    e.column = false
+    e.doing = .Nothing
+}
+
+/// Selects all of a link or nothing of it, unless only a part of it is selected. The caret was at `came`.
+priv fn Editor.take_links(mut e: Editor, came: u64) {
+    let (a, c) = (e.at.anchor, e.at.caret)
+    if e.link_around(c) is .Some((from, to, _)) && (a < from || a > to) { e.at.caret = if c < came { from } else { to } }
+    if e.link_around(a) is .Some((from, to, _)) && (c < from || c > to) { e.at.anchor = if c < a { to } else { from } }
+}
+
+/// The next place where the caret can be: of a table's row in its cells and behind them, and what is selected can also start in front of them.
+priv fn Editor.settled(e: Editor, at: u64, selecting: bool) -> u64 {
+    let (i, on) = (e.text.line_at(at), at >= e.at.caret)
+    let start = e.text.start(i)
+    match e.kind_of(i) {
+        .End => if at == start || !on { start } else { e.settled(e.text.start(i + 1), selecting) }
+        .Row => if selecting && (at == start || !on) { start } else if on || i == 0 { e.text.start(i + 1) } else if e.kind_of(i - 1) == .End { e.text.start(i - 1) } else { e.text.end_of(i - 1) }
+        _ => at
+    }
+}
+
+/// The start of the first cell for a place in front of a table's row.
+priv fn Editor.inside(e: Editor, at: u64) -> u64 {
+    let i = e.text.line_at(at)
+    if e.kind_of(i) == .Row { e.text.start(i + 1) } else { at }
+}
+
+/// Whether two lines are in the same row of a table, not in front of it.
+priv fn Editor.same_row(e: Editor, a: u64, b: u64) -> bool { e.looks[a].kind is .Cell | .End && e.looks[b].kind is .Cell | .End && e.first_row(a) == e.first_row(b) }
+
+/// What is selected: of a table whole cells or whole rows, unless it is in a single cell.
+pub fn Editor.chosen(e: Editor) -> (u64, u64) {
+    let (from, to) = (std.num.min(e.at.anchor, e.at.caret), std.num.max(e.at.anchor, e.at.caret))
+    if e.looks.is_empty() { return (from, to) }
+    let (a, b) = (e.text.line_at(from), e.text.line_at(to))
+    if a == b { return (from, to) }
+    let same = e.same_row(a, b)
+    if e.looks[a].kind is .Cell | .End { from = e.text.start(if same { a } else { e.first_row(a) }) }
+    if e.looks[b].kind is .Cell | .End && !(same && to == e.text.start(b)) { to = e.text.start(if same { b + 1 } else { e.end_row(b) + 1 }) }
+    (from, to)
+}
+
+/// The cells that are selected as a whole, by their lines, if they aren't all of a row.
+fn Editor.cells(e: Editor) -> Option<(u64, u64)> {
+    let (from, to) = e.chosen()
+    let (a, b) = (e.text.line_at(from), e.text.line_at(to))
+    if a < b && e.kind_of(a) == .Cell { .Some((a, b)) } else { .None }
+}
+
+/// Takes the caret on to the edge of a cell or a row once it has left the one where the selection starts, and that start to its other edge. The caret came from `came`.
+priv fn Editor.square(mut e: Editor, came: u64) {
+    if e.looks.is_empty() || e.at.is_empty() { return }
+    let (a, c, on) = (e.text.line_at(e.at.anchor), e.text.line_at(e.at.caret), e.at.caret > came)
+    if a == c { return }
+    if e.looks[c].kind is .Cell | .End {
+        if !e.same_row(a, c) { e.at.caret = e.text.start(if on { e.end_row(c) + 1 } else { e.first_row(c) }) } else if e.at.caret > e.text.start(c) { e.at.caret = e.text.start(if on { c + 1 } else { c }) }
+    }
+    let ((from, to), forward) = (e.chosen(), e.at.caret > e.at.anchor)
+    e.at.anchor = if forward { from } else { to }
+}
+
+/// Goes to a place where what is selected ends in the row above if a new one starts there.
+priv fn Editor.step(mut e: Editor, to: u64, selecting: bool) {
+    let ends = selecting && to > e.at.anchor && to >= e.at.caret && !e.in_table(e.text.line_at(to - 1))
+    e.go(to, selecting, ends)
+}
+
+pub fn Editor.select(mut e: Editor, from: u64, to: u64) {
+    e.go(from, false)
+    e.at.within = false
+    // What is selected can start in front of a table's row, where the caret can't be.
+    if from != to { e.at.anchor = from }
+    e.go(to, true)
+}
+
+/// The same for what the mouse selects by the piece: cells and rows of a table are not only what is written in them.
+fn Editor.span(mut e: Editor, from: u64, to: u64) {
+    if e.grain == .Word {
+        e.select(from, to)
+        e.at.ends = to > from && e.text.byte(to - 1) == 10
+        return
+    }
+    e.go(e.at.caret, false)
+    e.at = Selection { anchor: from, caret: to, ends: to > from }
+    e.reach_beyond()
+}
+
+/// Selects what ends the last paragraph too, which documents with looks show.
+priv fn Editor.reach_beyond(mut e: Editor) { e.at.beyond = !e.looks.is_empty() && e.at.caret == e.text.len() }
+
+pub fn Editor.walk(mut e: Editor, mut l: pane.Letters, step: Step, forward: bool, selecting: bool) needs { pane.Ink } {
+    if !selecting && !e.at.is_empty() && step is .Word | .Edge | .Paragraph | .Row | .Page && e.leave(mut l, step, forward) { return }
+    if selecting {
+        let (from, to) = e.chosen()
+        let (anchor, caret) = if e.at.caret >= e.at.anchor { (from, to) } else { (to, from) }
+        e.at = Selection { anchor, caret, ..e.at }
+    }
+    let (c, was, goal) = (e.at.caret, e.at, e.goal)
+    e.grain = .Letter
+    if e.at.beyond && !forward && step is .Letter | .Word && (selecting || e.at.is_empty()) {
+        e.at.beyond = false
+        return
+    }
+    match step {
+        // Without selecting, it goes to the end of what was selected.
+        .Letter => if !selecting && !e.at.is_empty() { e.go(if forward { e.chosen().1 } else { e.chosen().0 }, false) } else { e.step(if forward { e.after(c) } else { e.before(c) }, selecting) }
+        .Word => {
+            let to = if forward { e.next_word(c) } else { e.last_word(c) }
+            // A link that begins right behind a word or what is selected already comes along as a whole.
+            let (comes, joined) = (c > e.at.anchor && e.link_from(c).is_some(), to > c && !e.is_space(to - 1) && e.text.byte(to - 1) != 10)
+            if selecting && forward && (comes || joined) && e.link_from(if comes { c } else { to }) is .Some(end) { to = end }
+            e.step(to, selecting)
+            if !selecting && joined { e.at.within = e.link_from(to).is_some() }
+            // Coming to its start leaves it.
+            if !forward && e.link_from(to) is .Some(end) && e.at.anchor > to && e.at.anchor < end { e.at.anchor = end }
+        }
+        .Edge => {
+            let (line, text, _, row, _, _) = e.row_of(mut l, c, e.at.ends)
+            let start = e.text.start(line)
+            // The end of a line or a cell is selected together with what ends it.
+            if e.kind_of(line) == .End {
+                // Behind a table's row, it is that of the last cell.
+                if !forward || !selecting { e.go(if !forward { e.text.start(line - 1) } else if c == start { start - 1 } else { start }, selecting) }
+            } else if forward && selecting && row.to == text.len() && line + 1 < e.text.line_count() { e.step(start + row.to + 1, true) }
+            else if forward { e.go(start + row.to, selecting, row.to < text.len() && ends_row(text, row.to) == 0) } else { e.go(start + row.from, selecting) }
+        }
+        .Paragraph => {
+            let line = e.text.line_at(c)
+            let to = e.text.start(if forward { line + 1 } else { line })
+            if !forward && e.kind_of(line) == .End {
+                // From behind a table's row, it goes to the start of that or behind what is above.
+                let start = e.text.start(e.first_row(line))
+                to = if selecting { start } else { start.saturating_sub(1) }
+            } else if !forward && c == to && line > 0 {
+                line -= 1
+                // A table's row is a paragraph from outside of it.
+                if e.kind_of(line) == .End { line = e.first_row(line) + 1 }
+                while line > 0 && e.kind_of(line) == .Row { line -= 1 }
+                to = e.text.start(line)
+            }
+            e.go(to, selecting)
+        }
+        .All => e.go(if forward { e.text.len() } else { 0 }, selecting)
+        .Row => {
+            let (x, y, h, _) = e.caret(mut l)
+            let (goal, to) = (e.goal ?? x, e.beside(mut l, y, h, forward, selecting))
+            if to < e.page.margin && selecting { e.go(0, true) } else if to >= e.size().1 && (selecting || e.looks.is_empty()) { e.go(e.text.len(), selecting) } else {
+                let (at, ends) = e.place_at(mut l, goal, std.num.max(to, e.page.margin))
+                let i = e.text.line_at(at)
+                // From below, it goes to the start of a cell.
+                if !forward && e.kind_of(i) == .Cell && i != e.text.line_at(c) { at = e.text.start(i) }
+                // There is nothing above the first row.
+                if to < e.page.margin { at = std.num.min(at, c) }
+                // An empty line below what is selected is selected with its end.
+                if selecting && at == c && forward && c < e.text.len() {
+                    at += 1
+                    ends = true
+                }
+                e.go(at, selecting, ends)
+                // An empty line that is selected ends the way in the column.
+                if selecting && e.text.start(i) == e.text.end_of(i) { goal = e.page.margin }
+            }
+            e.goal = .Some(goal)
+        }
+        // The caret stays where it is in the window.
+        .Page => {
+            let ((x, y, h, _), top) = (e.caret(mut l), e.top)
+            // From an empty last line it goes up to the end of a line.
+            let last = !forward && c == e.text.len() && c == e.text.start(e.text.line_at(c))
+            let goal = if last { x } else { e.goal ?? x }
+            e.page_to(mut l, forward)
+            if e.top == top { e.go(if forward { e.text.len() } else { 0 }, selecting) } else {
+                // The room above the first row belongs to it.
+                let (at, ends) = e.place_at(mut l, goal, (if y > e.page.margin { y + y + h } else { y + h }) / 2.0 + e.top - top)
+                if last { e.go(std.num.max(at, 1) - 1, selecting) } else { e.go(at, selecting, ends) }
+            }
+            if forward || e.top != top { e.goal = .Some(goal) }
+        }
+    }
+    // Keys that lead nowhere leave the column. In a formatted document each key counts from where the caret is.
+    if e.at == was { e.goal = goal }
+    if !e.looks.is_empty() { e.goal = .None }
+    if selecting {
+        // Rows of a table that Up and Down reach are selected.
+        e.square(if step == .Row { e.at.anchor } else { c })
+        // In front of a table nothing can be selected for itself.
+        if e.at.is_empty() && e.kind_of(e.text.line_at(e.at.caret)) == .Row { if forward { e.go(e.at.caret, false) } else { e.go(e.before(e.at.caret), true) } }
+    }
+    if selecting && forward && (c == e.text.len() || step is .All | .Edge | .Page || step is .Row | .Paragraph && e.text.line_at(c) + 1 == e.text.line_count()) { e.reach_beyond() }
+}
+
+pub fn Editor.select_all(mut e: Editor, mut l: pane.Letters) needs { pane.Ink, win.Sys } {
+    e.walk(mut l, .All, false, false)
+    e.walk(mut l, .All, true, true)
+}
+
+/// A height on the page in the row above or below the one the caret is in. From the first and the last row of a cell it goes on beside the row of the table, and so it does from everywhere if whole rows are selected.
+priv fn Editor.beside(e: Editor, mut l: pane.Letters, y: f32, h: f32, forward: bool, selecting: bool) -> f32 needs { pane.Ink } {
+    let i = e.text.line_at(e.at.caret)
+    if (e.at.ends || selecting && !forward && e.is_behind()) && i > 0 && e.at.caret == e.text.start(i) { i -= 1 }
+    if e.kind_of(i) == .End { return if forward { e.top_of(i + 1) } else { e.top_of(i) - 1.0 } }
+    if e.kind_of(i) == .Row { i += 1 }
+    if e.kind_of(i) == .Cell {
+        let ((s, _, top), end) = (e.frame(mut l, i), e.end_row(i))
+        let rows = selecting && !e.at.is_empty() && e.kind_of(e.text.line_at(e.chosen().0)) == .Row
+        if forward && (rows || y + h >= top + e.page.height(mut l, std.bytes.of_str(e.line_text(i)), s).to_f32()) { return e.top_of(end + 1) }
+        if !forward && (rows || y <= top) { return e.top_of(end) - 1.0 }
+    }
+    if forward { y + h } else { y - 1.0 }
+}
+
+/// Whether what is selected ends with a table's row.
+priv fn Editor.is_behind(e: Editor) -> bool { e.at.caret > e.at.anchor && e.kind_of(e.text.line_at(e.at.caret - 1)) == .End }
+
+/// Goes to the end of what is selected on the way to somewhere else, and tells whether that is the word or paragraph to go to.
+priv fn Editor.leave(mut e: Editor, mut l: pane.Letters, step: Step, forward: bool) -> bool needs { pane.Ink } {
+    let ((from, to), n) = (e.chosen(), e.text.len())
+    let cells = e.cells().is_some()
+    // The column stays that of the caret, except above a row that the mouse selected.
+    let goal: Option<f32> = if step is .Row | .Page && (forward || !(e.grain is .Row | .Line)) { .Some(e.goal ?? e.caret_at(mut l, e.at.caret, e.at.ends || e.at.caret < n && e.is_behind()).0) } else { .None }
+    let at = if forward { std.num.min(to, n) } else if step is .Letter | .Word { from } else { e.inside(from) }
+    // What is selected up to the start of a row ends in the row above it.
+    e.go(at, false, forward && !cells && step is .Edge | .Row | .Page)
+    e.goal = goal
+    step == .Word && (at == n || e.last_word(e.after(at)) == at) || step == .Paragraph && at == e.text.start(e.text.line_at(at))
+}
+
+/// The place before or after a letter.
+pub fn Editor.before(e: Editor, at: u64) -> u64 {
+    if at == 0 { return 0 }
+    let line = e.text.start(e.text.line_at(at))
+    if at == line { return at - 1 }
+    let from = std.num.max(line, at.saturating_sub(64))
+    while from > line && e.text.byte(from) & 0xC0 == 0x80 { from -= 1 }
+    let part = e.text.text(from, at)
+    from + std.text.prev_grapheme(part, part.len())
+}
+
+pub fn Editor.after(e: Editor, at: u64) -> u64 {
+    if at >= e.text.len() { return e.text.len() }
+    if e.text.byte(at) == 10 { return at + 1 }
+    let to = std.num.min(e.text.end_of(e.text.line_at(at)), at + 64)
+    while to < e.text.len() && e.text.byte(to) & 0xC0 == 0x80 { to += 1 }
+    at + std.text.next_grapheme(e.text.text(at, to), 0)
+}
+
+/// Some of the text around a place, and where the place is in that.
+priv fn Editor.around(e: Editor, at: u64) -> (str, u64) {
+    let (from, to) = (at.saturating_sub(8), std.num.min(at + 8, e.text.len()))
+    while from > 0 && e.text.byte(from) & 0xC0 == 0x80 { from -= 1 }
+    while to < e.text.len() && e.text.byte(to) & 0xC0 == 0x80 { to += 1 }
+    (e.text.text(from, to), at - from)
+}
+priv fn Editor.is_blank(e: Editor, at: u64) -> bool needs { win.Sys } {
+    let (text, i) = e.around(at)
+    win.is_blank(text, i)
+}
+priv fn Editor.ends_word(e: Editor, at: u64) -> bool needs { win.Sys } {
+    let (text, i) = e.around(at)
+    win.ends_word(text, i) || e.link_from(at).is_some()
+}
+
+/// Whether a word is parted from others there.
+priv fn Editor.is_space(e: Editor, at: u64) -> bool { e.text.byte(at) is ' ' | 9 | 11 }
+
+/// The word or the signs at a place, without the spaces behind them, or the spaces there.
+priv fn Editor.piece(e: Editor, at: u64) -> (u64, u64) needs { win.Sys } {
+    let (from, to, space) = (at, e.after(at), e.is_space(at))
+    while from > 0 && (if space { e.is_space(from - 1) } else { !e.ends_word(from) && !e.splits(from) }) { from = e.before(from) }
+    while to < e.text.len() && (if space { e.is_space(to) } else { !e.is_space(to) && !e.ends_word(to) && !e.splits(to) }) { to = e.after(to) }
+    (from, to)
+}
+
+pub fn Editor.next_word(e: Editor, at: u64) -> u64 needs { win.Sys } {
+    let (i, n) = (e.after(at), e.text.len())
+    while i < n && !e.ends_word(i) { i = e.after(i) }
+    i
+}
+
+pub fn Editor.last_word(e: Editor, at: u64) -> u64 needs { win.Sys } {
+    let i = e.before(at)
+    // Spaces at the start of a line are behind the end of the one above.
+    while i > 0 && (e.is_blank(i) || !e.ends_word(i)) { i = e.before(i) }
+    i
+}
+
+/// The word around a place or beside it, but no signs.
+fn Editor.word(e: Editor, c: u64) -> (u64, u64) needs { win.Sys } {
+    let line = e.text.line_at(c)
+    if e.kind_of(line) != .End { for at in if c > e.text.start(line) { [e.before(c), c] } else { [c, c] } {
+        if at < e.text.end_of(line) && win.is_letter(e.text.text(at, e.after(at))) { return e.piece(at) }
+    } }
+    (c, c)
+}
+
+/// What is selected, or else the word at the caret or in front of the spaces before it, or `""`.
+pub fn Editor.wanted(e: Editor) -> str needs { win.Sys } {
+    if !e.at.is_empty() { return e.selected() }
+    let c = e.at.caret
+    let (from, to) = e.word(c)
+    if from < to { return e.text.text(from, to) }
+    while c > e.text.start(e.text.line_at(c)) && e.is_space(c - 1) { c -= 1 }
+    let (from, to) = e.word(c)
+    e.text.text(from, to)
+}
+
+/// Whether a place is in the margin beside the text, where the mouse selects rows.
+pub fn Editor.is_beside(e: Editor, x: f32, y: f32) -> bool { x < e.page.side && y >= 0.0 && y < e.size().1 }
+
+/// Whether a place is at an upright line of a table, where a click does nothing.
+pub fn Editor.is_on_line(e: Editor, x: f32, y: f32) -> bool {
+    if e.looks.is_empty() || y < e.page.margin || y >= e.size().1 { return false }
+    let end = e.text.line_below((y - e.page.margin).to_u32())
+    if e.kind_of(end) != .End { return false }
+    for i in e.first_row(end) + 1..end {
+        let (left, w) = e.page.cell(e.looks, i)
+        for line in [left, left + w] { if std.f32.abs(x - e.page.rim - line + 0.5) < 2.0 { return true } }
+    }
+    false
+}
+
+/// Whether a place is so near to a level line between the rows of a table or below them that a click does nothing.
+pub fn Editor.is_between_rows(e: Editor, x: f32, y: f32) -> bool {
+    if e.looks.is_empty() || y < e.page.margin || y >= e.size().1 { return false }
+    let at = (y - e.page.margin).to_u32()
+    let end = e.text.line_below(at)
+    if e.kind_of(end) != .End || x < e.page.rim || x > e.page.rim + e.right(end) { return false }
+    let (first, rest) = (e.first_row(end), e.text.line(end + 1).top - at)
+    rest <= 3 && (rest > 1 || e.kind_of(end + 1) == .Row) || first > 0 && e.kind_of(first - 1) == .End && at < e.text.line(end).top + 3
+}
+
+/// Whether a place is in front of what is written in a cell, where a click selects all of the cell.
+pub fn Editor.is_in_front(e: Editor, mut l: pane.Letters, x: f32, y: f32) -> bool needs { pane.Ink } {
+    if e.looks.is_empty() { return false }
+    let (at, ends) = e.place_at(mut l, x, y)
+    let (line, text, s, row, left, _) = e.row_of(mut l, at, ends)
+    e.kind_of(line) == .Cell && x < left + e.page.place(mut l, text, s, row, row.from)
+}
+
+/// The word at a place, or the row or the line.
+priv fn Editor.grain_at(e: Editor, mut l: pane.Letters, at: u64, ends: bool) -> (u64, u64) needs { pane.Ink } {
+    match e.grain {
+        .Letter => (at, at)
+        .Cell => {
+            let i = e.text.line_at(at)
+            if e.kind_of(i) == .Cell { (e.text.start(i), e.text.start(i + 1)) } else { (at, at) }
+        }
+        .Row | .Line if e.in_table(e.text.line_at(at)) => {
+            let i = e.text.line_at(at)
+            (e.text.start(e.first_row(i)), e.text.start(e.end_row(i) + 1))
+        }
+        .Row => {
+            let (line, text, _, row, _, _) = e.row_of(mut l, at, ends)
+            let start = e.text.start(line)
+            (start + row.from, start + row.to + if row.to == text.len() && line + 1 < e.text.line_count() { 1 } else { 0 })
+        }
+        .Word => {
+            let n = e.text.len()
+            if at >= n { return (at, at) }
+            if e.text.byte(at) == 10 { return (at, if e.kind_of(e.text.line_at(at)) is .Row | .Cell { at } else { at + 1 }) }
+            if e.link_on(at) is .Some((from, to, _)) { return (from, to) }
+            // A single space stands for what is in front of it, unless that is a link.
+            e.piece(if e.text.byte(at) == ' ' && at > 0 && !e.splits(at) && !e.is_space(at - 1) && e.text.byte(at - 1) != 10 && (at + 1 == n || !e.is_space(at + 1)) { e.before(at) } else { at })
+        }
+        .Line => {
+            let line = e.text.line_at(at)
+            (e.text.start(line), if line + 1 < e.text.line_count() { e.text.start(line + 1) } else { e.text.len() })
+        }
+    }
+}
+
+/// Starts to select where a button went down.
+pub fn Editor.press(mut e: Editor, mut l: pane.Letters, x: f32, y: f32, grain: Grain) needs { pane.Ink } {
+    let (at, ends) = e.place_at(mut l, x, y)
+    let (line, _, _, row, _, top) = e.row_of(mut l, at, ends)
+    // Below what is written in a cell it counts as if it was at the start.
+    let below = e.kind_of(line) == .Cell && y >= top + row.up + row.down
+    if below { at = e.text.start(line) }
+    e.grain = if grain is .Letter | .Word && !below && e.is_in_front(mut l, x, y) { .Cell } else { grain }
+    let (from, to) = e.grain_at(mut l, at, ends)
+    if e.grain == .Letter {
+        e.go(at, false, ends)
+        e.at.within = e.is_on(mut l, at, ends, x)
+    } else { e.span(from, to) }
+    e.start = Selection { anchor: from, caret: to, within: e.at.within }
+}
+
+/// Whether the link that starts at a place is under the mouse, and not what is in front of it.
+priv fn Editor.is_on(e: Editor, mut l: pane.Letters, at: u64, ends: bool, x: f32) -> bool needs { pane.Ink } {
+    if e.link_from(at).is_none() { return false }
+    let (line, text, s, row, left, _) = e.row_of(mut l, at, ends)
+    x >= left + e.page.place(mut l, text, s, row, at - e.text.start(line))
+}
+
+/// Whether a place is beyond the middle of what ends the line there, if that can be selected.
+priv fn Editor.is_past(e: Editor, mut l: pane.Letters, at: u64, ends: bool, x: f32) -> bool needs { pane.Ink } {
+    let (line, text, s, row, left, _) = e.row_of(mut l, at, ends)
+    row.to == text.len() && e.breaks(line) && x > left + e.page.place(mut l, text, s, row, row.to) + e.page.mark(mut l, s) / 2.0
+}
+
+/// Whether what ends a line can be selected with it.
+priv fn Editor.breaks(e: Editor, line: u64) -> bool { line + 1 < e.text.line_count() && e.kind_of(line) != .Cell && e.kind_of(line + 1) != .Row }
+
+/// Goes on selecting up to where a button went down, by the same pieces as the mouse did before unless the keyboard was used since.
+pub fn Editor.extend(mut e: Editor, mut l: pane.Letters, x: f32, y: f32) needs { pane.Ink } {
+    let anchor = e.at.anchor
+    if e.grain == .Letter || e.start.anchor != anchor && e.start.caret != anchor {
+        e.grain = .Letter
+        e.start = Selection { anchor, caret: anchor }
+    }
+    e.drag(mut l, x, y)
+}
+
+/// Selects up to where the pointer was dragged.
+pub fn Editor.drag(mut e: Editor, mut l: pane.Letters, x: f32, y: f32) needs { pane.Ink } {
+    // RichEdit takes a letter in one pixel later than it puts the caret behind it.
+    let x = x - 1.0
+    let (at, ends) = e.place_at(mut l, x, y)
+    let (first, last) = (std.num.min(e.start.anchor, e.start.caret), std.num.max(e.start.anchor, e.start.caret))
+    if (e.grain == .Letter || e.grain == .Word && at >= last) && e.is_past(mut l, at, ends, x) {
+        at += 1
+        ends = true
+    }
+    if e.grain == .Letter {
+        e.at = Selection { within: e.start.within && at < e.start.anchor, ..e.start }
+        if e.link_from(at) is .Some(end) {
+            let over = e.is_on(mut l, at, ends, x)
+            if over && e.at.anchor < at { at = end } else if !over && e.at.anchor > at && e.at.anchor < end { e.at.anchor = end }
+        }
+        e.go(at, true, ends)
+    } else {
+        let (from, to) = if e.grain != .Word { e.grain_at(mut l, at, ends) } else if e.text.byte(at) == 10 && e.in_table(e.text.line_at(at)) { (at, at) } else { (e.last_word(e.after(at)), if at > last { e.next_word(at) } else { last }) }
+        if at < first { e.span(last, from) } else { e.span(first, std.num.max(to, last)) }
+    }
+    if y >= e.size().1 { e.reach_beyond() }
+}
+
+/// Replaces a part of the text so that it can be taken back. `looks` are for the lines that are there then, and for some behind them that only look different.
+fn Editor.change(mut e: Editor, mut l: pane.Letters, from: u64, to: u64, move with: str, move looks: Vec<Look>) needs { pane.Ink } {
+    // What was saved can't be reached any more.
+    if e.saved is .Some(n) && n > e.done.len() { e.saved = .None }
+    e.undone.clear()
+    let first = e.text.line_at(from)
+    let old: Vec<Look> = []
+    if !looks.is_empty() { for i in first..e.text.line_at(to) + looks.len() - line_ends(with) { old.push(e.looks[i].clone()) } }
+    e.done.push(Change { at: from, gone: e.text.text(from, to), came: with.clone(), old, new: looks.clone(), from: e.at, group: e.group })
+    e.put(mut l, from, to, with, looks)
+}
+
+fn line_ends(text: str) -> u64 {
+    let bytes: [u8] = text
+    let n: u64 = 0
+    for c in bytes { if c == 10 { n += 1 } }
+    n
+}
+
+priv fn Editor.put(mut e: Editor, mut l: pane.Letters, from: u64, to: u64, with: str, looks: [Look]) needs { pane.Ink } {
+    if e.last_edit.is_some() { e.note_edit(from, to, with.len()) }
+    e.changes += 1
+    if !e.page.mixed && has_eastern(with) { e.lay_out(mut l, Page { mixed: true, ..e.page }) }
+    let (a, b) = (e.text.line_at(from), e.text.line_at(to))
+    let gone = b - a
+    let longest = !e.page.wraps && e.reach(mut l, a, b + 1) >= e.wide
+    let (first, end) = e.text.replace(from, to, with)
+    let (old, sets): (Option<Set>, Vec<Set>) = (.None, std.mem.take(mut e.sets))
+    if !e.looks.is_empty() { sets.clear() }
+    if gone == 0 && end == first + 1 { for i in 0..sets.len() { if sets[i].i == a {
+        old = .Some(sets.swap_remove(i) ?? { break })
+        break
+    } } }
+    // What follows a line can change its fonts.
+    sets.retain({ k => k.i > b || k.i + 1 < a || k.i < a && k.shape.fonts.is_empty() })
+    for k in mut sets { if k.i > b { k.i = k.i - gone + end - first - 1 } }
+    e.sets = sets
+    e.ignored = [if a >= to { (a - to + from + with.len(), b - to + from + with.len()) } else { (a, b) } for (a, b) in e.ignored if b <= from || a >= to]
+    if !e.looks.is_empty() {
+        // Changes from before anything had a format have no looks.
+        let new: Vec<Look> = if looks.len == 0 { [Look {} for _ in first..end] } else { looks.to_vec() }
+        let (n, old) = (new.len(), new.len() - (end - first) + gone + 1)
+        for i in 0..std.num.min(n, old) { e.looks[first + i] = new[i].clone() }
+        for i in old..n { let _ = e.looks.insert(first + i, new[i].clone()) ?? {} }
+        for i in n..old { let _ = e.looks.remove(first + n + old - 1 - i) ?? { break } }
+        end = first + n
+        // A row of a table is measured as a whole, and the one in front too, as it may have become the last. The numbers of the items below may have changed.
+        if first > 0 && e.looks[first - 1].kind == .End { first = e.first_row(first - 1) } else if e.looks[first].kind is .Cell | .End { first = e.first_row(first) }
+        while e.looks[end - 1].kind is .Row | .Cell || n != old && end < e.looks.len() && e.looks[end].depth > 0 { end += 1 }
+    }
+    let most: u32 = 0
+    for i in first..end {
+        let h = if end == first + 1 && e.is_long(i) { e.set(mut l, i, old, from, from + with.len()) } else { e.page.high(mut l, std.bytes.of_str(e.line_text(i)), std.bytes.of_str(e.rest(i)), e.looks, i, mut most) }
+        e.text.set_height(i, h)
+    }
+    if e.page.wraps { return }
+    let far = e.reach(mut l, first, end)
+    e.wide = if far >= e.wide || !longest { std.num.max(far, e.wide) } else { e.reach(mut l, 0, e.text.line_count()) }
+}
+
+/// Replaces a part of the text, and lets a table begin on a line of its own. What comes looks like the letters around, unless it brings `own` looks.
+fn Editor.splice(mut e: Editor, mut l: pane.Letters, from: u64, to: u64, move with: str, own: [Look]) needs { pane.Ink } {
+    let (a, b, end) = (e.text.line_at(from), e.text.line_at(to), to)
+    if a < b && e.kind_of(b) == .Row && (with != "" || from > e.text.start(a) || a > 0 && e.kind_of(a - 1) == .End && e.kind_of(a) != .Row) { end -= 1 }
+    if from == end && with == "" { return }
+    let looks = e.joined(from, end, with, own)
+    e.change(mut l, from, end, move with, move looks)
+}
+
+/// The looks of the lines after a part of the text was replaced.
+priv fn Editor.joined(e: Editor, from: u64, to: u64, with: str, own: [Look]) -> Vec<Look> {
+    if e.looks.is_empty() { return [] }
+    let (a, b) = (e.text.line_at(from), e.text.line_at(to))
+    let (before, start, end) = (from - e.text.start(a), to - e.text.start(b), e.text.end_of(b) - e.text.start(b))
+    let (span, lines, out): (Span, Vec<str>, Vec<Look>) = (e.span_at(from, to), with.split("\n"), [])
+    for i in 0..lines.len() {
+        let (n, last) = (lines[i].len(), i + 1 == lines.len())
+        // An empty line takes over the look of what comes into it.
+        let look = if i < own.len && lines.len() > 1 && (i > 0 || before == 0) && !(last && start < end) { Look { spans: [], ..own[i].clone() } } else if last && a < b && (i > 0 || with == "" && before == 0) { if start == 0 { Look { spans: [], ..e.looks[b].clone() } } else { e.looks[b].bare() } } else { e.looks[a].bare() }
+        if i == 0 { look.add_part(0, e.looks[a], 0, before) }
+        let at = if i == 0 { before } else { 0 }
+        if i < own.len { look.add_part(at, own[i], 0, n) } else { look.add(at, n, span.style, span.link) }
+        if last { look.add_part(at + n, e.looks[b], start, end) }
+        look.mark = if last { e.looks[b].mark } else if i < own.len { own[i].mark } else { span.style & (STRONG | ITALIC | STRIKE) }
+        out.push(move look)
+    }
+    out
+}
+
+/// The look of letters that are put between others.
+fn Editor.span_at(e: Editor, from: u64, to: u64) -> Span {
+    if e.pen is .Some(s) { return s }
+    let (a, b) = (e.text.line_at(from), e.text.line_at(to))
+    let (i, k) = (from - e.text.start(a), to - e.text.start(b))
+    if e.looks.is_empty() { return Span { to: 0 } }
+    if e.text.end_of(a) == e.text.start(a) { return Span { to: 0, style: e.looks[a].mark } }
+    let (first, right) = (e.looks[a].at(i), if to < e.text.end_of(b) { e.looks[b].at(k) } else { Span { to: 0 } })
+    // A link that is replaced takes its look along.
+    let between = from == to || first.link > 0 && (i == 0 || e.looks[a].at(i - 1).link != first.link) && (a < b || right.link != first.link)
+    let left = if !between { first } else if i > 0 { e.looks[a].at(i - 1) } else { right }
+    // Only between letters of a link something belongs to it. Beside one it looks like what follows the link, and like nothing in front of a link that starts the line.
+    let style = if !between || left.link == 0 || i > 0 && left.link == right.link { left.style } else if i > 0 { right.style } else { 0 }
+    Span { to: 0, style: (style & (STRONG | ITALIC | STRIKE)) | (left.style & right.style & RAW), link: if i > 0 && left.link == right.link { left.link } else { 0 } }
+}
+
+/// The style of a letter that is deleted, for what is typed in its place.
+priv fn Editor.style_at(e: Editor, at: u64) -> Option<Span> {
+    if e.looks.is_empty() { return .None }
+    let i = e.text.line_at(at)
+    .Some(Span { to: 0, style: e.looks[i].at(at - e.text.start(i)).style & (STRONG | ITALIC | STRIKE) })
+}
+
+/// The part of the text that something new takes the place of: the selection, but of some cells or rows of a table only the first cell.
+priv fn Editor.target(e: Editor) -> (u64, u64) {
+    let (from, to) = e.chosen()
+    if from == to { return (e.room(from), e.room(to)) }
+    if e.cells() is .Some((a, _)) { return (from, e.text.end_of(a)) }
+    let i = e.text.line_at(from)
+    if e.kind_of(i) != .Row || !(i > 0 && e.kind_of(i - 1) == .End) && e.kind_of(e.text.line_at(to)) != .Row { return (from, to) }
+    (e.text.start(i + 1), e.text.end_of(i + 1))
+}
+
+/// Where something new goes that is put at a place: behind the cells of a row that is what follows the row.
+fn Editor.room(e: Editor, at: u64) -> u64 {
+    let i = e.text.line_at(at)
+    if e.kind_of(i) == .End { e.text.start(if e.kind_of(i + 1) == .Row { i + 2 } else { i + 1 }) } else { at }
+}
+
+/// Shows what an input method puts together in the place of the selection, until that is typed or given up.
+pub fn Editor.compose(mut e: Editor, mut l: pane.Letters, with: win.Composition) needs { pane.Ink } {
+    if e.composed.what == with { return }
+    e.settle(mut l)
+    if with.text == "" { return }
+    let from = e.target().0
+    e.composed = Composed { what: with.clone(), from, pen: e.pen, doing: e.doing }
+    e.insert(mut l, with.text.clone(), [])
+    e.go(from + with.caret, false)
+}
+
+/// Leaves the text as it was before an input method began to put something together.
+pub fn Editor.settle(mut e: Editor, mut l: pane.Letters) needs { pane.Ink } {
+    let was = std.mem.replace(mut e.composed, Composed {})
+    if was.what.text == "" { return }
+    e.undo(mut l)
+    e.undone.clear()
+    e.pen = was.pen
+    e.doing = was.doing
+}
+
+/// Lets what is typed next be taken back without what was typed before.
+pub fn Editor.pause(mut e: Editor) { e.doing = .Nothing }
+
+/// Puts text where the selection is.
+pub fn Editor.insert(mut e: Editor, mut l: pane.Letters, move text: str, own: [Look]) needs { pane.Ink } {
+    let (from, to) = e.target()
+    e.group += 1
+    let end = e.place_own(mut l, from, to, move text, own.to_vec())
+    e.go(end, false)
+}
+
+/// Replaces a part of the text by one with looks, in a cell without them. Returns where that ends.
+fn Editor.place_own(mut e: Editor, mut l: pane.Letters, from: u64, to: u64, move text: str, move own: Vec<Look>) -> u64 needs { pane.Ink } {
+    let i = e.text.line_at(from)
+    if e.kind_of(i) == .Cell {
+        text = plain(text).replace("\n", BREAK)
+        own = []
+    } else if from > e.text.start(i) && !own.is_empty() && own[0].kind == .Row {
+        text = "\n$text"
+        let _ = own.insert(0, Look {}) ?? {}
+    }
+    let end = from + text.len()
+    e.splice(mut l, from, to, move text, own)
+    end
+}
+
+/// The same for typed letters, which are taken back together. What ends the last line that is selected stays, unless a new line comes.
+pub fn Editor.type(mut e: Editor, mut l: pane.Letters, move text: str) needs { pane.Ink } {
+    let ((from, to), n) = (e.target(), text.len())
+    if text != "\n" && from < to && e.text.byte(to - 1) == 10 && e.kind_of(e.text.line_at(to - 1)) != .End { to -= 1 }
+    if e.doing != .Typing || from < to { e.group += 1 }
+    if e.over && from == to && text != "\n" { to = std.num.min(e.after(from), e.text.end_of(e.text.line_at(from))) }
+    let writing = e.starts_word(from, to)
+    e.splice(mut l, from, to, move text, [])
+    e.go(from + n, false)
+    e.doing = .Typing
+    e.writing = writing && !e.ended(from, from + n)
+    if !e.writing && writing { e.marks = .Some([]) }
+}
+
+/// Puts the letter in the place of its code, or the code in that of a letter, as Rich Edit does with Alt+X.
+pub fn Editor.code(mut e: Editor, mut l: pane.Letters) needs { pane.Ink } {
+    let (from, to) = e.chosen()
+    let start = std.num.max(if from < to { from } else { 0 }, e.text.start(e.text.line_at(to)))
+    if to == start { return }
+    let (a, with) = (to, "")
+    while a > start && to - a < 6 && number(e.text.text(a - 1, a), 16).is_some() { a -= 1 }
+    if a < to {
+        let code = number(e.text.text(a, to), 16) ?? 0
+        with = letter(code)
+        if code < 32 || code | 1 == 0xFFFF || with == "\u{FFFD}" { return }
+        if a >= start + 2 && e.text.text(a - 2, a).lower() == "u+" { a -= 2 }
+    } else {
+        a = e.one_before(to)
+        for c in e.text.text(a, to).chars() {
+            let (n, digits) = (c.to_u64(), "0123456789ABCDEF")
+            while n > 0 {
+                with = "${digits[n % 16..n % 16 + 1]}$with"
+                n /= 16
+            }
+        }
+    }
+    let n = a + with.len()
+    e.group += 1
+    e.splice(mut l, a, to, move with, [])
+    e.go(n, false)
+}
+
+/// Replaces a word and leaves the caret where it is.
+pub fn Editor.mend(mut e: Editor, mut l: pane.Letters, from: u64, to: u64, move with: str) needs { pane.Ink } {
+    let at = e.at
+    let n = from + with.len()
+    e.group += 1
+    e.splice(mut l, from, to, move with, [])
+    e.at = Selection { anchor: if at.anchor >= to { at.anchor - to + n } else { at.anchor }, caret: if at.caret >= to { at.caret - to + n } else { at.caret }, ..at }
+    e.doing = .Nothing
+}
+
+/// Deletes the selection, or what is before or after the caret.
+pub fn Editor.delete(mut e: Editor, mut l: pane.Letters, step: Step, forward: bool) needs { pane.Ink } {
+    let (c, (from, to), alone) = (e.at.caret, e.chosen(), e.at.is_empty())
+    if e.column || e.cells().is_some() {
+        // The cells stay.
+        let parts = e.picked()
+        parts.reverse()
+        e.group += 1
+        let (at, pen) = (parts[parts.len() - 1].0, e.style_at(from))
+        for (a, b) in parts { e.splice(mut l, a, b, "", []) }
+        e.go(at, false)
+        e.pen = pen
+        return
+    }
+    if !alone && step == .Word {
+        // Only the word before or after what is selected goes, and it is selected if that is taken back.
+        let (a, b) = e.word_beside(mut l, if forward { e.inside(from) } else { from }, forward)
+        if a == b { return }
+        e.select(a, b)
+        return e.delete(mut l, .Letter, forward)
+    }
+    if alone {
+        let line = e.text.line_at(c)
+        let edge = c == if forward { e.text.end_of(line) } else { e.text.start(line) }
+        if e.kind_of(line) == .End || edge && (e.kind_of(line) == .Cell || !forward && line > 0 && e.kind_of(line - 1) == .End) { return }
+        if edge && !forward && e.unlist(mut l, line) { return }
+        if edge && forward && c > e.text.start(line) && line + 1 < e.text.line_count() && e.kind_of(line + 1) == .Row { return e.sink(mut l, line) }
+        match step {
+            .Word => {
+                let (a, b) = e.word_beside(mut l, c, forward)
+                from = a
+                to = b
+                // If this is taken back, the word is selected.
+                if forward { e.select(a, b) }
+            }
+            // A letter that is made of several is taken apart from behind.
+            _ => if forward { to = e.after(c) } else { from = e.one_before(c) }
+        }
+        if from == to { return }
+    }
+    // Only letters before the caret are taken back together.
+    let single = !alone || forward || step == .Word
+    if e.doing != .Erasing || single { e.group += 1 }
+    let writing = e.starts_word(from, to)
+    let pen: Option<Span> = if alone && forward { .None } else { e.style_at(from) }
+    e.splice(mut l, from, to, "", [])
+    // In front of a table that is the end of the paragraph before it.
+    let at = if from > 0 && e.kind_of(e.text.line_at(from)) == .Row { from - 1 } else { from }
+    e.at = Selection { anchor: at, caret: at }
+    e.go(at, false)
+    e.pen = pen
+    e.doing = if single { .Nothing } else { .Erasing }
+    e.writing = writing
+}
+
+/// The word in front of a place or behind it, with all of a link that reaches into it.
+priv fn Editor.word_beside(mut e: Editor, mut l: pane.Letters, at: u64, forward: bool) -> (u64, u64) needs { pane.Ink } {
+    if forward {
+        e.go(at, false)
+        e.walk(mut l, .Word, true, true)
+        return e.chosen()
+    }
+    let from = e.last_word(at)
+    (if e.link_around(from) is .Some((start, end, _)) && end < at { start } else { from }, at)
+}
+
+/// Puts the paragraph before a table into its first cell, above what is there.
+priv fn Editor.sink(mut e: Editor, mut l: pane.Letters, line: u64) needs { pane.Ink } {
+    let (from, cell) = (e.text.start(line), e.text.start(line + 2))
+    let text = "$ROW\n${e.text.text(from, e.text.end_of(line))}${if e.text.end_of(line + 2) > cell { BREAK } else { "" }}"
+    let (n, looks) = (text.len(), [e.looks[line + 1].clone(), Look { spans: e.looks[line].spans.clone(), ..e.looks[line + 2].clone() }])
+    e.group += 1
+    e.splice(mut l, from, cell, move text, looks)
+    e.go(from + n, false)
+    e.doing = .Nothing
+}
+
+priv fn Editor.one_before(e: Editor, at: u64) -> u64 {
+    let i = at.saturating_sub(1)
+    while i > 0 && e.text.byte(i) & 0xC0 == 0x80 { i -= 1 }
+    i
+}
+
+pub fn Editor.can_undo(e: Editor) -> bool { e.done.len() > 0 }
+
+/// Takes back what was done last.
+pub fn Editor.undo(mut e: Editor, mut l: pane.Letters) needs { pane.Ink } {
+    if e.done.len() == 0 { return }
+    let group = e.done[e.done.len() - 1].group
+    while e.done.len() > 0 && e.done[e.done.len() - 1].group == group {
+        let c = e.done.pop() ?? { break }
+        e.put(mut l, c.at, c.at + c.came.len(), c.gone, c.old)
+        e.at = c.from
+        e.column = false
+        e.undone.push(move c)
+    }
+    e.doing = .Nothing
+    e.writing = false
+    e.goal = .None
+    e.pen = .None
+}
+
+/// Does again what was taken back last.
+pub fn Editor.redo(mut e: Editor, mut l: pane.Letters) needs { pane.Ink } {
+    if e.undone.len() == 0 { return }
+    let group = e.undone[e.undone.len() - 1].group
+    while e.undone.len() > 0 && e.undone[e.undone.len() - 1].group == group {
+        let c = e.undone.pop() ?? { break }
+        e.put(mut l, c.at, c.at + c.gone.len(), c.came, c.new)
+        if c.came == c.gone { e.at = c.from } else { e.go(c.to ?? c.at + c.came.len(), false) }
+        e.done.push(move c)
+    }
+}
+
+pub fn Editor.is_changed(e: Editor) -> bool { e.saved != .Some(e.done.len()) }
+/// Notes that the text isn't what the file has.
+pub fn Editor.differ(mut e: Editor) { e.saved = .None }
+/// Notes that the text is what the file has.
+pub fn Editor.keep(mut e: Editor) {
+    e.saved = .Some(e.done.len())
+    e.doing = .Nothing
+}
+
+/// The text that is selected. Tabs are between the cells of whole rows.
+pub fn Editor.selected(e: Editor) -> str {
+    if e.column || e.cells().is_some() { return std.text.join([e.text.text(a, b).replace(BREAK, "\n") for (a, b) in e.picked()], "\n") }
+    let (from, to) = e.chosen()
+    if e.looks.is_empty() { e.text.text(from, to) } else { plain(e.text.text(from, to)) }
+}
+
+/// Text without what only means something together with looks.
+fn plain(text: str) -> str {
+    let (out, gap, cells) = ("", "", false)
+    for line in text.split("\n") {
+        if line == ROW || line == END { cells = line == ROW } else {
+            out.push(gap)
+            out.push(line)
+        }
+        gap = if cells && line != ROW { "\t" } else if line == ROW { gap } else { "\n" }
+    }
+    out.replace(BREAK, "\n")
+}
+
+/// The colours of a document. `line` is for those of tables, `lit` for selected text if it has one of its own.
+@derive(Copy)
+pub struct Colors { back: u32, text: u32, chosen: u32, link: u32, line: u32, lit: Option<u32> = .None }
+
+/// Draws what can be seen, marks misspelt words if it `checks` them, and shows the `signs` that control writing. `x` and `y` are where the document starts in the window.
+pub fn Editor.draw<S: std.Copy + std.Eq + std.Storable>(mut e: Editor, mut p: pane.Pane<S>, x: f32, y: f32, colors: Colors, typing: bool, checks: bool, signs: bool, mut words: Words) needs { pane.Ink } {
+    let s = p.scale
+    let at = pane.rect(x / s, y / s, e.w / s, e.h / s)
+    p.fill(at, colors.back)
+    p.area(at, { mut p =>
+        let i = e.text.line_below(std.num.max(e.top - e.page.margin, 0.0).to_u32())
+        if e.kind_of(i) == .End { i = e.first_row(i) }
+        let marks: Vec<(u64, u64)> = []
+        while i < e.text.line_count() && e.top_of(i) < e.top + e.h {
+            match e.kind_of(i) {
+                .Row => e.draw_row(mut p, i, colors)
+                .End => {}
+                _ => {
+                    let q = e.paragraph(mut p.letters, i)
+                    e.draw_line(mut p, q, colors, signs)
+                    if checks { e.draw_marks(mut p, q, colors.link, mut words, mut marks) }
+                    e.draw_links(mut p, q, colors.link, marks)
+                    e.draw_composition(mut p, q, colors.text)
+                }
+            }
+            i += 1
+        }
+        if !words.waits() { e.marks = .Some(marks) }
+        if typing && !e.at.beyond {
+            let at = e.bar(mut p.letters, e.at.caret, e.at.ends, s)
+            // The suggestions of an input method stand below the first letter it puts together.
+            p.writes(if e.composed.what.text == "" { at } else { e.bar(mut p.letters, e.composed.from + e.composed.what.first, false, s) }, e.page.font_for(e.row_of(mut p.letters, e.at.caret, e.at.ends).2.look, 0))
+            if e.at.is_empty() { p.caret(at, colors.text, e.lit) }
+        }
+        if e.drop is .Some((at, ends)) {
+            let (x, y, h, over) = e.caret_at(mut p.letters, at, ends)
+            p.fill(e.part(x, y + over, 2.0, h - over, s), colors.text)
+        }
+    })
+}
+
+/// Whether a cell of a table is selected as a whole, or the end of a row together with that row.
+priv fn Editor.has_cell(e: Editor, i: u64) -> bool {
+    let (from, to) = e.chosen()
+    from <= e.text.start(i) && to > e.text.end_of(i)
+}
+
+/// The lines around the cells of a row.
+priv fn Editor.draw_row<S: std.Copy + std.Eq + std.Storable>(e: Editor, mut p: pane.Pane<S>, i: u64, colors: Colors) needs { pane.Ink } {
+    // From right to left the lines are still right of their places.
+    let (s, end, left) = (p.scale, e.end_row(i), e.page.rim - if e.page.back { 1.0 } else { 0.0 })
+    let (top, h) = (e.top_of(end), (e.text.line(end + 1).top - e.text.line(end).top).to_f32())
+    let (lit, last) = (e.has_cell(end), e.kind_of(end + 1) != .Row)
+    let inner = h - if last { 1.0 } else { 0.0 }
+    let right: f32 = 0.0
+    for k in i + 1..end {
+        let (x, w) = e.page.cell(e.looks, k)
+        right = x + w
+        if e.has_cell(k) { p.fill(e.part(left + x + 1.0, top + 1.0, w - 1.0, inner - 1.0, s), colors.chosen) }
+        p.fill(e.part(left + right, top, 1.0, h, s), if e.has_cell(k) && e.has_cell(k + 1) { 0xFFFFFFFF } else { colors.line })
+    }
+    if lit { p.fill(e.part(left + right + 1.0, top + 2.0, 7.0, inner - 2.0, s), colors.chosen) }
+    p.fill(e.part(left, top, 1.0, h, s), colors.line)
+    p.fill(e.part(left, top, right + 1.0, 1.0, s), if lit && i > 0 && e.kind_of(i - 1) == .End && e.has_cell(i - 1) { 0xFFFFFFFF } else { colors.line })
+    if last { p.fill(e.part(left, top + inner, right + 1.0, 1.0, s), colors.line) }
+}
+
+priv fn Editor.draw_line<S: std.Copy + std.Eq + std.Storable>(e: Editor, mut p: pane.Pane<S>, para: Paragraph, colors: Colors, signs: bool) needs { pane.Ink } {
+    let Paragraph { i, start, text: line, shape, rows, x: left, y: top } = para
+    let (s, (from, to)) = (p.scale, e.part_in(i))
+    let filled = shape.look.kind == .Cell && e.has_cell(i)
+    for r in rows {
+        let (h, base) = (r.up + r.down, top + r.up)
+        let (light, high) = (top + r.over, h - r.over)
+        if top + h > e.top && top < e.top + e.h {
+            let (a, b) = (std.num.max(from, start + r.from), std.num.min(to, start + r.to))
+            let chosen = if a < b && !filled { e.page.parts(mut p.letters, line, shape, r, a - start, b - start) } else { [] }
+            if colors.lit.is_none() { for (x, w) in chosen { p.fill(e.part(left + x, light, w, high, s), colors.chosen) } }
+            // The end of a line can be selected too.
+            if !filled && from <= start + r.to && to > start + r.to && (r.to == line.len() || ends_row(line, r.to) > 0) { p.fill(e.part(left + e.page.end_of(mut p.letters, line, shape, r), light, e.page.mark(mut p.letters, shape), high, s), colors.chosen) }
+            if r.from == 0 && shape.look.kind is .Bullet | .Number { e.draw_sign(mut p, i, shape.look, left, base, colors.text) }
+            e.draw_text(mut p, para, r, base, colors, signs)
+            if colors.lit is .Some(lit) { for (x, w) in chosen {
+                let at = e.part(left + x, light, w, high, s)
+                p.fill(at, colors.chosen)
+                p.area(at, { mut p => e.draw_text(mut p, para, r, base, Colors { text: lit, link: lit, ..colors }, signs) })
+            } }
+        }
+        top += h
+    }
+}
+
+/// The text of a row whose letters stand on `base`.
+priv fn Editor.draw_text<S: std.Copy + std.Eq + std.Storable>(e: Editor, mut p: pane.Pane<S>, para: Paragraph, r: Row, base: f32, colors: Colors, signs: bool) needs { pane.Ink } {
+    let (s, h) = (p.scale, r.up + r.down)
+    let Paragraph { text: line, shape, x: left, .. } = para
+    for q in e.page.pieces(mut p.letters, line, shape, r) {
+        if q.tab { continue }
+        let q = e.page.part_of(mut p.letters, line, q, e.left - left, e.left + e.w - left)
+        let text = line[q.from..q.to]
+        let ((up, _), k, color) = (reach(mut p.letters, text, q), p.letters.alphabet(q.font), if q.link > 0 { colors.link } else { colors.text })
+        let at = e.part(left + q.x, base - up, q.w, h, s)
+        if q.to == r.to && r.to < line.len() && text.ends_with("\u{AD}") { p.text("$text-", q.font, color, pane.Rect { w: at.w + h, ..at }) }
+        else { p.text(text, q.font, color, pane.Rect { w: at.w + 1.0, ..at }) }
+        if q.style & STRIKE != 0 {
+            let (y, thick) = p.letters.alphabets[k].strike
+            p.fill(e.part(left + q.x, base + y, q.w, thick, s), colors.text)
+        }
+        if signs { for i in q.from..q.to {
+            let code = controls(line, i)
+            if code == 0 { continue }
+            let at = e.part(left + e.page.spot(mut p.letters, line, q, i + 3), base, 0.0, 0.0, s)
+            p.sign(code, [q.font, pane.Font { face: EASTERN, ..q.font }], colors.text, at.x, at.y)
+        } }
+    }
+}
+
+/// Marks the misspelt words of a line that can be seen, in the color of a link that isn't selected.
+priv fn Editor.draw_marks<S: std.Copy + std.Eq + std.Storable>(e: Editor, mut p: pane.Pane<S>, para: Paragraph, link: u32, mut words: Words, mut marks: Vec<(u64, u64)>) needs { pane.Ink } {
+    let Paragraph { i, start, text: line, shape, rows, x: left, y: top } = para
+    let (s, chosen, whole) = (p.scale, e.part_in(i), !shape.look.spans.any({ x => x.link > 0 }))
+    // Without links between them, words are right wherever the line is.
+    if whole && words.passes(line) { return }
+    words.doubts = false
+    for r in rows {
+        let (base, bottom) = (top + r.up, top + r.up + r.down)
+        if bottom <= e.top || top >= e.top + e.h { whole = false } else {
+            let (at, end) = (start + r.from, start + r.to)
+            // Of a long row only a part is in the window.
+            if !e.page.wraps {
+                let (a, b) = (start + e.page.byte_at(mut p.letters, line, shape, r, e.left - left), start + e.page.byte_at(mut p.letters, line, shape, r, e.left + e.w - left))
+                at = std.num.min(a, b)
+                end = std.num.max(a, b)
+                whole = whole && at == start + r.from && end == start + r.to
+            }
+            while at < end {
+                let (from, to) = e.part_at(at)
+                for (a, b, _) in e.marked(from, to, mut words) {
+                    marks.push((a, b))
+                    let (a, b) = (std.num.max(a, start + r.from) - start, std.num.min(b, start + r.to) - start)
+                    while a < b {
+                        let look = shape.look.at(a)
+                        let to = std.num.min(look.to.to_u64(), b)
+                        let linked = look.link > 0
+                        if linked {
+                            for x in [chosen.0, chosen.1] { if start + a < x && x < start + to { to = x - start } }
+                            linked = start + a < chosen.0 || start + a >= chosen.1
+                        }
+                        let (y, high) = p.letters.below(e.page.font_for(shape.look, look.style))
+                        for (x, w) in e.page.parts(mut p.letters, line, shape, r, a, to) {
+                            let at = e.part(left + x, base, w, 1.0, s)
+                            p.wave(at.x, at.y + y, at.w - 1.0 / s, e.part(e.page.side, 0.0, 0.0, 0.0, s).x, high, if linked { link } else { 0xFFFF0000 })
+                        }
+                        a = to
+                    }
+                }
+                at = std.num.max(at, to)
+                while at < end && from == to && !is_space(e.text.byte(at)) { at += 1 }
+                while at < end && is_space(e.text.byte(at)) { at += 1 }
+            }
+        }
+        top = bottom
+    }
+    if whole && !words.doubts && !words.waits() { words.pass(line) }
+}
+
+/// Underlines the links of a line, except where a word is marked.
+priv fn Editor.draw_links<S: std.Copy + std.Eq + std.Storable>(e: Editor, mut p: pane.Pane<S>, para: Paragraph, color: u32, marks: [(u64, u64)]) needs { pane.Ink } {
+    if !para.shape.look.spans.any({ x => x.link > 0 }) { return }
+    let Paragraph { start, text: line, shape, rows, x: left, y: top, .. } = para
+    for r in rows {
+        let bottom = top + r.up + r.down
+        if bottom > e.top && top < e.top + e.h {
+            for q in e.page.pieces(mut p.letters, line, shape, r) {
+                if q.link == 0 || q.tab { continue }
+                let k = p.letters.alphabet(q.font)
+                let (y, thick) = p.letters.alphabets[k].under
+                let at = q.from
+                let gaps = [(m.0 - start, m.1 - start) for m in marks if m.0 < start + q.to && m.1 > start + q.from]
+                gaps.push((q.to, q.to))
+                for (a, b) in gaps {
+                    if at < a {
+                        let (one, two) = (e.page.spot(mut p.letters, line, q, at), e.page.spot(mut p.letters, line, q, a))
+                        p.fill(e.part(left + std.num.min(one, two), top + r.up + y, std.f32.abs(two - one), thick, p.scale), color)
+                    }
+                    at = b
+                }
+            }
+        }
+        top = bottom
+    }
+}
+
+/// Underlines what an input method puts together.
+priv fn Editor.draw_composition<S: std.Copy + std.Eq + std.Storable>(e: Editor, mut p: pane.Pane<S>, para: Paragraph, color: u32) needs { pane.Ink } {
+    let Paragraph { start, text: line, shape, rows, x: left, y: top, .. } = para
+    let font = e.page.font_for(shape.look, 0)
+    for r in rows {
+        let from = e.composed.from
+        for (end, how) in e.composed.what.parts {
+            let (a, b) = (std.num.max(from, start + r.from), std.num.min(e.composed.from + end, start + r.to))
+            if a < b {
+                for (x, w) in e.page.parts(mut p.letters, line, shape, r, a - start, b - start) { p.underline(how, e.part(left + x, top, w, r.up + r.down, p.scale), r.up / p.scale, font, color) }
+            }
+            from = e.composed.from + end
+        }
+        top += r.up + r.down
+    }
+}
+
+/// The part of the selection that a line shows.
+priv fn Editor.part_in(e: Editor, i: u64) -> (u64, u64) {
+    if e.column {
+        for (from, to) in e.picked() { if e.text.line_at(from) == i { return (from, to) } }
+        return (0, 0)
+    }
+    let (from, to) = e.chosen()
+    (from, to + if e.at.beyond { 1 } else { 0 })
+}
+
+/// The dot or number in front of an item. `base` is the height on which letters stand.
+priv fn Editor.draw_sign<S: std.Copy + std.Eq + std.Storable>(e: Editor, mut p: pane.Pane<S>, i: u64, look: Look, left: f32, base: f32, ink: u32) needs { pane.Ink } {
+    let (text, font) = if look.kind == .Bullet { (BULLET, e.page.bullet(look)) } else { ("${item_number(e.looks, i)}.", pane.Font { back: e.page.back, ..e.page.font_for(look, 0) }) }
+    let k = p.letters.alphabet(font)
+    let (up, down) = (p.letters.alphabets[k].up, p.letters.alphabets[k].down)
+    let at = e.part(left + e.page.sign_at(look), base - up, p.letters.width(text, font) * p.scale, up + down, p.scale)
+    p.text(text, font, ink, pane.Rect { w: at.w + 1.0, ..at })
+}

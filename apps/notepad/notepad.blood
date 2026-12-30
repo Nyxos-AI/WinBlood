@@ -1,0 +1,814 @@
+/// The window: what is in it, and what the user does with it.
+namespace notepad
+
+@derive(Copy, Eq)
+pub enum Spot { Tab(u32), CloseTab(u32), AddTab, TabArrow(bool), Menu(u64), Tool(Tool), Tools, Tray, Around, Settings, More, Size(u32, u32), Text, Hints, Hint(u32), Bar(bool, fluent.BarPart), Zoom, Open(u64, fluent.MenuPart)
+    Finder, FindMore, FindWhat, ClearWhat, FindNext, FindSlim, FindDown, FindUp, FindOptions, FindClose, FindWith, ClearWith, Replace, ReplaceAll, ReplaceMenu, View
+    Dialog(bool), Answer(u32), Input(u64), ClearInput(u64), Address, Notices, NoticeBar(fluent.BarPart)
+    Back, Page, PageBar(fluent.BarPart), Fold(u64), Switch(u64), Dot(u64, u32), Box(Choice), Drop(Choice), Listed(fluent.ChoicePart), Link(u64)
+}
+
+pub struct State {
+    theme: fluent.Theme
+    texts: Texts
+    settings: Settings
+    docs: Vec<Document> = []
+    reading: PageIndex = PageIndex {}
+    /// The document that can be seen.
+    front: u64 = 0
+    /// The number of the last document.
+    last: u32 = 0
+    menus: fluent.Menus<Do>
+    /// What opened the menus.
+    opener: Option<Spot> = .None
+    /// Where the pointer was when it vanished because something was typed.
+    unseen: Option<(f32, f32)> = .None
+    /// Whether the pointer was ever over the scroll bar at the bottom, and over the other one.
+    handled: [bool; 2] = [false, false]
+    /// Whether the flyout for the rest of the bar's buttons is open.
+    tray: bool = false
+    hints: Option<Hints> = .None
+    /// The size of a table that the keyboard is at: columns and rows.
+    box: Option<(u32, u32)> = .None
+    /// The user's language, whether the window tells which keys choose something, and whether they do in a menu.
+    tongue: u16
+    tips: bool = false
+    lettered: bool = false
+    /// Where Alt leads: what the keyboard was at last in the upper bar.
+    entry: Spot = .Menu(0)
+    tab_scroll: fluent.Scroll = fluent.Scroll {}
+    /// The tab in front, how many there were and whether they scrolled when it was brought into view last.
+    revealed: Option<(u32, u64, bool)> = .None
+    finder: Finder
+    words: Words
+    /// The printer that was used last.
+    paper: win.Paper = win.Paper {}
+    options: Options
+    dialog: Option<Question> = .None
+    /// What is written in the boxes of a dialog.
+    inputs: Vec<pane.Field>
+    notices: fluent.DialogScroll = fluent.DialogScroll { fixed_title: true, whole: true }
+    /// What the keyboard acted on before the dialog came.
+    before: Spot = .Text
+    /// The documents that are about to be closed, and whether the window follows.
+    closing: Vec<u32> = []
+    leaving: bool = false
+    now: u64 = 0
+    /// Whether the pointer is about to take the selected text along or has done so, where text is held over the window, and when that scrolled last.
+    lift: Lift = .None
+    held: Option<(i32, i32)> = .None
+    turned: u64 = 0
+    wheel: Wheel = Wheel {}
+    /// A tab that is dragged, other windows it can go to, and the place in the bar where room was made for one of another window.
+    pulled: Option<Pull> = .None
+    mates: Vec<u64> = []
+    guest: Option<u64> = .None
+    tab_hover: fluent.TabHover = fluent.TabHover {}
+    /// What Windows calls moving something, once that was needed.
+    moving: str = ""
+    /// When the user did something last.
+    busy: u64 = 0
+    /// The first half of a character that takes two units.
+    half: u16 = 0
+    over: bool = false
+    /// Whether the documents come back at the next start.
+    stays: bool = false
+    /// The name of the session, what was kept of it, and when.
+    session: str
+    kept: str = ""
+    kept_at: u64 = 0
+    /// Where the window was last while it wasn't maximized, and whether it is.
+    place: Vec<i32> = []
+    zoomed: bool = false
+    /// Texts that are always there.
+    untitled: str
+    menu_names: Vec<str>
+    foot: Vec<str> = []
+    /// Where the caret is and how many letters there are in a document that wasn't changed since.
+    counted: Option<((u32, u64, Selection, bool), ((u64, u64), (u64, u64)))> = .None
+}
+
+/// The faces for [[pane.Pane.new]], after those of [[fluent.faces]]: Notepad's icons, the title above the settings, bold text, the fonts of documents, each also in bold, italic and both, and what the settings show documents in. Those of documents are the chosen one and those for signs, for pictures, for Hebrew and Arabic, for Chinese, for Japanese, for Korean, for what stands between Japanese and other letters and for Japanese with formats, for mathematics, for Thai, and for Chinese with formats.
+const TITLE: u8 = fluent.FACES
+const TEXT: u8 = fluent.FACES + 1
+const SYMBOLS: u8 = TEXT + 4
+const PICTURES: u8 = TEXT + 8
+const EASTERN: u8 = TEXT + 12
+const CHINESE: u8 = TEXT + 16
+const JAPANESE: u8 = TEXT + 20
+const KOREAN: u8 = TEXT + 24
+const BETWEEN: u8 = TEXT + 28
+const MATH: u8 = TEXT + 32
+const THAI: u8 = TEXT + 36
+const FORMAL: u8 = TEXT + 40
+const SAMPLE: u8 = TEXT + 44
+
+fn document_faces(settings: Settings, tongue: u16) -> Vec<pane.Face> {
+    let chinese = if tongue is 0x404 | 0xC04 | 0x1404 { "Microsoft JhengHei" } else { "Microsoft YaHei" }
+    let out: Vec<pane.Face> = []
+    for family in ["", "Segoe UI Symbol", "Segoe UI Emoji", "Tahoma", "$chinese UI", "Yu Gothic UI", "Malgun Gothic", "Yu Gothic", "Cambria Math", "Leelawadee UI", chinese] { for style in 0..4u8 {
+        out.push(if family == "" { settings.face(.Sharp, style) } else { pane.Face { family: family.clone(), weight: if style & 1 == 0 { 400 } else { 700 }, italic: style & 2 != 0, kind: .Sharp, exact: family == "Segoe UI Emoji" } })
+    } }
+    out
+}
+
+/// The image of the app.
+const APP: u32 = 1
+
+
+fn State.fresh(mut s: State) -> u32 {
+    s.last += 1
+    s.last
+}
+
+fn State.blank(mut s: State) -> Document { Document { id: s.fresh(), editor: Editor.new([], s.page()), wraps: s.settings.wraps } }
+fn State.page(s: State) -> Page { Page { font: pane.Font { face: TEXT, size: s.settings.points(100) }, points: s.settings.size, wraps: s.settings.wraps, asian: match s.tongue & 0x3FF { 0x11 => JAPANESE, 0x12 => KOREAN, _ => CHINESE } } }
+fn State.page_of(s: State, d: Document, zoom: u32) -> Page { Page { font: pane.Font { face: TEXT, size: s.settings.points(zoom) }, wraps: d.wraps, back: d.back, pairs: d.end == .Windows, ..s.page() } }
+
+/// Opens a document in front, as the last tab or `beside` the one that was in front.
+fn State.add(mut s: State, move d: Document, beside: bool = false) {
+    let at = if beside { s.front + 1 } else { s.docs.len() }
+    s.docs.insert(at, move d) ?? {}
+    s.front = at
+}
+
+/// Shows all documents as the settings say, whatever was chosen for one.
+fn State.wrap(mut s: State) { for d in mut s.docs { d.wraps = s.settings.wraps } }
+
+fn State.close(mut s: State, i: u64) {
+    let _ = s.docs.remove(i) ?? { return }
+    if s.docs.is_empty() {
+        s.over = true
+        return
+    }
+    if s.front > i || s.front == s.docs.len() { s.front -= 1 }
+}
+
+fn State.index_of(s: State, id: u32) -> Option<u64> {
+    for i in 0..s.docs.len() { if s.docs[i].id == id { return .Some(i) } }
+    .None
+}
+
+/// A dialog of Windows stops all motion, so the window has to finish it before.
+fn State.settle(mut s: State, mut p: pane.Pane<Spot>, w: win.Window) needs { win.Sys, pane.Ink, std.Unsafe } { p.come_to_rest({ mut p => s.show(mut p, w) }) }
+
+/// Draws the window as it is now.
+fn State.show(mut s: State, mut p: pane.Pane<Spot>, w: win.Window) needs { win.Sys, pane.Ink, std.Unsafe } {
+    s.now = win.now()
+    if p.focus.is_none() {
+        p.focus = .Some(.Text)
+        p.opened(w.by_mouse())
+    }
+    if s.busy > s.kept_at { p.later(REST.to_u32()) }
+    s.docs[s.front].editor.compose(mut p.letters, if p.focus == .Some(.Text) && !s.options.open { w.composition() } else { win.Composition {} })
+    let (wide, k) = (w.size().0, w.scale())
+    w.can_grow(s.dialog.is_none())
+    let covered = s.menus.is_open() || s.dialog.is_some()
+    if s.options.open {
+        w.takes_text(win.NO_RECT)
+        if covered { w.layout(0, []) } else { w.layout(win.px(BAR, k), [win.Rect { left: 0, top: 0, right: win.px(36.0, k), bottom: win.px(BAR, k) }]) }
+        p.frame(w, s.theme.dark, { mut p =>
+            s.draw_options(mut p)
+            s.speak(mut p)
+            s.draw_question(mut p)
+            s.draw_menus(mut p)
+        })
+        w.point_with(if (p.held ?? p.hot ?? Spot.Page) is .Box(.Family) | .Box(.Size) { 32513 } else { 32512 })
+        return
+    }
+    let (cw, ch) = w.points()
+    let i = s.front
+    let foot = if s.settings.status { FOOT } else { 0.0 }
+    let page = pane.rect(0.0, PAGE, cw, std.num.max(ch - PAGE - foot, 1.0))
+    let (from, to) = (std.f32.round(PAGE * k), std.f32.round((ch - foot) * k))
+    s.docs[i].editor.covered = std.f32.round(s.covered() * k)
+    s.docs[i].editor.fit(mut p.letters, s.page_of(s.docs[i], s.settings.zoom), wide.to_f32(), to - from)
+    let (r, checks) = (s.strip(cw), s.docs[i].is_checked(s.settings))
+    if covered { w.layout(0, []) } else {
+        w.layout(win.px(BAR, k), [win.Rect { left: win.px(r.from - if r.scrolls { 35.0 } else { 0.0 }, k), top: 0, right: win.px(r.add + 32.0, k), bottom: win.px(BAR, k) }])
+    }
+    w.takes_text(if covered { win.NO_RECT } else { win.Rect { left: 0, top: from.to_i32(), right: wide, bottom: to.to_i32() } })
+    s.hold(mut p)
+    s.reveal_tab(p.w)
+    s.read_foot()
+    if p.reading { s.read_request(mut p) }
+    let top = s.docs[i].editor.top
+    s.docs[i].editor.top = s.docs[i].passes(s.now)
+    let link: Option<(str, pane.Rect)> = if p.hot == .Some(.Text) && p.held.is_none() && s.dialog.is_none() { s.link_under(mut p) } else { .None }
+    let hint = if link is .Some((url, _)) { "$url\n\n${s.texts.get("LinkTooltipSuffix")}" } else { "" }
+    let bars = [s.docs[i].editor.scroll_bar(true, k), s.docs[i].editor.scroll_bar(false, k)]
+    p.frame(w, s.theme.dark, { mut p =>
+        s.follow(mut p, w)
+        i = s.front
+        s.draw_tabs(mut p)
+        s.draw_bar(mut p)
+        let _ = p.spot(page, .Text)
+        p.fill(page, s.colors().back)
+        s.docs[i].editor.draw(mut p, if s.docs[i].back { wide.to_f32() - s.docs[i].editor.w } else { 0.0 }, from, s.colors(), s.focused(w) && p.focus == .Some(.Text), checks, s.docs[i].signs, mut s.words)
+        if link is .Some((_, at)) { p.tip(at, hint, false, true) }
+        p.wheel(page, .Text)
+        p.classic(page)
+        // They come while the pointer moves in the text, and stay for good once it was over them.
+        let (text, places) = (page, [fluent.bar_place(b.edge, b.at) for b in bars])
+        for k in 0..2u64 {
+            if bars[k].fits() { continue }
+            text = if k == 0 { pane.Rect { h: places[k].y - text.y, ..text } } else if bars[k].edge == .Left { pane.Rect { x: places[k].x + places[k].w, w: text.w - places[k].x - places[k].w, ..text } } else { pane.Rect { w: places[k].x, ..text } }
+            if !p.finger && p.is_over(places[k]) { s.handled[k] = true }
+        }
+        let rest = p.rests(.Text, text, false)
+        for k in 0..2u64 {
+            let b = bars[k]
+            s.theme.scroll_bar(mut p, b.at, b.all, b.offset, { part => .Bar(b.edge == .Bottom, part) }, b.edge, if s.handled[k] { .Always } else { .Since(rest) })
+        }
+        if s.docs[i].editor.top != top || s.words.waits() { p.moves = true }
+        if s.settings.status { s.draw_foot(mut p) }
+        s.draw_find(mut p)
+        s.speak(mut p)
+        s.draw_question(mut p)
+        s.draw_tray(mut p)
+        s.draw_hints(mut p)
+        s.draw_pulled(mut p, w)
+        if s.tips { for (id, at, key) in s.keyed_spots(mut p) { s.theme.key_tip(mut p, at, key, if id is .FindDown | .FindUp { .Above } else { .Below }) } }
+        s.draw_menus(mut p)
+    })
+    s.docs[i].editor.top = top
+    if s.unseen != .Some(p.mouse()) { s.unseen = .None }
+    s.point(mut p, w)
+}
+
+/// Chooses the pointer.
+priv fn State.point(s: State, mut p: pane.Pane<Spot>, w: win.Window) needs { win.Sys, std.Unsafe, pane.Ink } {
+    if s.unseen.is_some() && win.hides_pointer() { return w.point_with(0) }
+    if (p.held ?? p.hot ?? Spot.Settings) != .Text { return w.point_with(32512) }
+    let ((x, y), i) = (s.on_page(p), s.front)
+    if p.held.is_none() && s.link_under(mut p).is_some() { w.point_with(32649) }
+    else if p.held.is_none() && s.docs[i].editor.is_on_line(x, y) { w.point_with(32512) }
+    // RichEdit's own arrow for what selects rows and cells.
+    else if s.docs[i].editor.is_beside(x, y) || p.held.is_none() && s.docs[i].editor.is_in_front(mut p.letters, x, y) { w.point_with(107, "msftedit.dll") }
+    else if p.held.is_none() && s.docs[i].editor.holds(mut p.letters, x, y) { w.point_with(32512) }
+    else { w.point_with(32513) }
+}
+
+/// Where the pointer is in the document.
+priv fn State.on_page(s: State, p: pane.Pane<Spot>) -> (f32, f32) {
+    let ((x, y), i) = (p.mouse(), s.front)
+    (s.docs[i].editor.across(x * p.scale), (y - PAGE) * p.scale + s.docs[i].editor.top)
+}
+
+/// Where the link under the pointer leads, and where it is in the window.
+priv fn State.link_under(s: State, mut p: pane.Pane<Spot>) -> Option<(str, pane.Rect)> needs { pane.Ink } {
+    let ((x, y), i) = (s.on_page(p), s.front)
+    let (link, at) = s.docs[i].editor.link_under(mut p.letters, x, y) ?? { return .None }
+    let seen = s.docs[i].editor.part(at.x, at.y, at.w, at.h, p.scale)
+    .Some((s.docs[i].editor.links[(link - 1).to_u64()].clone(), pane.Rect { y: PAGE + seen.y, ..seen }))
+}
+
+priv fn State.draw_menus(mut s: State, mut p: pane.Pane<Spot>) needs { win.Sys, pane.Ink } {
+    let (theme, box) = (s.theme, s.box)
+    s.menus.draw(mut p, theme, { depth, part => .Open(depth, part) }, { mut p, item, at, ink => draw_item(mut p, theme, item, box, at, ink) })
+}
+
+/// Explains what a button is for once the pointer rests on it, with the `key` that Notepad's text leaves out.
+fn State.explain(mut s: State, mut p: pane.Pane<Spot>, id: Spot, name: str, side: fluent.Side = .Above, key: str = "") needs { win.Sys, pane.Ink } {
+    let text = s.texts.get(name).replace("{}", key)
+    if s.menus.is_open() { p.hint(id, text) } else if p.explains(id) is .Some(seen) { s.theme.tip(mut p, id, seen, side, text) }
+}
+
+priv fn State.focused(s: State, w: win.Window) -> bool needs { win.Sys } { !s.menus.is_open() && w.focused() }
+
+priv fn State.colors(s: State) -> Colors {
+    Colors { back: s.theme.pick(0xFFF9F9F9, 0xFF272727), text: s.theme.ink(), chosen: s.theme.any(s.theme.accents[3] & 0xFFFFFF | 0x64000000, 0xFF0078D4, { c => c.mark }), link: s.theme.pick(s.theme.accents[5], s.theme.accents[0]), line: s.theme.pick(0xFF8C8C8C, 0xFFABABAB), lit: s.theme.contrast.map({ move c => c.mark_text }) }
+}
+
+/// What the lower bar says.
+priv fn State.read_foot(mut s: State) needs { win.Sys } {
+    let i = s.front
+    let state = (s.docs[i].id, s.docs[i].editor.changes, s.docs[i].editor.at, s.docs[i].editor.column)
+    let known = if s.counted is .Some((of, counts)) && of == state { counts } else { (s.docs[i].caret(), s.docs[i].count()) }
+    s.counted = .Some((state, known))
+    let ((line, column), (some, all)) = known
+    s.foot = [
+        " ${s.texts.fill("StatusBarLineColumn", [line, column])}"
+        if s.docs[i].editor.at.is_empty() { s.texts.count("StatusBarCharacterCount", all) } else { s.texts.count("StatusBarCharacterCountWithSelection", all, some) }
+        if !s.settings.formats { "" } else { s.texts.get(if !s.docs[i].is_rich() { "StatusBarTextViewPlainText" } else if s.docs[i].syntax { "StatusBarTextViewMarkdownSyntax" } else { "MenuItemTextViewFormatted" }) }
+        s.texts.fill("StatusBarZoomPercentage", [s.settings.zoom.to_u64()])
+        s.texts.get(match s.docs[i].end { .Windows => "StatusBarLineEndingsCRLF", .Unix => "StatusBarLineEndingsLF", .Mac => "StatusBarLineEndingsCR" })
+        " ${s.texts.get(match s.docs[i].encoding { .Ansi => "FileTypeANSI", .Utf16 => "FileTypeUnicode", .Utf16Big => "FileTypeUnicodeBigEndian", .Utf8 => "FileTypeUTF8", .Utf8Marked => "FileTypeUTF8WithBOM" })}"
+    ]
+}
+
+/// Does what the user wants from something in the window.
+fn State.touch(mut s: State, t: pane.Touch<Spot>, mut p: pane.Pane<Spot>, w: win.Window, keys: win.Keys) needs { All } {
+    let click = t.kind == .Click
+    let press = t.kind is .Press | .Twice
+    if press && in_finder(.Some(t.id)) { p.focus = .Some(t.id) }
+    match t.id {
+        .Tab(id) | .CloseTab(id) if t.kind == .Menu => {
+            let i = s.index_of(id) ?? { return }
+            s.menus.show(s.tab_menu(i), at_pointer(p), 280.0)
+            s.opener = .Some(.Tab(id))
+        }
+        .Tab(id) => {
+            let i = s.index_of(id) ?? { return }
+            if t.kind is .Drag { dx, dy } { s.pull(id, dx, dy, p, w) } else if click || t.kind == .Drop { if s.pulled.is_some() { s.release(false, mut p, w) } else if click { s.front = i } } else if t.kind == .Middle { s.shut([id], false, mut p) }
+        }
+        .CloseTab(id) => if click || t.kind == .Middle { s.shut([id], false, mut p) }
+        .Settings => if click { s.open_options(false, mut p) }
+        .View => if click { s.run(if s.docs[s.front].syntax { .Formatted } else { .Syntax }, mut p, w) }
+        .AddTab => if click { s.run(.LastTab, mut p, w) }
+        .TabArrow(right) => if press {
+            let r = s.strip(p.w)
+            let (from, view) = (s.tab_scroll.place(s.now), r.to - r.from)
+            s.tab_scroll.jump(s.tab_scroll.to + if right { TAB_STEP } else { -TAB_STEP }, view, view + r.most)
+            s.tab_scroll.from = from
+            s.tab_scroll.at = s.now
+        }
+        .Tools => if click {
+            s.tray = true
+            for (id, _) in s.tray(mut p).1 {
+                p.focus = .Some(id)
+                break
+            }
+        }
+        .Around => if press { s.tray = false }
+        .More => if click { s.open_more(mut p, p.marks(.More)) }
+        .Tool(tool) => if click {
+            if in_finder(p.focus) { p.focus = .Some(.Text) }
+            s.use_tool(tool, mut p, w, p.marks(t.id))
+        }
+        .Size(cols, rows) => if click {
+            s.menus.close()
+            s.run(.AddTable(cols, rows), mut p, w)
+        }
+        .Menu(i) if t.kind == .Menu => {
+            s.menus.show(s.menu(i), at_pointer(p), 232.0)
+            s.opener = .None
+            p.focus = .Some(t.id)
+        }
+        .Menu(i) => if press || click && p.marks(t.id) { s.open_menu(mut p, i, click) }
+        .Text => {
+            if t.kind is .Press | .Twice {
+                s.close_hints(mut p)
+                p.focus = .Some(.Text)
+                s.finder.note = ""
+            }
+            if t.kind == .Press && keys.ctrl { if s.link_under(mut p) is .Some((url, _)) { return s.follow_link(mut p, url) } }
+            let i = s.front
+            let (x, y) = (s.docs[i].editor.across(t.x * p.scale), t.y * p.scale + s.docs[i].editor.top)
+            if t.kind == .Press && (s.docs[i].editor.is_on_line(x, y) || s.docs[i].editor.is_between_rows(x, y)) {
+                p.held = .None
+                return
+            }
+            let beside = s.docs[i].editor.is_beside(x, y)
+            match t.kind {
+                .Press if p.times == 3 => if beside { s.docs[i].editor.select_all(mut p.letters) } else { s.docs[i].editor.press(mut p.letters, x, y, .Line) }
+                .Press if keys.shift => s.docs[i].editor.extend(mut p.letters, x, y)
+                .Press if beside => s.docs[i].editor.press(mut p.letters, x, y, .Row)
+                .Press => if s.docs[i].editor.holds(mut p.letters, x, y) { s.lift = .Armed } else { s.docs[i].editor.press(mut p.letters, x, y, .Letter) }
+                .Click => {
+                    if s.lift == .Armed {
+                        s.lift = .None
+                        s.docs[i].editor.press(mut p.letters, x, y, .Letter)
+                    }
+                    if p.times == 1 && !keys.shift && !keys.ctrl { s.hint(mut p) }
+                }
+                .Drag { dx, dy } if s.lift == .Armed => s.lift(dx, dy, mut p, w)
+                .Twice => s.docs[i].editor.press(mut p.letters, x, y, if beside { .Line } else { .Word })
+                .Menu => {
+                    s.close_hints(mut p)
+                    p.focus = .Some(.Text)
+                    if s.docs[i].editor.at.is_empty() {
+                        let (at, ends) = s.docs[i].editor.place_at(mut p.letters, x, y)
+                        s.docs[i].editor.go(at, false, ends)
+                    }
+                    s.text_menu(mut p, .Some(at_pointer(p)))
+                }
+                .Drag { .. } => {
+                    s.docs[i].editor.drag(mut p.letters, x, y)
+                    s.docs[i].editor.reveal(mut p.letters)
+                }
+                // Parts of a notch don't zoom.
+                .Wheel { dx, dy, ctrl, finger } => if ctrl { for _ in 0..std.f32.abs(dy).to_u32() { s.run(if dy < 0.0 { .ZoomIn } else { .ZoomOut }, mut p, w) } } else {
+                    if dy != 0.0 || !finger && dx == 0.0 { s.scroll(false, .Thumb, t.kind, mut p) }
+                    if dx != 0.0 { s.scroll(true, .Thumb, t.kind, mut p) }
+                }
+                _ => {}
+            }
+        }
+        .Hint(k) => if click { s.correct_to(k.to_u64(), mut p, w) }
+        .Bar(sideways, part) => s.scroll(sideways, part, t.kind, mut p)
+        .FindWhat => fluent.touch_text(mut s.finder.what, mut p, t, keys.shift)
+        .FindWith => fluent.touch_text(mut s.finder.with, mut p, t, keys.shift)
+        .ClearWhat => if press {
+            s.finder.what.replace_all("")
+            p.focus = .Some(.FindWhat)
+        }
+        .ClearWith => if press {
+            s.finder.with.replace_all("")
+            p.focus = .Some(.FindWith)
+        }
+        .FindMore => if click { s.finder.replaces = !s.finder.replaces }
+        .FindNext | .FindDown => if click { s.find(mut p, true) }
+        .FindUp => if click { s.find(mut p, false) }
+        .FindOptions => if click { s.find_options(mut p) }
+        .FindSlim => if click { s.find_slim(mut p) }
+        .FindClose => if click { s.close_find(mut p) }
+        .Replace => if click { s.replace(mut p) }
+        .ReplaceAll => if click { s.replace_all(mut p) }
+        .ReplaceMenu => if click { s.menus.show([fluent.Item { text: s.texts.get("ReplaceAllText"), choice: .Some(.ReplaceAll) }], at_pointer(p)) }
+        .Input(k) => fluent.touch_text(mut s.inputs[k], mut p, t, keys.shift)
+        .Address => {
+            if press { p.focus = .Some(.Address) }
+            fluent.touch_text(mut s.inputs[0], mut p, t, keys.shift, 0.0, fluent.CAPTION)
+        }
+        .ClearInput(k) => if press {
+            s.inputs[k].replace_all("")
+            p.focus = .Some(.Input(k))
+        }
+        .Answer(n) => if click { s.answer(n, mut p, w) }
+        .NoticeBar(part) => s.notices.touch(part, t.kind, s.now)
+        .Open(depth, part) => {
+            if s.menus.touch(depth, part, t.kind, s.now) is .Some(what) { s.run(what, mut p, w) }
+            if !s.menus.is_open() && in_bar(p.focus) { p.focus = .Some(.Text) }
+            // The click that closes a menu also counts among the tabs, below them or in the text, unless the menu is from there.
+            if part != .Around || !press { return }
+            let (above, own) = (s.opener is .Some(.Tab(_)), s.opener.is_none())
+            let under = p.press_under(t.id, { id => if id is .Tab(_) | .CloseTab(_) | .TabArrow(_) | .AddTab { !above } else { above || !own && id is .Text | .Bar(_, _) } })
+            if under is .Some(t) { s.touch(t, mut p, w, keys) }
+        }
+        _ => {}
+    }
+}
+
+fn at_pointer(p: pane.Pane<Spot>) -> fluent.Anchor {
+    let (x, y) = p.mouse()
+    fluent.Anchor { x, below: y, above: y }
+}
+
+/// A scroll bar of a document: where it is, and how long what it shows is there and how far that is scrolled, in points.
+@derive(Copy)
+struct Bar { edge: fluent.Edge, at: pane.Rect, all: f32, offset: f32 }
+
+fn Bar.fits(b: Bar) -> bool { b.all <= if b.edge == .Bottom { b.at.w } else { b.at.h } }
+
+/// The bar at the bottom of a document, or the one at its side.
+priv fn Editor.scroll_bar(e: Editor, sideways: bool, k: f32) -> Bar {
+    let ((all, high), w, h, back) = (e.size(), e.all_w, e.all_h, e.page.back)
+    if sideways {
+        // It always leaves room for the one at the side, which does the same only while this one is needed.
+        let at = pane.rect(if back { 15.0 } else { 1.0 }, PAGE, w / k - 16.0, h / k - 3.0)
+        return Bar { edge: .Bottom, at, all: at.w + (all - e.w) / k, offset: (if back { all - e.w - e.left } else { e.left }) / k }
+    }
+    let at = pane.rect(3.0, PAGE + 1.0, w / k - 6.0, h / k - if e.h < h { 16.0 } else { 2.0 })
+    // The room that is hidden above the text can be scrolled to, however short that is.
+    let most = std.num.max(high, e.h) - e.highest()
+    Bar { edge: if back { .Left } else { .Right }, at, all: at.h + (most - e.h) / k, offset: (e.top - e.highest()) / k }
+}
+
+priv fn State.scroll(mut s: State, sideways: bool, part: fluent.BarPart, kind: pane.TouchKind, mut p: pane.Pane<Spot>) needs { win.Sys, pane.Ink } {
+    let i = s.front
+    s.close_hints(mut p)
+    let b = s.docs[i].editor.scroll_bar(sideways, p.scale)
+    if !sideways { if kind is .Wheel { dy, finger: false, .. } {
+        // With Shift it does nothing.
+        if win.Keys.now().shift { return }
+        // Only whole notches count.
+        let notches = pane.whole(mut s.wheel.part, dy)
+        if notches == 0.0 { return }
+        let from = s.docs[i].passes(s.now)
+        let (moves, page) = (from != s.docs[i].editor.top, std.f32.floor(s.docs[i].editor.h / s.docs[i].editor.page.tall().to_f32()))
+        let rows = match win.wheel_rows() { .Some(rows) => s.wheel.turn(rows * std.f32.abs(notches), notches < 0.0, moves, s.now), .None => page }
+        s.docs[i].editor.turn(mut p.letters, (if notches < 0.0 { -1.0f32 } else { 1.0 }) * (if rows > page { 3.0 } else { rows }))
+        if from == s.docs[i].editor.highest() { s.wheel.left = s.now }
+        // The room above the text counts again for each notch that comes before the page moves.
+        if moves && notches > 0.0 && s.now - s.wheel.left < 85 {
+            s.docs[i].editor.scroll_to(mut p.letters, s.docs[i].editor.left, s.docs[i].editor.top + s.docs[i].editor.page.margin - s.docs[i].editor.highest())
+        }
+        s.docs[i].scroll = fluent.Scroll { to: s.docs[i].editor.top, from, at: s.now }
+        return
+    } }
+    s.docs[i].scroll.to = b.offset
+    // A page is higher than the bar, but not above another one.
+    let more = if sideways { 0.0f32 } else if s.docs[i].editor.h < s.docs[i].editor.all_h { -2.0 } else { 2.0 }
+    s.docs[i].scroll.touch(part, kind, (if sideways { b.at.w } else { b.at.h }) + more, b.all + more, s.now, if sideways { .Bottom } else { .Right })
+    let to = s.docs[i].scroll.to * p.scale
+    let (left, top) = (s.docs[i].editor.left, s.docs[i].editor.top)
+    s.docs[i].editor.scroll_to(mut p.letters, if !sideways { left } else if s.docs[i].back { (b.all - b.at.w) * p.scale - to } else { to }, if sideways { top } else { to + s.docs[i].editor.highest() })
+}
+
+/// Takes a typed letter.
+priv fn State.type(mut s: State, c: u16, mut p: pane.Pane<Spot>) needs { win.Sys, win.Ordinals, pane.Ink } {
+    match p.focus ?? Spot.Text {
+        .Box(_) => s.type_option(c, mut p)
+        .FindWhat => { let _ = s.finder.what.type(c) }
+        .FindWith => { let _ = s.finder.with.type(c) }
+        .Input(k) => s.type_input(k, c)
+        .Text => {
+            if c < 32 && c != 13 && c != 9 || c == 127 { return }
+            let typed = win.completed(mut s.half, c)
+            if typed == "" { return }
+            s.finder.note = ""
+            let i = s.front
+            // A word is corrected when something ends it. The keys for a new line and a tab do that only while it is being written.
+            let (end, over) = (s.docs[i].editor.chosen().0, c < 128 && ends(c.to_u8()) && (s.docs[i].editor.writing || c >= 32))
+            let done = match c {
+                13u16 => {
+                    let keys = win.Keys.now()
+                    if !keys.shift && s.docs[i].editor.link_within() is .Some(url) {
+                        if keys.ctrl { s.follow_link(mut p, url) }
+                        return
+                    }
+                    s.docs[i].editor.enter(mut p.letters, keys.shift)
+                    true
+                }
+                9u16 => s.docs[i].editor.next_cell(mut p.letters, !win.Keys.now().shift) || s.docs[i].editor.shift(mut p.letters, !win.Keys.now().shift)
+                32u16 => s.docs[i].markdown && !s.docs[i].syntax && s.docs[i].editor.lists(mut p.letters)
+                _ => false
+            }
+            if !done { s.docs[i].editor.type(mut p.letters, typed) }
+            if over { s.correct(end, mut p) }
+            s.docs[i].editor.reveal(mut p.letters)
+        }
+        _ => {}
+    }
+}
+
+/// Takes a key that is no command.
+priv fn State.key(mut s: State, code: u32, keys: win.Keys, mut p: pane.Pane<Spot>) needs { win.Sys, win.Ordinals, pane.Ink } {
+    let i = s.front
+    let was = (s.docs[i].editor.at, s.docs[i].editor.changes)
+    let walk: Option<(Step, bool)> = match code {
+        0x25u32 | 0x27u32 => .Some((if keys.ctrl { .Word } else { .Letter }, (code == 0x27) != s.docs[i].back))
+        0x26u32 | 0x28u32 => .Some((if keys.ctrl { .Paragraph } else { .Row }, code == 0x28))
+        0x21u32 | 0x22u32 => .Some((.Page, code == 0x22))
+        0x23u32 | 0x24u32 => .Some((if keys.ctrl { .All } else { .Edge }, code == 0x23))
+        _ => .None
+    }
+    if walk is .Some((step, forward)) { s.docs[i].editor.walk(mut p.letters, step, forward, keys.shift) }
+    else if code == 8 { s.docs[i].editor.delete(mut p.letters, if keys.ctrl { .Word } else { .Letter }, false) }
+    else if code == 0x2E && !(keys.shift && s.docs[i].editor.at.is_empty()) { s.docs[i].editor.delete(mut p.letters, if keys.shift { .Letter } else { .Word }, true) }
+    else if code == 27 { s.docs[i].editor.narrow() }
+    else if code == 13 && keys.ctrl && !keys.alt { return s.type(13, mut p) }
+    else if code == 0x2D && !keys.ctrl && !keys.shift { s.docs[i].editor.over = !s.docs[i].editor.over }
+    else { return }
+    if walk is .Some((.Row | .Page, _)) { s.docs[i].editor.reveal(mut p.letters) } else { s.docs[i].editor.reveal_from(mut p.letters, was) }
+}
+
+/// The original's window class, by which other programs find it.
+const CLASS: str = "Notepad"
+/// Stands before the name of a session that is to go on, and where its window goes.
+const RESUME: str = "/resume"
+/// Setup gives the original its place back.
+const GIVE_BACK: str = "/giveback"
+
+pub fn main() -> u8 {
+    provide { std.Unsafe } { provide { win.Sys, win.Ordinals, win.Printer, pane.Gdi, pane.Write, pane.Press, Desk, std.sys.Host } {
+        let args = suite.arguments()
+        if args.len() == 1 && args[0] == GIVE_BACK { return if give_back() { 0 } else { 1 } }
+        if suite.passes_on("notepad", "${FAMILY}\\notepad.exe") { return 0 }
+        let settings = Settings.load()
+        settings.take_over()
+        let session: Option<str> = if args.len() > 1 && args[0] == RESUME { .Some(args[1].clone()) } else { .None }
+        // `/p` prints a file and ends, and `/pt` does so on the printer that is named after it.
+        let how = if args.len() > 1 { args[0].lower() } else { "" }
+        let (prints, there) = (how == "/p" || how == "/pt", if how == "/pt" && args.len() > 2 { args[2].clone() } else { "" })
+        if prints { args = args.slice(1, if there == "" { args.len() } else { 2 }) }
+        let launch = suite.launch(CLASS)
+        let (file, others) = (if session.is_some() { "" } else { wanted(args) }, win.siblings(CLASS))
+        if file != "" && session.is_none() && !prints && !settings.apart && others.len() > 0 {
+            win.give(others[0], file)
+            return 0
+        }
+        if others.is_empty() { settings.zoom = 100 }
+        let texts = Texts.load()
+        let s = State { theme: fluent.Theme.load(), menus: fluent.Menus.new<Do>(), finder: Finder { what: pane.Field.new(), with: pane.Field.new() }, words: Words.new(), options: Options { family: pane.Field.new(), size: pane.Field.new(), list: fluent.Choices.new() }, inputs: [pane.Field.new(), pane.Field.new()], tongue: win.language(), untitled: texts.get("Untitled"), menu_names: [texts.get(MENUS[0]), texts.get(MENUS[1]), texts.get(MENUS[2])], session: "${std.sys.Clock.wall().ns}", texts, settings }
+        s.load_theme()
+        s.finder.what.text = s.settings.sought.clone()
+        s.finder.with.text = s.settings.replacement.clone()
+        let faces = fluent.faces()
+        faces.push(pane.Face { family: "Segoe UI" })
+        for face in document_faces(s.settings, s.tongue) { faces.push(face.clone()) }
+        faces.push(s.settings.face(.Smooth))
+        let p: pane.Pane<Spot> = pane.Pane.new(move faces)
+        // The first window continues what was open last, and starts others for what was in others.
+        let kept = if others.is_empty() && !prints { kept_sessions() } else { [] }
+        if session is .Some(name) { s.restore(name) } else { for i in 0..kept.len() { if i == 0 { s.restore(kept[i]) } else { win.launch(win.program(), "$RESUME ${kept[i]}") } } }
+        if file != "" { s.open(mut p, file) }
+        if s.docs.is_empty() { s.add(s.blank()) }
+        // A window that comes back does so where it was, and a new one where the last was, or beside others.
+        let back = !s.place.is_empty()
+        if !back {
+            s.place = s.settings.place.clone()
+            s.zoomed = s.settings.zoomed && others.is_empty()
+        }
+        let at = win.Rect.of(s.place)
+        let w = win.Window.open(win.Start { class: CLASS, title: s.title(), place: at, beside: !back && others.len() > 0, zoomed: s.zoomed, dark: s.theme.dark, tabs: true })
+        w.keep_above(320.0, 196.0)
+        launch.done()
+        if session.is_some() && args.len() > 3 { w.put(std.num.parse_i32(args[2]) ?? 0, std.num.parse_i32(args[3]) ?? 0) }
+        if win.Resources.current().icon(1, false) is .Some(icon) { p.keep(APP, halved(icon)) }
+        if prints && s.dialog.is_none() && s.print(mut p, w, if there == "" { s.paper.choose(w.hwnd, false) } else { win.named_printer(there) }) { return 0 }
+        w.reveal({ => s.show(mut p, w) })
+        w.takes_drops()
+        s.texts.save()
+        let (dark, tabs) = (s.theme.dark, true)
+        let title = s.title()
+        let asks = false
+        s.look_where(w)
+        // The settings the other windows know.
+        let known = s.settings.clone()
+        // Whether the last key is for writing, and did nothing else.
+        let writes = false
+        // The document whose file was looked at last.
+        let looked = 0u32
+        while !s.over {
+            if s.dialog.is_none() && looked != s.docs[s.front].id {
+                looked = s.docs[s.front].id
+                s.look_after(mut p)
+            }
+            if dark != s.theme.dark || tabs == s.options.open {
+                dark = s.theme.dark
+                tabs = !s.options.open
+                w.dress(dark, tabs)
+            }
+            if title != s.title() {
+                title = s.title()
+                w.rename(title)
+            }
+            if asks == s.closing.is_empty() {
+                asks = !asks
+                suite.asking(w.hwnd, asks)
+            }
+            if p.stale && !w.has_next() && !w.minimized() {
+                s.show(mut p, w)
+                // Then it finds out what is misspelt.
+                if s.words.waits() {
+                    while s.words.waits() && !w.has_next() && s.words.check(w.hwnd) {}
+                    p.stale = true
+                    if !w.has_next() { s.show(mut p, w) }
+                }
+            }
+            w.wake_in(p.blink(w))
+            let e = w.next()
+            s.now = win.now()
+            if !(e is .Paint) { s.docs[s.front].editor.settle(mut p.letters) }
+            match e {
+                .Close => {
+                    s.run(.CloseWindow, mut p, w)
+                    if s.dialog.is_some() { win.show_window(w.hwnd) }
+                    p.stale = true
+                }
+                .Access { action: .Replace, .. } => s.replace_text(mut p, w)
+                .End => s.stay()
+                .Signal(_) => {
+                    s.words.renew()
+                    p.stale = true
+                }
+                .Look => {
+                    // Another window may have changed the settings.
+                    s.settings = Settings.load()
+                    if s.settings.wraps != known.wraps { s.wrap() }
+                    if s.settings.face(.Sharp) != known.face(.Sharp) { s.dress(mut p) }
+                    known = s.settings.clone()
+                    s.load_theme()
+                    p.stale = true
+                }
+                .Changed => {
+                    looked = 0
+                    s.look_where(w)
+                }
+                .Key { code, keys } => {
+                    s.busy = s.now
+                    p.stale = true
+                    writes = false
+                    if s.pulled.is_some() {
+                        if code == 27 { s.release(true, mut p, w) }
+                        continue
+                    }
+                    if s.menus.is_open() {
+                        s.menu_key(code, mut p, w)
+                        continue
+                    }
+                    s.lettered = false
+                    if keys.menu(code) && !s.options.list.is_open() && p.focus is .Some(id) {
+                        if id == .Text && s.dialog.is_none() && !s.options.open { s.text_menu(mut p, .None) }
+                        else { let _ = s.field_menu(mut p, id, true) }
+                        continue
+                    }
+                    if s.dialog.is_some() { writes = !s.dialog_key(code, keys, mut p, w) }
+                    else if s.options.open {
+                        let listed = s.options.list.is_open()
+                        writes = !s.option_key(code, keys, mut p, w)
+                        if listed { continue }
+                    }
+                    else if s.hint_key(code, mut p, w) || s.bar_key(code, keys, mut p, w) || s.find_key(code, keys, mut p, w) {}
+                    else if command(code, keys) is .Some(what) { s.run(what, mut p, w) }
+                    else {
+                        // Windows makes a new line of M with Ctrl.
+                        writes = code != 0x4D || !keys.ctrl
+                        if p.focus == .Some(.Text) {
+                            s.key(code, keys, mut p)
+                            if code == 8 || code == 46 { s.unseen = .Some(p.mouse()) } else if code > 32 && code < 41 { s.unseen = .None }
+                        }
+                    }
+                }
+                .Alt => {
+                    s.alt(mut p)
+                    p.stale = true
+                }
+                .Move { .. } if s.unseen.is_some() || if s.menus.is_open() { p.mouse().1 < PAGE } else { p.hot == .Some(.Text) && s.docs[s.front].editor.links.len() > 0 } => p.stale = true
+                .Down { .. } => {
+                    s.tips = false
+                    s.lettered = false
+                }
+                .Given(files) => {
+                    for path in win.given(files) { if path.starts_with("$RESUME ") { s.adopt(path[RESUME.len() + 1..path.len()], mut p) } else { s.open(mut p, path) } }
+                    p.stale = true
+                }
+                .Held(at) => {
+                    s.held = at
+                    p.stale = true
+                }
+                .Dropped { text, x, y, copies } => {
+                    s.busy = s.now
+                    s.drop(win.dropped(text), x, y, copies, mut p)
+                    win.show_window(w.hwnd)
+                    p.stale = true
+                }
+                .Carried { moved } => {
+                    s.lift = .None
+                    if moved { s.docs[s.front].editor.insert(mut p.letters, "", []) }
+                    p.stale = true
+                }
+                .Composed => s.docs[s.front].editor.pause()
+                .Char(c) if writes => {
+                    s.type(c, mut p)
+                    if p.focus == .Some(.Text) { s.unseen = .Some(p.mouse()) }
+                    p.stale = true
+                }
+                _ => {}
+            }
+            if p.on(e) is .Some(t) {
+                s.busy = s.now
+                if t.kind != .Menu || !s.field_menu(mut p, t.id, false) {
+                    if s.options.open && s.dialog.is_none() && !s.menus.is_open() { s.touch_options(t, mut p, win.Keys.now()) } else { s.touch(t, mut p, w, win.Keys.now()) }
+                }
+                p.stale = true
+            }
+            if e is .Move { .. } && !p.stale { s.point(mut p, w) }
+            if s.over && s.stays {
+                if !s.keep_session() {
+                    // A shutdown requested by setup must not discard a draft if autosave failed.
+                    s.over = false
+                    s.stays = false
+                    s.shut([d.id for d in s.docs], true, mut p)
+                }
+            } else if s.busy > s.kept_at && s.now >= s.busy + REST { let _ = s.keep_session() }
+            if s.settings != known {
+                known = s.settings.clone()
+                s.settings.save()
+                for other in win.siblings(CLASS, w.hwnd) { win.look_again(other) }
+            }
+        }
+        if !s.stays { forget(s.session) }
+        s.settings.place = s.place.clone()
+        s.settings.zoomed = s.zoomed
+        s.settings.save()
+        w.close()
+        s.texts.save()
+        0
+    } }
+}
+
+/// Remembers where the window is.
+fn State.look_where(mut s: State, w: win.Window) needs { win.Sys } {
+    if w.minimized() { return }
+    let (before, zoomed) = (s.place.clone(), s.zoomed)
+    s.zoomed = w.zoomed()
+    if !s.zoomed { s.place = w.place().edges() }
+    if s.place != before || s.zoomed != zoomed { s.busy = s.now }
+}
+
+/// Ends, but with everything there at the next start.
+fn State.stay(mut s: State) {
+    s.stays = true
+    s.over = true
+}
+
+/// Every second pixel of an image, as the original shows its large icon at half its size.
+priv fn halved(i: win.Image) -> win.Image {
+    let (w, h) = (i.w / 2, i.h / 2)
+    win.Image { w, h, pixels: [i.pixels[((2 * (k / w) + 1) * i.w + 2 * (k % w) + 1).to_u64()] for k in 0..w * h] }
+}
+
+/// Reads the user's colours, but keeps to the mode chosen for Notepad.
+fn State.load_theme(mut s: State) needs { win.Sys } {
+    s.theme = fluent.Theme.load()
+    if s.settings.theme != 0 { s.theme.dark = s.settings.theme == 2 }
+}
+
+priv fn State.title(mut s: State) -> str needs { win.Sys } {
+    let d = s.docs[s.front].title(s.untitled)
+    let mark = if s.docs[s.front].is_changed() { "*" } else { "" }
+    s.texts.get("TitleBar").replace("{}{}", "$mark$d")
+}

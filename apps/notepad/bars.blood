@@ -1,0 +1,332 @@
+/// The bar with the menus and the buttons for the look of text, and the one at the bottom.
+namespace notepad
+
+/// Where the bar with the menus starts and where the text does.
+const BAR: f32 = 42.0
+const PAGE: f32 = 75.0
+const FOOT: f32 = 32.0
+
+const MENUS: [str; 3] = ["MenuFile", "MenuEdit", "MenuView"]
+
+@derive(Copy, Eq)
+pub enum Tool { Heading, List, Bold, Italic, Strike, Link, Table, Plain }
+
+/// The buttons, their icons, whether they open something, their names, and the keys these leave out.
+const TOOLS: [(Tool, str, bool, str, str); 8] = [
+    (.Heading, "\u{E8E9}", true, "HeadingsLabel", ""), (.List, "\u{E8FD}", true, "ListsLabel", "")
+    (.Bold, "\u{E8DD}", false, "BoldLabel", "B"), (.Italic, "\u{E8DB}", false, "ItalicLabel", ""), (.Strike, "\u{EDE0}", false, "StrikethroughLabel", ""), (.Link, "\u{E71B}", false, "LinkLabel", "")
+    (.Table, "\u{F0E2}", true, "TableLabel", ""), (.Plain, "\u{E75C}", false, "ClearFormattingLabel", "")
+]
+
+/// Where the parts of the upper bar are.
+fn State.bar(s: State, mut p: pane.Pane<Spot>) -> Vec<(Spot, pane.Rect)> needs { pane.Ink } {
+    let out: Vec<(Spot, pane.Rect)> = []
+    let x: f32 = 4.0
+    for i in 0..3u64 {
+        let w = std.f32.ceil(p.width(s.menu_names[i], fluent.BODY)) + 20.0
+        out.push((.Menu(i), pane.rect(x, BAR, w, 32.0)))
+        x += w + 8.0
+    }
+    let (left, right) = (x - 4.0, p.w - 38.0)
+    let narrow = p.w < 420.0
+    let end = (if narrow { Spot.More } else { Spot.Settings }, pane.rect(right, BAR, 30.0, 32.0))
+    if !s.settings.formats || s.docs[s.front].syntax || s.docs[s.front].kind().is_none() {
+        out.push(end)
+        return out
+    }
+    if narrow {
+        out.push((.Tools, pane.rect(left, BAR, 32.0, 32.0)))
+        out.push(end)
+        return out
+    }
+    // The bar is in the middle of the window, or else of what is free. A button counts as 50 points wide, and Notepad never leaves out only one.
+    let even = p.w - 2.0 * std.num.max(left, p.w - right)
+    let centered = right - left >= 448.0
+    let room = if centered { even } else { right - left }
+    let n: u64 = if room >= 448.0 { 8 } else { std.num.min(std.num.max((room - 48.0) / 50.0, 0.0).to_u64(), 6) }
+    let wide: f32 = if n < 8 { 32.0 } else { 0.0 }
+    for i in 0..n { wide += if TOOLS[i].2 { 56.0 } else { 32.0 } }
+    x = std.f32.floor(((if centered { p.w } else { left + right }) - wide) / 2.0)
+    for i in 0..n {
+        let w: f32 = if TOOLS[i].2 { 56.0 } else { 32.0 }
+        out.push((.Tool(TOOLS[i].0), pane.rect(x, BAR, w, 32.0)))
+        x += w
+    }
+    if n < 8 { out.push((.Tools, pane.rect(x, BAR, 32.0, 32.0))) }
+    out.push(end)
+    out
+}
+
+/// The flyout below the bar's button for the rest, and the buttons in it.
+fn State.tray(s: State, mut p: pane.Pane<Spot>) -> (pane.Rect, Vec<(Spot, pane.Rect)>) needs { pane.Ink } {
+    let at = pane.rect(0.0, BAR + 41.0, 0.0, 32.0)
+    let out: Vec<(Spot, pane.Rect)> = []
+    let bar = s.bar(mut p)
+    if [part for part in bar if part.0 == .Tools].is_empty() { return (at, out) }
+    for (tool, _, opens, _, _) in TOOLS {
+        if ![part for part in bar if part.0 == .Tool(tool)].is_empty() { continue }
+        let w: f32 = if opens { 56.0 } else { 32.0 }
+        out.push((.Tool(tool), pane.Rect { x: at.w, w, ..at }))
+        at.w += w
+    }
+    let middle = [part.1.x + part.1.w / 2.0 for part in bar if part.0 == .Tools][0]
+    at.x = std.f32.floor(middle - at.w / 2.0)
+    for part in mut out { part.1.x += at.x }
+    (at.within(-5.0), out)
+}
+
+/// The buttons the keyboard can reach now.
+fn State.buttons_shown(s: State, mut p: pane.Pane<Spot>) -> Vec<(Spot, pane.Rect)> needs { pane.Ink } { if s.tray { s.tray(mut p).1 } else { s.bar(mut p) } }
+
+fn State.draw_tray(mut s: State, mut p: pane.Pane<Spot>) needs { win.Sys, pane.Ink } {
+    if !s.tray { return }
+    let (at, tools) = s.tray(mut p)
+    if tools.is_empty() {
+        s.tray = false
+        return
+    }
+    let theme = s.theme
+    p.part()
+    let _ = p.spot(pane.rect(0.0, 0.0, p.w, p.h), .Around)
+    theme.appear(mut p, at, .Tray, { mut p =>
+        let _ = p.spot(at, .Tray)
+        for (id, at) in tools { if id is .Tool(tool) { s.draw_tool(mut p, tool, at, .None) } }
+    })
+}
+
+/// One of the buttons for the look of text, in the `room` a bar has.
+priv fn State.draw_tool(mut s: State, mut p: pane.Pane<Spot>, tool: Tool, at: pane.Rect, room: Option<pane.Rect>) needs { win.Sys, pane.Ink } {
+    let (t, id) = (s.theme, Spot.Tool(tool))
+    let lit = p.spot(at, id)
+    let ((usable, on), (_, icon, opens, name, key)) = (s.tool(tool), TOOLS[tool.index()])
+    if usable { t.subtle_button(mut p, at, lit) }
+    p.text(icon, fluent.glyphs(14.0), if on { t.accent_text() } else if !usable { t.text_disabled() } else { t.text_of(lit) }, if opens { pane.rect(at.x + 11.0, at.y + 9.0, 14.0, 14.0) } else { pane.rect(at.x, at.y + 9.0, at.w, 14.0) }, .Middle)
+    if opens { t.drop_sign(mut p, at.x + 39.0, at.y + 16.0, lit, true, usable) }
+    if usable { t.stop(mut p, at, id, 4.0, room) }
+    s.explain(mut p, id, name, .Above, key)
+}
+
+fn State.draw_bar(mut s: State, mut p: pane.Pane<Spot>) needs { win.Sys, pane.Ink } {
+    let (t, bar) = (s.theme, pane.rect(0.0, BAR, p.w, 33.0))
+    p.fill(bar, t.layer())
+    p.fill(pane.rect(0.0, BAR + 32.0, p.w, 1.0), t.card_line())
+    for (id, at) in s.bar(mut p) {
+        if p.focus == .Some(id) || s.menus.is_open() && s.opener == .Some(id) || s.tray && id == .Tools { s.entry = id }
+        // While a menu of the bar is open, the pointer opens the others.
+        if s.menus.is_open() && s.opener is .Some(.Menu(_)) && s.opener != .Some(id) && p.enters(at) { if id is .Menu(i) { s.open_menu(mut p, i, false) } }
+        if id is .Tool(tool) {
+            s.draw_tool(mut p, tool, at, .Some(bar))
+            continue
+        }
+        let (lit, over) = (p.spot(at, id), p.is_over(at))
+        let open = s.menus.is_open() && s.opener is .Some(.Menu(_)) && id is .Menu(_)
+        let look = if open { pane.Lit { over: over || s.opener == .Some(id), down: !over } } else if s.tray { pane.Lit { over: false, down: false } } else { lit }
+        if id is .Menu(_) { if t.contrast.is_some() { t.control(mut p, at, look) } else { t.subtle(mut p, at, look) } } else { t.subtle_button(mut p, at, look) }
+        match id {
+            .Menu(i) => p.text(s.menu_names[i], fluent.BODY, t.text(), pane.rect(at.x + 10.0, at.y + 7.0, at.w - 10.0, 20.0))
+            .Settings => t.cog(mut p, at.x + 7.0, at.y + 8.0, lit)
+            _ => p.text(if id == .Tools && p.w < 420.0 { "\u{EC34}" } else { "\u{E712}" }, fluent.glyphs(14.0), t.text_of(lit), pane.rect(at.x, at.y + 9.0, at.w, 14.0), .Middle)
+        }
+        // The menus are one for the Tab key.
+        match id {
+            .Menu(i) => if p.focus == .Some(id) || i == 0 && !(p.focus is .Some(.Menu(_))) { t.stop(mut p, at.within(2.0), id, 2.0, .Some(bar)) }
+            .Settings | .More => t.stop(mut p, at.within(2.0), id, 2.0, .Some(bar))
+            _ => t.stop(mut p, at, id, 4.0, .Some(bar))
+        }
+        if id == .Settings { s.explain(mut p, id, "SettingHeader", .Below) } else if id == .More { s.explain(mut p, id, "MoreOptionsTip", .Below) } else if id == .Tools { s.explain(mut p, id, if p.w < 420.0 { "FormatterSettingHeader" } else { "MoreOptionsTip" }) }
+    }
+}
+
+/// Whether the keyboard is in the bars or at the tabs.
+fn in_bar(focus: Option<Spot>) -> bool { focus is .Some(.View) | .Some(.Menu(_)) | .Some(.Tool(_)) | .Some(.Tools) | .Some(.More) | .Some(.Settings) | .Some(.Tab(_)) | .Some(.AddTab) }
+
+/// What can be chosen with one key where the keyboard is, where that is, and the key.
+fn State.keyed_spots(s: State, mut p: pane.Pane<Spot>) -> Vec<(Spot, pane.Rect, u32)> needs { pane.Ink } {
+    if s.dialog.is_some() { s.keyed_answers(p) } else if in_finder(p.focus) { s.keyed_find(p) } else { s.keyed_bar(mut p) }
+}
+fn State.keyed_answers(s: State, p: pane.Pane<Spot>) -> Vec<(Spot, pane.Rect, u32)> {
+    if s.dialog is .Some(.Save(_)) { s.keyed(p, [(Spot.Answer(0), "SavePromptSaveButton"), (Spot.Answer(1), "SavePromptDontSaveButton")]) } else { [] }
+}
+fn State.keyed_find(s: State, p: pane.Pane<Spot>) -> Vec<(Spot, pane.Rect, u32)> {
+    s.keyed(p, [(Spot.FindDown, "MoveDown"), (Spot.FindUp, "MoveUp"), (Spot.Replace, "ReplaceText"), (Spot.ReplaceAll, "ReplaceAllText")])
+}
+priv fn State.keyed(s: State, p: pane.Pane<Spot>, names: [(Spot, str)]) -> Vec<(Spot, pane.Rect, u32)> {
+    let out: Vec<(Spot, pane.Rect, u32)> = []
+    for (id, name) in names {
+        if p.place(id) is .Some(b) { out.push((id, b, access_key(name, s.tongue))) }
+    }
+    out
+}
+fn State.keyed_bar(s: State, mut p: pane.Pane<Spot>) -> Vec<(Spot, pane.Rect, u32)> needs { pane.Ink } {
+    let out: Vec<(Spot, pane.Rect, u32)> = []
+    for (id, at) in s.buttons_shown(mut p) {
+        let name = match id { .Menu(i) => MENUS[i], .Tool(tool) => TOOLS[tool.index()].3, .Tools => "More", .Settings => "Settings", _ => continue }
+        out.push((id, at, access_key(name, s.tongue)))
+    }
+    out
+}
+
+/// Alt lets the keyboard into the bar, or out of it again. In a dialog and in a menu other than a tab's it shows or hides the letters.
+fn State.alt(mut s: State, mut p: pane.Pane<Spot>) {
+    if s.options.open { return }
+    if s.dialog.is_some() {
+        s.tips = !s.tips
+        return
+    }
+    if s.menus.is_open() && !(s.opener is .Some(.Tab(_))) {
+        s.menus.tips = !s.menus.tips
+        s.lettered = s.menus.tips
+        return
+    }
+    let tab = s.menus.is_open()
+    s.menus.close()
+    s.tips = !s.tips && !s.tray
+    s.tray = false
+    s.close_hints(mut p)
+    if s.tips && !tab { p.lead() }
+    if in_finder(p.focus) { return }
+    p.focus = if !s.tips { .Some(.Text) } else if in_bar(p.focus) { p.focus } else { .Some(if p.place(s.entry).is_some() { s.entry } else { .Menu(0) }) }
+}
+
+/// Takes a key while a menu is open. Letters choose something only after Alt, and until another key.
+fn State.menu_key(mut s: State, code: u32, mut p: pane.Pane<Spot>, w: win.Window) needs { All } {
+    if is_letter(code) && !s.lettered { return }
+    s.lettered = is_letter(code)
+    p.lead()
+    if s.opener is .Some(.Menu(i)) && s.menus.leaves(code) { return s.open_menu(mut p, (i + if code == 0x27 { 1 } else { 2 }) % 3, true) }
+    if s.box_key(code, mut p, w) { return }
+    if s.menus.key(code) is .Some(what) { s.run(what, mut p, w) } else if !s.menus.is_open() { if s.opener.is_some() { p.focus = s.opener } }
+    s.enter_boxes()
+}
+
+priv fn is_letter(code: u32) -> bool { code >= 0x30 && code < 0x5B || code >= 0xBA }
+
+/// Hides the letters after a key that is neither one nor Alt. Whether they were there.
+fn State.keeps_tips(mut s: State, code: u32) -> bool {
+    let tips = s.tips
+    s.tips = tips && (code == 0x12 || is_letter(code))
+    tips
+}
+
+/// Takes a key that is for the bar, and tells whether it was: one that chooses something, or one while the keyboard is there.
+fn State.bar_key(mut s: State, code: u32, keys: win.Keys, mut p: pane.Pane<Spot>, w: win.Window) -> bool needs { All } {
+    if code == 0x12 || keys.ctrl || code >= 0x70 && code < 0x88 { return false }
+    let (tips, letter) = (s.keeps_tips(code), is_letter(code))
+    if (tips || keys.alt) && letter {
+        for (id, _, key) in s.keyed_spots(mut p) {
+            if key != code { continue }
+            s.tips = false
+            p.focus = .Some(id)
+            s.touch(pane.Touch { id, kind: .Click, x: 0.0, y: 0.0 }, mut p, w, keys)
+            s.menus.tips = keys.alt
+            s.lettered = true
+            return true
+        }
+        if tips { return true }
+    }
+    if !in_bar(p.focus) { return false }
+    match (code, p.focus ?? Spot.Text) {
+        (9u32, _) => p.step(keys.shift)
+        (0x1Bu32, _) => {
+            p.focus = .Some(if s.tray { .Tools } else { .Text })
+            s.tray = false
+        }
+        (0x28u32, .Menu(i)) => s.open_menu(mut p, i, true)
+        (0x25u32 | 0x27u32, .Menu(i)) => p.focus = .Some(.Menu((i + if code == 0x27 { 1 } else { 2 }) % 3))
+        (0x25u32 | 0x27u32, id) => {
+            let tools = [part.0 for part in s.buttons_shown(mut p) if part.0 is .Tool(_) | .Tools]
+            for i in 0..tools.len() {
+                if tools[i] != id { continue }
+                if code == 0x27 && i + 1 < tools.len() { p.focus = .Some(tools[i + 1]) } else if code == 0x25 && i > 0 { p.focus = .Some(tools[i - 1]) }
+                break
+            }
+        }
+        _ => {}
+    }
+    true
+}
+
+fn Tool.index(t: Tool) -> u64 {
+    for i in 0..8u64 { if TOOLS[i].0 == t { return i } }
+    0
+}
+
+/// The parts of the lower bar: their share of the width and its limits.
+const PARTS: [(f32, f32, f32); 11] = [(1.0, 0.0, 8.0), (1.0, 70.0, 200.0), (1.0, 0.0, 8.0), (1.0, 50.0, 200.0), (0.01, 0.0, 1.0e6), (1.0, 0.0, 8.0), (0.6, 50.0, 60.0), (1.0, 0.0, 8.0), (1.0, 20.0, 160.0), (1.0, 0.0, 8.0), (1.0, 64.0, 128.0)]
+/// In which order they take it: as in WinUI, the one with the lowest limit for its share comes first.
+const TURNS: [u64; 11] = [0, 2, 5, 7, 9, 6, 10, 8, 1, 3, 4]
+
+/// Where the items of the lower bar start, and how wide they are, in whole pixels at a `scale`.
+fn columns(wide: f32, first: f32, formats: bool, scale: f32) -> Vec<(f32, f32)> {
+    let edge: f32 = if wide < 500.0 { 0.0 } else { 16.0 }
+    let first = std.num.max(first, 72.0)
+    let sizes: [f32; 11] = [0.0; 11]
+    let left = std.num.max(wide - 2.0 * edge - first, 0.0)
+    let shares: f32 = 0.0
+    for i in 0..11u64 { if formats || i != 2 && i != 3 { shares += PARTS[i].0 } }
+    for i in TURNS {
+        if !formats && (i == 2 || i == 3) { continue }
+        let (share, least, most) = PARTS[i]
+        sizes[i] = std.f32.round(std.num.max(least, std.num.min(left * share / shares, most)) * scale) / scale
+        left = std.num.max(left - sizes[i], 0.0)
+        shares -= share
+    }
+    // What doesn't fit is taken from the gaps.
+    let over = edge * 2.0 + first - wide
+    let gaps: f32 = 0.0
+    for i in 0..11u64 {
+        over += sizes[i]
+        if PARTS[i].2 == 8.0 && sizes[i] > 0.0 { gaps += 1.0 }
+    }
+    if over > 0.0 { for i in 0..11u64 { if PARTS[i].2 == 8.0 { sizes[i] = std.num.max(sizes[i] - over / gaps, 0.0) } } }
+    let out: Vec<(f32, f32)> = [(edge, first)]
+    let x = edge + first
+    for i in 0..11u64 {
+        if i % 2 == 1 && i < 4 || i == 6 || i == 8 || i == 10 { out.push((x, sizes[i])) }
+        x += sizes[i]
+    }
+    out
+}
+
+fn State.draw_foot(mut s: State, mut p: pane.Pane<Spot>) needs { win.Sys, pane.Ink } {
+    let t = s.theme
+    let y = p.h - FOOT
+    p.fill(pane.rect(0.0, y, p.w, FOOT), t.layer())
+    p.fill(pane.rect(0.0, y, p.w, 1.0), t.card_line())
+    let texts = s.foot
+    let places = columns(p.w, std.f32.ceil(p.width(texts[0], fluent.CAPTION)), s.settings.formats, p.scale)
+    // How a document with formats shows can be changed here.
+    let rich = s.docs[s.front].is_rich()
+    for i in 0..6u64 {
+        let (x, w) = places[i]
+        let at = pane.rect(x, y + 8.0, w, 16.0)
+        if p.reading && !(i == 2 && rich) {
+            let name = match i {
+                0u64 => {
+                    let (line, column) = s.docs[s.front].caret()
+                    s.texts.fill("StatusBarLineColumnFull", [line, column]).replace("\n", " ")
+                }
+                3u64 => s.texts.get("StatusBarZoomTip")
+                _ => texts[i].clone()
+            }
+            p.element(at, win.Control { role: .Text, name, automation_id: "ContentTextBlock" })
+        }
+        if i == 0 {
+            p.paint_within(at, { mut p => p.text(texts[i], fluent.CAPTION, t.text_secondary(), pane.Rect { w: 1.0e4, ..at }) })
+            continue
+        }
+        if texts[i] == "" { continue }
+        p.fill(pane.Rect { w: 1.0, ..at }, t.divider())
+        if i == 2 && rich {
+            let button = pane.rect(at.x + 3.0, y + 2.0, std.num.min(std.f32.ceil(p.width(texts[i], fluent.CAPTION)) + 32.0, at.w - 3.0), 28.0)
+            let lit = p.spot(button, .View)
+            t.subtle_button(mut p, button, lit)
+            p.text(if s.docs[s.front].syntax { "\u{E943}" } else { "\u{E8E9}" }, fluent.glyphs(12.0), t.text_of(lit), pane.rect(at.x + 9.0, at.y + 2.0, 12.0, 12.0))
+            p.text(texts[i], fluent.CAPTION, t.text_of(lit), pane.Rect { x: at.x + 29.0, w: button.w - 32.0, ..at })
+            t.stop(mut p, button.within(-2.0), .View)
+            if p.explains(.View) is .Some(seen) { t.tip(mut p, .View, seen, .Above, texts[i]) }
+            continue
+        }
+        p.paint_within(pane.Rect { w: if i == 2 { at.w - 6.0 } else { at.w }, ..at }, { mut p => p.text(texts[i], fluent.CAPTION, t.text_secondary(), pane.Rect { x: at.x + 9.0, w: 1.0e4, ..at }, .Left, true) })
+    }
+}

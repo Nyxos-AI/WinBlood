@@ -1,0 +1,1353 @@
+namespace notepad
+
+/// Compares a document with a plain text that was changed in the same way.
+priv fn same(b: Buffer, text: str) {
+    assert b.text(0, b.len()) == text
+    assert b.units == text.len()
+    let lines = text.split("\n")
+    assert b.line_count() == lines.len()
+    let (at, top) = (0u64, 0u32)
+    for i in 0..lines.len() {
+        assert b.line(i) == Line { start: at.to_u32(), top } && b.end_of(i) == at + lines[i].len()
+        assert b.line_at(at) == i && b.line_at(at + lines[i].len()) == i
+        assert b.line_below(top) == i && b.line_below(top + 17) == i
+        at += lines[i].len() + 1
+        top += 18 + lines[i].len().to_u32()
+    }
+    assert b.height == top
+}
+
+test "a document stays right however it is changed" {
+    let text = "one\ntwo\n\nthree"
+    let b = Buffer.new(std.bytes.of_str(text), 18)
+    for i in 0..b.line_count() { b.set_height(i, 18 + (b.end_of(i) - b.start(i)).to_u32()) }
+    same(b, text)
+    let seed: u64 = 7
+    for _ in 0..400 {
+        seed = (seed * 48271) % 2147483647
+        let from = seed % (text.len() + 1)
+        let to = std.num.min(text.len(), from + seed / 7 % 5)
+        let with = ["", "x", "\n", "ab\ncd\n", "long enough to need more room than there is in the gap\n\n\n"][seed / 64 % 5]
+        text = "${text[0..from]}$with${text[to..text.len()]}"
+        let (first, end) = b.replace(from, to, with)
+        for i in first..end { b.set_height(i, 18 + (b.end_of(i) - b.start(i)).to_u32()) }
+        same(b, text)
+    }
+}
+
+test "text is found in both cases and directions" {
+    let text = std.bytes.of_str("Äpfel, äpfel\nSTRASSE äPFEL")
+    let n = text.len()
+    assert places(text, "äpfel", false, 0, n, true) == [(0u64, 6u64), (8u64, 14u64), (23u64, 29u64)]
+    assert places(text, "äpfel", true, 0, n, true) == [(8u64, 14u64)]
+    assert places(text, "äpfel", false, 1, n, false) == [(8u64, 14u64)]
+    assert places(text, "pfel", false, 0, n - 1, true).len() == 2
+    assert last_place(text, "ÄPFEL", false, 0, n) == .Some((23u64, 29u64)) && last_place(text, "s", false, 0, 19) == .Some((15u64, 16u64))
+    assert last_place(text, "äpfel", true, 9, n).is_none() && places(text, "", false, 0, n, true).is_empty()
+}
+
+test "Markdown is written as the original writes it" {
+    for (text, out) in [
+        ("# One\n###### Six ##\nTwo\n===\nWith **bold**, *italic*, ***both***, ~~strike~~, `co*de` and [a link](https://a.b \"tip\").\n\nHard  \nsoft\nand \\*escaped\\* 1. &auml;&lt;", "# One\n\n###### Six\n\n# Two\n\nWith **bold**, *italic*, ***both***, ~~strike~~, `co*de` and [a link](https://a.b).\n\nHard  \nsoft\nand \\*escaped\\* 1. ä<\n\n")
+        ("- one\n- two\nlazy\n  - nested\n    - deeper\n- three\n\n  second\n\n9. first\n9. second\n   1. inner\n3. third\n\npara\n\n10) paren\n\n    more\n\n- [ ] task\n- # Head\n-\n", "* one\n* two\n  lazy\n\n  * nested\n\n    * deeper\n* three\n\n  second\n\n9. first\n10. second\n\n    1. inner\n11. third\n\npara\n\n10. paren\n\n    more\n\n* \\[ ] task\n* # Head\n* \n\n")
+        ("| Name | Value | Third\n|---|:-:|--:\n| a \\| b | **1** | c<br />d\n| only\n\n| x |\n|---|\n", "\n\n|Name|Value|Third|\n|-|:-:|-:|\n|a \\| b|**1**|c<br />d|\n|only|||\n\n|x|\n|-|\n\n\n\n")
+        ("> A *quote*\ngoes on\n\n```js\nlet a = 1\n\n*\n```\n\n    code\n\n<div>\n*x*\n</div>\n\n***\n\n![pic](x.png \"t\") <u>a_b</u>", "> A *quote*\ngoes on\n\n```js\nlet a = 1\n\n*\n```\n\n    code\n\n<div>\n*x*\n</div>\n\n---\n\n![pic](x.png \"t\") <u>a\\_b</u>\n\n")
+        ("Snake_case and __bold__ and _it_ and *a*b and 2*3*4 **un\n\n[ref]: https://r.de \"title\"\n[Ref] and [text][ref] <https://auto.link> [](http://e.de) [no]()", "Snake\\_case and **bold** and *it* and *a*b and 2*3*4 \\*\\*un\n\n[Ref](https://r.de) and [text](https://r.de) [https://auto.link](https://auto.link) [http://e.de](http://e.de) \\[no]()\n\n")
+        // Every second blank line is an empty paragraph, and one stands between tables.
+        ("a\n \n  \n\t\nb\n\n\n\n|t|\n|-|\n|u|\n\n\n\n|v|\n|-|\n|w|\n\n|x|\n|-|\n|y|\n\n\n\n\n", "a\n\n\n\nb\n\n\n\n|t|\n|-|\n|u|\n\n\n\n|v|\n|-|\n|w|\n\n|x|\n|-|\n|y|\n\n\n\n")
+        ("* x\n\n\n\n  * z\n\n\n\n* y\n\n\n\n\n* w\n", "* x\n\n  * z\n\n\n\n* y\n\n\n\n\n\n* w\n\n")
+        ("* x\n\n\n\n  para\n\n\n\nq\n", "* x\n\n\n\n  para\n\n\n\nq\n\n")
+        ("1. a\n\n\n\n2. b\n\n\n\n* c\n\n\nd\n", "1. a\n\n\n\n1. b\n\n\n\n* c\n\n\n\nd\n\n")
+    ] {
+        let p = read_markdown(text)
+        assert write_markdown(p.text, p.looks, p.links) == out
+        let q = read_markdown(out)
+        assert q.text == p.text && q.looks == p.looks
+    }
+    for (text, out) in [
+        ("\na\n", "a\n\n"), ("\n\n\n\na\n", "\n\na\n\n"), ("\n\n\n\n\na\n", "\n\n\n\na\n\n")
+        // Of what starts together bold is outside and struck out inside, and a space where a style is cut loses it.
+        ("**bold **after ** space** x\n\na **b *c* d** e ***f** g* h ~~i **j**~~ [**k**](http://a.b/c_d(e)) [t](<x y> 'z')", "\\*\\*bold **after \\*\\* space** x\n\na **b *c* d** e ***f*** <i>g</i> h ~~i **j**~~ [**k**](http://a.b/c_d%28e%29) [t](x%20y)\n\n")
+        ("~~*si*~~ a\n\n~~**sb**~~ b\n\n~~***sbi***~~ c\n\n~~ab *cd*~~ d\n\n*~~is~~ x* e\n\n**x ~~a~~** f\n\n~~**a** *b*~~ g\n\n***ab** ~~c~~* h\n\n***~~ab~~ c** d* i\n\nw*~~j~~*w", "<i>~~si~~</i> a\n\n<b>~~sb~~</b> b\n\n**<i>~~sbi~~</i>** c\n\n~~ab *cd*~~ d\n\n<i>~~is~~ x</i> e\n\n**x ~~a~~** f\n\n<b>~~a~~</b> <del>*b*</del> g\n\n***ab*** <i>~~c~~</i> h\n\n**<i>~~ab~~ c</i>** <i>d</i> i\n\nw<i>~~j~~</i>w\n\n")
+        ("a<b>(b)</b>*c*~~d~~\n\n<b><i>a</i></b><i><del>b</del></i>\n\n<b><i><del>a</del></i></b><b><del>b</del></b>\n\n<b><i><del>a</del></i></b><i><del>b</del></i>\n\n<b>h</b><b><del>bc</del></b><b> h</b><b><del>bc</del></b><b> h</b>\n\n<del>(d)</del><b><i><del>e f</del></i></b><i><del>i.</del></i><b> h</b>", "a**(b)***c*~~d~~\n\n***a***<del><i>b</i></del>\n\n**<i>~~a~~</i>**<b><del>b</del></b>\n\n**<i>~~a~~</i>**<i><del>b</del></i>\n\n**h~~bc~~ h<del>bc</del> h**\n\n~~(d)***e f***~~<del><i>i.</i></del> **h**\n\n")
+        ("<b>[h](u)</b><del>g </del><b><i><del>[bc](u)</del></i></b><del>[j](v)</del>\n\n<i>(d)</i><i>[h](u)</i><b><del>[bc](v)</del></b><b> h</b><b><del>bc</del></b><b> h</b>\n\n<b><del>bc</del></b><b>[h](u)</b>", "[**h**](u)~~g~~ [<del>***bc***</del>](u)[<del>j</del>](v)\n\n*(d)*[*h*](u)[<b>~~bc~~</b>](v) **h~~bc~~ h**\n\n<b>~~bc~~</b>[<b>h</b>](u)\n\n")
+        ("<b><i>bc</i></b><b><i><del>a</del></i></b><b><i> h</i></b><i><del>g </del></i><b><i>i.</i></b><del>i.</del><b><i><del>j</del></i></b><b><i>e f</i></b><b><i><del>j</del></i></b><b><i>g </i></b>k\n\n<i><del>e f</del></i><b><del>j</del></b><b><i><del>g </del></i></b><b><i>(d)</i></b><b><del> h</del></b><b><i><del>a</del></i></b><b><i><del> h</del></i></b>k\n\n<b><del>j</del></b><b> h</b><b><i> h</i></b>bc<b><i>a</i></b><b>e f</b><del>i.</del>k", "***bc~~a~~ h***<del><i>g</i></del> **<i>i.</i>**~~i.***j***~~<b><i>e f~~j~~g</i></b> k\n\n<i>~~e f~~</i><b><del>j*g*</del></b> <b><i>(d)</i> ~~h<i>a h</i>~~</b>k\n\n<b>~~j~~ h <i>h</i></b>bc***a*e f**<del>i.</del>k\n\n")
+        ("**a [b](c) d** e\n\n[**f**](g)**h**\n\n~~*[i](j)*~~ k", "**a** [**b**](c) **d** e\n\n[**f**](g)**h**\n\n[<i>~~i~~</i>](j) k\n\n")
+    ] {
+        let p = read_markdown(text)
+        assert write_markdown(p.text, p.looks, p.links) == out
+    }
+}
+
+test "plain text with formats keeps them as Markdown, but not in its file" {
+    let page = Page { font: pane.Font { face: 0, size: 14.0 }, points: 11, wraps: true }
+    let d = Document { id: 1, editor: Editor.new(std.bytes.of_str("a"), page) }
+    assert !d.is_formatted() && d.kept_text() == "a"
+    let text = "**one**\n\ntwo\n\n"
+    for syntax in [false, true, false] {
+        d.show_as(text, syntax, page)
+        assert d.is_formatted() && d.kept_text() == text && d.written(false) == "one\ntwo"
+    }
+    let m = Document { id: 1, markdown: true, editor: Editor.of(read_markdown(text), page) }
+    assert m.written(true) == text && m.written(false) == "one\ntwo"
+    let d = Document { id: 1, editor: Editor.new(std.bytes.of_str("# a"), page) }
+    d.editor.begin()
+    assert d.is_formatted() && !d.is_changed() && d.kept_text().trim() == "\\# a" && d.written(false) == "# a"
+}
+
+test "other programs get headings, lists, tables and links as Rich Text" {
+    let p = read_markdown("# A{b}\n\n1. ü **x *y***\n   * ~~z~~\n\n|a|b|\n|-|:-:|\n|c||\n\n[l](https://a.b/c) d\n")
+    assert write_rich(p.text, p.looks, p.links, "Consolas", 11.0) == r#"{\rtf1\ansi\uc1{\fonttbl{\f0 Consolas;}}\pard\plain\f0\fs56 {A\{b\}}\par
+\pard\plain\f0\fs22{\pntext 1.\tab}{\*\pn\pnlvlbody\pndec\pnstart1\pnindent400{\pntxta.}}\fi-400\li400 {\u252? }{\b x }{\b \i y}\par
+\pard\plain\f0\fs22{\pntext\bullet\tab}{\*\pn\pnlvlblt\pnindent400{\pntxtb\bullet}}\fi-400\li800 {\strike z}\par
+\trowd\trgaph180\clbrdrt\brdrs\brdrw15\clbrdrl\brdrs\brdrw15\clbrdrb\brdrs\brdrw15\clbrdrr\brdrs\brdrw15\cellx4500\clbrdrt\brdrs\brdrw15\clbrdrl\brdrs\brdrw15\clbrdrb\brdrs\brdrw15\clbrdrr\brdrs\brdrw15\cellx9000\pard\plain\f0\fs22\intbl {a}\cell\pard\plain\f0\fs22\intbl\qc {b}\cell\row
+\trowd\trgaph180\clbrdrt\brdrs\brdrw15\clbrdrl\brdrs\brdrw15\clbrdrb\brdrs\brdrw15\clbrdrr\brdrs\brdrw15\cellx4500\clbrdrt\brdrs\brdrw15\clbrdrl\brdrs\brdrw15\clbrdrb\brdrs\brdrw15\clbrdrr\brdrs\brdrw15\cellx9000\pard\plain\f0\fs22\intbl {c}\cell\pard\plain\f0\fs22\intbl\qc \cell\row
+\pard\plain\f0\fs22 {\field{\*\fldinst HYPERLINK "https://a.b/c"}{\fldrslt{l}}}{ d}}"#
+    assert write_rich("a\n", [Look {}, Look {}], [], "Consolas", 11.0).ends_with("{a}\\par\n}")
+}
+
+/// What has to hold for the looks of a document.
+priv fn in_order(e: Editor) -> bool {
+    let within = false
+    if e.looks.len() != e.text.line_count() { return false }
+    for i in 0..e.looks.len() {
+        let (text, kind, cells) = (e.line_text(i), e.looks[i].kind, within)
+        within = kind is .Row | .Cell
+        if (kind is .Cell | .End) != cells || (kind == .Row) != (text == ROW) || (kind == .End) != (text == END) { return false }
+        for s in e.looks[i].spans { if s.to.to_u64() > text.len() { return false } }
+    }
+    !within && e.looks[e.looks.len() - 1].kind != .End
+}
+
+test "a formatted document stays in order however it is changed" {
+    provide { std.Unsafe } { provide { win.Sys, win.Ordinals, pane.Gdi, pane.Write } {
+        let p: pane.Pane<u32> = pane.Pane.new([pane.Face { family: "Consolas" } for _ in 0..SAMPLE])
+        let l = p.letters
+        l.trim(1.0)
+        let page = Page { font: pane.Font { face: 0, size: 14.0 }, points: 11, wraps: true }
+        let e = Editor.of(read_markdown("before\n\n# Head\n\n* a\n* b\n  1. c **bold *both***\n\n|a|b|\n|-|-|\n|c|d|\n|e|f|\n\nafter\n"), page)
+        e.fit(mut l, page, 600.0, 400.0)
+        let (text, looks, seed) = (e.text.text(0, e.text.len()), e.looks.clone(), 7u64)
+        for _ in 0..3000 {
+            seed = (seed * 48271) % 2147483647
+            let (what, forward) = (seed / 64 % 17, seed / 1024 % 2 == 0)
+            match what {
+                0u64 | 1 | 2 => e.walk(mut l, [Step.Letter, .Word, .Row, .Edge, .Paragraph, .Page, .All][seed / 4096 % 7], forward, what == 2)
+                3u64 => e.delete(mut l, .Letter, forward)
+                4u64 => e.delete(mut l, .Word, forward)
+                5u64 => e.enter(mut l, seed / 4096 % 2 == 0)
+                6u64 => { let _ = e.next_cell(mut l, forward) || e.shift(mut l, forward) }
+                7u64 => e.toggle(mut l, STRONG)
+                8u64 => if forward { e.undo(mut l) } else { e.redo(mut l) }
+                9u64 => if e.grid().is_none() { e.add_table(mut l, 1 + seed / 4096 % 3, 1 + seed / 32768 % 3) }
+                10u64 => e.reshape(mut l, [TablePart.Left, .Right, .Above, .Below, .Table, .Column, .Row][seed / 4096 % 7])
+                11u64 => e.pick([TablePart.Table, .Column, .Row][seed / 4096 % 3])
+                12u64 => if forward { e.set_list(mut l, .Number) } else { e.indent(mut l, seed / 4096 % 2 == 0) }
+                13u64 => e.set_head(mut l, (seed / 4096 % 7).to_u8())
+                14u64 => if seed / 4096 % 50 == 0 { e.clear(mut l) } else { e.insert(mut l, "one\ntwo", []) }
+                15u64 => if e.is_loose() {
+                    let at = e.at
+                    e.go(seed / 4096 % (e.text.len() + 1), false)
+                    let to = e.at.caret
+                    e.at = at
+                    e.bring(mut l, to, forward)
+                }
+                _ => e.type(mut l, "x")
+            }
+            assert in_order(e)
+        }
+        while e.can_undo() { e.undo(mut l) }
+        assert in_order(e) && e.text.text(0, e.text.len()) == text && e.looks == looks
+    } }
+}
+
+test "what is written at a stretch is taken back at once, and letters can take the place of others" {
+    provide { std.Unsafe } { provide { win.Sys, win.Ordinals, pane.Gdi, pane.Write } {
+        let p: pane.Pane<u32> = pane.Pane.new([pane.Face { family: "Consolas" } for _ in 0..SAMPLE])
+        let l = p.letters
+        l.trim(1.0)
+        // A sign stands for a key: `<` and `>` move, `(` and `)` select, `-` and `+` delete, `=` deletes a word, and `!` is Insert.
+        let cases: Vec<(str, Vec<str>)> = [("ab c", ["ab c", ""]), ("ab<c", ["acb", "ab", ""]), ("abc--", ["a", "abc", ""]), ("abc<<++", ["a", "ac", "abc", ""]), ("a b c==", ["a ", "a b ", "a b c", ""]), ("abc(-xy", ["abxy", "ab", "abc", ""]), ("abc(xy", ["abxy", "abc", ""]), ("abc<<))x", ["ax", "abc", ""]), ("abc<<!xyz!<1", ["axy1z", "axyz", "abc", ""])]
+        for (keys, texts) in cases {
+            let e = Editor.new([], Page { font: pane.Font { face: 0, size: 14.0 }, points: 11, wraps: false })
+            for c in std.bytes.of_str(keys) {
+                match c {
+                    60u8 | 62u8 | 40u8 | 41u8 => e.walk(mut l, .Letter, c is 62 | 41, c is 40 | 41)
+                    45u8 | 43u8 => e.delete(mut l, .Letter, c == 43)
+                    61u8 => e.delete(mut l, .Word, false)
+                    33u8 => e.over = !e.over
+                    _ => e.type(mut l, win.narrow([c.to_u16()]))
+                }
+            }
+            for text in texts {
+                assert e.text.text(0, e.text.len()) == text
+                e.undo(mut l)
+            }
+        }
+    } }
+}
+
+test "what an input method puts together takes the place of the selection until it is typed or given up" {
+    provide { std.Unsafe } { provide { pane.Gdi, pane.Write, win.Sys, win.Ordinals } {
+        let l = pane.Letters.new([pane.Face { family: "Consolas" } for _ in 0..SAMPLE], 0)
+        let e = Editor.new(std.bytes.of_str("one two"), Page { font: pane.Font { face: TEXT, size: 11.0 }, points: 11, wraps: true })
+        e.go(4, false)
+        e.go(7, true)
+        e.compose(mut l, win.Composition { text: "に", caret: 3 })
+        e.compose(mut l, win.Composition { text: "にほん", caret: 6 })
+        assert e.text.text(0, e.text.len()) == "one にほん" && e.at.caret == 10 && e.is_changed()
+        e.compose(mut l, win.Composition {})
+        assert e.text.text(0, e.text.len()) == "one two" && e.chosen() == (4u64, 7u64) && !e.is_changed() && !e.can_undo()
+        e.compose(mut l, win.Composition { text: "日", caret: 3 })
+        e.settle(mut l)
+        e.type(mut l, "日本")
+        e.pause()
+        e.type(mut l, "x")
+        e.undo(mut l)
+        assert e.text.text(0, e.text.len()) == "one 日本"
+        e.undo(mut l)
+        assert e.text.text(0, e.text.len()) == "one two" && !e.can_undo()
+    } }
+}
+
+test "a table goes to another place as a whole" {
+    provide { std.Unsafe } { provide { win.Sys, win.Ordinals, pane.Gdi, pane.Write } {
+        let p: pane.Pane<u32> = pane.Pane.new([pane.Face { family: "Consolas" } for _ in 0..SAMPLE])
+        let l = p.letters
+        l.trim(1.0)
+        let page = Page { font: pane.Font { face: 0, size: 14.0 }, points: 11, wraps: true }
+        for (at, tables, text) in [(0u64, 2u64, "a\tb\nc\td\nbefore\na\tb\nc\td\nafter"), (3, 2, "bef\na\tb\nc\td\nore\na\tb\nc\td\nafter"), (32, 2, "before\na\tb\nc\td\na\na\tb\nc\td\nfter"), (11, 1, "before\na\tb\nc\td\nafter")] {
+            let e = Editor.of(read_markdown("before\n\n|a|b|\n|-|-|\n|c|d|\n\nafter"), page)
+            e.fit(mut l, page, 600.0, 400.0)
+            e.select(11, e.text.len() - 8)
+            e.bring(mut l, at, true)
+            assert in_order(e) && plain(e.text.text(0, e.text.len())) == text
+        }
+    } }
+}
+
+test "deleting the break before a table takes the paragraph into its first cell" {
+    provide { std.Unsafe } { provide { win.Sys, win.Ordinals, pane.Gdi, pane.Write } {
+        let p: pane.Pane<u32> = pane.Pane.new([pane.Face { family: "Consolas" } for _ in 0..SAMPLE])
+        let l = p.letters
+        l.trim(1.0)
+        let page = Page { font: pane.Font { face: 0, size: 14.0 }, points: 11, wraps: true }
+        for (table, joined) in [("|a|b|\n|-|:-:|\n|c|d|", "|be**fore**<br />Ya|b|\n|-|:-:|\n|c|d|"), ("||b|\n|-|-|", "|be**foreY**|b|\n|-|-|")] {
+            let source = "be**fore**\n\n$table\n"
+            let e = Editor.of(read_markdown(source), page)
+            e.fit(mut l, page, 600.0, 400.0)
+            e.go(6, false)
+            e.delete(mut l, .Letter, true)
+            e.type(mut l, "Y")
+            assert in_order(e) && write_markdown(e.text.text(0, e.text.len()), e.looks, e.links).trim() == joined
+            e.undo(mut l)
+            e.undo(mut l)
+            assert in_order(e) && write_markdown(e.text.text(0, e.text.len()), e.looks, e.links).trim() == source.trim()
+        }
+    } }
+}
+
+test "in front of a table there can be paragraphs, and taking one away leads to the end of the one before it" {
+    provide { std.Unsafe } { provide { win.Sys, win.Ordinals, pane.Gdi, pane.Write } {
+        let p: pane.Pane<u32> = pane.Pane.new([pane.Face { family: "Consolas" } for _ in 0..SAMPLE])
+        let l = p.letters
+        l.trim(1.0)
+        let page = Page { font: pane.Font { face: 0, size: 14.0 }, points: 11, wraps: true }
+        let e = Editor.of(read_markdown("|a|b|\n|-|-|\n"), page)
+        e.fit(mut l, page, 600.0, 400.0)
+        e.go(0, false)
+        e.enter(mut l, false)
+        assert in_order(e) && e.at.caret == 1 && e.text.text(0, 2) == "\n\n" && e.kind_of(2) == .Row
+        e.walk(mut l, .Row, false, false)
+        e.type(mut l, "text")
+        e.walk(mut l, .Row, true, false)
+        e.delete(mut l, .Letter, true)
+        e.type(mut l, "Y")
+        assert in_order(e) && write_markdown(e.text.text(0, e.text.len()), e.looks, e.links).trim() == "textY\n\n|a|b|\n|-|-|"
+    } }
+}
+
+test "what is typed looks like the letters that were deleted there, but not like a link or after going somewhere else" {
+    provide { std.Unsafe } { provide { win.Sys, win.Ordinals, pane.Gdi, pane.Write } {
+        let p: pane.Pane<u32> = pane.Pane.new([pane.Face { family: "Consolas" } for _ in 0..SAMPLE])
+        let l = p.letters
+        l.trim(1.0)
+        let page = Page { font: pane.Font { face: 0, size: 14.0 }, points: 11, wraps: true }
+        for (source, from, to, back, moves, out) in [("a **b** c", 2u64, 3u64, false, false, "a **X** c"), ("a **b** c", 3, 3, true, false, "a **X** c"), ("a **b** c", 2, 2, false, false, "a X c"), ("a **b** c", 2, 3, false, true, "a X c"), ("**b**", 0, 1, false, false, "**X**"), ("[b](c)", 0, 1, false, false, "X"), ("a *bc*", 1, 3, false, false, "aX*c*")] {
+            let e = Editor.of(read_markdown(source), page)
+            e.fit(mut l, page, 600.0, 400.0)
+            e.select(from, to)
+            e.delete(mut l, .Letter, !back)
+            if moves {
+                e.walk(mut l, .Letter, true, false)
+                e.walk(mut l, .Letter, false, false)
+            }
+            e.type(mut l, "X")
+            assert write_markdown(e.text.text(0, e.text.len()), e.looks, e.links).trim() == out
+        }
+    } }
+}
+
+test "what is typed beside a link or in its place doesn't look like the link" {
+    provide { std.Unsafe } { provide { win.Sys, win.Ordinals, pane.Gdi, pane.Write } {
+        let p: pane.Pane<u32> = pane.Pane.new([pane.Face { family: "Consolas" } for _ in 0..SAMPLE])
+        let l = p.letters
+        l.trim(1.0)
+        let page = Page { font: pane.Font { face: 0, size: 14.0 }, points: 11, wraps: true }
+        for (source, from, to, out) in [("a **[b](c)**", 3u64, 3u64, "a [**b**](c)X"), ("[b](c)**d**", 1, 1, "[b](c)**Xd**"), ("**[b](c)[d](e)** f", 1, 1, "[**b**](c)**X**[**d**](e) f"), ("**[b](c)** d", 0, 0, "X[**b**](c) d"), ("**a[b](c)**", 1, 1, "**aX**[**b**](c)"), ("[**bc**](d)", 1, 1, "[**bXc**](d)"), ("a **[bc](d)** e", 2, 4, "a X e"), ("**[bc](d)** e", 0, 2, "X e"), ("**a [bc](d) e**", 2, 4, "**a X e**"), ("[**bcd**](e)", 1, 2, "[**bXd**](e)")] {
+            let e = Editor.of(read_markdown(source), page)
+            e.fit(mut l, page, 600.0, 400.0)
+            e.select(from, to)
+            e.type(mut l, "X")
+            assert write_markdown(e.text.text(0, e.text.len()), e.looks, e.links).trim() == out
+        }
+    } }
+}
+
+test "a new line goes on in the style of the one before, and what ends a line keeps the style it got there" {
+    provide { std.Unsafe } { provide { win.Sys, win.Ordinals, pane.Gdi, pane.Write } {
+        let p: pane.Pane<u32> = pane.Pane.new([pane.Face { family: "Consolas" } for _ in 0..SAMPLE])
+        let l = p.letters
+        l.trim(1.0)
+        let page = Page { font: pane.Font { face: 0, size: 14.0 }, points: 11, wraps: true }
+        let e = Editor.new(std.bytes.of_str("one\n\nend"), page)
+        e.fit(mut l, page, 600.0, 400.0)
+        e.toggle(mut l, STRONG)
+        assert !e.is_changed() && !e.looks.is_empty()
+        e.go(4, false)
+        e.toggle(mut l, STRONG)
+        assert e.is_changed() && e.style() == STRONG
+        e.undo(mut l)
+        assert e.style() == 0
+        e.redo(mut l)
+        e.walk(mut l, .Row, false, false)
+        e.walk(mut l, .Row, true, false)
+        for text in ["a", "\n", "b", "\n"] { if text == "\n" { e.enter(mut l, false) } else { e.type(mut l, text.clone()) } }
+        e.go(e.text.len(), false)
+        e.toggle(mut l, STRONG)
+        e.type(mut l, "s")
+        e.toggle(mut l, STRONG)
+        e.type(mut l, "!")
+        e.walk(mut l, .Letter, false, false)
+        e.walk(mut l, .Letter, true, false)
+        e.enter(mut l, false)
+        e.walk(mut l, .Row, false, false)
+        e.walk(mut l, .Row, true, false)
+        assert e.style() == 0
+        e.go(0, false)
+        e.select(0, 1)
+        e.toggle(mut l, ITALIC)
+        e.go(1, false)
+        e.enter(mut l, false)
+        e.enter(mut l, false)
+        e.walk(mut l, .Letter, false, false)
+        e.type(mut l, "c")
+        assert write_markdown(e.text.text(0, e.text.len()), e.looks, e.links).trim() == "*o*\n\n*c*\n\nne\n\n**a**\n\n**b**\n\n\n\nend**s**!"
+        e.put_link(mut l, 0, 0, "a", "https://a.b/c")
+        e.flatten(mut l)
+        assert e.looks.is_empty() && e.is_changed() && e.done.is_empty() && e.hidden(0, e.text.len()) == 0
+    } }
+}
+
+test "cells are selected as a whole from beside their text or from one to the next, and stay when what is in them goes" {
+    provide { std.Unsafe } { provide { win.Sys, win.Ordinals, pane.Gdi, pane.Write } {
+        let p: pane.Pane<u32> = pane.Pane.new([pane.Face { family: "Consolas" } for _ in 0..SAMPLE])
+        let l = p.letters
+        l.trim(1.0)
+        let page = Page { font: pane.Font { face: 0, size: 14.0 }, points: 11, wraps: true }
+        let e = Editor.of(read_markdown("before\n\n|one|two|three|\n|-|:-:|-|\n|a|b|c|\n\nafter"), page)
+        e.fit(mut l, page, 600.0, 400.0)
+        let (_, x, y) = e.frame(mut l, 3)
+        let line = e.page.rim + e.page.cell(e.looks, 3).0
+        for (at, on) in [(-3.0f32, false), (-2.0, true), (1.0, true), (2.0, false)] { assert e.is_on_line(line + at, y + 2.0) == on }
+        assert e.is_in_front(mut l, x, y + 2.0) && !e.is_in_front(mut l, line - 3.0, y + 2.0)
+        e.press(mut l, x, y + 2.0, .Letter)
+        assert e.selected() == "two" && e.at.caret == e.text.start(4)
+        e.walk(mut l, .Letter, true, true)
+        assert e.selected() == "two\nthree" && e.first_picked() == .Some("two")
+        e.type(mut l, "X")
+        assert e.line_text(3) == "X" && e.line_text(4) == "three"
+        let _ = e.undo(mut l)
+        e.enter(mut l, false)
+        assert e.line_text(3) == BREAK && e.line_text(4) == "" && in_order(e)
+        let _ = e.undo(mut l)
+        assert e.line_text(3) == "two" && e.selected() == "two\nthree"
+        e.walk(mut l, .Letter, true, true)
+        assert e.selected() == "one\ttwo\tthree\n"
+        // Behind the cells of a row the caret can stand, too.
+        e.go(e.text.end_of(4), false)
+        e.walk(mut l, .Letter, true, false)
+        assert e.at.is_empty() && e.at.caret == e.text.start(5)
+        e.type(mut l, "Y")
+        assert e.line_text(7) == "Ya" && in_order(e)
+        e.go(e.text.start(5), false)
+        e.enter(mut l, false)
+        assert in_order(e) && e.at.caret == e.text.start(7) && e.text.text(e.at.caret, e.text.start(10)) == "\n\n\n" && e.line_text(12) == "Ya"
+        let last = e.text.start(9)
+        e.select(last, last + 1)
+        e.enter(mut l, false)
+        assert in_order(e) && e.at.caret == e.text.start(12) && e.line_text(17) == "Ya"
+    } }
+}
+
+test "selected text is moved or copied to another place at once" {
+    provide { std.Unsafe } { provide { win.Sys, win.Ordinals, pane.Gdi, pane.Write } {
+        let p: pane.Pane<u32> = pane.Pane.new([pane.Face { family: "Consolas" } for _ in 0..SAMPLE])
+        let l = p.letters
+        l.trim(1.0)
+        for (to, copies, text, at) in [(14u64, false, "one three\ntwo four", (10u64, 14u64)), (0, false, "two one three\nfour", (0, 4)), (18, true, "one two three\nfourtwo ", (18, 22)), (6, false, "one two three\nfour", (6, 6))] {
+            let page = Page { font: pane.Font { face: 0, size: 14.0 }, points: 11, wraps: true }
+            let e = Editor.of(read_markdown("one **two** three\n\nfour"), page)
+            e.fit(mut l, page, 600.0, 400.0)
+            e.select(4, 8)
+            let looks = e.looks.clone()
+            e.bring(mut l, to, copies)
+            assert e.text.text(0, e.text.len()) == text && e.chosen() == at
+            if at.0 < at.1 {
+                let i = e.text.line_at(at.0)
+                assert e.looks[i].at(at.0 - e.text.start(i)).style == STRONG
+                e.undo(mut l)
+            }
+            assert e.text.text(0, e.text.len()) == "one two three\nfour" && e.looks == looks && !e.can_undo()
+        }
+    } }
+}
+
+test "a code becomes its letter and a letter its code" {
+    provide { std.Unsafe } { provide { win.Sys, win.Ordinals, pane.Gdi, pane.Write } {
+        let p: pane.Pane<u32> = pane.Pane.new([pane.Face { family: "Consolas" } for _ in 0..SAMPLE])
+        let l = p.letters
+        l.trim(1.0)
+        for (text, out) in [("00e4", "ä"), ("xU+1f600", "x😀"), ("x41", "xA"), ("0000041", "0A"), ("xyz", "xy7A"), ("😀", "1F600"), ("a\n", "a\n"), ("9", "9"), ("d800", "d800"), ("10FFFF", "\u{10FFFF}"), ("110000", "110000"), ("fffe", "fffe"), ("41 ", "4120")] {
+            let e = Editor.new(std.bytes.of_str(text), Page { font: pane.Font { face: 0, size: 14.0 }, points: 11, wraps: false })
+            e.go(e.text.len(), false)
+            e.code(mut l)
+            assert e.text.text(0, e.text.len()) == out
+        }
+    } }
+}
+
+test "all ends of lines become one, and characters count as Windows counts them" {
+    for (text, plain) in [("", ""), ("a\nb", "a\nb"), ("\r\na\r\r\n\n\rb", "\na\n\n\nb"), ("a\r\r\r\nb\r", "a\n\nb\n"), ("a\u{0}b", "a b")] {
+        let bytes = std.bytes.of_str(text)
+        unify(mut bytes)
+        assert bytes == std.bytes.of_str(plain)
+    }
+    assert units_in(std.bytes.of_str("0123456789abcä€😀0123456789abcä€😀x")) == 35
+}
+
+test "a word ends where a link starts, but not where it ends" {
+    provide { std.Unsafe } { provide { win.Sys, win.Ordinals, pane.Gdi, pane.Write } {
+        let p: pane.Pane<u32> = pane.Pane.new([pane.Face { family: "Consolas" } for _ in 0..SAMPLE])
+        let l = p.letters
+        l.trim(1.0)
+        let page = Page { font: pane.Font { face: 0, size: 14.0 }, points: 11, wraps: true }
+        let e = Editor.of(read_markdown("ab [link](a.b) cd [two three](c.d) ef\n\npre[mid](a.b)post x\n\n[one](a.b)"), page)
+        for (at, forward, places) in [(0u64, true, [3u64, 8, 11, 15]), (23, false, [21, 15, 11, 8]), (24, true, [27, 35, 36, 37]), (36, false, [35, 27, 24, 23])] {
+            e.go(at, false)
+            for to in places {
+                e.walk(mut l, .Word, forward, false)
+                assert e.at.caret == to
+            }
+        }
+        e.fit(mut l, page, 600.0, 400.0)
+        // On which side of a link's start the caret stands.
+        for (at, step, forward, part) in [(2u64, Step.Letter, true, (0u64, 3u64)), (4, .Letter, false, (0, 7)), (0, .Word, true, (0, 3)), (7, .Word, false, (0, 7)), (24, .Word, true, (24, 30)), (38, .Letter, false, (37, 40))] {
+            e.go(at, false)
+            e.walk(mut l, step, forward, false)
+            e.walk(mut l, .Edge, false, true)
+            assert e.chosen() == part
+        }
+        // Where Ctrl+Enter follows a link.
+        for (at, to, follows) in [(3u64, 3u64, false), (4, 4, true), (7, 7, false), (3, 5, true), (5, 3, false), (5, 7, false), (7, 5, true), (2, 5, false)] {
+            e.go(at, false)
+            e.go(to, true)
+            assert e.link_within().is_some() == follows
+        }
+        // Deleting a word takes the links along that are partly in it.
+        for (at, forward, from, to) in [(3u64, true, 3u64, 8u64), (5, true, 3, 8), (5, false, 3, 5), (15, true, 11, 21), (21, false, 11, 21), (26, true, 26, 30), (28, true, 27, 35)] {
+            let (all, n) = (e.text.text(0, e.text.len()), e.text.len())
+            e.go(at, false)
+            e.delete(mut l, .Word, forward)
+            assert e.at.caret == from && e.text.text(from, e.text.len()) == all[to..n]
+            e.undo(mut l)
+        }
+        // With the mouse, from and to the middle of a letter or a quarter in front of it, as tenths of letters.
+        let wide = l.width("x", pane.Font { face: 0, size: 44.0 / 3.0 })
+        for (from, to, grain, part) in [(8u32, 48u32, Grain.Letter, (1u64, 7u64)), (8, 95, .Letter, (1, 10)), (8, 114, .Letter, (1, 20)), (48, 32, .Letter, (3, 5)), (48, 28, .Letter, (3, 7)), (158, 158, .Word, (11, 20)), (71, 71, .Word, (7, 8)), (21, 21, .Word, (0, 2)), (15, 55, .Word, (0, 8)), (95, 55, .Word, (3, 10))] {
+            let (x, to_x) = (e.page.side + from.to_f32() / 10.0 * wide, e.page.side + to.to_f32() / 10.0 * wide)
+            e.press(mut l, x, 8.0, grain)
+            if from != to { e.drag(mut l, to_x, 8.0) }
+            assert e.chosen() == part
+        }
+        // What is selected after one step and after two.
+        for (at, forward, one, two) in [(0u64, true, (0u64, 3u64), (0u64, 7u64)), (1, true, (1, 3), (1, 7)), (3, true, (3, 8), (3, 11)), (21, false, (11, 21), (8, 21)), (19, false, (15, 19), (11, 20)), (14, false, (11, 20), (8, 20)), (24, true, (24, 30), (24, 35)), (27, true, (27, 35), (27, 36))] {
+            e.go(at, false)
+            for part in [one, two] {
+                e.walk(mut l, .Word, forward, true)
+                assert e.chosen() == part
+            }
+        }
+    } }
+}
+
+test "a link is selected as a whole with what is beside it" {
+    provide { std.Unsafe } { provide { win.Sys, win.Ordinals, pane.Gdi, pane.Write } {
+        let p: pane.Pane<u32> = pane.Pane.new([pane.Face { family: "Consolas" } for _ in 0..SAMPLE])
+        let l = p.letters
+        l.trim(1.0)
+        let page = Page { font: pane.Font { face: 0, size: 14.0 }, points: 11, wraps: true }
+        let e = Editor.of(read_markdown("a [link](https://a.b/c) and [two](https://d.e/f)[three](https://g.h/i)\n"), page)
+        let end = e.text.len()
+        // Where the caret stands, the step and its direction, and how much is selected after each of them.
+        let cases: Vec<(u64, Step, bool, Vec<u64>)> = [
+            (0, .Letter, true, [1, 2, 31, 32, 33, 34, 35, 36, 64, 94]), (end, .Letter, false, [1, 2, 3, 4])
+            (4, .Letter, true, [1, 2, 30, 31]), (4, .Letter, false, [1, 2, 30, 31])
+            (0, .Word, true, [2, 31, 32, 36, 64]), (end, .Word, false, [30, 58, 62, 92])
+        ]
+        for (at, step, forward, sizes) in cases {
+            e.go(at, false)
+            for size in sizes {
+                e.walk(mut l, step, forward, true)
+                let (from, to) = e.chosen()
+                assert to - from + e.hidden(from, to) == size
+            }
+        }
+    } }
+}
+
+/// The words of a line that are marked.
+priv fn misspelt(e: Editor, mut words: Words) -> Vec<str> {
+    let (out, at): (Vec<str>, u64) = ([], 0)
+    for part in e.line_text(0).split(" ") {
+        for (from, to, _) in e.marked(at, at + part.len(), mut words) { out.push(e.text.text(from, to)) }
+        at += part.len() + 1
+    }
+    out
+}
+
+test "the margin selects rows, and more of them with Shift or by dragging" {
+    provide { std.Unsafe } { provide { win.Sys, win.Ordinals, pane.Gdi, pane.Write } {
+        let p: pane.Pane<u8> = pane.Pane.new([pane.Face { family: "Consolas", kind: .Sharp } for _ in 0..SAMPLE])
+        let l = p.letters
+        l.trim(1.0)
+        // The second line has two rows.
+        let e = Editor.new(std.bytes.of_str("one\ntwo and three\nend"), Page { font: pane.Font { face: 0, size: 14.0 }, points: 11, wraps: true })
+        let page = e.page
+        e.fit(mut l, page, 100.0, 200.0)
+        let rows = [e.page.margin + (i.to_f32() + 0.5) * (e.page.up + e.page.down) for i in 0..5u64]
+        assert e.is_beside(3.0, rows[0]) && !e.is_beside(30.0, rows[0]) && !e.is_beside(3.0, rows[4])
+        e.press(mut l, 3.0, rows[2], .Row)
+        assert e.selected() == "three\n"
+        e.extend(mut l, 3.0, rows[0])
+        assert e.selected() == "one\ntwo and three\n"
+        e.extend(mut l, 3.0, rows[3])
+        assert e.selected() == "three\nend"
+        e.press(mut l, 3.0, rows[1], .Row)
+        assert e.selected() == "two and "
+        e.drag(mut l, 60.0, rows[0])
+        assert e.selected() == "one\ntwo and "
+        e.press(mut l, 3.0, rows[1], .Line)
+        assert e.selected() == "two and three\n"
+        // From a letter on, and by whole words as long as the keyboard isn't used.
+        e.go(1, false)
+        e.extend(mut l, 3.0, rows[1])
+        assert e.selected() == "ne\n"
+        e.press(mut l, 20.0, rows[1], .Word)
+        e.extend(mut l, 3.0, rows[2])
+        assert e.selected() == "two and three"
+        e.walk(mut l, .Letter, false, true)
+        e.extend(mut l, 3.0, rows[2])
+        assert e.selected() == "two and "
+        // What ends a line goes with it from its middle on, for whole words only on the way down. They keep the spaces behind them.
+        e.press(mut l, 3.0 + e.page.side, rows[0], .Letter)
+        e.drag(mut l, e.page.side + 26.0, rows[0])
+        assert e.selected() == "one"
+        e.drag(mut l, e.page.side + 30.0, rows[0])
+        assert e.selected() == "one\n"
+        e.press(mut l, e.page.side + 16.0, rows[1], .Letter)
+        e.drag(mut l, e.page.side + 30.0, rows[0])
+        assert e.selected() == "tw"
+        e.press(mut l, 20.0, rows[1], .Word)
+        e.drag(mut l, 60.0, rows[1])
+        assert e.selected() == "two and "
+        e.drag(mut l, 95.0, rows[0])
+        assert e.selected() == "\ntwo"
+        // Two clicks behind a line select what ends it, with the caret still there.
+        e.press(mut l, 60.0, rows[0], .Word)
+        assert e.selected() == "\n"
+        e.walk(mut l, .Edge, true, true)
+        assert e.selected() == "\n"
+        e.walk(mut l, .Edge, false, true)
+        assert e.selected() == "one"
+        // The keyboard leaves what is selected at its start or end, and a row as if the caret were at its end.
+        e.press(mut l, 3.0, rows[1], .Row)
+        e.walk(mut l, .Row, false, false)
+        assert e.at.caret == 0
+        e.press(mut l, 3.0, rows[0], .Row)
+        e.walk(mut l, .Edge, false, false)
+        assert e.at.caret == 0
+        e.press(mut l, 3.0, rows[0], .Row)
+        e.walk(mut l, .Edge, true, false)
+        assert e.at.caret == 3
+        for (forward, word, edge) in [(false, 0u64, 0u64), (true, 8, 12)] {
+            e.select(8, 1)
+            e.walk(mut l, .Word, forward, false)
+            assert e.at.caret == word
+            e.select(8, 1)
+            e.walk(mut l, .Edge, forward, false)
+            assert e.at.caret == edge
+        }
+        // Rows of tables stay whole.
+        let table = Editor.of(read_markdown("|a|b|\n|-|-|\n|c|d|\n"), page)
+        table.fit(mut l, page, 100.0, 200.0)
+        let (x, y, h, _) = table.caret(mut l)
+        table.press(mut l, 3.0, y + h / 2.0, .Row)
+        let whole = table.at
+        table.pick(.Row)
+        assert whole == table.at && !whole.is_empty()
+    } }
+}
+
+test "only words that no language knows are marked, unless they are being written" {
+    provide { std.Unsafe } { provide { win.Sys, win.Ordinals, pane.Gdi, pane.Write } {
+        let p: pane.Pane<u8> = pane.Pane.new([pane.Face { family: "Consolas", kind: .Sharp }])
+        let l = p.letters
+        l.trim(1.0)
+        let english = win.spellers(["en-US"])
+        if english.is_empty() { return }
+        let words = Words { spellers: .Some(english), ..Words.new() }
+        let e = Editor.new([], Page { font: pane.Font { face: 0, size: 14.0 }, points: 11, wraps: true })
+        for word in ["the ", "the ", "ünlesbarx, ", "(wrongg"] { e.type(mut l, word.clone()) }
+        let all: Vec<str> = ["the", "ünlesbarx", "wrongg"]
+        for n in [2u64, 3] {
+            assert misspelt(e, mut words).len() < n && words.waits()
+            while words.waits() && words.check(0) {}
+            assert misspelt(e, mut words) == all.slice(0, n)
+            e.type(mut l, " ")
+        }
+        assert words.correction("(wrongg") == .Some((1, "wrong")) && words.correction("ünlesbarx").is_none()
+        e.ignored.push((8, 18))
+        e.go(0, false)
+        e.type(mut l, "a ")
+        assert misspelt(e, mut words) == ["the", "wrongg"]
+    } }
+}
+
+test "every misspelt word is marked once, and what a link shows apart from what is in front of it" {
+    provide { std.Unsafe } { provide { win.Sys, win.Ordinals, pane.Gdi, pane.Write } {
+        let p: pane.Pane<u8> = pane.Pane.new([pane.Face { family: "Consolas", kind: .Sharp } for _ in 0..SAMPLE])
+        let english = win.spellers(["en-US"])
+        if english.is_empty() { return }
+        let words = Words { spellers: .Some(english), ..Words.new() }
+        let e = Editor.of(read_markdown("wrongg  wrongg and wrongg\n\ngood[wrongg](a.b)"), Page { font: pane.Font { face: 0, size: 14.0 }, points: 11, wraps: true })
+        for i in 0..2 {
+            let _ = p.render(600, 200, { mut p =>
+                let page = e.page
+                e.fit(mut p.letters, page, 600.0, 200.0)
+                e.draw(mut p, 0.0, 0.0, Colors { back: 0, text: 0, chosen: 0, link: 0, line: 0 }, false, true, false, mut words)
+            })
+            while words.waits() && words.check(0) {}
+        }
+        assert e.marks == .Some([(0, 6), (8, 14), (19, 25), (30, 36)])
+    } }
+}
+
+test "a click at the middle of a letter or tab puts the caret before it" {
+    provide { std.Unsafe } { provide { win.Sys, win.Ordinals, pane.Gdi, pane.Write } {
+        let p: pane.Pane<u32> = pane.Pane.new([pane.Face { family: "Consolas", kind: .Sharp } for _ in 0..SAMPLE])
+        let l = p.letters
+        l.trim(1.0)
+        let page = Page { font: pane.Font { face: 0, size: 14.0 }, points: 11, wraps: true }.sized(mut l, 600.0, false)
+        let line = "w\ti"
+        let shape = page.shape(mut l, [], 0)
+        let row = page.rows(mut l, line, shape)[0]
+        for at in 0..line.len() {
+            let (x, w) = page.parts(mut l, line, shape, row, at, at + 1)[0]
+            assert page.byte_at(mut l, line, shape, row, x + w / 2.0) == at
+            assert page.byte_at(mut l, line, shape, row, x + w / 2.0 + 1.0) == at + 1
+        }
+    } }
+}
+
+test "tabs lead to eighths of the first one's font, and items stand apart as far at any zoom" {
+    provide { std.Unsafe } { provide { win.Sys, win.Ordinals, pane.Gdi, pane.Write } {
+        let p: pane.Pane<u32> = pane.Pane.new([pane.Face { family: "Consolas", kind: .Sharp } for _ in 0..SAMPLE])
+        let l = p.letters
+        l.trim(1.0)
+        for zoom in [1.0f32, 2.0] {
+            let page = Page { font: pane.Font { face: 0, size: 44.0 / 3.0 * zoom }, points: 11, wraps: true }.sized(mut l, 1600.0, false)
+            for (head, stop) in [(0u8, 64.0f32), (1, 160.0), (2, 144.0), (4, 112.0), (6, 80.0)] {
+                let shape = page.shape(mut l, [Look { head }], 0)
+                let row = page.rows(mut l, "a\tb", shape)[0]
+                assert zoom > 1.0 || page.parts(mut l, "a\tb", shape, row, 2, 3)[0].0 == stop
+            }
+            for (depth, x) in [(1u32, 27.0f32), (2, 54.0), (3, 80.0)] { assert page.shape(mut l, [Look { kind: .Bullet, depth }], 0).x == x }
+        }
+    } }
+}
+
+test "the columns of a table are whole twentieths of a point wide at any zoom" {
+    provide { std.Unsafe } { provide { win.Sys, win.Ordinals, pane.Gdi, pane.Write } {
+        let p: pane.Pane<u32> = pane.Pane.new([pane.Face { family: "Consolas", kind: .Sharp } for _ in 0..SAMPLE])
+        let l = p.letters
+        l.trim(1.0)
+        for (zoom, lines) in [(0.4f32, [121.0f32, 241.0, 362.0, 483.0, 603.0, 724.0, 845.0]), (0.6, [151.0, 303.0, 454.0, 606.0, 757.0, 908.0, 1060.0]), (0.8, [151.0, 303.0, 454.0, 605.0, 756.0, 908.0, 1059.0]), (1.0, [151.0, 302.0, 453.0, 604.0, 755.0, 906.0, 1057.0]), (2.5, [149.0, 298.0, 448.0, 597.0, 746.0, 895.0, 1044.0])] {
+            let page = Page { font: pane.Font { face: 0, size: 44.0 / 3.0 * zoom }, points: 11, wraps: true }.sized(mut l, 1098.0, false)
+            let looks = [Look { kind: if i == 0 { .Row } else if i == 8 { .End } else { .Cell } } for i in 0..9]
+            for i in 0..7u64 {
+                let (x, w) = page.cell(looks, i + 1)
+                assert x + w == lines[i]
+            }
+        }
+    } }
+}
+
+test "a table leaves the room for a space and a large bullet moves the text of its item in any font" {
+    provide { std.Unsafe } { provide { win.Sys, win.Ordinals, pane.Gdi, pane.Write } {
+        for (family, points, zoom, middle, end, text) in [("Consolas", 8u32, 1.0f32, 529.0f32, 1059.0f32, 27.0f32), ("Consolas", 20, 1.0, 525.0, 1050.0, 27.0), ("Consolas", 28, 1.0, 522.0, 1045.0, 27.0), ("Consolas", 28, 1.2, 520.0, 1041.0, 32.0), ("Consolas", 28, 1.5, 518.0, 1035.0, 39.0), ("Consolas", 28, 1.6, 516.0, 1033.0, 42.0), ("Consolas", 40, 1.0, 518.0, 1036.0, 38.0), ("Arial", 28, 1.0, 527.0, 1055.0, 27.0), ("Courier New", 28, 1.0, 521.0, 1043.0, 27.0), ("Times New Roman", 40, 1.0, 526.0, 1052.0, 38.0)] {
+            let p: pane.Pane<u32> = pane.Pane.new([pane.Face { family: if face == SYMBOLS { "Segoe UI Symbol" } else { family.clone() }, kind: .Sharp } for face in 0..SAMPLE])
+            let l = p.letters
+            l.trim(1.0)
+            let page = Page { font: pane.Font { face: 0, size: points.to_f32() * 4.0 / 3.0 * zoom }, points, wraps: true }.sized(mut l, 1098.0, false)
+            let looks = [Look { kind: .Row }, Look { kind: .Cell }, Look { kind: .Cell }, Look { kind: .End }]
+            for (i, line) in [(1u64, middle), (2, end)] {
+                let (x, w) = page.cell(looks, i)
+                assert x + w == line
+            }
+            assert page.shape(mut l, [Look { kind: .Bullet, depth: 1 }], 0).first == text
+        }
+    } }
+}
+
+test "what is written in a cell is as wide as in RichEdit at any zoom" {
+    provide { std.Unsafe } { provide { win.Sys, win.Ordinals, pane.Gdi, pane.Write } {
+        let p: pane.Pane<u32> = pane.Pane.new([pane.Face { family: "Consolas", kind: .Sharp } for _ in 0..SAMPLE])
+        let l = p.letters
+        l.trim(1.0)
+        for (zoom, one, half) in [(0.6f32, 1046.0f32, 516.0f32), (0.7, 1043.0, 513.0), (0.8, 1041.0, 511.0), (0.9, 1037.0, 508.0), (1.0, 1034.0, 505.0), (1.1, 1031.0, 503.0), (1.2, 1027.0, 500.0), (1.3, 1025.0, 498.0), (1.4, 1022.0, 495.0), (1.5, 1019.0, 492.0), (1.6, 1015.0, 489.0)] {
+            let page = Page { font: pane.Font { face: 0, size: 44.0 / 3.0 * zoom }, points: 11, wraps: true }.sized(mut l, 1098.0, false)
+            assert page.shape(mut l, [Look { kind: .Row }, Look { kind: .Cell }, Look { kind: .End }], 1).w == one
+            assert page.shape(mut l, [Look { kind: .Row }, Look { kind: .Cell }, Look { kind: .Cell }, Look { kind: .End }], 2).w == half
+        }
+    } }
+}
+
+/// The line the caret is in, and how far it is from its start.
+fn place(e: Editor) -> (u64, u64) {
+    let line = e.text.line_at(e.at.caret)
+    (line, e.at.caret - e.text.start(line))
+}
+
+test "after a change of a table's rows or columns the caret is where RichEdit puts it, and so it is once that is taken back and made again" {
+    provide { std.Unsafe } { provide { win.Sys, win.Ordinals, pane.Gdi, pane.Write } {
+        let p: pane.Pane<u32> = pane.Pane.new([pane.Face { family: "Consolas" } for _ in 0..SAMPLE])
+        let l = p.letters
+        l.trim(1.0)
+        let page = Page { font: pane.Font { face: 0, size: 14.0 }, points: 11, wraps: true }
+        for (from, what, text, at, undone, redone) in [("a", TablePart.Column, "before\nb\nd\nf\nafter", (10u64, 0u64), (13u64, 0u64), (10u64, 0u64)), ("a", .Row, "before\nc\td\ne\tf\nafter", (0, 6), (2, 1), (0, 6)), ("d", .Row, "before\na\tb\ne\tf\nafter", (6, 0), (7, 1), (6, 0)), ("f", .Row, "before\na\tb\nc\td\nafter", (9, 0), (11, 1), (9, 0)), ("d", .Left, "before\na\t\tb\nc\t\td\ne\t\tf\nafter", (3, 0), (13, 0), (16, 0)), ("d", .Right, "before\na\tb\t\nc\td\t\ne\tf\t\nafter", (4, 0), (13, 0), (16, 0)), ("d", .Above, "before\na\tb\n\t\nc\td\ne\tf\nafter", (6, 0), (7, 1), (11, 1)), ("d", .Below, "before\na\tb\nc\td\n\t\ne\tf\nafter", (10, 0), (8, 0), (10, 0))] {
+            let e = Editor.of(read_markdown("before\n\n|a|b|\n|-|-|\n|c|d|\n|e|f|\n\nafter"), page)
+            e.fit(mut l, page, 600.0, 400.0)
+            let i: u64 = 1
+            while e.line_text(i) != from { i += 1 }
+            e.go(e.text.end_of(i), false)
+            e.reshape(mut l, what)
+            assert in_order(e) && plain(e.text.text(0, e.text.len())) == text && place(e) == at
+            e.undo(mut l)
+            assert in_order(e) && place(e) == undone && e.at.anchor == if what is .Left | .Right | .Column { 7 } else { e.at.caret }
+            e.redo(mut l)
+            assert in_order(e) && plain(e.text.text(0, e.text.len())) == text && place(e) == redone
+        }
+    } }
+}
+
+test "Escape leaves the first cell of a row or a column selected, but not of more rows" {
+    provide { std.Unsafe } { provide { win.Sys, win.Ordinals, pane.Gdi, pane.Write } {
+        let p: pane.Pane<u32> = pane.Pane.new([pane.Face { family: "Consolas" } for _ in 0..SAMPLE])
+        let l = p.letters
+        l.trim(1.0)
+        let page = Page { font: pane.Font { face: 0, size: 14.0 }, points: 11, wraps: true }
+        let e = Editor.of(read_markdown("before\n\n|aa|bb|\n|-|-|\n|cc|dd|\n\nafter"), page)
+        e.fit(mut l, page, 600.0, 400.0)
+        for (what, left) in [(TablePart.Row, "cc"), (.Column, "bb"), (.Table, "")] {
+            e.go(e.text.start(7), false)
+            e.pick(what)
+            let all = e.chosen()
+            e.narrow()
+            if left == "" { assert e.chosen() == all } else { assert e.selected() == left }
+        }
+        // From the last row into the text behind it, from the first one, and from the text before the table.
+        for (from, to, left) in [(5u64, 10u64, "cc"), (1, 10, ""), (0, 5, "")] {
+            e.select(e.text.start(from), if to == 10 { e.text.len() } else { e.text.start(to) })
+            let all = e.chosen()
+            e.narrow()
+            if left == "" { assert e.chosen() == all } else { assert e.selected() == left }
+        }
+    } }
+}
+
+test "a click near a level line of a table does nothing, and one below what is written in a cell leads to its start" {
+    provide { std.Unsafe } { provide { win.Sys, win.Ordinals, pane.Gdi, pane.Write } {
+        let p: pane.Pane<u32> = pane.Pane.new([pane.Face { family: "Consolas" } for _ in 0..SAMPLE])
+        let l = p.letters
+        l.trim(1.0)
+        let page = Page { font: pane.Font { face: 0, size: 14.0 }, points: 11, wraps: true }
+        let e = Editor.of(read_markdown("before\n\n|one|two|\n|-|-|\n|a|b|\n\nafter"), page)
+        e.fit(mut l, page, 600.0, 400.0)
+        let (_, x, y) = e.frame(mut l, 3)
+        let (next, end) = (e.top_of(e.end_row(3) + 1), e.top_of(9))
+        for (at, near) in [(next - 4.0, false), (next - 3.0, true), (next + 2.0, true), (next + 3.0, false), (end - 4.0, false), (end - 3.0, true), (end - 1.0, false), (y, false)] { assert e.is_between_rows(x, at) == near }
+        assert !e.is_between_rows(e.page.rim - 1.0, next)
+        for (at, caret, chosen) in [(y + 2.0, 4u64, "two"), (next - 5.0, 3, "")] {
+            e.press(mut l, x - 1.0, at, .Letter)
+            assert e.selected() == chosen && e.at.caret == e.text.start(caret)
+        }
+    } }
+}
+
+test "with the find bar over the page its first row comes below that as a whole" {
+    provide { std.Unsafe } { provide { win.Sys, win.Ordinals, pane.Gdi, pane.Write } {
+        let p: pane.Pane<u32> = pane.Pane.new([pane.Face { family: "Consolas" } for _ in 0..SAMPLE])
+        let l = p.letters
+        l.trim(1.0)
+        let page = Page { font: pane.Font { face: 0, size: 14.0 }, points: 11, wraps: true }
+        let e = Editor.new(std.bytes.of_str("a\n".repeat(99)), page)
+        e.fit(mut l, page, 600.0, 200.0)
+        e.covered = 76.0
+        let (row, margin) = (e.page.up + e.page.down, e.page.margin)
+        for (from, to) in [(margin - 76.0, 3.0 * row + margin), (0.0, 3.0 * row + 76.0), (margin, 3.0 * row + margin)] {
+            e.scroll_to(mut l, 0.0, from)
+            e.turn(mut l, 3.0)
+            assert e.top == to
+        }
+        for (rises, to) in [(false, 0.0f32), (true, margin - 76.0)] {
+            e.scroll_to(mut l, 0.0, 0.0)
+            e.go(1, false)
+            e.reveal(mut l, rises)
+            assert e.top == to
+        }
+    } }
+}
+
+test "letters stand in the order in which they are read, and are found where they stand" {
+    provide { std.Unsafe } { provide { win.Sys, win.Ordinals, pane.Gdi, pane.Write } {
+        let p: pane.Pane<u32> = pane.Pane.new([pane.Face { family: "Consolas" } for _ in 0..SAMPLE])
+        let l = p.letters
+        l.trim(1.0)
+        let line = "ab אבג 12 cd."
+        for (back, seen) in [(false, "ab 12 גבא cd."), (true, ".cd 12 גבא ab")] {
+            let page = Page { font: pane.Font { face: 0, size: 14.0, back }, points: 11, wraps: true, back }.sized(mut l, 600.0, false)
+            let shape = Shape { turns: page.turns(mut l, line), ..page.shape(mut l, [], 0) }
+            let row = page.rows(mut l, line, shape)[0]
+            let (stand, at): (Vec<(f32, str)>, u64) = ([], 0)
+            for c in line.chars() {
+                let next = at + if c < 128 { 1 } else { 2 }
+                let (x, w) = page.parts(mut l, line, shape, row, at, next)[0]
+                let found = page.byte_at(mut l, line, shape, row, x + w / 2.0)
+                assert found == at || found == next
+                stand.push((x + w / 2.0, line[at..next].clone()))
+                at = next
+            }
+            stand.sort_by({ (a, b) -> std.Ordering => if (a.0 < b.0) != back { .Less } else { .Greater } })
+            let read = ""
+            for (_, c) in stand { read.push(c) }
+            assert read == seen
+        }
+        // The space between words that run against the page needs room as well.
+        let (line, font) = ("ab אבג דהו", pane.Font { face: 0, size: 14.0 })
+        let (word, space) = (l.width("ab אבג", font), l.width(" ", font))
+        for (w, end) in [(word + space - 1.0, 3u64), (word + space + 1.0, 10)] {
+            let page = Page { font, points: 11, wraps: true }.sized(mut l, 16.0 + w, false)
+            let shape = Shape { turns: page.turns(mut l, line), ..page.shape(mut l, [], 0) }
+            assert page.rows(mut l, line, shape)[0].to == end
+        }
+    } }
+}
+
+/// The fonts of Notepad in English.
+fn faces() -> Vec<pane.Face> {
+    let out = fluent.faces()
+    out.push(pane.Face { family: "Segoe UI" })
+    for face in document_faces(Settings {}, 0x409) { out.push(face.clone()) }
+    out
+}
+
+test "what follows a sign says whether it is a picture" {
+    provide { std.Unsafe } { provide { win.Sys, win.Ordinals, pane.Gdi, pane.Write } {
+        let p: pane.Pane<u32> = pane.Pane.new(faces())
+        let l = p.letters
+        l.trim(1.0)
+        let page = Page { font: pane.Font { face: TEXT, size: 11.0 }, points: 11, wraps: true }
+        for (text, font) in [("❤", SYMBOLS), ("❤️", PICTURES), ("1", TEXT), ("1️⃣", PICTURES), ("©", TEXT), ("©️", PICTURES), ("✌🏽", PICTURES), ("⛹️‍♀️", PICTURES), ("⌛", PICTURES), ("⌛︎", SYMBOLS)] {
+            let parts = page.fonts(mut l, text, "", Look {})
+            assert parts.len() == 0 && font == TEXT || parts.len() == 1 && parts[0] == (text.len(), font - TEXT)
+        }
+    } }
+}
+
+test "a row ends where RichEdit lets it" {
+    // In front of which signs, for each of the others.
+    let (signs, i) = ("!\"#$%),-/0<a漢ー「。😀 ", 0u64)
+    let ends = ["#$0a漢", "", "$0漢", "<a漢「😀", "<a漢「😀", "#$漢", "$漢", "#$0<a漢「😀", "#$0<a漢「😀", "", "#$漢", "", "$0漢", "$漢", "\"#$%/0<a漢ー「😀"]
+    for c in "!\"#)-0a漢ー「。€→é ".chars() {
+        let known = [next + 0 for next in ends[i].chars()]
+        for next in signs.chars() { assert parts(stand(c), stand(next)) == known.any({ it => it == next }) }
+        i += 1
+    }
+}
+
+test "a row ends with a soft hyphen that has room, else in front of the word" {
+    provide { std.Unsafe } { provide { pane.Gdi, pane.Write, win.Sys, win.Ordinals } {
+        let p: pane.Pane<u32> = pane.Pane.new([pane.Face { family: "Consolas", kind: .Sharp } for _ in 0..SAMPLE])
+        let l = p.letters
+        let page = Page { font: pane.Font { face: TEXT, size: 44.0 / 3.0 }, points: 11, wraps: true }
+        for line in ["ab Dona\u{AD}dam\u{AD}pf", "ab Dona\u{AD}dam\u{AD}pf\u{301}"] {
+            for (letters, end) in [(12.0f32, line.len()), (11.0, 14), (8.0, 9), (7.0, 3)] { assert page.rows(mut l, line, Shape { w: letters * 8.0 })[0].to == end }
+        }
+    } }
+}
+
+test "a row has no more than 1000 letters" {
+    provide { std.Unsafe } { provide { pane.Gdi, pane.Write, win.Sys, win.Ordinals } {
+        let p: pane.Pane<u32> = pane.Pane.new([pane.Face { family: "Consolas", kind: .Sharp } for _ in 0..SAMPLE])
+        let l = p.letters
+        for (size, text, ends) in [(14.0f32, "a${" ".repeat(1999)}b", [1000u64, 2000, 2001]), (1.0, "ä".repeat(1500), [2000, 3000, 0]), (1.0, "${"x".repeat(995)} words", [1000, 1001, 0]), (1.0, "😀".repeat(501), [2000, 2004, 0])] {
+            let page = Page { font: pane.Font { face: TEXT, size }, points: 11, wraps: true }
+            let rows = page.rows(mut l, text, Shape { w: 4000.0 })
+            assert [r.to for r in rows] == [end for end in ends if end > 0]
+        }
+    } }
+}
+
+test "a long line is set after a change as if it were new" {
+    provide { std.Unsafe } { provide { pane.Gdi, pane.Write, win.Sys, win.Ordinals } {
+        let p: pane.Pane<u32> = pane.Pane.new([pane.Face { family: "Consolas", kind: .Sharp } for _ in 0..SAMPLE])
+        let l = p.letters
+        let page = Page { font: pane.Font { face: TEXT, size: 44.0 / 3.0 }, points: 11, wraps: true }
+        let words = ["a ", "{\"id\":7,", "word\t", "   ", "é", "a-word-of-some-length/and-more ", "漢", "😀 – 5 €", "1a", "12,5% ", "\n"]
+        let (seed, text, sets) = (11u64, "", 0u64)
+        while text.len() < 9000 {
+            seed = (seed * 48271) % 2147483647
+            text.push(words[seed % 10])
+        }
+        let e = Editor.new(std.bytes.of_str("above\n$text\n$text\nbelow"), page)
+        e.fit(mut l, page, 1098.0, 652.0)
+        for _ in 0..200 {
+            seed = (seed * 48271) % 2147483647
+            let from = seed % (e.text.len() - 9)
+            while e.text.byte(from) & 0xC0 == 0x80 { from += 1 }
+            e.go(from, false)
+            let to = from + seed / 7 % 8
+            while e.text.byte(to) & 0xC0 == 0x80 { to += 1 }
+            let word = words[seed / 64 % if seed % 11 == 0 { 12 } else { 11 }]
+            e.splice(mut l, from, to, if seed % 5 == 0 { word.repeat(40) } else { word.clone() }, [])
+            e.fit(mut l, page, 1098.0, 652.0)
+            sets += e.sets.len()
+            for k in e.sets {
+                let (s, _, _) = e.frame(mut l, k.i)
+                let rows = e.page.rows(mut l, e.line_text(k.i), s)
+                assert rows.len() == k.rows.len()
+                for i in 0..rows.len() { assert rows[i].from == k.rows[i].from && rows[i].to == k.rows[i].to && rows[i].x == k.rows[i].x }
+            }
+        }
+        assert sets > 200
+    } }
+}
+
+test "what follows a digit on a key is in its font up to other signs and looks" {
+    provide { std.Unsafe } { provide { win.Sys, win.Ordinals, pane.Gdi, pane.Write } {
+        let p: pane.Pane<u32> = pane.Pane.new(faces())
+        let l = p.letters
+        l.trim(1.0)
+        let page = Page { font: pane.Font { face: TEXT, size: 11.0 }, points: 11, wraps: true }
+        for (text, plain, first, second) in [("1️⃣ a (2)", 0u32, 13u64, 13u64), ("a 1️⃣ b", 0, 2, 11), ("1️⃣ aé b", 0, 9, 13), ("1️⃣ a→ b", 0, 12, 14), ("1️⃣ “a”, é", 0, 17, 19), ("1️⃣ a b", 9, 9, 11)] {
+            let parts = page.fonts(mut l, text, "", Look { spans: if plain > 0 { [Span { to: plain }] } else { [] } })
+            assert parts[0].0 == first && parts[parts.len() - 1].0 == second && parts.len() <= 2
+        }
+    } }
+}
+
+test "letters of East Asia are in the font of the first one, and Chinese ones in that of their neighbours" {
+    provide { std.Unsafe } { provide { win.Sys, win.Ordinals, pane.Gdi, pane.Write } {
+        let p: pane.Pane<u32> = pane.Pane.new(faces())
+        let l = p.letters
+        l.trim(1.0)
+        let page = Page { font: pane.Font { face: TEXT, size: 11.0 }, points: 11, wraps: true, han: false, eastern: false }
+        for (text, rest, fonts, mixed) in [("a漢字, b", "", "0c0", false), ("漢字12345678か", "", "j0j", false), ("漢字123456789か", "", "c0j", false), ("漢字", "\nか", "j", false), ("漢字", "\n12345678か", "c", false), ("かな漢字漢字漢字漢字漢字漢字", "", "j", false), ("か漢 直", "", "j0c", false), ("「かな」", "", "c", false), ("「가」", "", "ck", false), ("漢가漢", "", "k", false), ("かな, b", "", "j,0", true), ("かな, אb", "", "j,e0", true), ("漢, b", "", "c0", true), ("|かな, b", "", "0j0", true), ("|漢かな, b", "", "0j,0", true), ("|かな, b かな|", "", "0j0j,", true)] {
+            let seen = ""
+            for (_, face) in (Page { mixed, ..page }).fonts(mut l, text, rest, Look {}) { seen.push(if face == 0 { "0" } else { ["e", "c", "j", "k", ","][((face + TEXT - EASTERN) / 4).to_u64()] }) }
+            assert seen == fonts
+        }
+        for (rest, face) in [("\n1234567か", CHINESE), ("\n123456か", JAPANESE), ("\n\n12345か", CHINESE), ("\n\n1234か", JAPANESE)] { assert (Page { pairs: true, ..page }).fonts(mut l, "漢字", rest, Look {})[0].1 == face - TEXT }
+    } }
+}
+
+test "a sign goes on in another font that has it" {
+    provide { std.Unsafe } { provide { win.Sys, win.Ordinals, pane.Gdi, pane.Write } {
+        let p: pane.Pane<u32> = pane.Pane.new(faces())
+        let l = p.letters
+        l.trim(1.0)
+        let page = Page { font: pane.Font { face: TEXT, size: 11.0 }, points: 11, wraps: true, han: false, eastern: false }
+        // The font of each character: Consolas and those for signs, pictures, Hebrew, Chinese, Japanese, Korean, between, mathematics, Thai and formal Chinese.
+        for (text, fonts, formal) in [("a→⇒■x①☎", "0081001", false), ("漢→×é…“ →", "44400000", false), ("漢①■☆", "4111", false), ("か→↗■①漢", "551114", false), ("한→↗漢", "6614", false), ("😀→■…a…", "221100", false), ("☃→😀⌛", "1122", false), ("⇒▲→②☃", "81111", false), ("aไ 한글か", "090666", false), ("か漢ไ漢", "779+", true)] {
+            let (at, k, seen, parts) = (0u64, 0u64, "", (Page { formal, ..page }).fonts(mut l, text, "", Look {}))
+            for c in text.chars() {
+                if parts.len() > 0 && parts[k].0 <= at { k += 1 }
+                seen.push(["0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "+"][if parts.is_empty() { 0 } else { (parts[k].1 / 4).to_u64() }])
+                at += long(c).to_u64()
+            }
+            assert seen == fonts
+        }
+    } }
+}
+
+test "what is above and below a page can name the document and the page" {
+    provide { win.Sys } {
+        for (text, left, middle, right) in [("&f", "", "a.b", ""), ("Page &p", "", "Page 3", ""), ("a&lb&Rc&&d&&", "b", "a", "c&d&"), ("&x&", "", "x&", ""), ("&&l&&f", "", "&l&f", "")] { assert caption(text, "a.b.txt", 3, [0; 8]) == [left.clone(), middle.clone(), right.clone()] }
+    }
+}
+
+test "a document that doesn't wrap is as wide as its longest line, and its end is shown from a row on" {
+    provide { std.Unsafe } { provide { win.Sys, win.Ordinals, pane.Gdi, pane.Write } {
+        let p: pane.Pane<u32> = pane.Pane.new([pane.Face { family: "Consolas" } for _ in 0..SAMPLE])
+        let l = p.letters
+        l.trim(1.0)
+        let page = Page { font: pane.Font { face: 0, size: 14.0 }, points: 11, wraps: false }
+        let e = Editor.new([], page)
+        e.fit(mut l, page, 200.0, 150.0)
+        let seed: u64 = 7
+        for _ in 0..300 {
+            seed = (seed * 48271) % 2147483647
+            match seed / 64 % 6 {
+                0u64 => e.delete(mut l, .Word, seed / 4096 % 2 == 0)
+                1u64 => e.walk(mut l, [Step.Letter, .Row, .Edge, .Page, .All][seed / 4096 % 5], seed / 1024 % 2 == 0, false)
+                2u64 => e.insert(mut l, "\n", [])
+                3u64 => e.insert(mut l, "\twide äöü\nand 漢字 ", [])
+                4u64 => e.undo(mut l)
+                _ => e.type(mut l, "x")
+            }
+            e.fit(mut l, page, 200.0, 150.0)
+            e.reveal(mut l)
+            let new = Editor.new(std.bytes.of_str(e.text.text(0, e.text.len())), page)
+            new.fit(mut l, page, 200.0, 150.0)
+            assert e.size() == new.size()
+            let (x, y, h, _) = e.caret(mut l)
+            assert x >= e.left && x < e.left + e.w && y >= e.top && y + h <= e.top + e.h
+        }
+        e.walk(mut l, .All, true, false)
+        e.reveal(mut l)
+        assert e.top > 0.0 && e.edge(mut l, e.top, true) == e.top
+    } }
+}
+
+test "the page keys leave the caret where it is in the window" {
+    provide { std.Unsafe } { provide { win.Sys, win.Ordinals, pane.Gdi, pane.Write } {
+        let p: pane.Pane<u32> = pane.Pane.new([pane.Face { family: "Consolas" } for _ in 0..SAMPLE])
+        let l = p.letters
+        l.trim(1.0)
+        let page = Page { font: pane.Font { face: 0, size: 44.0 / 3.0 }, points: 11, wraps: true }
+        // How many lines there are, whether it starts at the end, how many rows it goes from there, whether to the next page, and to which line and byte.
+        for (n, end, rows, forward, line, byte) in [(200u64, false, 0u64, true, 35u64, 0u64), (200, false, 1, true, 37, 0), (200, false, 33, true, 69, 0), (200, false, 37, true, 73, 0), (200, true, 0, false, 162, 5), (61, false, 0, true, 25, 0), (61, false, 1, true, 27, 0), (61, false, 20, true, 46, 0), (61, false, 35, true, 59, 0), (61, false, 36, true, 60, 0), (61, false, 34, false, 0, 0), (61, false, 35, false, 33, 0), (61, false, 36, false, 34, 0), (61, false, 37, false, 34, 0), (61, true, 0, false, 33, 5), (61, true, 1, false, 33, 0), (61, true, 33, false, 1, 0), (61, true, 34, false, 0, 0)] {
+            let e = Editor.new(std.bytes.of_str("zeile\n".repeat(n - 1)), page)
+            e.fit(mut l, page, 700.0, 600.0)
+            e.fit(mut l, page, 700.0, 36.0 * (e.page.up + e.page.down) + 4.0)
+            if end { e.walk(mut l, .All, true, false) }
+            e.reveal(mut l)
+            for _ in 0..rows {
+                e.walk(mut l, .Row, !end, false)
+                e.reveal(mut l)
+            }
+            e.walk(mut l, .Page, forward, false)
+            assert e.at.caret == line * 6 + byte
+        }
+        // From an empty last line the column it came from doesn't count.
+        let e = Editor.new(std.bytes.of_str("zeile\n".repeat(199)), page)
+        e.fit(mut l, page, 700.0, 600.0)
+        e.go(3, false)
+        for _ in 0..8 { e.walk(mut l, .Page, true, false) }
+        e.reveal(mut l)
+        assert e.at.caret == 199 * 6
+        e.walk(mut l, .Page, false, false)
+        assert e.text.line_at(e.at.caret) < 199 && e.at.caret % 6 == 5
+    } }
+}
+
+test "the word at the caret is looked up, or the one in front of the spaces before it" {
+    provide { win.Sys } {
+        let e = Editor.new(std.bytes.of_str("alpha  beta, gamma \n\n delta - 12"), Page { font: pane.Font { face: 0, size: 14.0 }, points: 11, wraps: true })
+        for (at, word) in [(0u64, "alpha"), (5, "alpha"), (6, "alpha"), (7, "beta"), (11, "beta"), (12, ""), (13, "gamma"), (19, "gamma"), (20, ""), (21, ""), (28, "delta"), (29, ""), (32, "12")] {
+            e.go(at, false)
+            assert e.wanted() == word
+        }
+    }
+}
+
+test "of several selected lines the first one is what is looked for" {
+    let e = Editor.new(std.bytes.of_str("one\n\ntwo"), Page { font: pane.Font { face: 0, size: 14.0 }, points: 11, wraps: true })
+    for (from, to, line) in [(1u64, 7u64, Option.Some("ne")), (4, 7, .Some("")), (5, 7, .Some("tw")), (2, 2, .None)] {
+        e.select(from, to)
+        assert e.first_picked() == line
+    }
+}
+
+test "from a selection the keys go on from its end, and down from the last row to the end of the text" {
+    provide { std.Unsafe } { provide { win.Sys, win.Ordinals, pane.Gdi, pane.Write } {
+        let p: pane.Pane<u32> = pane.Pane.new([pane.Face { family: "Consolas" } for _ in 0..SAMPLE])
+        let l = p.letters
+        let page = Page { font: pane.Font { face: 0, size: 14.0 }, points: 11, wraps: true }
+        for (from, to, step, forward, at) in [(1u64, 6u64, Step.Edge, true, 9u64), (6, 1, .Edge, true, 9), (1, 6, .Edge, false, 0), (3, 4, .Edge, true, 3), (5, 5, .Row, true, 11), (11, 11, .Row, true, 14), (1, 1, .Row, false, 1), (1, 9, .Row, false, 1), (4, 10, .Row, true, 10)] {
+            let e = Editor.new(std.bytes.of_str("one\ntwo a\nlast"), page)
+            e.fit(mut l, page, 600.0, 400.0)
+            e.select(from, to)
+            e.walk(mut l, step, forward, false)
+            assert e.chosen() == (at, at)
+        }
+    } }
+}
+
+test "what Shift selects up to the end of a row counts as there, and an empty row or the first page end the way in a column" {
+    provide { std.Unsafe } { provide { win.Sys, win.Ordinals, pane.Gdi, pane.Write } {
+        let p: pane.Pane<u32> = pane.Pane.new([pane.Face { family: "Consolas" } for _ in 0..SAMPLE])
+        let l = p.letters
+        let page = Page { font: pane.Font { face: 0, size: 14.0 }, points: 11, wraps: true }
+        for (from, first, forward, then, on, selecting, end) in [
+            (0u64, Step.Letter, true, Step.Edge, true, true, (0u64, 1u64)), (1, .Letter, true, .Edge, true, true, (1, 4)), (3, .Row, false, .Row, true, true, (1, 3))
+            (7, .Row, false, .Row, true, true, (5, 7)), (7, .Page, false, .Row, true, false, (1, 1)), (2, .Page, true, .Row, false, false, (4, 4))
+        ] {
+            let e = Editor.new(std.bytes.of_str("\nab\n\nabc"), page)
+            e.fit(mut l, page, 600.0, 400.0)
+            e.go(from, false)
+            e.walk(mut l, first, forward, selecting)
+            e.walk(mut l, then, on, selecting)
+            assert e.chosen() == end
+        }
+    } }
+}
+
+test "the keys go through the cells and behind the rows of a table, and what Shift reaches of it are whole rows" {
+    provide { std.Unsafe } { provide { win.Sys, win.Ordinals, pane.Gdi, pane.Write } {
+        let p: pane.Pane<u32> = pane.Pane.new([pane.Face { family: "Consolas" } for _ in 0..SAMPLE])
+        let l = p.letters
+        l.trim(1.0)
+        let page = Page { font: pane.Font { face: 0, size: 14.0 }, points: 11, wraps: true }
+        // Places are lines and bytes: the table's rows are the lines 1 to 4 and 5 to 8.
+        for (line, byte, step, forward, selecting, from, to) in [
+            (4u64, 0u64, Step.Row, true, false, (8u64, 0u64), (8u64, 0u64)), (8, 0, .Row, true, false, (9, 3), (9, 3)), (9, 1, .Row, true, false, (9, 1), (9, 1)), (9, 1, .Row, false, false, (6, 0), (6, 0))
+            (2, 1, .Row, true, true, (1, 0), (9, 0)), (4, 0, .Row, false, true, (0, 3), (5, 0))
+            (4, 0, .Edge, false, false, (3, 0), (3, 0)), (4, 0, .Edge, true, false, (3, 2), (3, 2)), (4, 0, .Edge, false, true, (3, 0), (4, 0)), (0, 1, .Edge, true, true, (0, 1), (1, 0))
+            (8, 0, .Paragraph, false, false, (4, 0), (4, 0)), (9, 0, .Paragraph, false, false, (6, 0), (6, 0))
+        ] {
+            let e = Editor.of(read_markdown("one\n\n|aa|bb|\n|-|-|\n|cc|dd|\n\nend"), page)
+            e.fit(mut l, page, 600.0, 400.0)
+            e.go(e.text.start(line) + byte, false)
+            e.walk(mut l, step, forward, selecting)
+            assert e.chosen() == (e.text.start(from.0) + from.1, e.text.start(to.0) + to.1)
+        }
+    } }
+}
+
+test "deleting a word leaves what is selected behind it, and taking that back selects the word" {
+    provide { std.Unsafe } { provide { win.Sys, win.Ordinals, pane.Gdi, pane.Write } {
+        let p: pane.Pane<u32> = pane.Pane.new([pane.Face { family: "Consolas" } for _ in 0..SAMPLE])
+        let l = p.letters
+        let page = Page { font: pane.Font { face: 0, size: 14.0 }, points: 11, wraps: true }
+        for (from, to, forward, left, chosen) in [(4u64, 9u64, false, "two three", (0u64, 4u64)), (4, 9, true, "one three", (4, 8)), (0, 5, false, "one two three", (0, 5)), (8, 8, false, "one three", (8, 8)), (4, 4, true, "one three", (4, 8))] {
+            let e = Editor.new(std.bytes.of_str("one two three"), page)
+            e.fit(mut l, page, 600.0, 400.0)
+            e.select(from, to)
+            e.delete(mut l, .Word, forward)
+            assert e.text.text(0, e.text.len()) == left
+            e.undo(mut l)
+            assert e.text.text(0, e.text.len()) == "one two three" && e.chosen() == chosen
+        }
+    } }
+}
+
+test "the caret stays in the window when its text grows, and room below the last row stays until the page is turned" {
+    provide { std.Unsafe } { provide { win.Sys, win.Ordinals, pane.Gdi, pane.Write } {
+        let p: pane.Pane<u32> = pane.Pane.new([pane.Face { family: "Consolas" } for _ in 0..SAMPLE])
+        let l = p.letters
+        l.trim(1.0)
+        let page = Page { font: pane.Font { face: 0, size: 15.0 }, points: 11, wraps: true }
+        let large = Page { font: pane.Font { face: 0, size: 30.0 }, ..page }
+        let e = Editor.new(std.bytes.of_str("zeile\n".repeat(199)), page)
+        e.fit(mut l, page, 700.0, 600.0)
+        for _ in 0..20 { e.walk(mut l, .Row, true, false) }
+        e.fit(mut l, large, 700.0, 600.0)
+        assert e.top > 0.0 && e.shows_caret(mut l) && e.edge(mut l, e.top, true) == e.top
+        // Nothing follows a caret that wasn't there.
+        e.scroll_to(mut l, 0.0, 0.0)
+        e.fit(mut l, page, 700.0, 100.0)
+        e.fit(mut l, large, 700.0, 100.0)
+        assert e.top == 0.0
+        e.walk(mut l, .All, true, false)
+        e.reveal(mut l)
+        let top = e.top
+        e.fit(mut l, large, 700.0, 600.0)
+        assert e.top == top
+        e.turn(mut l, 3.0)
+        assert e.top < top && e.top + 600.0 >= e.size().1
+        e.fit(mut l, large, 700.0, 1.0e5)
+        assert e.top == 0.0
+    } }
+}
+
+test "the wheel turns further the longer it is turned without a rest" {
+    let w = Wheel {}
+    let rows = [w.turn(3.0, false, i > 0, 10000 + 100 * i) for i in 0..13]
+    assert rows == [3.0, 3.0, 3.0, 3.0, 3.0, 3.0, 4.0, 4.0, 4.0, 4.0, 4.0, 6.0, 6.0]
+    // It goes on after a short rest, but not after a long one.
+    assert w.turn(3.0, true, false, 12000) == 6.0
+    assert w.turn(3.0, true, false, 13000) == 3.0
+}
+
+test "read tabs as the original keeps them" {
+    let start: [u8; 14] = [78, 80, 0, 0, 1, 2, 3, 1, 0, 0, 3, 1, 1, 1]
+    // "aü", a new line and "b", and then a word instead of the last letter.
+    let bytes = start.to_vec()
+    bytes.append_copy([4u8, 97, 0, 252, 0, 13, 0, 98, 0, 1, 9, 9, 9, 9, 3, 1, 2, 99, 0, 100, 0, 9, 9, 9, 9].to_vec())
+    let .Some((tab, text)) = former_tab(move bytes) else { assert false; return }
+    assert text == "aü\ncd" && tab.text != 0 && tab.path == "" && !tab.markdown && tab.wraps
+    assert tab.anchor == 3 && tab.caret == 4
+    // A saved file whose text is formatted.
+    let named: Vec<u8> = [78, 80, 0, 1, 4, 97, 0, 46, 0, 109, 0, 100, 0, 5, 5, 3, 0x90, 1]
+    for _ in 0..33 { named.push(0) }
+    named.append_copy([1u8, 0, 0, 0, 1, 0, 3, 1, 1, 2, 0, 0, 9, 9, 9, 9].to_vec())
+    let .Some((file, empty)) = former_tab(move named) else { assert false; return }
+    assert file.path == "a.md" && file.text == 0 && empty == "" && file.formatted && file.back && !file.wraps
+    assert file.encoding is .Utf8 && file.end is .Unix && file.seen == 144
+    assert former_tab([1, 2, 3, 4, 5, 6]).is_none()
+    assert former_tab(start.to_vec()).is_none()
+}
+
+test "write tabs as the original does, down to their checksums" {
+    let tab = Kept { path: "", text: 1, encoding: .Utf8, end: .Windows, markdown: false, syntax: false, formatted: false, anchor: 13, caret: 13 }
+    let bytes = tab.record("never sd\ngrü\u{1F600}e", 0)
+    assert bytes.len() == 50 && bytes[46..50] == [0x36u8, 0x2C, 0xD8, 0x2D]
+    let file = Kept { path: "C:\\n\\two.txt", text: 1, seen: 134428111378678672, end: .Unix, anchor: 6, caret: 6, ..tab }
+    let bytes = file.record("alpha\nbetaxyz", 10)
+    assert bytes[bytes.len() - 4..bytes.len()] == [0x00u8, 0xEE, 0x93, 0x4D]
+    let .Some((back, text)) = former_tab(move bytes) else { assert false; return }
+    assert text == "alpha\nbetaxyz" && back.path == file.path && back.seen == file.seen && back.end == .Unix && back.caret == 6
+}
+
+test "a long window record and all eight unsaved tabs survive two handovers" {
+    provide { std.Unsafe } { provide { win.Sys, win.Ordinals, std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("takeover")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let (from, original, into, back) = (dir.join("from")?, dir.join("original")?, dir.join("into")?, dir.join("back")?)
+        let tab = Kept { path: "", text: 1, encoding: .Utf8, end: .Windows, markdown: false, syntax: false, formatted: false, anchor: 0, caret: 0 }
+        let session = Session { front: 7, tabs: [Kept { text: i, ..tab.clone() } for i in 1u32..9] }
+        assert win.write_text("$from\\123.json", win.to_json(session))
+        for i in 1..9 { assert win.write_text("$from\\123-$i", "Entwurf $i\nGrüße") }
+        assert !return_tabs(from, dir.join("empty")?, original, false)
+        assert win.Entry.at(original).is_none()
+        assert return_tabs(from, dir.join("empty")?, original)
+        assert return_tabs(from, original, back, false)
+        // A retry can reuse its own ids, but never those about to be retired.
+        let collision = dir.join("collision")?
+        assert take_tabs(original, collision, 123)
+        assert !return_tabs(collision, original, back)
+        assert win.file_text("$collision\\123-1", 64) == .Some("Entwurf 1\nGrüße")
+        let last = "$original\\TabState\\0000007b-0000-0000-0800-000000000000.bin"
+        let handle = win.Sys.open_file(win.wide(last), 0x80000000, 0, 0, 3, 0, 0)
+        assert handle != std.u64.MAX
+        let copied = take_tabs(original, into, 456)
+        assert win.Sys.close_handle(handle) != 0 && !copied
+        assert win.Entry.at("$into\\456.json").is_none()
+        assert take_tabs(original, into, 456)
+        let saved = win.from_json<Session>(win.file_text("$into\\456.json", 16384) ?? "") ?? { assert false; return }
+        assert saved.front == 7 && saved.tabs.len() == 8
+        for i in 1..9 { assert win.file_text("$into\\456-$i", 64) == .Some("Entwurf $i\nGrüße") }
+        assert win.write_text("$into\\456-8", "neu")
+        assert !take_tabs(original, into, 456)
+        assert win.file_text("$into\\456-8", 64) == .Some("neu")
+        assert return_tabs(into, dir.join("empty")?, back)
+        assert take_tabs(back, from, 789)
+        assert win.file_text("$from\\789-8", 64) == .Some("neu")
+    } }
+}
+
+test "a missing draft keeps both sessions and the original tabs for a complete retry" {
+    provide { std.Unsafe } { provide { win.Sys, win.Ordinals, std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("giveback")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let (from, original, home) = (dir.join("sessions")?, dir.join("original")?, dir.join("restored")?)
+        let tab = Kept { path: "", text: 1, encoding: .Utf8, end: .Windows, markdown: false, syntax: false, formatted: false, anchor: 1, caret: 3 }
+        let session = win.to_json(Session { front: 0, tabs: [tab.clone()] })
+        for id in ["100", "1000"] { assert win.write_text("$from\\$id.json", session) }
+        assert win.write_text("$from\\100-1", "Grüße\nEntwurf")
+        let old = "TabState\\0000000a-0000-0000-0100-000000000000.bin"
+        for root in [original.clone(), home.clone()] {
+            let window = "$root\\WindowState\\example"
+            assert win.write_bytes("$window.0.bin", Session { front: 0, tabs: [tab.clone()] }.record(10))
+            assert win.write_bytes("$window.1.bin", [])
+            assert win.write_bytes("$root\\$old", tab.record("original", 0))
+            assert win.write_text("$root\\TabState\\spare.bin", "spare")
+        }
+        assert win.write_text("$home\\TabState\\other.bin", "unrelated")
+        assert !return_tabs(from, original, home)
+        for id in ["100", "1000"] { assert win.file_text("$from\\$id.json", 2048) == .Some(session.clone()) }
+        assert win.file_text("$from\\100-1", 64) == .Some("Grüße\nEntwurf")
+        assert win.file_bytes("$home\\$old", 64) == .Some(tab.record("original", 0))
+        assert win.write_text("$from\\1000-1", "zweiter Entwurf")
+        assert return_tabs(from, original, home)
+        assert win.file_bytes("$original\\$old", 64) == .Some(tab.record("original", 0))
+        assert win.Entry.at("$home\\$old").is_none()
+        assert win.file_text("$home\\TabState\\spare.bin", 64) == .Some("spare")
+        assert win.file_text("$home\\TabState\\other.bin", 64) == .Some("unrelated")
+        assert std.sys.Fs.list(from)?.is_empty()
+        for (id, text) in [("100", "Grüße\nEntwurf"), ("1000", "zweiter Entwurf")] {
+            let prefix = if id == "100" { "00000064" } else { "000003e8" }
+            let bytes = win.file_bytes("$home\\TabState\\$prefix-0000-0000-0100-000000000000.bin", 1024) ?? { assert false; return }
+            let .Some((tab, kept)) = former_tab(move bytes) else { assert false; return }
+            assert kept == text && tab.text != 0
+        }
+        assert files_in("$home\\WindowState", "*.bin").len() == 4
+    } }
+}
+
+test "a corrupt session or a different record at the destination prevents a handover" {
+    provide { std.Unsafe } { provide { win.Sys, win.Ordinals, std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("giveback")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let (from, original, home) = (dir.join("sessions")?, dir.join("original")?, dir.join("restored")?)
+        assert win.write_text("$from\\100.json", "{")
+        assert !return_tabs(from, original, home)
+        assert win.file_text("$from\\100.json", 8) == .Some("{")
+        let tab = Kept { path: "", text: 1, encoding: .Utf8, end: .Windows, markdown: false, syntax: false, formatted: false, anchor: 0, caret: 0 }
+        assert win.write_text("$from\\100.json", win.to_json(Session { front: 0, tabs: [tab] }))
+        assert win.write_text("$from\\100-1", "draft")
+        let other = "$home\\WindowState\\00000064-0000-0000-0000-000000000000.1.bin"
+        assert win.write_text(other, "keep")
+        assert !return_tabs(from, original, home)
+        assert win.file_text(other, 8) == .Some("keep") && win.file_text("$from\\100-1", 8) == .Some("draft")
+        assert win.Entry.at("$from\\100.json").is_some()
+    } }
+}
+
+test "a letter that UTF-8 writes in two bytes takes one in an ANSI file and comes back" {
+    provide { std.Unsafe } { provide { win.Sys, Desk } {
+        if ansi() == UTF8 { return }
+        let (bytes, lost) = encode("a\u{A9}\nb", .Ansi, .Windows)
+        assert bytes.len() == 5 && !lost
+        let (text, encoding, end) = decode(move bytes)
+        assert encoding == .Ansi && end == .Windows && text == std.bytes.of_str("a\u{A9}\nb")
+        // One of another kind behind the first end of a line becomes like that.
+        let (text, _, end) = decode(std.bytes.of_str("a\nb\r\nc\rd"))
+        assert end == .Unix && text == std.bytes.of_str("a\nb\nc\nd")
+        let (_, _, end) = decode(std.bytes.of_str("a\r\r\nb\r"))
+        assert end == .Windows
+        for (bytes, how, text) in [("a\0b\0", Encoding.Utf16, "ab"), ("\0a\0b", .Utf16Big, "ab"), ("a\0b\0c", .Utf8, "a b c"), ("a\0\0b", .Utf8, "a  b"), ("a\0\0\0\0\0", .Utf8, "a     "), ("a longer text with a zero\0in it.", .Utf8, "a longer text with a zero in it.")] {
+            let (plain, encoding, _) = decode(std.bytes.of_str(bytes))
+            assert encoding == how && plain == std.bytes.of_str(text)
+        }
+        let (_, gone) = encode("\u{1F600}", .Ansi, .Windows)
+        assert gone
+    } }
+}
+
+test "the lower bar's gaps shrink where its items don't fit" {
+    let starts = [std.f32.round(place.0) for place in columns(378.0, 66.0, true, 1.0)]
+    assert starts == [0.0f32, 76.0, 151.0, 205.0, 260.0, 314.0]
+}

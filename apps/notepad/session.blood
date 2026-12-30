@@ -1,0 +1,131 @@
+/// What comes back when Notepad starts again: the documents, with all that isn't saved.
+namespace notepad
+
+@derive(win.Json)
+struct Kept {
+    path: str
+    seen: u64 = 0
+    /// The number of the file with its text, or 0 if the text is that of the file at `path`.
+    text: u32
+    encoding: Encoding
+    end: LineEnd
+    markdown: bool
+    syntax: bool
+    /// Whether its text is kept as Markdown because of its formats.
+    formatted: bool
+    wraps: bool = true
+    back: bool = false
+    anchor: u64
+    caret: u64
+}
+
+/// The tabs of a window, and where it was last while it wasn't maximized.
+@derive(win.Json)
+struct Session { front: u64, tabs: Vec<Kept>, place: Vec<i32> = [], zoomed: bool = false }
+
+/// How long nothing has to happen until the documents are kept.
+const REST: u64 = 1000
+
+fn sessions() -> str needs { std.sys.Env } { "${folder()}\\sessions" }
+
+fn session_id(name: str) -> Option<u64> {
+    let id = std.num.parse_u64(name) ?? { return .None }
+    if "$id" == name { .Some(id) } else { .None }
+}
+
+/// Describes a document, whose text is written down in the session `name` if it isn't saved.
+priv fn Document.keep(mut d: Document, name: str) -> Option<Kept> needs { win.Sys, win.Ordinals, std.sys.Env } {
+    let changed = d.is_changed()
+    if changed && d.kept != .Some(d.editor.changes) {
+        if !win.write_text("${sessions()}\\$name-${d.id}", d.kept_text()) { return .None }
+        d.kept = .Some(d.editor.changes)
+    }
+    .Some(Kept { path: d.path.clone(), seen: d.seen, text: if changed { d.id } else { 0 }, encoding: d.encoding, end: d.end, markdown: d.markdown, syntax: d.syntax, formatted: changed && d.is_formatted(), wraps: d.wraps, back: d.back, anchor: d.editor.at.anchor, caret: d.editor.at.caret })
+}
+
+/// Keeps the documents in case something happens, or for the next start.
+fn State.keep_session(mut s: State) -> bool needs { win.Sys, win.Ordinals, std.sys.Env } {
+    s.kept_at = s.now
+    // New windows are as large as this one.
+    s.settings.place = s.place.clone()
+    s.settings.zoomed = s.zoomed
+    let session = Session { front: s.front, tabs: [], place: s.place.clone(), zoomed: s.zoomed }
+    for i in 0..s.docs.len() { session.tabs.push(s.docs[i].keep(s.session) ?? { return false }) }
+    let text = win.to_json(session)
+    if text == s.kept { return true }
+    if !win.write_text("${sessions()}\\${s.session}.json", text) { return false }
+    s.kept = move text
+    for f in kept_files("${s.session}-*") { if !s.docs.any({ d => d.is_changed() && f == "${s.session}-${d.id}" }) { drop(f) } }
+    true
+}
+
+/// Keeps a document in a session of its own, for another window to take it over. Its name.
+fn State.hand_over(mut s: State, i: u64) -> Option<str> needs { win.Sys, win.Ordinals, std.sys.Env, std.sys.Clock } {
+    let name = "${std.sys.Clock.wall().ns}"
+    s.docs[i].kept = .None
+    let kept = s.docs[i].keep(name) ?? { return .None }
+    if win.write_text("${sessions()}\\$name.json", win.to_json(Session { front: 0, tabs: [move kept] })) { .Some(name) } else { .None }
+}
+
+fn forget(session: str) needs { win.Sys, std.sys.Env } {
+    if win.Sys.delete_file(win.wide("${sessions()}\\$session.json")) == 0 { return }
+    for f in kept_files("$session-*") { drop(f) }
+}
+
+priv fn drop(file: str) needs { win.Sys, std.sys.Env } { let _ = win.Sys.delete_file(win.wide("${sessions()}\\$file")) }
+
+/// The names of the sessions that were kept.
+fn kept_sessions() -> Vec<str> needs { win.Sys, std.sys.Env } { [f[0..f.len() - 5].clone() for f in kept_files("*.json")] }
+
+priv fn kept_files(pattern: str) -> Vec<str> needs { win.Sys, std.sys.Env } { files_in(sessions(), pattern) }
+
+fn files_in(folder: str, pattern: str) -> Vec<str> needs { win.Sys } {
+    let out: Vec<str> = []
+    let folder = win.Directory.open(folder, pattern) ?? { return out }
+    defer folder.close()
+    while folder.next() is .Some(f) { out.push(f.name) }
+    out
+}
+
+/// A failed read must not let this window overwrite the session on close.
+fn State.restore(mut s: State, name: str) needs { win.Sys, std.sys.Env } {
+    if s.take_in(name, 0, true) { s.session = name.clone() }
+}
+
+/// Opens the documents of a session, the first one as tab `at`.
+fn State.take_in(mut s: State, name: str, at: u64, own: bool = false) -> bool needs { win.Sys, std.sys.Env } {
+    if session_id(name).is_none() || at > s.docs.len() { return false }
+    let text = win.file_text("${sessions()}\\$name.json", std.u32.MAX) ?? { return false }
+    let session = win.from_json<Session>(text) ?? { return false }
+    if session.front >= session.tabs.len() { return false }
+    let docs: Vec<Document> = []
+    // Those of the window's own session keep their numbers, which their texts are named after.
+    if own { for k in session.tabs { s.last = std.num.max(s.last, k.text) } }
+    for k in session.tabs {
+        let from = if k.text != 0 { "${sessions()}\\$name-${k.text}" } else { k.path.clone() }
+        let read: Option<Vec<u8>> = if from == "" { .None } else { win.file_bytes(from, std.u32.MAX) }
+        if k.text != 0 && read.is_none() { return false }
+        let seen = if k.text != 0 { k.seen } else if from != "" && read.is_none() { UNREAD } else { written_at(k.path) }
+        let bytes = read ?? { [] }
+        let (text, encoding, end) = decode(move bytes, if k.text != 0 { .Some(.Utf8) } else { .None })
+        let d = Document { id: if own && k.text != 0 { k.text } else { s.fresh() }, editor: Editor.new([], s.page()), wraps: k.wraps, path: k.path.clone(), seen, encoding, end, markdown: k.markdown || k.formatted, back: k.back }
+        s.fill(mut d, move text, k.syntax)
+        d.markdown = k.markdown
+        if own { d.kept = .Some(d.editor.changes) }
+        if k.text != 0 {
+            d.editor.differ()
+            d.encoding = k.encoding
+            d.end = k.end
+        }
+        d.editor.select(std.num.min(k.anchor, d.editor.text.len()), std.num.min(k.caret, d.editor.text.len()))
+        docs.push(move d)
+    }
+    if !session.place.is_empty() {
+        s.place = session.place.clone()
+        s.zoomed = session.zoomed
+    }
+    let first = at + 0
+    for d in move docs { s.docs.insert(first, move d) ?? { return false }; first += 1 }
+    s.front = at + session.front
+    true
+}

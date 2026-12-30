@@ -1,0 +1,101 @@
+/// Formatted text on the clipboard.
+namespace notepad
+
+/// The name of the format for text that goes to another document, as Markdown.
+const MARKDOWN: str = "WinBlood Markdown"
+
+/// How far the text of an item is from its sign, in twentieths of a point.
+const STEP: u32 = 400
+/// How wide a table is, in the same.
+const TABLE: u64 = 9000
+
+/// Copies what is selected, with its looks if it has some.
+fn Editor.hand_out(e: Editor, hwnd: u64, end: LineEnd, s: Settings) needs { win.Sys } {
+    let text = end.put(e.selected())
+    let (from, to) = e.chosen()
+    if e.looks.is_empty() || e.column { return win.copy(hwnd, text) }
+    let (own, looks) = if e.cells() is .Some((a, b)) { (std.text.join([e.text.text(from, to) for (from, to) in e.picked()], "\n"), [Look { spans: e.looks[i].spans.clone() } for i in a..b]) } else { (e.text.text(from, to), e.looks_of(from, to)) }
+    let rich = write_rich(own, looks, e.links, s.family, s.size.to_f32())
+    let forms: Vec<(str, Vec<u16>)> = []
+    forms.push(("Rich Text Format", win.byte_form(rich)))
+    forms.push((MARKDOWN, win.wide(write_markdown(own, looks, e.links))))
+    let _ = win.copy_forms(hwnd, text, forms)
+}
+
+/// Puts what is on the clipboard where the selection is, with its looks if both have some.
+fn State.paste(mut s: State, mut p: pane.Pane<Spot>, hwnd: u64, plain: bool) needs { win.Sys, pane.Ink } {
+    let i = s.front
+    let own = if plain || s.docs[i].editor.looks.is_empty() && !(s.docs[i].markdown && !s.docs[i].syntax) { "" } else { win.paste(hwnd, MARKDOWN) }
+    if own == "" { return s.put(win.paste(hwnd), mut p) }
+    s.docs[i].editor.begin()
+    let paper = read_markdown(own)
+    let n = s.docs[i].editor.links.len().to_u32()
+    for link in paper.links { s.docs[i].editor.links.push(link.clone()) }
+    for look in mut paper.looks { for span in mut look.spans { if span.link > 0 { span.link += n } } }
+    s.docs[i].editor.insert(mut p.letters, paper.text, paper.looks)
+}
+
+/// The lines of `text` with their looks as Rich Text, in a font of `points`.
+pub fn write_rich(text: str, looks: [Look], links: [str], font: str, points: f32) -> str {
+    let (lines, out) = (text.split("\n"), "{\\rtf1\\ansi\\uc1{\\fonttbl{\\f0 ")
+    add_escaped(mut out, font)
+    out.push(";}}")
+    for i in 0..lines.len() {
+        if i > 0 && i + 1 == lines.len() && lines[i] == "" { break }
+        let l = looks[i].clone()
+        if l.kind == .Row {
+            let end = i + 1
+            while end < looks.len && looks[end].kind == .Cell { end += 1 }
+            out.push("\\trowd\\trgaph180")
+            for k in 1..end - i {
+                for side in ["t", "l", "b", "r"] { out.push("\\clbrdr$side\\brdrs\\brdrw15") }
+                out.push("\\cellx${k * TABLE / (end - i - 1)}")
+            }
+            continue
+        }
+        if l.kind == .End {
+            out.push("\\row\n")
+            continue
+        }
+        out.push("\\pard\\plain\\f0\\fs${(2.0 * scaled(points, l.head)).to_u32()}")
+        match l.kind {
+            .Bullet => out.push("{\\pntext\\bullet\\tab}{\\*\\pn\\pnlvlblt\\pnindent$STEP{\\pntxtb\\bullet}}\\fi-$STEP")
+            .Number => out.push("{\\pntext ${item_number(looks, i)}.\\tab}{\\*\\pn\\pnlvlbody\\pndec\\pnstart${l.start}\\pnindent$STEP{\\pntxta.}}\\fi-$STEP")
+            .Cell => out.push(match l.align { .Left => "\\intbl", .Middle => "\\intbl\\qc", .Right => "\\intbl\\qr" })
+            _ => {}
+        }
+        if l.depth > 0 { out.push("\\li${l.depth * STEP}") }
+        out.push(" ")
+        let (line, at) = (lines[i].clone(), 0u64)
+        while at < line.len() {
+            let span = l.at(at)
+            let end = std.num.min(span.to.to_u64(), line.len())
+            if span.link > 0 {
+                out.push("{\\field{\\*\\fldinst HYPERLINK \"")
+                add_escaped(mut out, links[(span.link - 1).to_u64()])
+                out.push("\"}{\\fldrslt")
+            }
+            out.push("{")
+            for (style, mark) in [(STRONG, "\\b "), (ITALIC, "\\i "), (STRIKE, "\\strike ")] { if span.style & style != 0 { out.push(mark) } }
+            add_escaped(mut out, line[at..end])
+            out.push(if span.link > 0 { "}}}" } else { "}" })
+            at = end
+        }
+        if l.kind == .Cell { out.push("\\cell") } else if i + 1 < lines.len() { out.push("\\par\n") }
+    }
+    out.push("}")
+    out
+}
+
+/// Adds text without what means something in Rich Text.
+priv fn add_escaped(mut out: str, text: str) {
+    for unit in win.wide(text) {
+        match unit {
+            0 => {}
+            9 => out.push("\\tab ")
+            11 => out.push("\\line ")
+            '\\' | '{' | '}' => out.push("\\${letter(unit.to_u64())}")
+            _ => if unit < 0x80 { out.push(letter(unit.to_u64())) } else { out.push("\\u$unit?") }
+        }
+    }
+}

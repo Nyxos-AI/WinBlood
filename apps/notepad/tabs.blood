@@ -1,0 +1,95 @@
+/// The tabs in the title bar.
+namespace notepad
+
+/// Where the first tab starts, the least width of one, where its top is and how high it is.
+const TABS: f32 = 48.0
+const LEAST_TAB: f32 = 80.0
+const TAB_TOP: f32 = 11.0
+const TAB_HIGH: f32 = 31.0
+/// How far an arrow scrolls the tabs, in points, and the room at both ends of them.
+const TAB_STEP: f32 = 50.0
+const TAB_ROOM: f32 = 4.0
+
+/// The tabs in a window that is `w` wide. In a very narrow one they and the button behind them reach under its buttons.
+fn State.strip(s: State, w: f32) -> fluent.TabStrip {
+    let wide = std.num.max(w, 366.0)
+    let (own, all) = (s.docs.len().to_f32(), s.docs.len() + if s.guest.is_some() { 1 } else { 0 })
+    let end = TABS + std.num.min(240.0 * own - 2.0, wide - 265.0)
+    let (n, pitch) = (all.to_f32(), (end - TABS) / all.to_f32())
+    if pitch >= LEAST_TAB { return fluent.TabStrip { n: all, x: TABS, pitch, from: TABS - 5.0, to: end + 5.0, add: end + if s.guest.is_some() { 5.0 } else { 7.0 }, scrolls: false } }
+    let (from, to) = (85.0f32, wide - 258.0)
+    let most = std.num.max(n * LEAST_TAB + 2.0 * TAB_ROOM - (to - from), 0.0)
+    fluent.TabStrip { n: all, x: from + TAB_ROOM - std.num.min(s.tab_scroll.place(s.now), most), pitch: LEAST_TAB, from, to, add: to + 46.0, scrolls: true, most }
+}
+
+/// Keeps the tabs within their room, and brings the one in front into view if it is another one, or if there are more or fewer.
+fn State.reveal_tab(mut s: State, wide: f32) {
+    let r = s.strip(wide)
+    let view = r.to - r.from
+    if r.scrolls { s.tab_scroll.fit(view, view + r.most) }
+    let now = (s.docs[s.front].id, s.docs.len(), r.scrolls)
+    if s.revealed == .Some(now) { return }
+    s.revealed = .Some(now)
+    if !r.scrolls { return }
+    s.tab_scroll.show(TAB_ROOM + s.front.to_f32() * r.pitch, r.pitch + 2.0, view, view + r.most)
+}
+
+fn State.draw_tabs(mut s: State, mut p: pane.Pane<Spot>) needs { win.Sys, pane.Ink } {
+    let (t, r) = (s.theme, s.strip(p.w))
+    p.image(APP, pane.rect(16.0, 18.0, 16.0, 16.0))
+    if r.scrolls {
+        let place = s.tab_scroll.place(s.now)
+        if place != s.tab_scroll.to { p.moves = true }
+        for (right, x, usable) in [(false, r.from - 35.0, place > 0.0), (true, r.to + 3.0, place < r.most)] {
+            let at = pane.rect(x, 16.0, 32.0, 24.0)
+            let lit = p.spot(at, .TabArrow(right))
+            p.repeat(.TabArrow(right), 50, 100)
+            if usable { t.subtle(mut p, at, lit) }
+            p.text(if right { "\u{EDDA}" } else { "\u{EDD9}" }, fluent.glyphs(8.0), if usable { t.text_secondary() } else { t.text_disabled() }, pane.rect(x, 24.0, 32.0, 8.0), .Middle)
+        }
+    }
+    p.within(pane.rect(r.from, 0.0, r.to - r.from, 42.0), { mut p => for i in 0..s.docs.len() {
+        let k = i + if (s.guest ?? r.n) <= i { 1 } else { 0 }
+        let at = pane.rect(r.x + k.to_f32() * r.pitch, TAB_TOP, r.pitch, TAB_HIGH)
+        if at.x + at.w < r.from || at.x > r.to { continue }
+        if s.pulled is .Some(q) {
+            if q.id == s.docs[i].id { continue }
+            let part = std.num.min((s.now - q.since).to_f32() / FADES, 1.0)
+            if part < 1.0 { p.moves = true }
+            p.layer(pane.rect(at.x - 4.0, at.y - 1.0, at.w + 8.0, at.h + 1.0), 1.0 - 0.5 * part, { mut p => s.draw_tab(mut p, i, pane.rect(4.0, 1.0, r.pitch, TAB_HIGH), false) }, 1.0 - 0.05 * part)
+        } else { s.draw_tab(mut p, i, at, false) }
+    } })
+    let at = pane.rect(r.add, 16.0, 32.0, 24.0)
+    let lit = p.spot(at, .AddTab)
+    if t.contrast.is_some() { t.control(mut p, at, lit) } else { t.subtle(mut p, at, lit) }
+    p.text("\u{E710}", fluent.glyphs(12.0), t.text_of(lit), pane.rect(r.add, 22.0, 32.0, 12.0), .Middle)
+    t.stop(mut p, at, .AddTab)
+    s.explain(mut p, .AddTab, "TabViewAddTabTooltip", .Below, "N")
+}
+
+/// Draws a tab in the bar, or while it is `pulled`.
+fn State.draw_tab(mut s: State, mut p: pane.Pane<Spot>, i: u64, at: pane.Rect, pulled: bool) needs { win.Sys, pane.Ink } {
+    let (t, id, front) = (s.theme, s.docs[i].id, i == s.front)
+    let hit = pane.Rect { y: at.y - TAB_TOP, h: BAR, ..at }
+    let lit = if pulled { pane.Lit { over: true, down: true } } else { p.grip(hit); p.spot(hit, .Tab(id)) }
+    let over = lit.over || p.hot == .Some(.CloseTab(id))
+    let near = i + 1 == s.front || i + 1 < s.docs.len() && (p.hot == .Some(.Tab(s.docs[i + 1].id)) || p.hot == .Some(.CloseTab(s.docs[i + 1].id)))
+    if front && !pulled { t.tab(mut p, at, t.layer()) } else if over { t.tab_lit(mut p, at, lit.down) } else if !near { p.fill(pane.rect(at.x + at.w - 1.0, at.y + 7.0, 1.0, 16.0), t.divider()) }
+    if !pulled { t.stop(mut p, at.within(3.0), .Tab(id)) }
+    if p.explains(.Tab(id)) is .Some(seen) { t.tip(mut p, .Tab(id), seen, .Below, if s.docs[i].path != "" { s.docs[i].path } else { s.docs[i].title(s.untitled) }) }
+    let changed = s.docs[i].is_changed()
+    let closes = over || front && !changed
+    let title = pane.rect(at.x + 8.0, at.y + 7.0, at.w - if closes || front { 49.0 } else if changed { 45.0 } else { 17.0 }, 16.0)
+    let (name, font) = (s.docs[i].title(s.untitled), if front { pane.Font { face: 1, size: 12.0 } } else { fluent.CAPTION })
+    // All names start where their first letter can be seen.
+    let from = title.x + 1.0 - std.num.max(p.letters.lead(name, font), 0.0)
+    p.within(title, { mut p => p.text(name, font, if pulled { t.text_tertiary() } else { t.tab_text(front) }, pane.Rect { x: from, w: 2000.0, ..title }, .Left, true) })
+    // The button of the tab in front is a little higher.
+    let button = pane.rect(at.x + at.w - 37.0, at.y + if front && !pulled { 3.0 } else { 4.0 }, 32.0, 24.0)
+    if closes {
+        let lit = if pulled { pane.Lit { over: false, down: false } } else { p.spot(button, .CloseTab(id)) }
+        t.subtle(mut p, button, lit)
+        p.text("\u{E711}", fluent.glyphs(12.0), t.text_of(lit), pane.rect(button.x, button.y + 6.0, 32.0, 12.0), .Middle, true)
+        s.explain(mut p, .CloseTab(id), "TabViewItemCloseTooltip", .Below)
+    } else if changed { p.text("\u{F127}", fluent.glyphs(12.0), t.strong(), pane.rect(button.x, at.y + 10.0, 32.0, 12.0), .Middle, true) }
+}

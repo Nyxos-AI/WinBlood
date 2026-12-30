@@ -1,0 +1,365 @@
+/// What was chosen and open in the original when setup put this app in its place, and what it gets back when that takes the app away.
+namespace notepad
+
+/// Takes the original's settings and tabs over, once for each time it is replaced.
+fn Settings.take_over(mut s: Settings) needs { win.Sys, win.Ordinals, pane.Ink, std.sys.Env } {
+    let former = suite.Former.find(FAMILY, folder()) ?? { return }
+    if s.former == former.kept { return }
+    if former.settings() is .Some(kept) {
+        defer kept.close()
+        s.follow(kept)
+    }
+    if !take_tabs("${former.folder}\\LocalState", sessions(), former.kept) { return }
+    s.former = former.kept
+    s.save()
+}
+
+priv fn Settings.follow(mut s: Settings, kept: win.AppSettings) needs { win.Sys, pane.Ink } {
+    s.theme = (kept.number("Theme") ?? s.theme.to_u64()).to_u32()
+    s.size = (kept.number("FontSize") ?? s.size.to_u64()).to_u32()
+    if kept.text("LocalizedFontFamily") is .Some(family) {
+        s.family = family
+        let name = kept.text("LocalizedFontStyle") ?? ""
+        for style in pane.styles(s.family) { if style.name == name {
+            s.weight = style.weight
+            s.italic = style.italic
+            s.stretch = style.stretch
+        } }
+    }
+    s.wraps = kept.is_on("WordWrap", s.wraps)
+    s.status = kept.is_on("StatusBarShown", s.status)
+    s.formats = kept.is_on("FormattingEnabled", s.formats)
+    s.apart = kept.is_on("OpenFile", s.apart)
+    s.resumes = kept.is_on("GhostFile", s.resumes)
+    s.remembers = kept.is_on("RecentFilesEnabled", s.remembers)
+    s.corrects = kept.is_on("AutoCorrect", s.corrects)
+    s.exact = kept.is_on("FindMatchCase", s.exact)
+    s.around = kept.is_on("FindWrapAround", s.around)
+    s.sought = kept.text("FindString") ?? ""
+    s.replacement = kept.text("ReplaceString") ?? ""
+    if win.from_json<Vec<str>>(kept.text("RecentFiles") ?? "") is .Some(files) { s.recent = files }
+    let spelling = kept.text("SpellCheckState") ?? { return }
+    s.checks = !spelling.contains("\"Enabled\":false")
+    s.unchecked = [kind.clone() for kind in KINDS if spelling.contains("\"${kind.split(" / ")[0]}\",false")]
+}
+
+/// The original's files begin with their kind and have numbers of any length.
+priv struct Record { bytes: Vec<u8>, at: u64 = 2 }
+
+priv fn Record.of(move bytes: Vec<u8>) -> Option<Record> {
+    if bytes.len() > 4 && bytes[0] == 0x4E && bytes[1] == 0x50 { .Some(Record { bytes }) } else { .None }
+}
+
+priv fn Record.byte(mut r: Record) -> u64 {
+    r.at += 1
+    if r.at <= r.bytes.len() { r.bytes[r.at - 1].to_u64() } else { 0 }
+}
+
+priv fn Record.number(mut r: Record) -> u64 {
+    let (out, shift) = (0u64, 0u64)
+    while shift < 64 {
+        let b = r.byte()
+        out |= (b & 127) << shift
+        if b < 128 { break }
+        shift += 7
+    }
+    out
+}
+
+/// Units of a text whose number stands in front.
+priv fn Record.units(mut r: Record) -> Vec<u16> {
+    let n = std.num.min(r.number(), r.bytes.len() / 2)
+    [(r.byte() | r.byte() << 8).to_u16() for _ in 0..n]
+}
+
+/// A GUID as its file is named.
+priv fn Record.guid(mut r: Record) -> str {
+    let digits = "0123456789abcdef"
+    let bytes: Vec<u64> = [r.byte() for _ in 0..16]
+    let out = ""
+    for i in 0..16u64 {
+        // Its first three numbers are written from their last byte.
+        let k = match i { 0u64 | 1 | 2 | 3 => 3 - i, 4 | 6 => i + 1, 5 | 7 => i - 1, _ => i }
+        if i == 4 || i == 6 || i == 8 || i == 10 { out.push("-") }
+        for d in [bytes[k] >> 4, bytes[k] & 15] { out.push(digits[d..d + 1]) }
+    }
+    out
+}
+
+/// A tab as the original keeps it, and its text if that isn't saved.
+fn former_tab(move bytes: Vec<u8>) -> Option<(Kept, str)> {
+    let r = Record.of(move bytes)?
+    let _ = r.number()
+    let named = r.number() == 1
+    let k = Kept { path: "", text: 0, encoding: .Utf8, end: .Windows, markdown: false, syntax: false, formatted: false, anchor: 0, caret: 0 }
+    if named {
+        k.path = win.narrow(r.units())
+        let _ = r.number()
+        k.encoding = match r.number() { 1u64 => .Ansi, 2 => .Utf16, 3 => .Utf16Big, 4 => .Utf8Marked, _ => .Utf8 }
+        k.end = match r.number() { 2u64 => .Mac, 3 => .Unix, _ => .Windows }
+        k.seen = r.number()
+        // Its hash.
+        r.at += 33
+    }
+    r.at += 1
+    let (anchor, caret) = (r.number(), r.number())
+    k.wraps = r.byte() != 0
+    k.back = r.byte() != 0
+    r.at += 1
+    let more = r.number()
+    if more > r.bytes.len() { return .None }
+    for i in 0..more { if i == 2 { k.formatted = r.byte() == 2 } else { r.at += 1 } }
+    k.markdown = k.formatted || is_markdown(k.path)
+    k.syntax = k.markdown && !k.formatted
+    let units = r.units()
+    let changed = r.byte() != 0
+    r.at += 4
+    // What was typed after that: where, how much it replaced, and with what.
+    while r.at < r.bytes.len() {
+        let from = std.num.min(r.number(), units.len())
+        let to = from + std.num.min(r.number(), units.len() - from)
+        let next = units[0..from].to_vec()
+        next.append_copy(r.units())
+        next.append_copy(units[to..units.len()].to_vec())
+        units = next
+        changed = true
+        r.at += 4
+    }
+    if r.at != r.bytes.len() { return .None }
+    if changed { k.text = 1 }
+    for i in 0..units.len() { if units[i] == 13 { units[i] = 10 } }
+    k.anchor = win.narrow(units[0..std.num.min(anchor, units.len())]).len()
+    k.caret = win.narrow(units[0..std.num.min(caret, units.len())]).len()
+    .Some((k, win.narrow(units)))
+}
+
+/// The tabs of a window, by the names of their files, and which is in front.
+priv struct Tabs { window: str, names: Vec<str>, front: u64, place: Vec<i32> }
+
+/// Each window has two files, of which one is newer.
+priv fn former_windows(local: str) -> Option<Vec<Tabs>> needs { win.Sys } {
+    let out: Vec<Tabs> = []
+    let folder = "$local\\WindowState"
+    if !win.plain_folder(folder)? { return .Some(out) }
+    let files = win.Directory.open(folder)?
+    defer files.close()
+    while files.next() is .Some(file) {
+        if !file.name.ends_with(".0.bin") { continue }
+        let window = file.name[0..file.name.len() - 6]
+        let newest = 0u64
+        let best: Option<Record> = .None
+        for k in 0..2 {
+            let bytes = win.file_bytes("$folder\\$window.$k.bin", 65536)?
+            if bytes.is_empty() { continue }
+            let r = Record.of(move bytes)?
+            let turn = r.number()
+            if best.is_none() || turn > newest { newest = turn; best = .Some(r) }
+        }
+        let r = best?
+        // The size takes more than one byte from the seventh tab on.
+        let _ = r.number()
+        let _ = r.number()
+        let n = r.number()
+        if n == 0 || n > r.bytes.len() / 16 { return .None }
+        let names = [r.guid() for _ in 0..n]
+        let front = r.number()
+        if front >= n || r.at + 16 > r.bytes.len() { return .None }
+        out.push(Tabs { window: window.clone(), names, front, place: [(r.byte() | r.byte() << 8 | r.byte() << 16 | r.byte() << 24).to_u32().to_i32() for _ in 0..4] })
+    }
+    if files.complete { .Some(out) } else { .None }
+}
+
+/// Mark the original as taken over only once every draft has a readable copy.
+fn take_tabs(local: str, into: str, kept: u64) -> bool needs { win.Sys, win.Ordinals } {
+    let windows = former_windows(local) ?? { return false }
+    if windows.is_empty() { return true }
+    if !win.ensure_plain_folder(into) { return false }
+    for i in 0..windows.len() {
+        let t = windows[i]
+        let session = "$into\\${kept + i}"
+        let out = Session { front: t.front, tabs: [], place: t.place.clone() }
+        for j in 0..t.names.len() {
+            let bytes = win.file_bytes("$local\\TabState\\${t.names[j]}.bin", std.u32.MAX) ?? { return false }
+            let (tab, text) = former_tab(move bytes) ?? { return false }
+            if tab.text != 0 {
+                tab.text = j.to_u32() + 1
+                if !put_record("$session-${tab.text}", std.bytes.of_str(text)) { return false }
+            }
+            out.tabs.push(tab)
+        }
+        if !put_record("$session.json", std.bytes.of_str(win.to_json(out))) { return false }
+    }
+    true
+}
+
+/// Writes what a [[Record]] reads.
+priv struct Writer { bytes: Vec<u8> = [78, 80] }
+
+priv fn Writer.number(mut w: Writer, n: u64) {
+    let rest = n + 0
+    while rest > 127 {
+        w.bytes.push((rest & 127 | 128).to_u8())
+        rest >>= 7
+    }
+    w.bytes.push(rest.to_u8())
+}
+
+/// The units of a text behind their number. A carriage return ends its lines.
+priv fn Writer.text(mut w: Writer, text: str) {
+    let units = win.wide(text)
+    w.number(units.len() - 1)
+    for unit in units[0..units.len() - 1] { w.little(if unit == 10 { 13 } else { unit.to_u64() }, 2) }
+}
+
+/// A number of `size` bytes, the lowest first.
+priv fn Writer.little(mut w: Writer, n: u64, size: u64) {
+    let rest = n + 0
+    for _ in 0..size {
+        w.bytes.push((rest & 255).to_u8())
+        rest >>= 8
+    }
+}
+
+/// Ends it with the checksum of what follows its first bytes.
+priv fn Writer.end(move w: Writer, from: u64) -> Vec<u8> {
+    // std.hash.crc32 would add 10 KB of tables.
+    let sum = std.u32.MAX
+    for i in from..w.bytes.len() {
+        sum ^= w.bytes[i].to_u32()
+        for _ in 0..8 { sum = sum >> 1 ^ if sum & 1 != 0 { 0xEDB88320 } else { 0 } }
+    }
+    sum ^= std.u32.MAX
+    for shift in [24u32, 16, 8, 0] { w.bytes.push((sum >> shift & 255).to_u8()) }
+    w.bytes
+}
+
+/// A tab as the original keeps it, with its text if that isn't saved, over a file of `size` bytes.
+fn Kept.record(k: Kept, text: str, size: u64) -> Vec<u8> {
+    let w = Writer {}
+    w.number(0)
+    w.number(if k.path == "" { 0 } else { 1 })
+    if k.path != "" {
+        w.text(k.path)
+        w.number(size)
+        w.number(match k.encoding { .Ansi => 1, .Utf16 => 2, .Utf16Big => 3, .Utf8Marked => 4, .Utf8 => 5 })
+        w.number(match k.end { .Windows => 1, .Mac => 2, .Unix => 3 })
+        w.number(if k.text == 0 { 0 } else { k.seen })
+        // It has no hash.
+        w.little(0, 33)
+    }
+    w.number(1)
+    for at in [k.anchor, k.caret] { w.number(win.wide(text[0..text.floor_char_boundary(std.num.min(at, text.len()))]).len() - 1) }
+    for on in [k.wraps, k.back, false] { w.number(if on { 1 } else { 0 }) }
+    let formatted = (k.markdown || k.formatted) && !k.syntax
+    for option in [3u64, 1, 1, if formatted { 2 } else { 1 }] { w.number(option) }
+    w.text(text)
+    w.number(if k.text == 0 { 0 } else { 1 })
+    w.end(3)
+}
+
+/// Setup has restored and verified the original. Never edit its backup.
+fn give_back() -> bool needs { win.Sys, win.Ordinals, std.sys.Env } {
+    let former = suite.Former.find(FAMILY, folder()) ?? { return false }
+    let local = std.sys.Env.var("LOCALAPPDATA") ?? { return false }
+    let package = "$local\\Packages\\$FAMILY"
+    if win.plain_folder("$local\\Packages") != .Some(true) || win.plain_folder(package) != .Some(true) { return false }
+    return_tabs(sessions(), "${former.folder}\\LocalState", "$package\\LocalState", Settings.load().former == former.kept)
+}
+
+/// A failed handover can run again with the same window and tab ids.
+fn return_tabs(from: str, original: str, home: str, taken: bool = true) -> bool needs { win.Sys, win.Ordinals } {
+    let exists = win.plain_folder(from) ?? { return false }
+    if !exists { return true }
+    let files = win.Directory.open(from) ?? { return false }
+    defer files.close()
+    // Nothing to hand over if our editor never opened. An unreadable takeover
+    // marker with drafts still present must not look like this case.
+    if !taken { return files.next().is_none() && files.complete }
+    let windows = former_windows(original) ?? { return false }
+    if !win.ensure_plain_folder(home) || !win.ensure_plain_folder("$home\\TabState") || !win.ensure_plain_folder("$home\\WindowState") { return false }
+    let saved: Vec<(str, win.FileStamp)> = []
+    while files.next() is .Some(file) {
+        if !file.name.ends_with(".json") { continue }
+        let name = file.name[0..file.name.len() - 5]
+        let id = session_id(name) ?? { return false }
+        let window = named(id, 0)
+        if windows.any({ w => w.window.lower() == window }) { return false }
+        if file.attributes & 0x410 != 0 || file.synced || win.in_cloud(file.attributes) { return false }
+        let path = "$from\\${file.name}"
+        let session = win.from_json<Session>(win.file_text(path, std.u32.MAX) ?? { return false }) ?? { return false }
+        if session.front >= session.tabs.len() { return false }
+        saved.push((path, file.stamp()))
+        for i in 0..session.tabs.len() {
+            let k = session.tabs[i]
+            let text = ""
+            if k.text != 0 {
+                let draft = "$from\\$name-${k.text}"
+                let entry = win.Entry.at(draft) ?? { return false }
+                if entry.attributes & 0x410 != 0 || entry.synced || win.in_cloud(entry.attributes) { return false }
+                text = win.file_text(draft, std.u32.MAX) ?? { return false }
+                saved.push((draft, entry.stamp()))
+            }
+            let bytes = k.record(text, if win.Entry.at(k.path) is .Some(e) { e.size } else { 0 })
+            let tab = named(id, i + 1)
+            if windows.any({ w => w.names.contains(tab) }) || !put_record("$home\\TabState\\$tab.bin", bytes) { return false }
+        }
+        // The original requires both files even when one is empty.
+        let base = "$home\\WindowState\\$window"
+        if !put_record("$base.0.bin", session.record(id)) || !put_record("$base.1.bin", []) { return false }
+    }
+    if !files.complete { return false }
+    for (path, stamp) in saved { if !stamp.current(path, true) { return false } }
+    // Retire only the records we took over. Leave unrelated drafts alone.
+    for window in windows {
+        let records = ["TabState\\$name.bin" for name in window.names]
+        for i in 0..2 { records.push("WindowState\\${window.window}.$i.bin") }
+        for record in records {
+            let (source, path) = ("$original\\$record", "$home\\$record")
+            let file = win.Entry.at(source) ?? { return false }
+            if !win.same_content(source, path, file.size) || win.Sys.delete_file(win.wide(path)) == 0 { return false }
+        }
+    }
+    for (path, stamp) in saved {
+        if !stamp.current(path, true) || win.Sys.delete_file(win.wide(path)) == 0 { return false }
+    }
+    true
+}
+
+/// Publish without replacing a different record, then read the finished file back.
+priv fn put_record(path: str, bytes: [u8]) -> bool needs { win.Sys, win.Ordinals } {
+    if win.Entry.at(path) is .Some(file) {
+        if file.attributes & 0x410 != 0 || file.synced || win.in_cloud(file.attributes) || file.size != bytes.len { return false }
+    } else {
+        let out = win.Pending.open(path) ?? { return false }
+        let ok = out.write(bytes)
+        if !out.finish(ok) { return false }
+    }
+    let result = win.file_bytes(path, std.u32.MAX) ?? { return false }
+    result[0..result.len()] == bytes
+}
+
+/// A GUID made from the session and the tab number, or zero for the window.
+priv fn named(id: u64, tab: u64) -> str {
+    let w = Writer {}
+    w.little(id, 8)
+    w.little(tab, 8)
+    let r = Record { bytes: move w.bytes }
+    r.guid()
+}
+
+/// A window as the original keeps it.
+fn Session.record(s: Session, id: u64) -> Vec<u8> {
+    let w = Writer {}
+    w.number(1)
+    let place = if s.place.len() == 4 { s.place.clone() } else { [0i32, 0, 0, 0].to_vec() }
+    let inner = Writer { bytes: [] }
+    inner.number(0)
+    inner.number(s.tabs.len())
+    for i in 0..s.tabs.len() { inner.little(id, 8); inner.little(i + 1, 8) }
+    inner.number(s.front)
+    for n in [place[0], place[1], place[2], place[3], place[2] - place[0], place[3] - place[1]] { inner.little(n.to_u32().to_u64(), 4) }
+    inner.number(if s.zoomed { 1 } else { 0 })
+    w.number(inner.bytes.len())
+    w.bytes.append_copy(inner.bytes)
+    w.end(2)
+}

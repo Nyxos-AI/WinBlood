@@ -1,0 +1,164 @@
+/// The buttons for the look of text: whether they can be used, what they do and what they open.
+namespace notepad
+
+/// The names of the looks of a paragraph, from the largest heading to none, the sizes they are shown in, and how far below the top of their rows.
+const HEADINGS: [(str, f32, f32); 7] = [("Heading1Text", 36.0, 2.0), ("Heading2Text", 30.0, 6.0), ("Heading3Text", 24.0, 10.0), ("Heading4Text", 20.0, 12.0), ("Heading5Text", 18.0, 13.0), ("Heading6Text", 16.0, 16.0), ("BodyText", 14.0, 11.0)]
+/// The boxes that stand for the size of a new table: how many are in a row, and from one to the next.
+const SIDE: u32 = 5
+const BOX: (f32, f32) = (36.0, 34.0)
+
+/// Whether a button can be used, and whether what it does is on where the caret is.
+fn State.tool(s: State, tool: Tool) -> (bool, bool) {
+    let i = s.front
+    let kind = s.docs[i].editor.kind_of(s.docs[i].editor.line_here())
+    let table = kind is .Row | .Cell | .End
+    match tool {
+        .Heading => (!s.docs[i].editor.has_table(), false)
+        .List => (!s.docs[i].editor.has_table(), kind is .Bullet | .Number)
+        .Bold => (true, s.docs[i].editor.style() & STRONG != 0)
+        .Italic => (true, s.docs[i].editor.style() & ITALIC != 0)
+        .Strike => (true, s.docs[i].editor.style() & STRIKE != 0)
+        .Link => (true, s.docs[i].editor.link().is_some())
+        .Table => (table || s.docs[i].editor.at.is_empty(), false)
+        .Plain => (true, false)
+    }
+}
+
+/// Does what a button is for, or opens what is below it.
+fn State.use_tool(mut s: State, tool: Tool, mut p: pane.Pane<Spot>, w: win.Window, keyed: bool) needs { All } {
+    if !s.tool(tool).0 { return }
+    if !s.tray { s.entry = .Tool(tool) }
+    let what: Do = match tool { .Bold => .Style(STRONG), .Italic => .Style(ITALIC), .Strike => .Style(STRIKE), .Link => .Link, .Plain => .Plain, _ => return s.open_tool(tool, mut p, keyed) }
+    s.run(what, mut p, w)
+}
+
+priv fn State.open_tool(mut s: State, tool: Tool, mut p: pane.Pane<Spot>, keyed: bool) needs { win.Sys, pane.Ink } {
+    let i = s.front
+    let line = s.docs[i].editor.line_here()
+    let look = if s.docs[i].editor.looks.is_empty() { Look {} } else { s.docs[i].editor.looks[line].bare() }
+    let out: Vec<fluent.Item<Do>> = []
+    let least: f32 = 182.0
+    match tool {
+        .Heading => for k in 0..7u8 {
+            let (name, size, _) = HEADINGS[k.to_u64()]
+            let head = (k + 1) % 7
+            let item: fluent.Item<Do> = fluent.Item { high: if head == 0 { 40.0 } else { 56.0 }, ..marked(if head == look.head { .Bar } else { .None }, s.item(.Head(head), name)) }
+            least = std.num.max(least, std.f32.ceil(p.width(item.text, pane.Font { size, ..fluent.BODY })) + 34.0)
+            out.push(item)
+        }
+        .List => {
+            for (kind, name) in [(Kind.Bullet, "BulletedListText"), (Kind.Number, "NumberedListText")] { out.push(fluent.Item { high: 40.0, ..marked(if kind == look.kind { .Bar } else { .None }, s.item(.List(kind), name)) }) }
+            for (more, name) in [(true, "IncreaseIndentText"), (false, "DecreaseIndentText")] { out.push(fluent.Item { high: 38.0, ..s.item(.Indent(more), name, look.depth > if more { 0 } else { 1 }) }) }
+        }
+        _ => {
+            let table = look.kind == .Cell
+            out.push(fluent.Item { text: s.texts.get("InsertTableText"), usable: !table, high: 207.0 })
+            out.push(s.item(.InsertTable, "InsertTableText", !table, true))
+            out.push(s.group("EditTableText", table))
+            for (group, what, name) in [
+                ("InsertText", Do.Reshape(.Left), "InsertColumnLeftText"), ("", Do.Reshape(.Right), "InsertColumnRightText"), ("", Do.Reshape(.Above), "InsertRowAboveText"), ("", Do.Reshape(.Below), "InsertRowBelowText")
+                ("SelectText", Do.Select(.Table), "TableText"), ("", Do.Select(.Column), "ColumnText"), ("", Do.Select(.Row), "RowText")
+                ("DeleteText", Do.Reshape(.Table), "TableText"), ("", Do.Reshape(.Column), "ColumnText"), ("", Do.Reshape(.Row), "RowText")
+            ] {
+                if group != "" { out.push(below(s.group(group))) }
+                out.push(below(below(s.item(what, name))))
+            }
+            least = 202.0
+        }
+    }
+    for (id, at) in s.buttons_shown(mut p) {
+        if id != .Tool(tool) { continue }
+        s.menus.show(move out, fluent.Anchor { x: at.x + at.w / 2.0, below: at.y + at.h + 4.0, above: at.y - 4.0, side: .Middle }, least, 0.0, keyed, fluent.MenuOptions { style: if tool == .Table { .Flyout } else { .Picker }, from: .Some(0), below: tool == .Table })
+        s.opener = .Some(id)
+        s.box = .None
+        s.enter_boxes()
+        break
+    }
+}
+
+/// Takes a key while the keyboard is in the boxes for the size of a table, and tells whether it stays there.
+fn State.box_key(mut s: State, code: u32, mut p: pane.Pane<Spot>, w: win.Window) -> bool needs { All } {
+    let (cols, rows) = s.box ?? { return false }
+    s.box = match code {
+        0x25u32 => .Some((std.num.max(cols, 2) - 1, rows))
+        0x27u32 => .Some((std.num.min(cols + 1, SIDE), rows))
+        0x26u32 if rows > 1 => .Some((cols, rows - 1))
+        0x28u32 if rows < SIDE => .Some((cols, rows + 1))
+        _ => .None
+    }
+    if code == 13 || code == 0x20 {
+        s.menus.close()
+        s.run(.AddTable(cols, rows), mut p, w)
+        return true
+    }
+    s.box.is_some()
+}
+
+/// Goes to the first box if the keyboard has come to them.
+fn State.enter_boxes(mut s: State) { if s.opener == .Some(.Tool(.Table)) && s.menus.at() == .Some(0) { s.box = .Some((1, 1)) } }
+
+/// Changes the look of what is selected, or the table around it.
+fn State.format(mut s: State, i: u64, what: Do, mut p: pane.Pane<Spot>) needs { pane.Ink } {
+    match what {
+        .Style(style) => s.docs[i].editor.toggle(mut p.letters, style)
+        .Head(head) => s.docs[i].editor.set_head(mut p.letters, head)
+        .List(kind) => s.docs[i].editor.set_list(mut p.letters, kind)
+        .Indent(more) => s.docs[i].editor.indent(mut p.letters, more)
+        .Plain => s.docs[i].editor.clear(mut p.letters)
+        .AddTable(cols, rows) => s.docs[i].editor.add_table(mut p.letters, cols.to_u64(), rows.to_u64())
+        .Reshape(part) => s.docs[i].editor.reshape(mut p.letters, part)
+        .Select(part) => s.docs[i].editor.pick(part)
+        .InsertTable => {
+            for k in 0..2u64 { s.inputs[k].set("1") }
+            s.ask(mut p, .Table)
+        }
+        .Link => {
+            let (from, to) = s.docs[i].editor.chosen()
+            let url = ""
+            if s.docs[i].editor.link() is .Some((a, b, link)) {
+                from = a
+                to = b
+                url = s.docs[i].editor.links[(link - 1).to_u64()].clone()
+            }
+            s.inputs[0].set(s.docs[i].editor.text.text(from, std.num.min(to, s.docs[i].editor.text.end_of(s.docs[i].editor.text.line_at(from)))))
+            s.inputs[1].set(url)
+            s.ask(mut p, .Link(from, to))
+        }
+        .Unlink => if s.docs[i].editor.link() is .Some((from, to, _)) {
+            s.docs[i].editor.begin()
+            s.docs[i].editor.restyle(mut p.letters, from, to, 0, 0, .Some(0))
+        }
+        _ => {}
+    }
+}
+
+/// Draws the icon of an item of a menu, or what is in it if it has none of WinUI's.
+fn draw_item(mut p: pane.Pane<Spot>, t: fluent.Theme, item: fluent.Item<Do>, box: Option<(u32, u32)>, at: pane.Rect, ink: u32) needs { win.Sys, pane.Ink } {
+    match item.choice ?? Do.InsertTable {
+        _ if item.icon != 0 => p.text(win.narrow([item.icon.to_u16()]), fluent.glyphs(16.0), ink, at, .Middle)
+        .Head(head) => {
+            let (_, size, y) = HEADINGS[((head + 6) % 7).to_u64()]
+            p.text(item.text, pane.Font { size, ..fluent.BODY }, ink, pane.rect(at.x + 17.0, at.y + y, at.w - 18.0, size * 1.5))
+        }
+        .List(_) => p.text(item.text, fluent.BODY, ink, pane.rect(at.x + 17.0, at.y + 11.0, at.w - 18.0, 20.0))
+        .Indent(_) => p.text(item.text, fluent.BODY, ink, pane.rect(at.x + 16.0, at.y + 9.0, at.w - 18.0, 20.0))
+        _ => {
+            let (wide, high) = (BOX.0, BOX.1)
+            let size: Option<(u32, u32)> = if item.usable && p.hot is .Some(.Size(cols, rows)) { .Some((cols, rows)) } else { box }
+            let caption = pane.rect(at.x + 12.0, at.y + 8.0, at.w - 24.0, 16.0)
+            if size is .Some((cols, rows)) { p.text("$rows x $cols", fluent.CAPTION, t.text(), caption) } else { p.text(item.text, fluent.CAPTION, t.text_secondary(), caption) }
+            for k in 0..SIDE * SIDE {
+                let (col, row) = (k % SIDE + 1, k / SIDE + 1)
+                let area = pane.rect(at.x + 11.0 + (col - 1).to_f32() * wide, at.y + 30.0 + (row - 1).to_f32() * high, wide, high)
+                let box = pane.rect(area.x + 2.0, area.y + 2.0, 30.0, 30.0)
+                if !item.usable {
+                    p.ring(box, 4.0, t.text_disabled())
+                    continue
+                }
+                let _ = p.spot(area, .Size(col, row))
+                p.round(box, 4.0, t.hover())
+                if size is .Some((cols, rows)) && col <= cols && row <= rows { p.ring(box, 4.0, t.accent(), 2.0) } else { p.ring(box, 4.0, t.strong()) }
+            }
+        }
+    }
+}
