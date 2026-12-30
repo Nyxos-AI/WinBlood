@@ -1,0 +1,57 @@
+/// Pages for printers, which get letters and areas instead of pixels, so that a page stays sharp and its text can be found.
+namespace pane
+
+/// What printing needs besides [[Ink]].
+pub shareable extern service Press {
+    fn make_font(@ptr about: [u32]) -> u64 = "CreateFontIndirectW";
+    fn align(dc: u64, how: u32) -> u32 = "SetTextAlign";
+    fn letters(dc: u64, x: i32, y: i32, how: u32, area: u64, @ptr ids: [u16], n: u32, @ptr steps: [i32]) -> i32 = "ExtTextOutW";
+    fn stock(which: i32) -> u64 = "GetStockObject";
+    fn brush_color(dc: u64, color: u32) -> u32 = "SetDCBrushColor";
+    fn fill(dc: u64, at: win.Rect, brush: u64) -> i32 = "FillRect";
+}
+
+/// A colour on white as GDI has it.
+fn on_paper(color: u32) -> u32 {
+    let (solid, out) = (color >> 24, 0u32)
+    for shift in [0u32, 8, 16] { out |= ((color >> shift & 255) * solid + 255 * (255 - solid)) / 255 << 16 - shift }
+    out
+}
+
+/// Prints a text whose line starts at `x`, `y`. `fonts` are those of GDI for the faces in `cuts`.
+fn Letters.print(mut l: Letters, dc: u64, run: u32, x: f32, y: f32, color: u32, mut fonts: Vec<u64>) needs { Ink, Press } {
+    let r = l.runs[run.to_u64()]
+    let (i, to) = (r.first.to_u64(), (r.first + r.n).to_u64())
+    let _ = Gdi.text_color(dc, color)
+    while i < to {
+        let first = l.glyphs[i]
+        let (ids, steps, at): (Vec<u16>, Vec<i32>, i32) = ([], [], std.f32.round(x + first.x).to_i32())
+        let left = at
+        while i < to && l.glyphs[i].cut == first.cut && l.glyphs[i].y == first.y {
+            let next = std.f32.round(x + l.glyphs[i].x).to_i32()
+            if ids.len() > 0 { steps.push(next - at) }
+            ids.push(l.glyphs[i].id)
+            at = next
+            i += 1
+        }
+        steps.push(0)
+        let _ = Gdi.select(dc, l.print_font(first.cut, mut fonts))
+        // `ETO_GLYPH_INDEX`.
+        let _ = Press.letters(dc, left, std.f32.round(y + first.y).to_i32(), 0x10, 0, ids, ids.len().to_u32(), steps)
+    }
+}
+
+priv fn Letters.print_font(mut l: Letters, cut: u16, mut fonts: Vec<u64>) -> u64 needs { Ink, Press } {
+    let i = cut.to_u64()
+    while fonts.len() <= i { fonts.push(0) }
+    if fonts[i] == 0 {
+        // `LOGFONTW`, by `IDWriteGdiInterop`.
+        let (about, interop): ([u32; 23], u64) = ([0u32; 23], 0)
+        let _ = Write.make(method(l.factory, 17), l.factory, mut interop)
+        let _ = Write.log_font(method(interop, 5), interop, l.cuts[i].face, mut about)
+        let _ = Write.release(method(interop, 2), interop)
+        about[0] = std.u32.MAX - std.f32.round(l.cuts[i].size).to_u32() + 1
+        fonts[i] = Press.make_font(about)
+    }
+    fonts[i]
+}

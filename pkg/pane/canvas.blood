@@ -1,0 +1,761 @@
+/// The pixels of a window and the shapes on them. Everything blends the way Windows does it, in encoded sRGB, and where nothing is painted the window stays transparent.
+namespace pane
+
+/// An area in pixels.
+@derive(Copy, Eq)
+pub struct Box { l: i32, t: i32, r: i32, b: i32 }
+
+pub fn Box.new(l: i32, t: i32, w: i32, h: i32) -> Box { Box { l, t, r: l + w, b: t + h } }
+pub fn Box.w(b: Box) -> i32 { b.r - b.l }
+pub fn Box.h(b: Box) -> i32 { b.b - b.t }
+pub fn Box.is_empty(b: Box) -> bool { b.l >= b.r || b.t >= b.b }
+pub fn Box.holds(b: Box, x: i32, y: i32) -> bool { x >= b.l && x < b.r && y >= b.t && y < b.b }
+pub fn Box.meet(a: Box, b: Box) -> Box { Box { l: std.num.max(a.l, b.l), t: std.num.max(a.t, b.t), r: std.num.min(a.r, b.r), b: std.num.min(a.b, b.b) } }
+pub fn Box.touches(a: Box, b: Box) -> bool { !a.meet(b).is_empty() }
+pub fn Box.join(a: Box, b: Box) -> Box { Box { l: std.num.min(a.l, b.l), t: std.num.min(a.t, b.t), r: std.num.max(a.r, b.r), b: std.num.max(a.b, b.b) } }
+pub fn Box.pixels(b: Box) -> win.Rect { win.Rect { left: b.l, top: b.t, right: b.r, bottom: b.b } }
+pub fn Box.moved(b: Box, dx: i32, dy: i32) -> Box { Box { l: b.l + dx, t: b.t + dy, r: b.r + dx, b: b.b + dy } }
+pub fn Box.grown(b: Box, by: i32) -> Box { Box { l: b.l - by, t: b.t - by, r: b.r + by, b: b.b + by } }
+
+pub struct Canvas {
+    dc: u64
+    priv bitmap: u64 = 0
+    /// What GDI wants back in its place.
+    priv before: u64 = 0
+    priv bits: std.ffi.MutPtr<u32>
+    w: i32 = 0
+    h: i32 = 0
+}
+
+pub fn Canvas.new() -> Canvas needs { Gdi } {
+    let dc = Gdi.memory_dc(0)
+    let _ = Gdi.back_mode(dc, 1)
+    Canvas { dc, bits: std.ffi.MutPtr.null<u32>() }
+}
+
+/// Gets it ready to paint a window of this size.
+pub fn Canvas.open(mut c: Canvas, w: i32, h: i32) needs { Gdi, std.Unsafe } {
+    if c.bitmap != 0 && (w, h) == (c.w, c.h) { return }
+    c.shut()
+    let bits: u64 = 0
+    c.bitmap = Gdi.section(c.dc, [40, w, -h, 1 | 32 << 16, 0, 0, 0, 0, 0, 0], 0, mut bits, 0, 0)
+    c.bits = std.ffi.MutPtr.from_raw<u32>(bits)
+    c.w = w
+    c.h = h
+    c.before = Gdi.select(c.dc, c.bitmap)
+}
+
+/// What was painted.
+pub fn Canvas.picture(c: Canvas) -> win.Image needs { Gdi, std.Unsafe } {
+    let picture = win.Image { w: 0, h: 0, pixels: [] }
+    c.copy_into(mut picture)
+    picture
+}
+
+/// The same in place of another picture.
+fn Canvas.copy_into(c: Canvas, mut to: win.Image) needs { Gdi, std.Unsafe } {
+    let _ = Gdi.flush()
+    let n = c.w.to_u64() * c.h.to_u64()
+    if to.pixels.len() != n { to.pixels = Vec.filled(n, 0u32) }
+    let _ = Gdi.read_pixels(mut to.pixels, c.bits.raw(), n * 4)
+    to.w = c.w
+    to.h = c.h
+}
+
+/// What was painted there. Beyond the edges it goes on as it is at them.
+fn Canvas.part(c: Canvas, at: Box) -> win.Image needs { Gdi, std.Unsafe } {
+    let _ = Gdi.flush()
+    let pixels: Vec<u32> = Vec.with_capacity((at.w() * at.h()).to_u64())
+    for y in at.t..at.b {
+        let line = c.line(std.num.clamp(y, 0, c.h - 1))
+        for x in at.l..at.r { pixels.push(line.get(std.num.clamp(x, 0, c.w - 1).to_u64())) }
+    }
+    win.Image { w: at.w(), h: at.h(), pixels }
+}
+
+/// What the screen shows there.
+pub fn Canvas.look(mut c: Canvas, at: Box) -> win.Image needs { Gdi, std.Unsafe } {
+    c.open(at.w(), at.h())
+    let screen = Gdi.window_dc(0)
+    let _ = Gdi.copy(c.dc, 0, 0, at.w(), at.h(), screen, at.l, at.t, 0xCC0020)
+    let _ = Gdi.release_dc(0, screen)
+    c.picture()
+}
+
+/// Makes an area transparent, or all of one premultiplied colour.
+pub fn Canvas.wipe(c: Canvas, at: Box, color: u32 = 0) needs { Gdi, std.Unsafe } {
+    let _ = Gdi.flush()
+    for y in at.t..at.b { c.lay(y, at.l, at.r, color) }
+}
+
+/// Replaces what is there from `l` to `r` on line `y` by a premultiplied colour, four pixels at a time where they lie as the processor likes it.
+@overflow(wrap)
+priv fn Canvas.lay(c: Canvas, y: i32, l: i32, r: i32, color: u32) needs { std.Unsafe } {
+    let line = c.line(y)
+    let (x, end) = (l.to_u64(), std.num.max(l, r).to_u64())
+    while x < end && !line.fits(x) {
+        line.set(x, color)
+        x += 1
+    }
+    let count = (end - x) / 4
+    for i in 0..count { line.four(x + i * 4).write(std.simd.u32x4.splat(color)) }
+    for i in x + count * 4..end { line.set(i, color) }
+}
+
+/// An unscaled image can cover the whole area in one pass, even where it's transparent.
+fn Canvas.begin_with(c: Canvas, image: win.Image, at: Box, area: Box) -> bool needs { Gdi, std.Unsafe } {
+    if image.w != at.w() || image.h != at.h() || area.is_empty() { return false }
+    let _ = Gdi.flush()
+    let n = area.w().to_u64()
+    for y in area.t..area.b {
+        let i = (y - at.t).to_u64() * image.w.to_u64() + (area.l - at.l).to_u64()
+        let _ = Gdi.write_pixels(c.line(y).from(area.l.to_u64()).at, image.pixels[i..i + n], n * 4)
+    }
+    true
+}
+
+/// Gives its memory back, which is far more than everything else a window needs.
+pub fn Canvas.shut(mut c: Canvas) needs { Gdi } {
+    if c.bitmap == 0 { return }
+    let _ = Gdi.select(c.dc, c.before)
+    let _ = Gdi.delete(c.bitmap)
+    c.bitmap = 0
+}
+
+/// Shows areas in a window with one copy, as Windows could show the window between two.
+fn Canvas.show(c: Canvas, hwnd: u64, areas: [Box]) needs { Gdi } {
+    let data: Vec<i32> = [32, 1, areas.len.to_i32(), 0, 0, 0, c.w, c.h]
+    for a in areas { for x in [a.l, a.t, a.r, a.b] { data.push(x) } }
+    let shape = Gdi.areas(0, data.len().to_u32() * 4, data)
+    let dc = Gdi.window_dc(hwnd)
+    let _ = Gdi.clip_to(dc, shape)
+    let _ = Gdi.copy(dc, 0, 0, c.w, c.h, c.dc, 0, 0, 0xCC0020)
+    let _ = Gdi.release_dc(hwnd, dc)
+    let _ = Gdi.delete(shape)
+}
+
+/// Where a line of pixels starts.
+@overflow(wrap) @inline
+fn Canvas.line(c: Canvas, y: i32) -> Line needs { std.Unsafe } { Line { at: c.bits.raw() + (y * c.w).to_u64() * 4 } }
+
+/// Pixels in a row. A place is counted here because the steps of a pointer cost calls that are felt where every pixel takes some.
+@derive(Copy)
+struct Line { at: u64 }
+
+@overflow(wrap) @inline(always)
+priv fn Line.pixel(l: Line, x: u64) -> std.ffi.MutPtr<u32> needs { std.Unsafe } { std.ffi.MutPtr.from_raw<u32>(l.at + x * 4) }
+@inline(always)
+fn Line.get(l: Line, x: u64) -> u32 needs { std.Unsafe } { l.pixel(x).read() }
+@inline(always)
+fn Line.set(l: Line, x: u64, color: u32) needs { std.Unsafe } { l.pixel(x).write(color) }
+/// Mixes a colour into a pixel.
+@inline(always)
+priv fn Line.mix(l: Line, x: u64, color: u32, alpha: u32) needs { std.Unsafe } { l.set(x, mix(l.get(x), color, alpha)) }
+@overflow(wrap) @inline(always)
+priv fn Line.from(l: Line, x: u64) -> Line { Line { at: l.at + x * 4 } }
+/// Whether four pixels from here on lie as the processor likes it.
+@overflow(wrap) @inline(always)
+priv fn Line.fits(l: Line, x: u64) -> bool { l.at + x * 4 & 15 == 0 }
+/// Four pixels, the first of which fits.
+@overflow(wrap) @inline(always)
+priv fn Line.four(l: Line, x: u64) -> std.ffi.MutPtr<simd<u32, 4>> needs { std.Unsafe } { std.ffi.MutPtr.from_raw<simd<u32, 4>>(l.at + x * 4) }
+
+/// `color` over `under`, both `0xAARRGGBB`, with `alpha` of 255. `under` is premultiplied, `color` is not and its own alpha is ignored.
+@overflow(wrap) @inline
+pub fn mix(under: u32, color: u32, alpha: u32) -> u32 { between(under, color | 0xFF000000, alpha) }
+
+/// `part` of 255 on the way from one colour to another, all channels alike.
+@overflow(wrap) @inline
+fn between(from: u32, to: u32, part: u32) -> u32 {
+    let rest = 255 - part
+    let a = (to & 0xFF00FF) * part + (from & 0xFF00FF) * rest + 0x800080
+    let b = (to >> 8 & 0xFF00FF) * part + (from >> 8 & 0xFF00FF) * rest + 0x800080
+    (a + (a >> 8 & 0xFF00FF)) >> 8 & 0xFF00FF | (b + (b >> 8 & 0xFF00FF)) & 0xFF00FF00
+}
+
+/// The part of `alpha` that `cover`, of 255, leaves.
+@overflow(wrap) @inline
+fn part(alpha: u32, cover: u32) -> u32 { (alpha * cover * 257 + 32896) >> 16 }
+
+/// Like mix, with the foreground's paired channels already multiplied by their opacity.
+@overflow(wrap) @inline
+priv fn blend(under: simd<u32, 4>, rest: simd<u32, 4>, low: simd<u32, 4>, high: simd<u32, 4>) -> simd<u32, 4> {
+    let (even, bytes) = (std.simd.u32x4.splat(0xFF00FF), std.simd.u32x4.splat(8))
+    let a = (under & even) * rest + low
+    let b = (under >> bytes & even) * rest + high
+    (a + (a >> bytes & even)) >> bytes & even | (b + (b >> bytes & even)) & std.simd.u32x4.splat(0xFF00FF00)
+}
+
+/// Paints one colour from `l` to `r` on line `y`, with an opacity for each of four pixels in turn.
+@overflow(wrap)
+priv fn Canvas.stripes(c: Canvas, y: i32, l: i32, r: i32, color: u32, alphas: [u32; 4]) needs { std.Unsafe } {
+    if alphas == [255; 4] { return c.lay(y, l, r, color | 0xFF000000) }
+    let line = c.line(y)
+    let (x, end) = (l.to_u64(), std.num.max(l, r).to_u64())
+    while x < end && !line.fits(x) {
+        line.mix(x, color, alphas[x & 3])
+        x += 1
+    }
+    let count = (end - x) / 4
+    let (paint, even, bytes, half) = (std.simd.u32x4.splat(color | 0xFF000000), std.simd.u32x4.splat(0xFF00FF), std.simd.u32x4.splat(8), std.simd.u32x4.splat(0x800080))
+    let part = std.simd.u32x4.from_array([alphas[x & 3], alphas[x + 1 & 3], alphas[x + 2 & 3], alphas[x + 3 & 3]])
+    let (rest, low, high) = (std.simd.u32x4.splat(255) - part, (paint & even) * part + half, (paint >> bytes & even) * part + half)
+    for i in 0..count {
+        let four = line.four(x + i * 4)
+        four.write(blend(four.read(), rest, low, high))
+    }
+    for i in x + count * 4..end { line.mix(i, color, alphas[i & 3]) }
+}
+
+priv fn Canvas.span(c: Canvas, y: i32, l: i32, r: i32, color: u32, alpha: u32) needs { std.Unsafe } { c.stripes(y, l, r, color, [alpha; 4]) }
+
+pub fn Canvas.fill(c: Canvas, at: Box, color: u32) needs { std.Unsafe } {
+    if color >> 24 == 0 { return }
+    for y in at.t..at.b { c.span(y, at.l, at.r, color, color >> 24) }
+}
+
+/// Reverses the colours of an opaque area, as InvertRect does.
+fn Canvas.invert(c: Canvas, at: Box) needs { std.Unsafe } {
+    for y in at.t..at.b {
+        let line = c.line(y)
+        for x in at.l.to_u64()..at.r.to_u64() { line.set(x, line.get(x) ^ 0x00FFFFFF) }
+    }
+}
+
+/// Every second pixel of the edge of a box, starting at its corner if `first`.
+pub fn Canvas.dots(c: Canvas, at: Box, clip: Box, color: u32, first: bool) needs { std.Unsafe } {
+    for y in clip.t..clip.b {
+        for x in clip.l..clip.r {
+            if (y == at.t || y == at.b - 1 || x == at.l || x == at.r - 1) && ((x - at.l + y - at.t) % 2 == 0) == first { c.span(y, x, x + 1, color, color >> 24) }
+        }
+    }
+}
+
+/// How far the line of a wave `high` pixels high reaches above and below its middle.
+pub fn thickness(high: f32) -> f32 { 0.49 * std.f32.sqrt(1.0 + high * high / 4.0) }
+
+/// How much of one pixel lies left of each place from 0 to `x`, in sum.
+fn sum_left(x: f32) -> f32 {
+    let inside = std.num.clamp(x, 0.0, 1.0)
+    inside * inside / 2.0 + std.num.max(x - 1.0, 0.0)
+}
+
+/// A wave of straight lines, four pixels long and `high` pixels high, as Windows underlines mistakes. It begins `shift` pixels after the start of one with a right angle, which reaches into the first pixel of the box.
+@overflow(wrap)
+pub fn Canvas.wave(c: Canvas, at: Box, clip: Box, color: u32, shift: u8, high: u8) needs { std.Unsafe } {
+    let (h, above) = (high.to_f32(), (at.h() - high.to_i32()) / 2)
+    let (slope, thick) = (h / 2.0, thickness(h))
+    let (from, rise): (f32, f32) = match shift & 3 { 0 => (slope, slope), 1 => (h, -slope), 2 => (slope, -slope), _ => (0.0, slope) }
+    for y in clip.t..clip.b {
+        let (line, top) = (c.line(y), (y - at.t - above).to_f32())
+        // In two pixels each the line runs through the lower and the upper half.
+        let alphas: [u32; 2] = [0; 2]
+        for half in 0..2u64 {
+            let from = slope * (1 - half).to_f32() - top
+            let cover = (sum_left(from + slope + thick) - sum_left(from + thick) - sum_left(from + slope - thick) + sum_left(from - thick)) / slope
+            alphas[half] = part(color >> 24, std.f32.round(cover * 255.0).to_u32())
+        }
+        for x in clip.l..std.num.min(at.l + 2, clip.r) {
+            let inside = 0u32
+            for i in 0..64u32 {
+                let (dx, dy) = ((x - at.l - 1).to_f32() + (i % 8).to_f32() / 8.0 + 0.0625, top - from + (i / 8).to_f32() / 8.0 + 0.0625)
+                if std.f32.abs(dy - rise * dx) <= thick && dx + rise * dy >= 0.0 { inside += 4 }
+            }
+            if inside > 0 { line.mix(x.to_u64(), color, part(color >> 24, std.num.min(inside, 255))) }
+        }
+        let l = std.num.max(at.l + 2, clip.l)
+        if alphas[0] + alphas[1] == 0 || l >= clip.r { continue }
+        let (turn, four): (u64, [u32; 4]) = ((shift.to_i32() - at.l - 1 & 3).to_u64(), [0; 4])
+        for i in 0..4u64 { four[i] = alphas[(i + turn & 3) / 2] }
+        c.stripes(y, l, clip.r, color, four)
+    }
+}
+
+/// How far the edge lies from either end of each eighth of line `y`, from top to bottom.
+@overflow(wrap)
+priv fn insets(at: Box, radius: f32, y: i32) -> simd<f32, 8> {
+    let out: [f32; 8] = [0.0; 8]
+    let (h, line) = (at.h().to_f32(), (y - at.t).to_f32())
+    for i in 0..8u64 {
+        let p = line + (i.to_f32() + 0.5) / 8.0
+        let d = radius - std.num.min(p, h - p)
+        out[i] = if d <= 0.0 { 0.0 } else if d >= radius { 1.0e9 } else { radius - std.f32.sqrt((radius - d) * (radius + d)) }
+    }
+    std.simd.f32x8.from_array(out)
+}
+
+/// The insets of a line's upper and its lower end.
+@inline
+priv fn ends(insets: simd<f32, 8>) -> (f32, f32) { (std.simd.f32x8.lane(insets, 0), std.simd.f32x8.lane(insets, 7)) }
+
+/// Which part of 255 of pixel `x`, counted from the left end of a line `w` long, is inside of `insets`.
+@overflow(wrap)
+priv fn covered(insets: simd<f32, 8>, x: f32, w: f32) -> f32 {
+    let (none, all) = (std.simd.f32x8.splat(0.0), std.simd.f32x8.splat(1.0))
+    let (l, r) = (std.simd.f32x8.max(insets, std.simd.f32x8.splat(x)), std.simd.f32x8.min(std.simd.f32x8.splat(w) - insets, std.simd.f32x8.splat(x + 1.0)))
+    std.simd.f32x8.reduce_add(std.simd.f32x8.min(std.simd.f32x8.max(r - l, none), all)) * (255.0 / 8.0)
+}
+
+/// Fills a box with round corners, or only a line of `thick` pixels along its inside.
+@overflow(wrap)
+pub fn Canvas.round(c: Canvas, at: Box, clip: Box, radius: f32, thick: i32, color: u32) needs { std.Unsafe } {
+    let seen = at.meet(clip)
+    let alpha = color >> 24
+    if seen.is_empty() || alpha == 0 { return }
+    let r = std.num.min(radius, std.num.min(at.w(), at.h()).to_f32() / 2.0)
+    let edge = std.num.max(std.f32.ceil(r).to_i32(), thick)
+    let inner = at.grown(-thick)
+    let ring = thick > 0 && !inner.is_empty()
+    if r == 0.0 {
+        if !ring { return c.fill(seen, color) }
+        c.fill(seen.meet(Box { b: inner.t, ..at }), color)
+        c.fill(seen.meet(Box { t: inner.b, ..at }), color)
+        c.fill(seen.meet(Box { l: at.l, r: inner.l, ..inner }), color)
+        c.fill(seen.meet(Box { l: inner.r, r: at.r, ..inner }), color)
+        return
+    }
+    for y in seen.t..seen.b {
+        // Between the corners all pixels are the same.
+        if y >= at.t + edge && y < at.b - edge {
+            c.span(y, seen.l, if ring { std.num.min(inner.l, seen.r) } else { seen.r }, color, alpha)
+            if ring { c.span(y, std.num.max(inner.r, seen.l), seen.r, color, alpha) }
+            continue
+        }
+        let line = c.line(y)
+        let edges = insets(at, r, y)
+        // On a dial most of the scan line can be outside the circle or inside the hole.
+        let hollow = ring && y >= inner.t && y < inner.b
+        let inside = if hollow { insets(inner, std.num.max(r - thick.to_f32(), 0.0), y) } else { std.simd.f32x8.splat(1.0e9) }
+        let ((upper, lower), (above, below)) = (ends(edges), ends(inside))
+        let skip = std.num.min(upper, lower).to_i32()
+        let mid = if hollow { thick + std.f32.ceil(std.num.max(above, below)).to_i32() } else { edge }
+        let x = std.num.max(seen.l, at.l + skip)
+        let limit = std.num.min(seen.r, at.r - skip)
+        while x < limit {
+            if x >= at.l + mid && x < at.r - mid {
+                let end = std.num.min(at.r - mid, limit)
+                if !hollow {
+                    let a = part(alpha, (covered(edges, edge.to_f32(), at.w().to_f32()) + 0.5).to_u32())
+                    c.span(y, x, end, color, a)
+                }
+                x = end
+                continue
+            }
+            let cover = covered(edges, (x - at.l).to_f32(), at.w().to_f32())
+            if hollow { cover -= covered(inside, (x - inner.l).to_f32(), inner.w().to_f32()) }
+            let a = part(alpha, (std.num.max(cover, 0.0) + 0.5).to_u32())
+            if a > 0 { line.mix(x.to_u64(), color, a) }
+            x += 1
+        }
+    }
+}
+
+/// Fills a box with round corners with a picture of its size, which lies `down` pixels below it.
+pub fn Canvas.panel(c: Canvas, at: Box, clip: Box, radius: f32, picture: win.Image, alpha: u32, down: i32 = 0) needs { Gdi, std.Unsafe } {
+    let corner = std.f32.ceil(radius).to_i32()
+    for y in clip.t..clip.b {
+        let line = c.line(y)
+        let edge = if y < at.t + corner || y >= at.b - corner { corner } else { 0 }
+        let edges = insets(at, radius, y)
+        let first = std.num.clamp(y - at.t - down, 0, picture.h - 1) * picture.w - at.l
+        let (l, r) = (std.num.max(at.l + edge, clip.l), std.num.min(at.r - edge, clip.r))
+        let x = clip.l
+        while x < clip.r {
+            if x == l && l < r && alpha == 255 {
+                let _ = Gdi.write_pixels(line.from(l.to_u64()).at, picture.pixels[(first + l).to_u64()..(first + r).to_u64()], (r - l).to_u64() * 4)
+                x = r
+                continue
+            }
+            let cover = if x < at.l + edge || x >= at.r - edge { (covered(edges, (x - at.l).to_f32(), at.w().to_f32()) + 0.5).to_u32() } else { 255 }
+            line.set(x.to_u64(), between(line.get(x.to_u64()), picture.pixels[(first + x).to_u64()], cover * alpha / 255))
+            x += 1
+        }
+    }
+}
+
+/// The black shadow of a box with round corners, `dx` pixels to the right and `dy` below it, as a Gaussian blur of `blur` pixels makes it. Nothing is painted where the box hides it, but for the line along its edge.
+@overflow(wrap)
+pub fn Canvas.shadow(c: Canvas, at: Box, clip: Box, radius: f32, blur: f32, dx: i32, dy: i32, alpha: f32) needs { std.Unsafe } {
+    let seen = shade(at, blur, dx, dy).meet(clip)
+    let (hw, hh) = (at.w().to_f32() / 2.0, at.h().to_f32() / 2.0)
+    let (mx, my) = ((at.l + dx).to_f32() + hw, (at.t + dy).to_f32() + hh)
+    let s = std.num.max(blur * 0.5, 0.5)
+    let k = 1.0 / (1.4142135 * s)
+    let bend = 3.0 * s * s / (2.0 * std.num.max(radius, 0.001))
+    let (edge, aside) = (std.f32.ceil(radius).to_i32(), std.num.max(dx, -dx))
+    // Far enough from the corners all lines are the same.
+    let same: Vec<(u64, u32)> = []
+    for y in seen.t..seen.b {
+        let line = c.line(y)
+        let qy = std.f32.abs(y.to_f32() + 0.5 - my) - hh + radius
+        let straight = y >= at.t + edge && y < at.b - edge && qy < -s - aside.to_f32() - 2.0
+        if straight && !same.is_empty() {
+            for (x, a) in same { line.mix(x, 0, a) }
+            continue
+        }
+        let hidden = y > at.t && y < at.b - 1
+        // Between its ends a line is the same all along.
+        let end = std.num.min(if hidden {
+            let (upper, lower) = ends(insets(at.grown(-1), std.num.max(radius - 1.0, 0.0), y))
+            std.f32.ceil(std.num.max(upper, lower)).to_i32() + 1
+        } else { (radius + s).to_i32() + 1 + aside }, at.w() / 2)
+        let x = seen.l
+        while x < seen.r {
+            let next = if x >= at.l + end && x < at.r - end { std.num.min(at.r - end, seen.r) } else { x + 1 }
+            if next > x + 1 && hidden {
+                x = next
+                continue
+            }
+            let qx = std.f32.abs(x.to_f32() + 0.5 - mx) - hw + radius
+            let (ox, oy) = (std.num.max(qx, 0.0), std.num.max(qy, 0.0))
+            let d = std.f32.sqrt(ox * ox + oy * oy) + std.num.min(std.num.max(qx, qy), 0.0) - radius
+            let flat = 0.5 - 0.5 * erf(d * k)
+            let arc = flat * 0.6666667 + (0.5 - 0.5 * erf((d + bend) * k)) * 0.3333333
+            let corner = if qx > 0.0 && qy > 0.0 { 1.0f32 } else if qy > 0.0 { std.num.clamp(0.5 + qx * 0.5 / s, 0.0, 1.0) } else if qx > 0.0 { std.num.clamp(0.5 + qy * 0.5 / s, 0.0, 1.0) } else { 0.0f32 }
+            let a = ((flat + (arc - flat) * corner) * alpha * 255.0 + 0.5).to_u32()
+            if a > 0 {
+                if next > x + 1 { c.span(y, x, next, 0, a) } else { line.mix(x.to_u64(), 0, a) }
+                if straight { same.push((x.to_u64(), a)) }
+            }
+            x = next
+        }
+    }
+}
+
+/// How far a shadow reaches.
+fn shade(at: Box, blur: f32, dx: i32, dy: i32) -> Box {
+    let b = at.grown((blur * 1.5).to_i32() + 2)
+    Box { l: b.l + dx, t: b.t + dy, r: b.r + dx, b: b.b + dy }
+}
+
+priv fn erf(x: f32) -> f32 {
+    let a = std.f32.abs(x)
+    if a > 4.0 { return if x < 0.0 { -1.0 } else { 1.0 } }
+    let t = 1.0 / (1.0 + 0.3275911 * a)
+    let y = 1.0 - ((((1.0614054 * t - 1.4531521) * t + 1.4214138) * t - 0.28449672) * t + 0.2548296) * t * std.f32.exp(-a * a)
+    if x < 0.0 { -y } else { y }
+}
+
+/// Positive counts a left edge going down as filled and keeps overlapping cutouts empty.
+/// Darker fills like Nonzero, but no channel gets lighter than it was.
+@derive(Copy, Eq)
+pub enum FillRule { Nonzero, EvenOdd, Positive, Darker }
+
+priv fn FillRule.coverage(rule: FillRule, winding: f32) -> f32 {
+    if rule == .Positive { return std.num.clamp(winding, 0.0, 1.0) }
+    let n = std.f32.abs(winding)
+    if n <= 1.0 { n } else if rule == .EvenOdd { std.f32.abs(n - 2.0 * std.f32.round(n / 2.0)) } else { 1.0 }
+}
+
+/// The lesser of each channel, and all of `color` where nothing is under it.
+fn darker(under: u32, color: u32) -> u32 {
+    let (a, out) = (under >> 24, 0xFF000000u32)
+    for i in 0..3u32 {
+        let (u, c) = (under >> (i * 8) & 255, color >> (i * 8) & 255)
+        out |= (std.num.min(c * a, u * 255) + c * (255 - a) + 127) / 255 << (i * 8)
+    }
+    out
+}
+
+/// Fills areas with straight edges, each with `corners` of `points`, which are x and y in turn. `sums` is room to work in.
+@overflow(wrap)
+pub fn Canvas.shape(c: Canvas, points: [f32], corners: u64, clip: Box, color: u32, mut sums: Vec<f32>, rule: FillRule = .Nonzero) needs { std.Unsafe } {
+    let n = points.len / 2
+    if n < corners || clip.is_empty() { return }
+    let (top, bottom) = (points[1], points[1])
+    for i in 1..n {
+        top = std.num.min(top, points[2 * i + 1])
+        bottom = std.num.max(bottom, points[2 * i + 1])
+    }
+    let first = std.num.max(clip.t, std.f32.floor(top).to_i32())
+    let last = std.num.min(clip.b, std.f32.ceil(bottom).to_i32())
+    let w = clip.w().to_u64()
+    // An edge can leave a change just beyond the last pixel.
+    let wide = w + 1
+    let (from, to) = (first, first)
+    while to < last {
+        from = to
+        to = std.num.min(from + BAND, last)
+        // Lines without a corner or a slope are all like the first.
+        let even = for i in 0..n {
+            let (x0, y0, x1, y1) = side(points, corners, i)
+            let (above, below) = (std.num.min(y0, y1), std.num.max(y0, y1))
+            if above < to.to_f32() && below > from.to_f32() && (x0 != x1 || above > from.to_f32() || below < to.to_f32()) { break false }
+        } else { true }
+        let rows = if even { 1i32 } else { to - from }
+        let size = rows.to_u64() * wide
+        sums.reserve(size.saturating_sub(sums.len()))
+        while sums.len() < size { sums.push(0.0) }
+        let room = sums.items.slice_mut(0, size)
+        for v in mut room { v = 0.0 }
+        for i in 0..n {
+            let (x0, y0, x1, y1) = side(points, corners, i)
+            let below = std.num.min(from + rows, std.f32.ceil(std.num.max(y0, y1)).to_i32())
+            for y in std.num.max(from, std.f32.floor(std.num.min(y0, y1)).to_i32())..below {
+                let at = (y - from).to_u64() * wide
+                let row = sums.items.slice_mut(at, at + wide)
+                edge(mut row, x0 - clip.l.to_f32(), y0 - y.to_f32(), x1 - clip.l.to_f32(), y1 - y.to_f32(), w)
+            }
+        }
+        for y in from..to {
+            let first = if even { 0 } else { (y - from).to_u64() * wide }
+            let row = sums[first..first + w]
+            let line = c.line(y).from(clip.l.to_u64())
+            let (sum, x) = (0.0f32, 0u64)
+            while x < w {
+                let start = x
+                sum += row[x]
+                x += 1
+                while x + 4 <= w && std.simd.boolx4.all(std.simd.f32x4.load_slice(row, x) == std.simd.f32x4.splat(0.0)) { x += 4 }
+                while x < w && row[x] == 0.0 { x += 1 }
+                let a = part(color >> 24, (rule.coverage(sum) * 255.0 + 0.5).to_u32())
+                if a == 0 { continue }
+                if rule == .Darker { for i in start..x { line.mix(i, darker(line.get(i), color), a) } }
+                else if x == start + 1 { line.mix(start, color, a) }
+                else { c.span(y, clip.l + start.to_i32(), clip.l + x.to_i32(), color, a) }
+            }
+        }
+    }
+}
+
+/// The ends of an edge.
+@overflow(wrap) @inline
+priv fn side(points: [f32], corners: u64, i: u64) -> (f32, f32, f32, f32) {
+    let j = if (i + 1) % corners == 0 { i + 1 - corners } else { i + 1 }
+    (points[2 * i], points[2 * i + 1], points[2 * j], points[2 * j + 1])
+}
+
+/// How many lines of a shape are added up at a time.
+const BAND: i32 = 32
+
+/// Adds what an edge covers of a line of pixels, one high and `w` wide, to `sums`: the change from each pixel to the next.
+@overflow(wrap)
+priv fn edge(mut sums: [f32], x0: f32, y0: f32, x1: f32, y1: f32, w: u64) {
+    if y0 == y1 { return }
+    let (ax, ay, bx, by, sign) = if y0 < y1 { (x0, y0, x1, y1, 1.0f32) } else { (x1, y1, x0, y0, -1.0f32) }
+    let from = std.num.max(ay, 0.0)
+    let to = std.num.min(by, 1.0)
+    let slope = (bx - ax) / (by - ay)
+    let (p, q) = (ax + (from - ay) * slope, ax + (to - ay) * slope)
+    let (l, r) = if p < q { (p, q) } else { (q, p) }
+    let height = (to - from) * sign
+    let right = w.to_f32()
+    if r <= 0.0 {
+        sums[0] += height
+        return
+    }
+    if l >= right { return }
+    if r - l < 0.0001 {
+        let i = std.f32.floor(std.num.max(l, 0.0)).to_u64()
+        let share = std.num.max(l, 0.0) - i.to_f32()
+        sums[i] += height * (1.0 - share)
+        sums[i + 1] += height * share
+        return
+    }
+    // What lies left of the pixels counts for the first.
+    let density = height / (r - l)
+    if l < 0.0 { sums[0] += density * -l }
+    let i = std.num.max(l, 0.0)
+    let end = std.num.min(r, right)
+    while i < end {
+        let pixel = std.f32.floor(i)
+        let next = std.num.min(pixel + 1.0, end)
+        let piece = density * (next - i)
+        let share = (i + next) / 2.0 - pixel
+        sums[pixel.to_u64()] += piece * (1.0 - share)
+        sums[pixel.to_u64() + 1] += piece * share
+        i = next
+    }
+}
+
+/// Makes an area opaque, whatever its colours are.
+@overflow(wrap)
+fn Canvas.close(c: Canvas, at: Box) needs { std.Unsafe } {
+    for y in at.t..at.b {
+        let line = c.line(y)
+        for x in at.l.to_u64()..std.num.max(at.r, at.l).to_u64() { line.set(x, line.get(x) | 0xFF000000) }
+    }
+}
+
+/// Paints in one colour what `ink` covers from `first` on, a byte for each pixel of a box, as opaque as `tones` says.
+@overflow(wrap)
+fn Canvas.stamp(c: Canvas, at: Box, clip: Box, ink: [u8], first: u32, tones: [u8; 256], color: u32) needs { std.Unsafe } {
+    let seen = at.meet(clip)
+    if seen.is_empty() { return }
+    for y in seen.t..seen.b {
+        let line = c.line(y).from(seen.l.to_u64())
+        let from = first.to_u64() + ((y - at.t) * at.w() + seen.l - at.l).to_u64()
+        let row = ink[from..from + seen.w().to_u64()]
+        for x in 0..row.len {
+            let a = tones[row[x].to_u64()].to_u32()
+            if a > 0 { line.mix(x, color, a) }
+        }
+    }
+}
+
+/// The same with a cover of its own for each colour of a pixel.
+@overflow(wrap)
+fn Canvas.stamp_parts(c: Canvas, at: Box, clip: Box, ink: [u8], first: u32, tones: [[u8; 256]; 3], color: u32) needs { std.Unsafe } {
+    let seen = at.meet(clip)
+    if seen.is_empty() { return }
+    let w = seen.w().to_u64()
+    for y in seen.t..seen.b {
+        let line = c.line(y).from(seen.l.to_u64())
+        let from = first.to_u64() + (((y - at.t) * at.w() + seen.l - at.l) * 3).to_u64()
+        let row = ink[from..from + w * 3]
+        for x in 0..w {
+            let (r, g, b) = (row[x * 3], row[x * 3 + 1], row[x * 3 + 2])
+            if r | g | b == 0 { continue }
+            let (r, g, b) = (tones[0][r.to_u64()].to_u32(), tones[1][g.to_u64()].to_u32(), tones[2][b.to_u64()].to_u32())
+            let under = line.get(x)
+            line.set(x, channel(under >> 24, 255, g) << 24 | channel(under >> 16 & 255, color >> 16 & 255, r) << 16 | channel(under >> 8 & 255, color >> 8 & 255, g) << 8 | channel(under & 255, color & 255, b))
+        }
+    }
+}
+
+/// One channel of [[between]].
+@overflow(wrap) @inline(always)
+priv fn channel(from: u32, to: u32, part: u32) -> u32 {
+    let v = to * part + from * (255 - part) + 128
+    (v + (v >> 8)) >> 8
+}
+
+@overflow(wrap) @inline
+priv fn over(line: Line, x: u64, color: u32, alpha: u32) needs { std.Unsafe } {
+    let p = if alpha < 255 { part(color >> 24, alpha) << 24 | part(color >> 16 & 255, alpha) << 16 | part(color >> 8 & 255, alpha) << 8 | part(color & 255, alpha) } else { color }
+    if p >> 24 == 255 { line.set(x, p) }
+    else if p != 0 { line.set(x, p + mix(line.get(x), 0, p >> 24) - (p & 0xFF000000)) }
+}
+
+/// An opaque run doesn't need to read the background. Only the destination
+/// needs aligning since the source can start partway through a clipped image.
+@overflow(wrap)
+priv fn composite(line: Line, pixels: [u32], alpha: u32) needs { std.Unsafe } {
+    let x = 0u64
+    while x < pixels.len && !line.fits(x) {
+        over(line, x, pixels[x], alpha)
+        x += 1
+    }
+    let count = (pixels.len - x) / 4
+    let half = std.simd.u32x4.splat(0x800080)
+    for i in 0..count {
+        let p = std.simd.u32x4.load_slice(pixels, x + 4 * i)
+        if alpha < 255 { p = blend(p, std.simd.u32x4.splat(alpha), half, half) }
+        let rest = std.simd.u32x4.splat(255) - (p >> std.simd.u32x4.splat(24))
+        if !std.simd.boolx4.all(rest == std.simd.u32x4.splat(0)) {
+            if std.simd.boolx4.all(p == std.simd.u32x4.splat(0)) { continue }
+            p += blend(line.four(x + i * 4).read(), rest, half, half)
+        }
+        line.four(x + i * 4).write(p)
+    }
+    for i in x + count * 4..pixels.len { over(line, i, pixels[i], alpha) }
+}
+
+/// Between which two of `n` pixels the middle of a pixel falls when they fill `size`, and how far on the way to the second, of 255.
+@derive(Copy)
+priv struct Place { l: u64, r: u64, part: u32 }
+
+@overflow(wrap) @inline
+priv fn Place.find(at: i32, size: i32, n: i32) -> Place {
+    let x = (at.to_f32() + 0.5) * n.to_f32() / size.to_f32() - 0.5
+    let first = std.f32.floor(x)
+    let i = first.to_i32()
+    Place { l: std.num.clamp(i, 0, n - 1).to_u64(), r: std.num.clamp(i + 1, 0, n - 1).to_u64(), part: ((x - first) * 255.0 + 0.5).to_u32() }
+}
+
+/// A row of an image in the width of its box.
+@overflow(wrap)
+priv fn widen(row: [u32], columns: [Place], mut out: [u32]) {
+    let (even, bytes, half, full) = (std.simd.u32x4.splat(0xFF00FF), std.simd.u32x4.splat(8), std.simd.u32x4.splat(0x800080), std.simd.u32x4.splat(255))
+    let count = out.len / 4
+    for i in 0..count {
+        let (a, b, c, d) = (columns[i * 4], columns[i * 4 + 1], columns[i * 4 + 2], columns[i * 4 + 3])
+        let part = std.simd.u32x4.from_array([a.part, b.part, c.part, d.part])
+        let to = std.simd.u32x4.from_array([row[a.r], row[b.r], row[c.r], row[d.r]])
+        let from = std.simd.u32x4.from_array([row[a.l], row[b.l], row[c.l], row[d.l]])
+        std.simd.u32x4.store_slice(blend(from, full - part, (to & even) * part + half, (to >> bytes & even) * part + half), mut out, i * 4)
+    }
+    for i in count * 4..out.len { out[i] = between(row[columns[i].l], row[columns[i].r], columns[i].part) }
+}
+
+/// Mixes two rows into a third.
+@overflow(wrap)
+priv fn mix_rows(from: [u32], to: [u32], part: u32, mut out: [u32]) {
+    let (rest, share, even) = (std.simd.u32x4.splat(255 - part), std.simd.u32x4.splat(part), std.simd.u32x4.splat(0xFF00FF))
+    let (bytes, half) = (std.simd.u32x4.splat(8), std.simd.u32x4.splat(0x800080))
+    let count = out.len / 4
+    for i in 0..count {
+        let p = std.simd.u32x4.load_slice(to, i * 4)
+        std.simd.u32x4.store_slice(blend(std.simd.u32x4.load_slice(from, i * 4), rest, (p & even) * share + half, (p >> bytes & even) * share + half), mut out, i * 4)
+    }
+    for i in count * 4..out.len { out[i] = between(from[i], to[i], part) }
+}
+
+/// Paints an image into a box, which can have round corners, enlarged or reduced if it has another size.
+@overflow(wrap)
+pub fn Canvas.image(c: Canvas, at: Box, clip: Box, image: win.Image, alpha: u32, radius: f32 = 0.0) needs { std.Unsafe } {
+    let seen = at.meet(clip)
+    if seen.is_empty() || alpha == 0 { return }
+    let same = at.w() == image.w && at.h() == image.h
+    let edge = std.f32.ceil(radius).to_i32()
+    let width = image.w.to_u64()
+    let columns = [Place.find(x - at.l, at.w(), image.w) for x in seen.l..seen.r if !same]
+    // The next line mostly lies between the same two rows of the image, or one further.
+    let n = columns.len()
+    let (upper, lower, mixed) = (Vec.filled(n, 0u32), Vec.filled(n, 0u32), Vec.filled(n, 0u32))
+    let (first, second) = (std.u64.MAX, std.u64.MAX)
+    for y in seen.t..seen.b {
+        let line = c.line(y).from(seen.l.to_u64())
+        let start = ((y - at.t) * image.w + seen.l - at.l).to_u64()
+        if !same {
+            let row = Place.find(y - at.t, at.h(), image.h)
+            if row.l != first && row.l == second {
+                std.mem.swap(mut upper, mut lower)
+                std.mem.swap(mut first, mut second)
+            }
+            if row.l != first { widen(image.pixels[row.l * width..(row.l + 1) * width], columns, mut upper) }
+            if row.r != second { widen(image.pixels[row.r * width..(row.r + 1) * width], columns, mut lower) }
+            first = row.l
+            second = row.r
+            mix_rows(upper, lower, row.part, mut mixed)
+        }
+        let pixels: [u32] = if same { image.pixels[start..start + seen.w().to_u64()] } else { mixed }
+        if y >= at.t + edge && y < at.b - edge { composite(line, pixels, alpha); continue }
+        let edges = insets(at, radius, y)
+        let l = std.num.clamp(at.l + edge, seen.l, seen.r)
+        let r = std.num.clamp(at.r - edge, l, seen.r)
+        composite(line.from((l - seen.l).to_u64()), pixels[(l - seen.l).to_u64()..(r - seen.l).to_u64()], alpha)
+        for x in seen.l..seen.r {
+            if x >= l && x < r { continue }
+            over(line, (x - seen.l).to_u64(), pixels[(x - seen.l).to_u64()], part(alpha, (covered(edges, (x - at.l).to_f32(), at.w().to_f32()) + 0.5).to_u32()))
+        }
+    }
+}
+
+/// Bilinear sample in pixel coordinates. The centre of the first pixel is (0, 0).
+@overflow(wrap)
+pub fn sample(i: win.Image, x: f32, y: f32) -> u32 {
+    let (fx, fy) = (std.f32.floor(x), std.f32.floor(y))
+    let (u, v) = (x - fx, y - fy)
+    let l = std.num.clamp(fx.to_i32(), 0, i.w - 1)
+    let r = std.num.clamp(fx.to_i32() + 1, 0, i.w - 1)
+    let t = std.num.clamp(fy.to_i32(), 0, i.h - 1) * i.w
+    let b = std.num.clamp(fy.to_i32() + 1, 0, i.h - 1) * i.w
+    let (nw, ne) = (i.pixels[(t + l).to_u64()], i.pixels[(t + r).to_u64()])
+    let (sw, se) = (i.pixels[(b + l).to_u64()], i.pixels[(b + r).to_u64()])
+    let (tl, tr, bl, br) = ((1.0 - u) * (1.0 - v), u * (1.0 - v), (1.0 - u) * v, u * v)
+    let sum = 0u32
+    for k in [0u32, 8, 16, 24] {
+        let part = (nw >> k & 255).to_f32() * tl + (ne >> k & 255).to_f32() * tr +
+            (sw >> k & 255).to_f32() * bl + (se >> k & 255).to_f32() * br
+        sum |= (part + 0.5).to_u32() << k
+    }
+    sum
+}
+
+test "even odd holes keep the edge antialiasing in both directions" {
+    assert FillRule.Nonzero.coverage(2.0) == 1.0
+    assert FillRule.EvenOdd.coverage(-2.0) == 0.0
+    assert FillRule.EvenOdd.coverage(1.75) == 0.25
+    assert FillRule.EvenOdd.coverage(-2.25) == 0.25
+}

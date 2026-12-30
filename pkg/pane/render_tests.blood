@@ -1,0 +1,493 @@
+namespace pane
+
+test "title buttons are drawn where the window accepts clicks" {
+    provide { std.Unsafe } { provide { Gdi, Write, win.Sys, win.Ordinals } {
+        let p: Pane<u32> = Pane.new([])
+        defer { let _ = win.Sys.delete_dc(p.canvas.dc) }
+        for scale in [1.0f32, 1.25, 1.5, 1.75, 2.0] {
+            p.scale = scale
+            p.w = 1000.0 / scale
+            p.own_buttons(46.0, 32.0, 1.0)
+            let width = win.px(p.own.w, scale)
+            for i in 0..3u8 {
+                let at = p.box(p.button_at(i))
+                assert at.l == 1000 - (3 - i.to_i32()) * width && at.w() == width
+            }
+        }
+    } }
+}
+
+test "clipped images blend all opacities at every line alignment" {
+    provide { std.Unsafe } { provide { Gdi, win.Sys } {
+        let c = Canvas.new()
+        defer { c.shut(); let _ = win.Sys.delete_dc(c.dc) }
+        c.open(259, 256)
+        let pic = win.Image { w: 263, h: 256, pixels: [] }
+        for y in 0..256u32 {
+            for x in 0..263u32 {
+                let a = x.saturating_sub(3) & 255
+                pic.pixels.push(a << 24 | a << 16 | a / 2)
+            }
+            for x in 0..259u64 { c.line(y.to_i32()).set(x, y * 0x01010101) }
+        }
+        let at = Box.new(-2, 0, 263, 256)
+        c.image(at, Box.new(1, 0, 256, 256), pic, 255)
+        let got = c.picture()
+        for y in 0..256u32 {
+            let first = y.to_u64() * 259
+            assert got.pixels[first] == y * 0x01010101 && got.pixels[first + 257] == y * 0x01010101
+            for a in 0..256u32 {
+                let background = ((255 - a) * y + 127) / 255
+                assert got.pixels[first + 1 + a.to_u64()] == background * 0x01010101 + (a << 24 | a << 16 | a / 2)
+            }
+        }
+        c.wipe(Box.new(0, 0, c.w, c.h))
+        for y in 0..256u32 {
+            c.image(at, Box.new(1, y.to_i32(), 256, 1), pic, y)
+            for a in 0..256u32 {
+                let p = (a * y + 127) / 255
+                assert c.line(y.to_i32()).get(1 + a.to_u64()) == (p << 24 | p << 16 | (a / 2 * y + 127) / 255)
+            }
+        }
+    } }
+}
+
+test "the round corners of a picture leave what is beneath, in its own and in another size" {
+    provide { std.Unsafe } { provide { Gdi, win.Sys } {
+        let c = Canvas.new()
+        defer { c.shut(); let _ = win.Sys.delete_dc(c.dc) }
+        c.open(16, 16)
+        for side in [4i32, 12] {
+            c.wipe(Box.new(0, 0, 16, 16))
+            let pic = win.Image { w: side, h: side, pixels: [0xFFFFFFFFu32 for _ in 0..side * side] }
+            c.image(Box.new(2, 2, 12, 12), Box.new(0, 0, 16, 16), pic, 255, 4.0)
+            for (x, y) in [(2u64, 2i32), (13, 2), (2, 13), (13, 13)] { assert c.line(y).get(x) >> 24 < 64 }
+            for (x, y) in [(7u64, 2i32), (2, 7), (7, 7), (13, 8)] { assert c.line(y).get(x) == 0xFFFFFFFF }
+        }
+    } }
+}
+
+test "glass that slides shows what is behind its place, and its last row beyond that" {
+    provide { std.Unsafe } { provide { Gdi, win.Sys } {
+        let c = Canvas.new()
+        defer { c.shut(); let _ = win.Sys.delete_dc(c.dc) }
+        c.open(4, 8)
+        let all = Box.new(0, 0, 4, 8)
+        let pic = win.Image { w: 4, h: 8, pixels: [0xFF000000 + (i / 4).to_u32() for i in 0..32] }
+        for (down, rows) in [(3i32, [0u32, 0, 0, 0, 1, 2, 3, 4]), (0, [0, 1, 2, 3, 4, 5, 6, 7]), (-2, [2, 3, 4, 5, 6, 7, 7, 7])] {
+            c.panel(all, all, 0.0, pic, 255, down)
+            assert [c.line(y).get(1) & 0xFF for y in 0..8i32] == [r for r in rows]
+        }
+    } }
+}
+
+test "an image of another size is the same in parts as whole and within one step of its samples" {
+    provide { std.Unsafe } { provide { Gdi, win.Sys } {
+        let pic = win.Image { w: 7, h: 5, pixels: [0xFF000000 | i.to_u32() * 7 << 16 | (255 - i.to_u32() * 5) << 8 | i.to_u32() * 91 & 255 for i in 0..35] }
+        for (w, h) in [(23i32, 17i32), (4, 3), (7, 9)] {
+            let c = Canvas.new()
+            defer { c.shut(); let _ = win.Sys.delete_dc(c.dc) }
+            c.open(24, 24)
+            c.wipe(Box.new(0, 0, 24, 24))
+            c.image(Box.new(0, 0, w, h), Box.new(0, 0, 24, 24), pic, 255)
+            let whole = c.picture()
+            for y in 0..h { for x in 0..w {
+                let wanted = sample(pic, (x.to_f32() + 0.5) * 7.0 / w.to_f32() - 0.5, (y.to_f32() + 0.5) * 5.0 / h.to_f32() - 0.5)
+                let got = whole.pixels[(y * 24 + x).to_u64()]
+                for k in [0u32, 8, 16, 24] { assert (got >> k & 255).to_i32() - (wanted >> k & 255).to_i32() is -1 | 0 | 1 }
+            } }
+            c.open(24, 24)
+            c.wipe(Box.new(0, 0, 24, 24))
+            for y in 0..4 { for x in 0..4 { c.image(Box.new(0, 0, w, h), Box.new(x.to_i32() * 6, y.to_i32() * 6, 6, 6), pic, 255) } }
+            assert c.picture().pixels == whole.pixels
+        }
+    } }
+}
+
+test "a floating panel only reuses glass with the same tint, grain and sampled rectangle, also while it slides there" {
+    let at = Box.new(12, 14, 320, 230)
+    let box = Box.new(16, 16, 288, 198)
+    let dark = Glass { light: 36.0, solid: 0.82, grey: 0.84 }
+    let c = Command { shape: .Glass { radius: 8.0, glass: dark, down: 0 }, at: box, seen: box, color: 0 }
+    let sheet = Sheet { at, commands: [c] }
+    let layer = Layer { window: win.Float { hwnd: 0 }, at, source: sheet.source() }
+    assert layer.fits(sheet)
+    sheet.commands[0].shape = .Glass { radius: 8.0, glass: Glass { light: 248.0, ..dark }, down: 0 }
+    assert !layer.fits(sheet)
+    sheet.commands[0].shape = .Glass { radius: 8.0, glass: Glass { grain: false, ..dark }, down: 0 }
+    assert !layer.fits(sheet)
+    sheet.commands[0].shape = .Glass { radius: 8.0, glass: Glass { veil: .Some(12), ..dark }, down: 0 }
+    assert !layer.fits(sheet)
+    sheet.commands[0] = c
+    sheet.commands[0].at.l += 1
+    assert !layer.fits(sheet)
+    sheet.commands[0] = Command { shape: .Glass { radius: 8.0, glass: dark, down: 5 }, at: box.moved(0, -5), ..c }
+    assert layer.fits(sheet)
+    sheet.commands[0] = c
+    sheet.at.t += 1
+    assert !layer.fits(sheet)
+    sheet.commands.clear()
+    assert !layer.fits(sheet)
+    layer.source = .None
+    assert layer.fits(sheet)
+}
+
+test "glass sees the window itself only where that hides what is behind it" {
+    provide { std.Unsafe } { provide { Gdi, Write, win.Sys, win.Ordinals } {
+        let p: Pane<u32> = Pane.new([])
+        let _ = p.render(6, 2, { mut p =>
+            p.fill(rect(0.0, 0.0, 2.0, 2.0), 0xFF102030)
+            p.fill(rect(2.0, 0.0, 2.0, 2.0), 0xFF405060)
+        })
+        let picture = p.below(Box.new(1, 0, 2, 2)) ?? win.Image { w: 0, h: 0, pixels: [] }
+        assert (picture.w, picture.h) == (2, 2) && picture.pixels == [0xFF102030, 0xFF405060, 0xFF102030, 0xFF405060]
+        assert p.below(Box.new(3, 0, 2, 2)).is_none()
+        assert p.below(Box.new(-1, 0, 2, 2)).is_none()
+        p.canvas.shut()
+    } }
+}
+
+test "a missing icon still has a width but no usable glyph" {
+    provide { std.Unsafe } { provide { Gdi, Write, win.Sys, win.Ordinals } {
+        let p: Pane<u32> = Pane.new([Face { family: "Segoe Fluent Icons" }])
+        let font = Font { face: 0, size: 20.0 }
+        assert p.letters.has_glyph("\u{E713}", font)
+        assert !p.letters.has_glyph("", font)
+        assert !p.letters.has_glyph("\u{E713}\u{E713}", font)
+        assert p.width("\u{378}", font) > 0.0
+        assert !p.letters.has_glyph("\u{378}", font)
+    } }
+}
+
+test "a click in a scrolled field lands between whole characters at any scale" {
+    provide { std.Unsafe } { provide { Gdi, Write, win.Sys, win.Ordinals } {
+        let p: Pane<u32> = Pane.new([Face { family: "Segoe UI" }])
+        let font = Font { face: 0, size: 14.0 }
+        let f = Field.new()
+        f.point(mut p, font, 100.0, false)
+        assert f.caret == 0
+        let prefix = "A🐧e\u{301}"
+        for scale in [1.0f32, 1.5, 2.0] {
+            p.scale = scale
+            p.letters.trim(scale)
+            f.replace_all("${prefix}x")
+            f.fit(mut p, 16.0, font)
+            let end = f.cursor(mut p, font)
+            let x = end - p.width("x", font)
+            f.point(mut p, font, x, true)
+            assert f.caret == prefix.len() && f.anchor == f.text.len()
+            f.point(mut p, font, end + 80.0, false)
+            assert f.caret == f.text.len() && f.anchor == f.caret
+        }
+    } }
+}
+
+test "a line of a classic font is as high as GDI makes it" {
+    provide { std.Unsafe } { provide { Gdi, Write, win.Sys, win.Ordinals } {
+        let p: Pane<u32> = Pane.new([Face { family: "Segoe UI", kind: .Classic }])
+        for (scale, height) in [(1.0f32, 15.0f32), (1.25, 16.0), (1.5, 25.0 / 1.5)] {
+            p.letters.trim(scale)
+            assert p.letters.height(Font { face: 0, size: 12.0 }) == height
+        }
+    } }
+}
+
+test "letters keep their shape on a display with another scale" {
+    provide { std.Unsafe } { provide { Gdi, Write, win.Sys, win.Ordinals } {
+        let l = Letters.new([Face { family: "Segoe UI Variable" }], 0)
+        for size in [6.0f32, 12.0, 14.0, 28.0, 40.0] {
+            let font = Font { face: 0, size }
+            l.trim(1.0)
+            let w = l.width("Windows (CRLF)", font)
+            for scale in [1.25f32, 1.5, 2.0] {
+                l.trim(scale)
+                assert std.f32.abs(l.width("Windows (CRLF)", font) - w) < 0.01
+            }
+        }
+    } }
+}
+
+test "a sign is whole at any scale" {
+    provide { std.Unsafe } { provide { Gdi, Write, win.Sys, win.Ordinals } {
+        let p: Pane<u32> = Pane.new([Face { family: "Segoe Fluent Icons" }])
+        for scale in [1.0f32, 1.25, 1.5, 1.75] {
+            for y in 0..8u64 {
+                p.letters.trim(scale)
+                p.scale = scale
+                p.commands.clear()
+                p.clip = Box.new(0, 0, 60, 60)
+                p.text("\u{F0E2}", Font { face: 0, size: 14.0 }, 0xFFFFFFFF, rect(4.0, y.to_f32(), 14.0, 14.0))
+                assert p.commands[0].seen.h() >= std.f32.ceil(14.0 * scale).to_i32()
+            }
+        }
+    } }
+}
+
+test "a word can follow the last fragment of a long label on the same line" {
+    provide { std.Unsafe } { provide { Gdi, Write, win.Sys, win.Ordinals } {
+        let p: Pane<u32> = Pane.new([Face { family: "Consolas" }])
+        let font = Font { face: 0, size: 14.0 }
+        let w = p.width("ÄÄÄÄ", font) + 0.1
+        let lines = p.lines("ÄÄÄÄÄÄ B", font, w, 3)
+        assert lines.len() == 2 && lines[0] == "ÄÄÄÄ" && lines[1] == "ÄÄ B"
+        let hard = p.lines("ÄÄÄÄÄÄ\nB", font, w, 3)
+        assert hard.len() == 3 && hard[1] == "ÄÄ" && hard[2] == "B"
+        let short = p.lines("ÄÄÄÄÄÄ B C", font, w, 2)
+        assert short.len() == 2 && short[1] == "ÄÄ B C"
+        let parts = p.wrap("a//b/c 1/2-3", font, w)
+        assert parts.len() == 4 && parts[0] == "a//" && parts[1] == "b/c" && parts[2] == "1/2-" && parts[3] == "3"
+    } }
+}
+
+test "a paint clip leaves hit targets and automation bounds whole" {
+    provide { std.Unsafe } { provide { Gdi, Write, win.Sys, win.Ordinals } {
+        let p: Pane<u32> = Pane.new([])
+        p.reading = true
+        let pic = p.render(6, 1, { mut p =>
+            p.fill(rect(0.0, 0.0, 1.0, 1.0), 0xFF000000)
+            p.paint_within(rect(3.0, 0.0, 3.0, 1.0), { mut p =>
+                let at = rect(1.0, 0.0, 4.0, 1.0)
+                p.fill(rect(0.0, 0.0, 2.0, 1.0), 0xFFFF0000)
+                p.fill(at, 0xFFFFFFFF)
+                let _ = p.spot(at, 1)
+                p.element(at, win.Control { role: .Text, name: "One" })
+            })
+        })
+        let box = Box.new(1, 0, 4, 1)
+        assert pic.pixels == [0xFF000000, 0, 0, 0xFFFFFFFF, 0xFFFFFFFF, 0]
+        assert p.place(1) == .Some(p.points(box))
+        assert p.reader.regions.len() == 2 && p.reader.regions[0].at == box && p.reader.regions[1].at == box
+    } }
+}
+
+test "a border paints each pixel once, even when clipped or too narrow for a hole" {
+    provide { std.Unsafe } { provide { Gdi, Write, win.Sys, win.Ordinals } {
+        let p: Pane<u32> = Pane.new([])
+        let pic = p.render(3, 3, { mut p => p.ring(rect(-1.0, -1.0, 5.0, 5.0), 0.0, 0x80FFFFFF, 2.0) })
+        let edge = pic.pixels[0]
+        assert edge >> 24 == 128
+        assert pic.pixels == [edge, edge, edge, edge, 0, edge, edge, edge, edge]
+        let bar = rect(0.0, 0.0, 3.0, 9.0)
+        let filled = p.render(3, 9, { mut p => p.round(bar, 2.0, 0x80FFFFFF) })
+        let outlined = p.render(3, 9, { mut p => p.ring(bar, 2.0, 0x80FFFFFF, 2.0) })
+        assert outlined.pixels == filled.pixels
+    } }
+}
+
+test "a large ring follows the circle between its cardinal points, even when clipped" {
+    provide { std.Unsafe } { provide { Gdi, Write, win.Sys, win.Ordinals } {
+        let p: Pane<u32> = Pane.new([])
+        let at = rect(0.0, 0.0, 200.0, 200.0)
+        let pic = p.render(200, 200, { mut p => p.ring(at, 100.0, 0xFFFFFFFF, 5.0) })
+        assert pic.pixels[80 * 200 + 197] == 0xFFFFFFFF
+        assert pic.pixels[80 * 200 + 191] == 0 && pic.pixels[80 * 200 + 199] == 0
+        let part = p.render(200, 200, { mut p =>
+            for x in [0.0f32, 63.0, 126.0, 189.0] {
+                p.within(rect(x, 0.0, 63.0, 200.0), { mut p => p.ring(at, 100.0, 0xFFFFFFFF, 5.0) })
+            }
+        })
+        assert pic.pixels == part.pixels
+    } }
+}
+
+test "overlapping polygons share a clipped span under one winding rule and leave a hole under the other" {
+    provide { std.Unsafe } { provide { Gdi, win.Sys } {
+        let c = Canvas.new()
+        defer { c.shut(); let _ = win.Sys.delete_dc(c.dc) }
+        c.open(14, 4)
+        let points: [f32; 16] = [-1.0, 0.0, 15.0, 0.0, 15.0, 4.0, -1.0, 4.0, 3.5, 1.0, 9.5, 1.0, 9.5, 3.0, 3.5, 3.0]
+        let sums: Vec<f32> = []
+        for rule in [FillRule.Nonzero, FillRule.EvenOdd] {
+            c.wipe(Box.new(0, 0, 14, 4))
+            c.shape(points, 4, Box.new(1, 0, 12, 4), 0x80FFFFFF, mut sums, rule)
+            let image = c.picture()
+            for i in 0..56u64 {
+                let x = i % 14
+                let hole = rule == .EvenOdd && (i / 14 == 1 || i / 14 == 2)
+                let expected = if x == 0 || x == 13 || hole && x > 3 && x < 9 { 0u32 }
+                    else if hole && (x == 3 || x == 9) { 0x40404040 } else { 0x80808080 }
+                assert image.pixels[i] == expected
+            }
+        }
+    } }
+}
+
+test "two overlapping cutouts in a shade stay clear where they overlap" {
+    provide { std.Unsafe } { provide { Gdi, win.Sys } {
+        let c = Canvas.new()
+        defer { c.shut(); let _ = win.Sys.delete_dc(c.dc) }
+        c.open(8, 1)
+        let points: [f32; 24] = [
+            0.0, 0.0, 0.0, 1.0, 8.0, 1.0, 8.0, 0.0
+            1.5, 0.0, 5.0, 0.0, 5.0, 1.0, 1.5, 1.0
+            3.0, 0.0, 7.0, 0.0, 7.0, 1.0, 3.0, 1.0
+        ]
+        let sums: Vec<f32> = []
+        c.wipe(Box.new(0, 0, 8, 1))
+        c.shape(points, 4, Box.new(0, 0, 8, 1), 0x80FFFFFF, mut sums, .Positive)
+        assert c.picture().pixels == [0x80808080, 0x40404040, 0, 0, 0, 0, 0, 0x80808080]
+    } }
+}
+
+test "a saved selection keeps its own coordinates and empty pixels" {
+    provide { std.Unsafe } { provide { Gdi, Write, win.Sys, win.Ordinals } {
+        let p: Pane<u32> = Pane.new([])
+        p.keep(1, win.Image { w: 2, h: 2, pixels: [0xFF112233, 0xFF123456, 0, 0xFF996644] })
+        let out = p.render(1, 3, { mut p =>
+            p.image(1, Rect { x: -1.0, y: 1.0, w: 2.0, h: 2.0 })
+            p.fill(Rect { x: 0.0, y: 2.0, w: 1.0, h: 1.0 }, 0xFFFF0000)
+        })
+        assert out.pixels == [0, 0xFF123456, 0xFFFF0000]
+        let crop = p.render(1, 2, { mut p => p.image(1, rect(-1.0, 0.0, 2.0, 2.0)) })
+        assert crop.pixels == [0xFF123456, 0xFF996644]
+        let clear = p.render(2, 1, { mut p => p.image(1, rect(0.0, -1.0, 2.0, 2.0)) })
+        assert clear.pixels == [0, 0xFF996644]
+        if p.kept(1) is .Some(i) { assert i.pixels[2] == 0 } else { assert false }
+        let source = p.take(1) ?? { assert false; return }
+        assert source.pixels[3] == 0xFF996644
+        assert p.kept(1).is_none()
+    } }
+}
+
+test "what is drawn on another size stays in the middle and is clicked as before" {
+    provide { std.Unsafe } { provide { Gdi, Write, win.Sys, win.Ordinals } {
+        let p: Pane<u32> = Pane.new([])
+        let small = p.render(12, 12, { mut p =>
+            let at = rect(1.0, 1.0, 10.0, 10.0)
+            p.sized(at, 0.8, { mut p =>
+                let _ = p.spot(at, 1)
+                p.fill(at, 0xFFFF0000)
+            })
+        })
+        for y in 0..12u64 { for x in 0..12u64 {
+            assert small.pixels[y * 12 + x] == if x >= 2 && x < 10 && y >= 2 && y < 10 { 0xFFFF0000u32 } else { 0 }
+        } }
+        assert p.spots[0].hit == Box.new(1, 1, 10, 10)
+    } }
+}
+
+test "a layer turns about its centre before clipping, including pixels outside the old bounds" {
+    provide { std.Unsafe } { provide { Gdi, Write, win.Sys, win.Ordinals } {
+        let p: Pane<u32> = Pane.new([])
+        let colors = [0xFFFF0000u32, 0xFF00FF00, 0xFF0000FF]
+        p.keep(1, win.Image { w: 3, h: 1, pixels: colors.to_vec() })
+        let at = rect(2.0, 3.0, 3.0, 1.0)
+        let strip = rect(0.0, 0.0, 3.0, 1.0)
+        let plain = p.render(7, 7, { mut p => p.layer(at, 1.0, { mut p => p.image(1, strip) }) })
+        let direct = p.render(7, 7, { mut p => p.image(1, at) })
+        assert plain.pixels == direct.pixels
+        let turn = 1.57079633f32
+        let cw = p.render(7, 7, { mut p => p.layer(at, 1.0, { mut p => p.image(1, strip) }, 1.0, turn) })
+        let ccw = p.render(7, 7, { mut p => p.layer(at, 1.0, { mut p => p.image(1, strip) }, 1.0, -turn) })
+        let cut = p.render(7, 7, { mut p =>
+            p.within(rect(3.0, 2.0, 1.0, 1.0), { mut p => p.layer(at, 1.0, { mut p => p.image(1, strip) }, 1.0, turn) })
+        })
+        for i in 0..49u64 {
+            let column = i == 17 || i == 24 || i == 31
+            assert cw.pixels[i] == if column { colors[(i - 17) / 7] } else { 0 }
+            assert ccw.pixels[i] == if column { colors[(31 - i) / 7] } else { 0 }
+            assert cut.pixels[i] == if i == 17 { colors[0] } else { 0 }
+        }
+    } }
+}
+
+test "emoji are drawn in their colours, and letters in that of the text" {
+    provide { std.Unsafe } { provide { Gdi, Write, win.Sys, win.Ordinals } {
+        let p: Pane<u32> = Pane.new([Face { family: "Segoe UI" }])
+        for (text, colored) in [("\u{1F600}", true), ("a", false)] {
+            let out = p.render(40, 40, { mut p => p.text(text, Font { face: 0, size: 20.0 }, 0xFF000000, rect(0.0, 0.0, 40.0, 40.0)) })
+            assert out.pixels.any({ it => it != 0 })
+            assert out.pixels.any({ it => it >> 16 & 0xFF != it & 0xFF }) == colored
+        }
+    } }
+}
+
+test "a picture is as wide as in RichEdit at any size" {
+    provide { std.Unsafe } { provide { win.Sys, win.Ordinals, Gdi, Write } {
+        let l = Letters.new([Face { family: "Segoe UI Emoji", kind: .Sharp, exact: true }], 0)
+        for (zoom, w) in [(1.0f32, 21.0f32), (1.2, 24.0), (1.4, 28.0), (1.6, 33.0), (1.8, 37.0), (2.0, 40.0), (2.3, 47.0)] { assert l.width("😀", Font { face: 0, size: 44.0 / 3.0 * zoom }) == w }
+    } }
+}
+
+test "letters that stand alone are where DirectWrite puts them in a text" {
+    provide { std.Unsafe } { provide { Gdi, Write, win.Sys, win.Ordinals } {
+        let p: Pane<u32> = Pane.new([Face { family: "Consolas", kind: .Sharp }])
+        let l = p.letters
+        l.trim(1.0)
+        let font = Font { face: 0, size: 14.0 }
+        for text in ["„Das – ein ‚Tag‘…“ für 5 €", "東京都は、日本の首都です。ア「ー」っ한글（é）！", "Привет, α → ✓ ☀🐧😀 2?"] {
+            let units = std.utf16.utf8_to_utf16(text)
+            let (own, all) = (l.sharp_run(text, font), l.lay_out(units, font))
+            let run = l.runs[own.to_u64()]
+            assert run.n == all.n && run.w == all.w && l.reach(text, font) == l.reach_of(units, font)
+            for i in 0..run.n.to_u64() { assert l.glyphs[run.first.to_u64() + i] == l.glyphs[all.first.to_u64() + i] }
+        }
+    } }
+}
+
+test "rows of letters at whole pixels are as high as RichEdit's on displays with another scale" {
+    provide { std.Unsafe } { provide { Gdi, Write, win.Sys, win.Ordinals } {
+        let l = Letters.new([Face { family: "Consolas", kind: .Sharp }], 0)
+        for (scale, size, high) in [(1.0f32, 22.0f32, 26.0f32), (1.0, 44.0, 51.0), (1.25, 18.0, 22.0), (1.5, 22.0, 25.0), (1.5, 33.0, 39.0), (1.5, 44.0, 52.0), (1.5, 46.0, 53.0), (1.5, 57.0, 67.0), (1.5, 62.0, 72.0)] {
+            l.trim(scale)
+            let i = l.alphabet(Font { face: 0, size: size / scale })
+            assert l.alphabets[i].up + l.alphabets[i].down == high
+        }
+    } }
+}
+
+test "a shadow leaves out what lies inside the line round its box" {
+    provide { std.Unsafe } { provide { Gdi, Write, win.Sys, win.Ordinals } {
+        let p: Pane<u32> = Pane.new([])
+        let pic = p.render(40, 40, { mut p => p.shadow(rect(8.0, 8.0, 24.0, 20.0), 8.0, 10.0, 8.0, 0.5) })
+        for (x, y, painted) in [(10u64, 18u64, false), (12, 11, false), (20, 26, false), (8, 18, true), (20, 30, true)] {
+            assert (pic.pixels[y * 40 + x] != 0) == painted
+        }
+    } }
+}
+
+test "a wave goes on where the one before it ends" {
+    provide { std.Unsafe } { provide { Gdi, win.Sys } {
+        let c = Canvas.new()
+        defer { c.shut(); let _ = win.Sys.delete_dc(c.dc) }
+        c.open(8, 4)
+        for (shift, rows) in [(0u8, ["  ..  ", " .##..", "##..##", "..  .."]), (1, [" ..  .", ".##..#", "#..##.", "   .. "]), (2, ["..  ..", "##..##", " .##..", "  ..  "]), (3, ["   .. ", "#..##.", ".##..#", " ..  ."])] {
+            c.wipe(Box.new(0, 0, c.w, c.h))
+            let at = Box.new(0, 0, 7, 4)
+            c.wave(at, at, 0xFFFFFFFF, shift, 2)
+            for y in 0..4u64 {
+                let seen = ""
+                for x in 1..7u64 { seen.push(match c.line(y.to_i32()).get(x) & 255 { v if v < 40 => " ", v if v < 120 => ".", _ => "#" }) }
+                assert seen == rows[y]
+            }
+        }
+    } }
+}
+
+test "a contrast theme keeps its own colours, turns the others and shows text on what is selected" {
+    let c = Contrast { window: 0xFF000000, text: 0xFFFFFFFF, mark: 0xFFD6B4FD, mark_text: 0xFF2B2B2B, face: 0xFF000000, button: 0xFFFFEE32, grey: 0xFFA6A6A6, link: 0xFF8080FF, title: 0xFF010101 }
+    let row = Box { l: 0, t: 0, r: 100, b: 20 }
+    let ground = Command { shape: .Fill, at: row.grown(5), seen: row.grown(5), color: c.window }
+    let selected = Command { shape: .Fill, at: row, seen: row, color: c.mark }
+    // A tint goes, a surface becomes that of the window, and a line stands out.
+    assert c.turned(.Fill, row, 0x0F000000, [ground]) == .None
+    assert c.turned(.Fill, row, 0xFF272727, [ground]) == .Some(c.window)
+    assert c.turned(.Fill, row, c.mark, [ground]) == .Some(c.mark)
+    assert c.turned(.Fill, Box { b: 1, ..row }, 0x15FFFFFF, [ground]) == .Some(c.text)
+    let ring = Shape.Round { radius: 4.0, thick: 1 }
+    assert c.turned(ring, row, 0xFF757575, [ground]) == .Some(c.text) && c.turned(ring, row, 0x5DFFFFFF, [ground]) == .Some(c.grey)
+    // One around what is selected isn't on it.
+    assert c.turned(ring, row, c.button, [ground, selected]) == .Some(c.button)
+    assert c.turned(ring, row.grown(-2), c.button, [ground, selected]) == .Some(c.mark_text)
+    // A sign may have two layers, and a bar beside what is selected may lie on it.
+    let sign = Command { shape: .Edges { first: 0, n: 0, corners: 0, rule: .Nonzero, filled: true }, color: c.text, ..ground }
+    assert c.turned(.Fill, Box { l: 45, r: 55, ..row }, c.text, [ground, sign]) == .Some(c.text)
+    assert c.turned(.Fill, Box { r: 3, ..row }, c.mark, [ground, selected]) == .Some(c.mark_text)
+    // Where nothing was drawn is the title bar.
+    assert c.turned(ring, row.moved(0, 20), 0xFF757575, [ground]) == .Some(c.title)
+}
+
+priv fn Contrast.turned(c: Contrast, shape: Shape, at: Box, color: u32, under: [Command]) -> Option<u32> {
+    let it = c.turn(Command { shape, at, seen: at, color }, under, 1.0) ?? { return .None }
+    .Some(it.color)
+}

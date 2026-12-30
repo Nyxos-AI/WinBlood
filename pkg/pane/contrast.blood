@@ -1,0 +1,76 @@
+/// What is drawn while Windows has a contrast theme, whose few colours stand for all others.
+namespace pane
+
+/// `mark` is behind what is selected, `face` and `button` are for buttons, `grey` is for what can't be used, `title` for text on the title bar as Windows paints it.
+@derive(Copy, Eq)
+pub struct Contrast { window: u32, text: u32, mark: u32, mark_text: u32, face: u32, button: u32, grey: u32, link: u32, title: u32 }
+
+/// The colours of the contrast theme, if one is on, for a window that is `active` or not.
+pub fn Contrast.now(active: bool = true) -> Option<Contrast> needs { win.Sys } {
+    let on: [u32; 4] = [16, 0, 0, 0]
+    if win.Sys.setting(0x42, 16, mut on, 0) == 0 || on[1] & 1 == 0 { return .None }
+    .Some(Contrast { window: system(5), text: system(8), mark: system(13), mark_text: system(14), face: system(15), button: system(18), grey: system(17), link: system(26), title: system(if active { 9 } else { 19 }) })
+}
+
+priv fn system(n: i32) -> u32 needs { win.Sys } {
+    let c = win.Sys.system_color(n)
+    0xFF000000 | (c & 0xFF) << 16 | c & 0xFF00 | c >> 16 & 0xFF
+}
+
+/// Whether text and lines are light.
+pub fn Contrast.dark(c: Contrast) -> bool { (c.window >> 16 & 255) + (c.window >> 8 & 255) + (c.window & 255) < 384 }
+
+priv fn Contrast.has(c: Contrast, color: u32) -> bool {
+    color == c.window || color == c.text || color == c.mark || color == c.mark_text || color == c.face || color == c.button || color == c.grey || color == c.link
+}
+
+/// The colour of a filled area. A large one becomes a surface unless it only tinted what is behind it, a small one is a sign and a narrow one a line, which stand out like text.
+fn Contrast.area(c: Contrast, color: u32, at: Box, scale: f32) -> Option<u32> {
+    let (short, long) = (std.num.min(at.w(), at.h()), std.num.max(at.w(), at.h()))
+    if color >> 24 == 0 { return .None }
+    if c.has(color) || at.narrow(scale) { return .Some(color) }
+    if color >> 24 <= 128 { return .None }
+    .Some(if long <= win.px(20.0, scale) || short <= win.px(8.0, scale) { color } else { c.window })
+}
+
+/// The colour of a text or line on a surface, whose own colour stays if it is one of the theme.
+priv fn Contrast.ink(c: Contrast, color: u32, on: Option<u32>) -> u32 {
+    let on = on ?? { return c.title }
+    if on == c.mark { return c.mark_text }
+    if on == c.text { return c.window }
+    if on == c.mark_text && on != c.window && on != c.face { return c.mark }
+    if c.has(color) { color } else if color >> 24 is 0x5C | 0x5D { c.grey } else { c.text }
+}
+
+/// Whether a filled area is only a line.
+priv fn Box.narrow(b: Box, scale: f32) -> bool { std.num.min(b.w(), b.h()) <= win.px(4.0, scale) }
+
+/// The same command as it is seen with the theme, above others.
+fn Contrast.turn(c: Contrast, it: Command, under: [Command], scale: f32) -> Option<Command> {
+    let color = match it.shape {
+        .Image { .. } | .Group { .. } | .Invert => return .Some(it)
+        .Shadow { .. } => return .None
+        .Glass { radius, .. } => return .Some(Command { shape: Shape.Round { radius, thick: 0 }, color: c.window, ..it })
+        .Fill | .Round { thick: 0, .. } | .Edges { filled: true, .. } => {
+            let color = c.area(it.color, it.at, scale)?
+            let on = c.behind(under, it, (it.at.l + it.at.r) / 2, scale)
+            // A line in the colour of what is chosen would get lost on it.
+            if c.has(color) && !(it.at.narrow(scale) && on == .Some(color)) { color } else { c.ink(color, on) }
+        }
+        .Text { x, .. } => c.ink(it.color, c.behind(under, it, std.num.clamp(x.to_i32() + 1, it.seen.l, it.seen.r - 1), scale))
+        _ => c.ink(it.color, c.behind(under, it, (it.at.l + it.at.r) / 2, scale))
+    }
+    .Some(Command { color, ..it })
+}
+
+/// The colour of the last surface below something at the place `x`, if there is one. Lines and shapes in the colour of text are signs, and what lies within an outline isn't below it.
+priv fn Contrast.behind(c: Contrast, under: [Command], above: Command, x: i32, scale: f32) -> Option<u32> {
+    let (y, outline) = ((above.at.t + above.at.b) / 2, above.shape is .Round { .. } && !(above.shape is .Round { thick: 0, .. }))
+    for i in 0..under.len {
+        let it = under[under.len - 1 - i]
+        let surface = it.shape is .Fill | .Round { thick: 0, .. } || it.shape is .Edges { filled: true, .. } && it.color != c.text
+        if !surface || it.color >> 24 != 255 || it.at.narrow(scale) || outline && it.at.meet(above.at) == it.at { continue }
+        if x >= it.seen.l && x < it.seen.r && y >= it.seen.t && y < it.seen.b { return .Some(it.color) }
+    }
+    .None
+}

@@ -1,0 +1,171 @@
+/// Acrylic: what lies behind a menu, a list or a bar, blurred and tinted as WinUI does it.
+namespace pane
+
+/// How bright the glass is, of 255, how much that replaces the brightness of what is behind it, how much colour it takes away, and whether it has a grain. For WinUI's brushes these are the brightness of their colour, their luminosity opacity and, if they are grey, their tint opacity.
+@derive(Copy, Eq)
+pub struct Glass {
+    light: f32
+    solid: f32
+    grey: f32 = 0.0
+    grain: bool = true
+    /// The brightness of what the glass sees where the window is translucent. Without one, Mica shines through it there.
+    base: Option<f32> = .None
+    /// How dark a shade over the window is that the glass doesn't see.
+    shade: f32 = 0.0
+    /// Web pages only lay a grey over what is behind them. How far they blur that, as a standard deviation in pixels.
+    veil: Option<i32> = .None
+}
+
+/// WinUI blurs with a standard deviation of 30 pixels, which three averages over so many to each side come close to.
+const REACH: i32 = 30
+
+/// How many pixels to each side make one to blur, which nobody sees after so wide a blur.
+const CELL: u64 = 4
+
+/// How opaque the noise is that makes the grain.
+const NOISE: f32 = 0.02
+
+/// The glass in front of a picture. Where a part of the window is translucent, Mica of a brightness of `mica` shines through.
+fn frost(behind: win.Image, g: Glass, mica: Option<f32> = .None) -> win.Image {
+    let (w, h) = (behind.w.to_u64(), behind.h.to_u64())
+    let reach = g.veil ?? REACH
+    let n = if reach < REACH { 1u64 } else { CELL }
+    let (columns, rows) = ((w + n - 1) / n, (h + n - 1) / n)
+    let base: Option<f32> = if g.base.is_some() { g.base } else { mica }
+    let clear: Option<f32> = if base.is_some() && behind.pixels.any({ p => p >> 24 != 255 }) { base } else { .None }
+    let through = clear.is_some() && g.base.is_none()
+    let parts: [Vec<f32>; 4] = [[], [], [], []]
+    let used = if clear.is_some() { 4u64 } else { 3 }
+    for k in 0..used {
+        let v = cells(behind, [16u32, 8, 0, 24][k], n, columns, rows)
+        for _ in 0u32..if reach > 0 { 3 } else { 0 } {
+            v = smear(v, columns, rows, reach / n.to_i32())
+            v = smear(v, rows, columns, reach / n.to_i32())
+        }
+        parts[k] = v
+    }
+    for i in 0..columns * rows {
+        let c = [parts[0][i], parts[1][i], parts[2][i]]
+        let light = if clear is .Some(l) { (1.0 - parts[3][i] / 255.0) * l } else { 0.0f32 }
+        for k in 0..3u64 { c[k] = std.num.min(c[k] / (1.0 - g.shade) + if through { 0.0 } else { light }, 255.0) }
+        if g.veil.is_some() {
+            for k in 0..3u64 { parts[k][i] = c[k] + (g.light - c[k]) * g.solid }
+            continue
+        }
+        let full = moved(c, g.light - brightness(c) - if through { light } else { 0.0 })
+        for k in 0..3u64 { c[k] += (full[k] - c[k]) * g.solid }
+        let grey = brightness(c)
+        for k in 0..3u64 { parts[k][i] = c[k] + (grey - c[k]) * g.grey }
+    }
+    let grain = g.grain && g.veil.is_none()
+    let places = [place(x, columns, n) for x in 0..w]
+    let lines: [Vec<f32>; 4] = [[], [], [], []]
+    let out: Vec<u32> = Vec.with_capacity(w * h)
+    for y in 0..h {
+        for k in 0..used { lines[k] = spread(parts[k], place(y, rows, n), places, columns) }
+        for x in 0..w {
+            let solid = if through { lines[3][x] } else { 255.0f32 }
+            let noise = 0.0f32
+            if grain {
+                let n = scatter(y * w + x)
+                noise = ((n & 255) + (n >> 8 & 255)).to_f32() / 2.0 - (1.0 - solid / 255.0) * (clear ?? 0.0)
+            }
+            let p = (solid + 0.5).to_u32()
+            for k in 0..3u64 {
+                let v = lines[k][x]
+                if grain { v += (noise - v) * NOISE }
+                p = p << 8 | std.num.clamp(v + 0.5, 0.0, 255.0).to_u32()
+            }
+            out.push(p)
+        }
+    }
+    win.Image { w: behind.w, h: behind.h, pixels: out }
+}
+
+priv fn brightness(c: [f32; 3]) -> f32 { 0.3 * c[0] + 0.59 * c[1] + 0.11 * c[2] }
+
+/// A colour made brighter, and paler where it would leave what can be shown.
+priv fn moved(c: [f32; 3], by: f32) -> [f32; 3] {
+    let out = [c[0] + by, c[1] + by, c[2] + by]
+    let l = brightness(out)
+    let low = std.num.min(out[0], std.num.min(out[1], out[2]))
+    let high = std.num.max(out[0], std.num.max(out[1], out[2]))
+    let keep = if low < 0.0 { l / (l - low) } else if high > 255.0 { (255.0 - l) / (high - l) } else { 1.0f32 }
+    [l + (out[0] - l) * keep, l + (out[1] - l) * keep, l + (out[2] - l) * keep]
+}
+
+@overflow(wrap)
+priv fn scatter(i: u64) -> u32 {
+    let a = (i + 1) * 0x9E3779B97F4A7C15
+    let b = (a ^ a >> 30) * 0xBF58476D1CE4E5B9
+    (b >> 40).to_u32()
+}
+
+/// One of the four parts of the colours, averaged over cells of `n` by `n` pixels, `columns` by `rows`.
+priv fn cells(behind: win.Image, part: u32, n: u64, columns: u64, rows: u64) -> Vec<f32> {
+    let (w, h) = (behind.w.to_u64(), behind.h.to_u64())
+    let out: Vec<f32> = Vec.with_capacity(columns * rows)
+    for row in 0..rows {
+        for column in 0..columns {
+            let sum = 0u32
+            let (left, top) = (column * n, row * n)
+            let (right, bottom) = (std.num.min(left + n, w), std.num.min(top + n, h))
+            for y in top..bottom { for x in left..right { sum += behind.pixels[y * w + x] >> part & 255 } }
+            out.push(sum.to_f32() / ((right - left) * (bottom - top)).to_f32())
+        }
+    }
+    out
+}
+
+/// The two of `count` cells of `n` pixels whose middles a pixel lies between, and how far on it is.
+priv fn place(at: u64, count: u64, n: u64) -> (u64, u64, f32) {
+    let on = 2 * at + 1 + n
+    let next = on / (2 * n)
+    (std.num.max(next, 1) - 1, std.num.min(next, count - 1), (on % (2 * n)).to_f32() / (2 * n).to_f32())
+}
+
+/// A line of a picture from its cells, `columns` in a row, with the place of the line and of each pixel in it between them.
+priv fn spread(v: Vec<f32>, line: (u64, u64, f32), places: Vec<(u64, u64, f32)>, columns: u64) -> Vec<f32> {
+    let (above, below, down) = line
+    let row = [v[above * columns + i] * (1.0 - down) + v[below * columns + i] * down for i in 0..columns]
+    [row[left] * (1.0 - on) + row[right] * on for (left, right, on) in places]
+}
+
+/// Averages each of `lines` lines of `n` values over its neighbours and turns lines into columns.
+priv fn smear(v: Vec<f32>, n: u64, lines: u64, reach: i32) -> Vec<f32> {
+    let out: Vec<f32> = Vec.filled(n * lines, 0.0)
+    let last = n.to_i32() - 1
+    for y in 0..lines {
+        let sum: f32 = 0.0
+        for i in -reach..reach + 1 { sum += v[y * n + std.num.clamp(i, 0, last).to_u64()] }
+        for x in 0..n {
+            out[x * lines + y] = sum / (2 * reach + 1).to_f32()
+            let i = x.to_i32()
+            sum += v[y * n + std.num.min(i + reach + 1, last).to_u64()] - v[y * n + std.num.max(i - reach, 0).to_u64()]
+        }
+    }
+    out
+}
+
+test "the glass of a web page lays its grey over the colours behind it" {
+    let behind = win.Image { w: 2, h: 1, pixels: [0xFF6464C8, 0xFFFF0000] }
+    let glass = frost(behind, Glass { light: 10.0, solid: 0.5, veil: .Some(0) })
+    assert glass.pixels == [0xFF373769, 0xFF850505]
+}
+
+test "acrylic gives the colours behind it its own brightness before it mixes both" {
+    let behind = win.Image { w: 1, h: 1, pixels: [0xFF4682B4] }
+    assert frost(behind, Glass { light: 252.0, solid: 0.85, grain: false }).pixels == [0xFFDFEAF4]
+}
+
+test "glass over a translucent page counts the Mica behind it and keeps the page's colour and opacity" {
+    let page = win.Image { w: 40, h: 20, pixels: Vec.filled(800, 0x80808078u32) }
+    let glass = Glass { light: 248.0, solid: 1.0, grey: 0.0, grain: false }
+    // 128 and half of 243 are 249, a bit less for the missing blue.
+    let made = frost(page, glass, .Some(243.0))
+    assert made.pixels.all({ p => p == 0x80808078 || p == 0x807F7F77 || p == 0x80818179 })
+    let opaque = frost(page, glass)
+    assert opaque.pixels.all({ p => p >> 24 == 255 && (p & 255) > 235 })
+    let based = frost(page, Glass { solid: 0.0, base: .Some(100.0), ..glass }, .Some(243.0))
+    assert based.pixels.all({ p => p == 0xFFB2B2AA || p == 0xFFB1B1A9 })
+}

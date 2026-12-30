@@ -1,0 +1,430 @@
+/// Names and roles for the frame being drawn. Only requested windows record them.
+namespace pane
+
+struct Region<S> {
+    at: Box
+    bounds: Option<win.Rect> = .None
+    /// Retained controls use their unclipped layout to find their parent.
+    layout: Option<Box> = .None
+    parent: u64 = 0
+    layer: u32
+    viewer: u32 = 0
+    view: [f32; 2] = [0.0; 2]
+    control: win.Control
+    id: Option<S> = .None
+    press: bool = false
+    words: str = ""
+    /// What explains it to the pointer, which names it if nothing else does.
+    hint: str = ""
+    story: u32 = 0
+}
+
+struct Caption { at: Box, layer: u32, text: str, font: Font, color: u32 }
+
+struct Marker<S> { id: Option<S>, key: u32, name: str, version: Option<u64> = .None }
+
+struct Reader<S> {
+    regions: Vec<Region<S>> = []
+    captions: Vec<Caption> = []
+    last: Vec<Marker<S>> = []
+    stories: Vec<win.Story> = []
+    requests: Vec<(S, win.TextRequest)> = []
+    next: u32 = 1
+    active: u32 = 0
+    viewer: u32 = 0
+}
+
+fn Reader.clear<S>(mut r: Reader<S>) {
+    r.regions.clear()
+    r.captions.clear()
+    r.stories.clear()
+    r.active = 0
+    r.viewer = 0
+}
+
+fn Reader.add<S: std.Copy + std.Storable>(mut r: Reader<S>, at: Box, layer: u32, move control: win.Control, id: Option<S> = .None, layout: Option<Box> = .None) {
+    // A named field or the page button at the end of a scroll bar can shrink to zero.
+    if at.is_empty() && layout.is_none() && (control.automation_id == "" || at.l > at.r || at.t > at.b) { return }
+    let visible = if layout.is_some() && at.is_empty() { Box.new(0, 0, 0, 0) } else { at }
+    r.regions.push(Region { at: visible, layout, layer, viewer: r.viewer, control: move control, id: id.clone() })
+}
+
+/// Which of the app's own buttons in the title bar this is.
+fn Region.title_button<S>(a: Region<S>) -> Option<u8> {
+    if a.id.is_some() { return .None }
+    for i in 0..3u8 { if a.control.automation_id == BUTTONS[i.to_u64()] { return .Some(i) } }
+    .None
+}
+
+
+/// A collapsed item can lie outside its parent or coincide with another row.
+fn Reader.node<S: std.Copy + std.Storable>(mut r: Reader<S>, at: Box, clip: Box, layer: u32, move control: win.Control, parent: u64, id: Option<S>, hidden: bool) -> u64 {
+    let hit = if hidden { Box.new(0, 0, 0, 0) } else { at.meet(clip) }
+    r.add(hit, layer, move control, id, .Some(at))
+    let i = r.regions.len() - 1
+    r.regions[i].bounds = .Some(at.pixels())
+    r.regions[i].parent = parent
+    i + 1
+}
+
+fn Reader.caption<S>(mut r: Reader<S>, at: Box, layer: u32, move text: str, font: Font = Font { face: 0, size: 14.0 }, color: u32 = 0xFF000000) {
+    if at.is_empty() { return }
+    // A symbol from an icon font has no spoken name.
+    if !speakable(text) { return }
+    r.captions.push(Caption { at, layer, text: move text, font, color })
+}
+
+priv fn speakable(text: str) -> bool {
+    for c in text.chars() {
+        if c > 32 && (c < 0xE000 || c > 0xF8FF && c < 0xF0000) { return true }
+    }
+    false
+}
+
+fn Reader.spot<S: std.Copy + std.Eq + std.Storable>(r: Reader<S>, id: S) -> Option<u64> {
+    let i = r.regions.len()
+    while i > 0 {
+        i -= 1
+        if r.regions[i].id == .Some(id) { return .Some(i) }
+    }
+    .None
+}
+
+priv fn Box.includes(b: Box, word: Box) -> bool {
+    let (x, y) = ((word.l + word.r) / 2, (word.t + word.b) / 2)
+    x >= b.l && x < b.r && y >= b.t && y < b.b
+}
+
+priv fn Region.container<S>(r: Region<S>) -> bool {
+    r.control.role is .Group | .Window | .Dialog | .ToolTip | .Menu | .Pane | .List | .Tree | .TabList | .StatusBar | .DataItem | .Spinner | .Calendar | .Custom | .AppBar | .DataGrid | .Header | .ScrollBar | .TreeItem
+}
+
+fn Reader.at<S>(r: Reader<S>, b: Box, layer: u32) -> Option<u64> {
+    let i = r.regions.len()
+    while i > 0 {
+        i -= 1
+        let a = r.regions[i]
+        if a.layer == layer && a.at.includes(b) && !a.container() { return .Some(i) }
+    }
+    .None
+}
+
+/// Reuse each key once. Named controls keep their identity when disabled and
+/// a repeated spot can represent several distinct rectangles.
+priv fn Reader.identify<S: std.Copy + std.Eq + std.Storable>(mut r: Reader<S>) {
+    let keys = Vec.with_capacity<Marker<S>>(r.regions.len())
+    for i in 0..r.regions.len() {
+        let a = r.regions[i]
+        let id = a.id.clone()
+        let name = a.control.automation_id
+        let k = i
+        if k >= r.last.len() || !r.last[k].matches(id, name) {
+            k = 0
+            while k < r.last.len() && !r.last[k].matches(id, name) { k += 1 }
+        }
+        let key = if k < r.last.len() {
+            let found = r.last[k].key
+            r.last[k].key = 0
+            found
+        } else {
+            r.next += 1
+            r.next - 1
+        }
+        let version: Option<u64> = if a.story == 0 { .None } else { .Some(r.stories[a.story.to_u64() - 1].version) }
+        keys.push(Marker { id, key, name: name.clone(), version })
+    }
+    // What a dialog covers is the same as before when it closes.
+    if r.regions.any({ a => a.control.role == .Dialog }) { for m in r.last { if m.key != 0 { keys.push(m.clone()) } } }
+    r.last = move keys
+}
+
+priv fn Marker.matches<S: std.Copy + std.Eq>(m: Marker<S>, id: Option<S>, name: str) -> bool {
+    m.key != 0 && m.name == name && (m.id == id || name != "" && (m.id.is_none() || id.is_none()))
+}
+
+fn Reader.attach<S>(mut r: Reader<S>, i: u64, move story: win.Story) {
+    let slot = r.regions[i].story
+    if slot == 0 {
+        r.stories.push(move story)
+        r.regions[i].story = r.stories.len().to_u32()
+    } else { r.stories[slot.to_u64() - 1] = move story }
+}
+
+priv fn Caption.story(c: Caption, faces: [Face]) -> win.Story {
+    let face = faces[c.font.face.to_u64()]
+    let style = win.TextStyle { size: c.font.size.to_f64(), weight: face.weight, italic: face.italic, color: c.color }
+    let at = c.at.pixels()
+    let row = win.TextRow { from: 0, to: std.utf16.utf8_to_utf16(c.text).len().to_u32(), at }
+    win.Story { family: face.family.clone(), style, rows: [row] }
+}
+
+priv fn Reader.labels<S>(mut r: Reader<S>, faces: [Face]) {
+    let other: Vec<Region<S>> = []
+    for c in r.captions {
+        if r.at(c.at, c.layer) is .Some(i) {
+            if r.regions[i].control.role == .Text && r.regions[i].control.name == c.text && r.regions[i].story == 0 && c.font.face.to_u64() < faces.len {
+                r.stories.push(c.story(faces))
+                r.regions[i].story = r.stories.len().to_u32()
+            }
+            if r.regions[i].control.name != "" { continue }
+            if r.regions[i].words != "" { r.regions[i].words.push(" ") }
+            r.regions[i].words.push(c.text)
+        } else {
+            let story = 0u32
+            if c.font.face.to_u64() < faces.len { r.stories.push(c.story(faces)); story = r.stories.len().to_u32() }
+            other.push(Region { at: c.at, layer: c.layer, story, control: win.Control { role: .Text, name: c.text.clone() } })
+        }
+    }
+    for item in move other { r.regions.push(move item) }
+    for a in mut r.regions {
+        if a.control.name == "" {
+            a.control.name = if a.words != "" { a.words.clone() } else { a.hint.clone() }
+        }
+    }
+}
+
+priv fn Reader.elements<S: std.Copy + std.Eq + std.Storable>(r: Reader<S>, focus: Option<S>, layer: u32) -> Vec<win.Element> {
+    let out = Vec.with_capacity<win.Element>(if layer == 0 { r.regions.len() } else { 0 })
+    let parents: Vec<u64> = []
+    let positions = Vec.filled(r.regions.len() + 1, 0u32)
+    for i in 0..r.regions.len() {
+        let a = r.regions[i]
+        if a.layer != layer { continue }
+        let parent = if a.parent <= i { positions[a.parent] } else { 0u32 }
+        let n = parents.len()
+        while parent == 0 && n > 0 {
+            n -= 1
+            let j = parents[n]
+            let outer = r.regions[j]
+            // An offscreen row has an empty hit box at (0, 0), often in an unrelated pane.
+            let inside = if a.viewer != outer.viewer { a.viewer == j.to_u32() + 1 }
+                else if outer.at.is_empty() && !a.at.is_empty() { false }
+                else if a.layout is .Some(item) && outer.layout is .Some(area) { area.includes(item) }
+                else { outer.at.includes(a.at) }
+            if inside { parent = positions[j + 1] }
+        }
+        let b = a.at
+        let at = b.pixels()
+        let key = r.last[i].key
+        let focused = if r.active != 0 { r.active == i.to_u32() + 1 } else { focus.is_some() && focus == r.last[i].id }
+        let action = a.id.is_some() || a.title_button().is_some() || a.control.disabled && !(a.control.role is .Text | .Image | .Group | .Pane)
+        let offscreen = a.layout.is_some() && b.is_empty()
+        let scroll = [win.ScrollAxis { view: a.view[0] }, win.ScrollAxis { view: a.view[1] }]
+        if a.control.role == .ScrollBar {
+            // A bar may be drawn just outside the viewer's clip or have faded to zero size.
+            let viewer = if a.viewer != 0 { positions[a.viewer.to_u64()] } else { parent }
+            let axis = if a.control.automation_id == "HorizontalScrollBar" { 0u64 } else { 1u64 }
+            while viewer != 0 {
+                let row = viewer.to_u64() - 1
+                if out[row].scroll[axis].view > 0.0 {
+                    out[row].scroll[axis].bar = out.len().to_u32() + 1
+                    break
+                }
+                viewer = out[row].parent
+            }
+        }
+        out.push(win.Element { at, offscreen, bounds: a.bounds, key, parent, focused, action, scroll, story: a.story, control: a.control.clone() })
+        positions[i + 1] = out.len().to_u32()
+        if a.container() || a.control.role is .ComboBox | .ListItem | .MenuItem | .SplitButton | .Tab | .Link | .CheckBox { parents.push(i) }
+    }
+    out
+}
+
+fn Reader.publish<S: std.Copy + std.Eq + std.Storable>(mut r: Reader<S>, w: win.Window, focus: Option<S>, layers: [Layer], faces: [Face]) needs { Ink } {
+    r.requests.clear()
+    r.labels(faces)
+    r.identify()
+    let menu = r.regions.any({ a => a.control.role == .Menu })
+    w.publish(r.elements(focus, 0), menu, r.stories)
+    for i in 0..layers.len {
+        let popup = layers[i].window
+        if popup.reading() { popup.publish(r.elements(focus, i.to_u32() + 1), r.stories) }
+    }
+    r.stories.clear()
+}
+
+test "a spot inherits its words or the tooltip of a glyph, with text outside it on its own" {
+    let r: Reader<u32> = Reader {}
+    let b = Box.new(2, 8, 100, 30)
+    let c = b.moved(0, 40)
+    let d = b.moved(0, 80)
+    r.add(b, 0, win.Control {}, .Some(8))
+    r.add(c, 0, win.Control {}, .Some(9))
+    r.regions[1].hint = "Add"
+    r.caption(b, 0, "One")
+    r.caption(b, 0, "word")
+    r.caption(c, 0, "\u{E710}")
+    r.caption(d, 0, "Heading")
+    r.labels([])
+    r.identify()
+    let nodes = r.elements(.Some(9), 0)
+    assert nodes.len() == 3 && nodes[0].control.name == "One word"
+    assert nodes[1].control.name == "Add" && nodes[1].focused
+    assert nodes[2].control.role == .Text && !nodes[2].action
+}
+
+test "a closed combo box contains its selected item and caption" {
+    let r: Reader<u32> = Reader {}
+    let label = Box.new(12, 6, 80, 19)
+    r.add(Box.new(0, 0, 130, 32), 0, win.Control { role: .ComboBox }, .Some(1))
+    r.add(label, 0, win.Control { role: .ListItem, selected: true }, .None)
+    r.add(label, 0, win.Control { role: .Text }, .None)
+    r.identify()
+    let items = r.elements(.None, 0)
+    assert items[1].parent == 1 && items[2].parent == 2
+}
+
+test "a scrolled row exposes its full bounds without extending its hit area into another pane" {
+    let r: Reader<u32> = Reader {}
+    let bounds = win.Rect { left: 56, top: 136, right: 328, bottom: 161 }
+    r.add(Box.new(161, 136, 167, 25), 0, win.Control { role: .HeaderItem }, .Some(1))
+    r.regions[0].bounds = .Some(bounds)
+    r.identify()
+    let items = r.elements(.Some(1), 0)
+    assert items[0].bounds == .Some(bounds) && items[0].at.left == 161 && items[0].focused
+}
+
+test "a viewer follows its own bars across clipping, hidden thumbs and nested viewers" {
+    let r: Reader<u32> = Reader {}
+    let view = Box.new(20, 40, 100, 220)
+    let inner = Box.new(21, 60, 75, 120)
+    let hidden = Box.new(21, 41, 0, 0)
+    r.add(view, 0, win.Control { role: .Pane }, .None, .Some(view))
+    r.regions[0].view = [50.0, 110.0]
+    r.viewer = 1
+    r.add(inner, 0, win.Control { role: .Pane }, .None, .Some(inner))
+    r.regions[1].view = [37.5, 60.0]
+    r.viewer = 2
+    r.add(inner, 0, win.Control { role: .ScrollBar, automation_id: "VerticalScrollBar" }, .Some(1))
+    r.viewer = 1
+    r.add(hidden, 0, win.Control { role: .ScrollBar, automation_id: "HorizontalScrollBar" }, .Some(2), .Some(hidden))
+    r.viewer = 0
+    r.add(hidden, 0, win.Control { role: .ScrollBar, automation_id: "VerticalScrollBar" }, .Some(3), .Some(hidden))
+    r.identify()
+    let rows = r.elements(.None, 0)
+    assert rows[0].scroll[0].bar == 4 && rows[0].scroll[1].bar == 5 && rows[0].scroll[1].view == 110.0
+    assert rows[1].scroll[0].bar == 0 && rows[1].scroll[1].bar == 3 && rows[1].scroll[0].view == 37.5
+    assert rows[3].offscreen && rows[4].offscreen
+}
+
+test "a viewer keeps the order of its groups even above and below the visible area" {
+    let r: Reader<u32> = Reader {}
+    let clip = Box.new(80, 10, 160, 40)
+    r.add(Box.new(0, 0, 80, 90), 0, win.Control { role: .Pane })
+    r.add(clip, 0, win.Control { role: .Pane }, .Some(1))
+    r.viewer = 2
+    for top in [-30i32, 10, 50] {
+        let row = Box.new(80, top, 160, 40)
+        r.add(row.meet(clip), 0, win.Control { role: .Group }, .None, .Some(row))
+        r.add(row.meet(clip), 0, win.Control { role: .Text }, .None, .Some(row))
+    }
+    // The last group scrolls beneath a fixed button in the same dialog.
+    let foot = Box.new(80, 50, 160, 40)
+    r.add(foot, 0, win.Control {}, .Some(2), .Some(foot))
+    r.viewer = 0
+    r.add(foot, 0, win.Control {})
+    r.identify()
+    let items = r.elements(.Some(1), 0)
+    assert items[1].focused && items[1].action
+    for i in [2u64, 4, 6] {
+        assert items[i].parent == 2 && items[i + 1].parent == i.to_u32() + 1
+        assert items[i].offscreen == (i != 4)
+    }
+    assert items[8].parent == 2 && items[9].parent == 0
+}
+
+test "retained rows keep their parent and identity when scrolled out of view" {
+    let r: Reader<u32> = Reader {}
+    let clip = Box.new(4, 8, 160, 80)
+    let list = Box.new(4, 8, 160, 240)
+    let row = Box.new(4, 112, 160, 40)
+    r.add(clip, 0, win.Control { role: .Tree }, .None, .Some(list))
+    r.add(row.meet(clip), 0, win.Control {}, .Some(1))
+    r.add(row.meet(clip), 0, win.Control { role: .TreeItem }, .Some(2), .Some(row))
+    r.add(row.meet(clip), 0, win.Control { role: .CheckBox }, .Some(3), .Some(row))
+    r.add(row.meet(clip), 0, win.Control { role: .Text }, .None, .Some(row))
+    r.add(row, 0, win.Control {}, .Some(4))
+    r.identify()
+    let items = r.elements(.None, 0)
+    assert items.len() == 5 && !items[0].offscreen && items[1].offscreen
+    assert items[1].parent == 1 && items[1].at == win.NO_RECT
+    assert items[2].parent == 2 && items[3].parent == 3 && items[4].parent == 0
+    r.clear()
+    r.add(clip, 0, win.Control { role: .TreeItem }, .Some(2), .Some(clip))
+    r.identify()
+    let shown = r.elements(.None, 0)
+    assert !shown[0].offscreen && shown[0].key == items[1].key
+}
+
+test "collapsed and scrolled grid rows keep full bounds and an explicit parent without covering visible siblings" {
+    let r: Reader<u32> = Reader {}
+    let clip = Box.new(10, 10, 90, 50)
+    let grid = r.node(clip, clip, 0, win.Control { role: .DataGrid }, 0, .None, false)
+    let at = Box.new(10, 10, 90, 25)
+    r.add(at, 1, win.Control {})
+    let group = r.node(at, clip, 0, win.Control { role: .Button }, grid, .Some(1), false)
+    let _ = r.node(at, clip, 0, win.Control { role: .TreeItem }, group, .Some(2), true)
+    let above = at.moved(0, -30)
+    let _ = r.node(above, clip, 0, win.Control { role: .TreeItem }, grid, .Some(3), false)
+    let _ = r.node(at.moved(0, 40), clip, 0, win.Control { role: .TreeItem }, grid, .Some(4), false)
+    r.identify()
+    let items = r.elements(.None, 0)
+    assert items[2].parent == 2 && items[2].offscreen && items[2].at == win.NO_RECT && items[2].bounds == .Some(at.pixels())
+    assert items[3].parent == 1 && items[3].offscreen && items[3].bounds == .Some(above.pixels())
+    assert items[4].parent == 1 && !items[4].offscreen && items[4].at.bottom == 60 && items[4].bounds == .Some(at.moved(0, 40).pixels())
+}
+
+test "automation identifiers outlast disabled states, layout changes and a popup" {
+    let r: Reader<u32> = Reader {}
+    let b = Box.new(0, 10, 200, 200)
+    let item = Box.new(5, 15, 160, 30)
+    let control = win.Control { automation_id: "recall", name: "Recall" }
+    r.add(item, 0, win.Control { disabled: true, ..control.clone() })
+    r.identify()
+    let key = r.last[0].key
+    r.clear()
+    r.add(b, 1, win.Control { role: .Menu })
+    r.add(item, 1, control, .Some(7))
+    r.identify()
+    let menu = r.elements(.None, 1)
+    assert menu.len() == 2 && menu[1].parent == 1
+    assert menu[1].key == key && !menu[1].control.disabled
+    assert r.elements(.None, 0).is_empty() && r.elements(.None, 2).is_empty()
+}
+
+test "a dialog leaves what it covers its identity" {
+    let r: Reader<u32> = Reader {}
+    let at = Box.new(0, 0, 20, 20)
+    r.add(at, 0, win.Control {}, .Some(8))
+    r.identify()
+    let key = r.last[0].key
+    for _ in 0..2 {
+        r.clear()
+        r.add(at, 0, win.Control { role: .Dialog })
+        r.add(at, 0, win.Control {}, .Some(9))
+        r.identify()
+        assert r.last.len() == 3 && r.last[1].key != key
+    }
+    r.clear()
+    r.add(at, 0, win.Control {}, .Some(8))
+    r.identify()
+    assert r.last.len() == 1 && r.last[0].key == key
+}
+
+test "identical automation ids on separate rows keep their own actions when scrolling" {
+    let r: Reader<u32> = Reader {}
+    let at = Box.new(0, 0, 20, 20)
+    let control = win.Control { automation_id: "Start" }
+    r.add(at, 0, control.clone(), .Some(8))
+    r.add(at.moved(0, 24), 0, control.clone(), .Some(9))
+    r.identify()
+    let key = r.last[1].key
+    r.active = 2
+    let rows = r.elements(.Some(8), 0)
+    assert !rows[0].focused && rows[1].focused
+    r.clear()
+    r.add(at, 0, control, .Some(9))
+    assert r.spot(8).is_none() && r.spot(9) == .Some(0)
+    r.identify()
+    assert r.last[0].key == key && !r.elements(.None, 0)[0].focused
+}

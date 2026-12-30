@@ -1,0 +1,2752 @@
+/// What a window shows, drawn anew each time by the app and painted only where it differs from before, and what the user does with it.
+namespace pane
+
+/// An area in points.
+@derive(Copy, Eq)
+pub struct Rect { x: f32, y: f32, w: f32, h: f32 }
+
+pub fn rect(x: f32, y: f32, w: f32, h: f32) -> Rect { Rect { x, y, w, h } }
+pub fn Rect.contains(r: Rect, x: f32, y: f32) -> bool { x >= r.x && y >= r.y && x < r.x + r.w && y < r.y + r.h }
+/// The same area, smaller on all sides.
+pub fn Rect.within(r: Rect, by: f32) -> Rect { Rect { x: r.x + by, y: r.y + by, w: r.w - 2.0 * by, h: r.h - 2.0 * by } }
+
+@derive(Copy, Eq)
+pub enum Align { Left, Middle, Right }
+
+@derive(Copy)
+enum Shape {
+    Fill
+    /// The caret, and whether it is dark at the moment.
+    Caret(bool)
+    Invert
+    Round { radius: f32, thick: i32 }
+    Shadow { radius: f32, blur: f32, dx: i32, dy: i32, alpha: f32 }
+    /// Edges between `n` of `Pane.points` from `first` on.
+    Edges { first: u32, n: u32, corners: u32, rule: FillRule, filled: bool }
+    Text { run: u32, x: f32, y: f32 }
+    Dots(bool)
+    Wave { shift: u8, high: u8 }
+    Image { id: u32, version: u32, radius: f32 }
+    /// What is behind it is that of a place some pixels `down`.
+    Glass { radius: f32, glass: Glass, down: i32 }
+    /// The picture of a [[Group]], and what is in it as a number.
+    Group { n: u32, what: u64 }
+}
+
+/// A shape in a box, of which `seen` shows.
+@derive(Copy)
+struct Command { shape: Shape, at: Box, seen: Box, color: u32 }
+
+/// What is drawn over the window in one of its own, `at` in pixels of this one.
+struct Sheet { at: Box, commands: Vec<Command> }
+
+/// How something appears or vanishes: in `ms` milliseconds from or to another size, along a curve for [[ease]], and in `fade` of them from or to nothing. A [[Pane.float]] vanishes without its shadow by moving `up` under its upper edge instead.
+@derive(Copy)
+pub struct Motion { ms: f32 = 0.0, size: f32 = 1.0, curve: [f32; 4] = [0.0, 0.0, 1.0, 1.0], fade: f32 = 0.0, up: f32 = 0.0 }
+
+/// What is painted apart and then shown as one in another size.
+struct Group { at: Box, commands: Vec<Command>, turn: Option<Rotation> }
+
+/// Something that comes and goes with a [[Motion]], as it was drawn last, and since when it is there or on its way out.
+struct Act<S> { id: S, at: Box, floats: bool, runs_version: u64 = 0, leave: Motion, since: u64, gone: bool, seen: bool, commands: Vec<Command>, first: u64, points: Vec<f32> }
+
+/// The window that shows a [[Sheet]], which one as a number, and the glass in it.
+struct Layer {
+    window: win.Float
+    at: Box
+    shown: u64 = 0
+    source: Option<(Box, Glass)>
+    glass: Vec<win.Image> = []
+}
+
+fn Sheet.source(s: Sheet) -> Option<(Box, Glass)> {
+    for c in s.commands {
+        if c.shape is .Glass { glass, down, .. } { return .Some((c.at.moved(0, down), glass)) }
+    }
+    .None
+}
+
+/// Glass holds what was behind it. Hide the old window before sampling again,
+/// even if only the tint changed while the window stayed in place.
+fn Layer.fits(l: Layer, s: Sheet) -> bool { (l.at == s.at || l.source.is_none()) && l.source == s.source() }
+
+/// An area the user can do something with, from where the pointer reaches it, and whether it is in a window of its own.
+@derive(Copy)
+pub struct Spot<S> { id: S, at: Box, hit: Box, floats: bool }
+
+/// Something the user did with a spot; `x` and `y` are points from its corner.
+@derive(Copy)
+pub struct Touch<S> { id: S, kind: TouchKind, x: f32, y: f32 }
+
+@derive(Copy, Eq)
+pub enum TouchKind {
+    /// A button went down, the left one for `Press`, and for the second time in a row for `Twice`.
+    Press, Twice, Right, Middle
+    /// The left one was released where it had gone down.
+    Click
+    /// The right one was released.
+    Menu
+    /// The pointer moved this far since `Press`, and the button was released at last.
+    Drag { dx: f32, dy: f32 }
+    Drop
+    /// The wheel turned by notches, to the right and down, or a `finger` moved what is there by so many points.
+    Wheel { dx: f32, dy: f32, ctrl: bool, finger: bool }
+    /// A scroll position set directly through UI Automation, from 0 to 1.
+    Position(f32)
+    /// A single step of a repeat button requested through UI Automation.
+    Step
+    /// UI Automation requested a submenu's open or closed state.
+    Expand(bool)
+}
+
+/// How long dialogs that the mouse opens mark where the keyboard is.
+@derive(Copy, Eq)
+priv enum Marking { Never, TillPress, Always }
+
+/// How a spot should look, for how many milliseconds it has been pressed or not, and how it looked before the last change and how long ago that was.
+@derive(Copy)
+pub struct Lit { over: bool, down: bool, ms: f32 = 1.0e9, was_over: bool = false, was_down: bool = false, since: f32 = 1.0e9 }
+
+pub fn Lit.before(lit: Lit) -> Lit { Lit { over: lit.was_over, down: lit.was_down } }
+
+/// A spot that the pointer lights up or did just before: how it looks and looked, when that changed, when it was pressed or released, and when it was drawn last.
+@derive(Copy)
+struct Turn<S> { id: S, over: bool, down: bool, was_over: bool = false, was_down: bool = false, at: u64, pressed: u64 = 0, seen: u64 }
+
+/// Something that turns on and off slowly: `which` of those of a spot it is, how far it was when that last changed, how long it takes, and when it was drawn last.
+@derive(Copy)
+struct Slide<S> { id: S, which: u8, on: bool, from: f32, at: u64, long: f32 = 0.0, seen: u64 }
+
+/// Where the pointer or the keyboard rests: on what, since when, and since when that has been explained, it has been elsewhere and the explanation has been on its way out. What the explanation is for, where it lies, and when it was drawn last.
+@derive(Copy)
+struct Rest<S> { id: S, since: u64, keyed: bool = false, shown: u64 = 0, left: u64 = 0, gone: u64 = 0, near: Near = Near {}, at: Box = Box.new(0, 0, 0, 0), seen: u64 = 0 }
+
+/// The point something explains, how far it stays away from that to the sides and up and down, and how much of it is to be seen.
+@derive(Copy)
+pub struct Near { only_name: bool = false, x: f32 = 0.0, y: f32 = 0.0, across: f32 = 20.0, along: f32 = 20.0, part: f32 = 0.0 }
+
+/// The text that explains an area, and whether it lies over it.
+@derive(Eq)
+struct Tip { at: Box, text: str, over: bool, light: bool, style: win.TipStyle }
+
+/// Changes are looked for in tiles this large.
+const TILE_W: i32 = 64
+const TILE_H: i32 = 16
+
+pub struct Pane<S> {
+    letters: Letters
+    /// The size of the window in points.
+    w: f32 = 0.0
+    h: f32 = 0.0
+    /// The part of the screen around it where [[Pane.float]] can draw.
+    room: Rect = Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+    scale: f32 = 1.0
+    /// Whether to offset the content by [[win.Window.rise]] while maximizing.
+    rises: bool = true
+    /// The spot under the pointer, and the one on which a button went down.
+    hot: Option<S> = .None
+    held: Option<S> = .None
+    /// How often the left button went down in a row at one place, up to three times.
+    times: u8 = 0
+    /// What they went to, and how many before them went elsewhere.
+    priv struck: Option<S> = .None
+    priv astray: u8 = 0
+    /// What acts again while it is held, every how many milliseconds, and when next.
+    priv again: Option<(S, u64, u64)> = .None
+    /// Whether the keyboard has been used, if only to open the window, so that classic controls mark what it acts on.
+    cues: bool = false
+    /// What the keyboard acts on, and whether it was used last.
+    focus: Option<S> = .None
+    /// Whether the user works in the window.
+    active: bool = true
+    /// Whether the last press came from a finger.
+    finger: bool = false
+    /// Whether a text has changed while it was drawn, so that what depends on it has to be drawn again.
+    priv renews: bool = false
+    /// What an input method puts together where the user writes.
+    composition: win.Composition = win.Composition {}
+    zoomed: bool = false
+    /// The button of the title bar the pointer is on, from the left, and whether it holds that down.
+    button: Option<u8> = .None
+    pressed: bool = false
+    /// The first of the buttons that the app draws, from the right edge.
+    priv own: Rect = Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+    /// Which of them a screen reader wants to press.
+    priv chosen: Option<u8> = .None
+    /// Whether a text box's menu is open in this frame, and whether one was in the frame before.
+    asks: bool = false
+    asked: bool = false
+    priv led: bool = false
+    /// What the pointer let the keyboard act on. Keys don't mark that until they go on from there.
+    priv shy: Option<S> = .None
+    /// What the app let the keyboard act on. The pointer unmarks it by moving.
+    priv settled: Option<S> = .None
+    /// What the keyboard acted on in the last frame, and since when.
+    priv had: Option<S> = .None
+    priv came: u64 = 0
+    /// When the last frame was drawn.
+    priv last: u64 = 0
+    /// Which dialogs mark where the keyboard is even if the mouse opens them.
+    priv marking: Marking = .Never
+    /// The dialog that is open, and whether what the keyboard acted on was marked before.
+    priv over: Option<(S, bool)> = .None
+    /// Whether the pointer hasn't moved since the last key.
+    priv keyed: bool = false
+    /// Whether it should be drawn again, since the pointer is on something else.
+    stale: bool = true
+    /// Whether something that was drawn is on its way, so that the next frame has to follow at once.
+    moves: bool = false
+    /// In how many milliseconds something that was drawn changes by itself, or 0.
+    wait: u32 = 0
+    /// The colours of Windows' contrast theme, which take the place of all others.
+    contrast: Option<Contrast> = .None
+    /// How many pixels at the top of the window Windows paints itself in such a theme.
+    priv title: i32 = 0
+    priv canvas: Canvas
+    priv columns: i32 = 0
+    priv lines: i32 = 0
+    priv rise: i32 = 0
+    /// Where the part that is being drawn starts, in points, and what of the window it can paint on.
+    priv x: f32 = 0.0
+    priv y: f32 = 0.0
+    priv clip: Box = Box { l: 0, t: 0, r: 0, b: 0 }
+    priv keep_offscreen: bool = false
+    /// How opaque it is, and whether it is in a window of its own.
+    priv solid: f32 = 1.0
+    priv sheet: u32 = 0
+    /// Whether [[Pane.float]] draws into this window, for a page that something is about to [[Pane.open_over]].
+    flat: bool = false
+    priv commands: Vec<Command> = []
+    priv sheets: Vec<Sheet> = []
+    /// Since when the caret in them can be seen, and whether the window is dark.
+    priv caret: Option<u64> = .None
+    priv dark: bool = false
+    /// How many of them the pointer can do something in, which leaves out what only explains.
+    priv flyouts: u64 = 0
+    priv layers: Vec<Layer> = []
+    priv groups: Vec<Group> = []
+    /// What the groups look like while the window is painted.
+    priv pictures: Vec<win.Image> = []
+    /// The glass in the window, and what lies behind each as a number.
+    priv glass: Vec<win.Image> = []
+    priv behind: Vec<u64> = []
+    priv acts: Vec<Act<S>> = []
+    priv points: Vec<f32> = []
+    priv sums: Vec<f32> = []
+    priv images: Images
+    /// What is in each tile, now and in the window, as a number.
+    priv tiles: Vec<u64> = []
+    priv shown: Vec<u64> = []
+    /// Whether a client has requested the UI Automation tree.
+    reading: bool = false
+    priv reader: Reader<S> = Reader {}
+    /// Texts of Windows, kept because asking for one takes longer than the rest of a frame.
+    priv texts: win.Words = win.Words.new()
+    priv spots: Vec<Spot<S>> = []
+    priv wheels: Vec<Spot<S>> = []
+    /// How often what had been drawn was covered in this frame so far, and in the last.
+    priv covers: u32 = 0
+    priv covered: u32 = 0
+    /// Where a finger slides something and where not, and what Windows knows of that.
+    priv areas: Vec<win.Area> = []
+    priv known_areas: Vec<win.Area> = []
+    /// What a finger touches, before Windows tells what that does.
+    priv touched: Option<S> = .None
+    /// What a finger slides now, and where it was last.
+    priv slid: Option<(S, i32, i32)> = .None
+    /// Where a finger began to slide something last, and since when it doesn't anymore.
+    priv slid_from: Option<(i32, i32)> = .None
+    priv slid_until: Option<u64> = .None
+    priv stops: Vec<S> = []
+    /// Whether what is drawn now is not for the Tab key.
+    priv parted: bool = false
+    /// The pointer, in pixels, unless it is elsewhere, and where a button went down.
+    priv pointer: Option<(i32, i32)> = .None
+    /// Whether it has not moved since the window, one like that or a dialog opened or closed. Nothing else lights up before.
+    priv still: bool = true
+    /// Whether it has not moved since a button went down, which ends all explaining until then.
+    priv quiet: bool = false
+    /// Whether what is lit lies under a dialog.
+    priv beneath: bool = false
+    /// When it moved last.
+    priv moved: u64 = 0
+    priv from_x: i32 = 0
+    priv from_y: i32 = 0
+    priv tip: Option<Tip> = .None
+    priv told: Option<Tip> = .None
+    /// Where the next letter goes and in which font, and what Windows knows of that.
+    priv pen: Option<(Box, Font)> = .None
+    priv known_pen: Option<Option<(Box, Font)>> = .None
+    priv turns: Vec<Turn<S>> = []
+    priv slides: Vec<Slide<S>> = []
+    priv rest: Option<Rest<S>> = .None
+    /// When the last explanation went away.
+    priv rested: u64 = 0
+    priv now: u64 = 0
+    /// When the last frame began, and when it was on the screen.
+    priv began: u64 = 0
+    priv ended: u64 = 0
+    /// Whether [[Pane.lend]] was called in this frame, and in the last.
+    priv lends: bool = false
+    priv lent: bool = false
+    /// When `wait` is over.
+    priv due: u64 = 0
+    priv tips: win.Tips
+}
+
+pub fn Pane.new<S: std.Copy + std.Eq + std.Storable>(move faces: Vec<Face>) -> Pane<S> needs { Ink } {
+    hurry()
+    let canvas = Canvas.new()
+    Pane { letters: Letters.new(move faces, canvas.dc), canvas: move canvas, images: Images.new(), tips: win.Tips.new() }
+}
+
+/// Lets `draw` describe what the window shows, and paints what has changed.
+pub fn Pane.frame<S: std.Copy + std.Eq + std.Storable>(mut p: Pane<S>, w: win.Window, dark: bool, draw: (mut Pane<S>) -> ()) needs { Ink } {
+    p.frame_at(w, dark, w.scale(), draw)
+}
+
+/// Shows the window until nothing in it moves any more or a quarter of a second is over. A dialog of Windows stops everything, also a menu that is going away.
+pub fn Pane.come_to_rest<S: std.Copy + std.Eq + std.Storable>(mut p: Pane<S>, show: (mut Pane<S>) -> ()) needs { win.Sys } {
+    let end = std.perf.now_ns() + 250000000
+    show(mut p)
+    while p.stale && std.perf.now_ns() < end {
+        let _ = win.Sys.wait_for_frame()
+        show(mut p)
+    }
+}
+
+/// A window across several screens can use the scale of the one with its controls.
+pub fn Pane.frame_at<S: std.Copy + std.Eq + std.Storable>(mut p: Pane<S>, w: win.Window, dark: bool, scale: f32, draw: (mut Pane<S>) -> ()) needs { Ink } {
+    if p.chosen is .Some(i) { p.chosen = .None; w.press(i) }
+    p.start_motions()
+    p.began = win.now()
+    for _ in 0..2 {
+        let (flyouts, covered) = (p.flyouts, p.floats_under())
+        p.begin(w, scale)
+        draw(mut p)
+        if p.own.w > 0.0 && p.reading { for i in 0..3u8 { p.name_button(i, p.button_at(i), w.title()) } }
+        if p.own.w == 0.0 && p.zoomed && p.contrast.is_none() && p.button is .Some(i) { p.light_button(i, dark) }
+        // What closes lights up what is under the resting pointer, and of what opens only lists do.
+        if p.flyouts != flyouts || p.floats_under() != covered { p.still = p.flyouts >= flyouts && !p.lends && !p.lent }
+        let lent = p.lends != p.lent
+        p.lent = p.lends
+        let back = p.give_back()
+        let title = if p.contrast.is_none() || p.own.w > 0.0 { 0 } else { w.title_bar() ?? p.title }
+        let other = title != p.title
+        p.title = title
+        // What moved under the pointer lights up.
+        if !p.look_under() && !lent && !back && !p.renews && !other && p.covers == p.covered { break }
+    }
+    p.leave()
+    // Of what a row of keys does only the end is painted.
+    let hurries = !p.shown.is_empty() && w.has_keys()
+    p.stale = p.moves || hurries
+    w.own_buttons(win.px(p.own.w, p.scale), win.px(p.own.y, p.scale), win.px(p.own.h, p.scale))
+    p.due = p.now + p.wait.to_u64()
+    p.dark = dark
+    w.animate(p.moves)
+    if !hurries {
+        let changed = p.paint(w, dark)
+        p.paint_floats(w, changed)
+    }
+    p.ended = win.now()
+    if p.areas != p.known_areas {
+        w.slides(p.areas)
+        p.known_areas = p.areas.clone()
+    }
+    if p.reading { p.reader.publish(w, p.focus, p.layers, p.letters.faces) }
+    // Telling Windows where something is written takes its text services longer than a frame, so it waits until the window is seen.
+    if p.known_pen == .Some(p.pen) {} else if p.last == 0 || w.unseen() { p.stale = p.stale || p.pen.is_some() } else {
+        p.known_pen = .Some(p.pen)
+        if p.pen is .Some((at, font)) { w.writes(at.pixels(), p.letters.faces[font.face.to_u64()].family, win.px(font.size, p.scale)) } else { w.writes(win.NO_RECT, "", 0) }
+    }
+    // Windows hides a tooltip on a press. Telling a new one while the button is down would bring it back.
+    if p.held.is_none() && p.tip != p.told {
+        p.told = p.tip.clone()
+        if p.tip is .Some(t) { p.tips.explain(w.hwnd, t.at.pixels(), t.text, t.over, dark && !t.light, t.style) } else { p.tips.explain(w.hwnd, win.NO_RECT, "", false, dark) }
+    }
+}
+
+/// Motions count from when their first frame was on the screen, which can take long to paint.
+priv fn Pane.start_motions<S: std.Copy + std.Eq + std.Storable>(mut p: Pane<S>) {
+    for i in 0..p.slides.len() { if p.slides[i].at >= p.began { p.slides[i].at = p.ended } }
+    for i in 0..p.turns.len() { if p.turns[i].at >= p.began { p.turns[i].at = p.ended } }
+    for i in 0..p.acts.len() { if p.acts[i].since >= p.began { p.acts[i].since = p.ended } }
+}
+
+/// Takes over the buttons of the title bar for this frame, each `w` by `h` points large, `top` below the edge of a window that isn't maximized.
+pub fn Pane.own_buttons<S: std.Copy + std.Eq + std.Storable>(mut p: Pane<S>, w: f32, h: f32, top: f32 = 0.0) {
+    let width = p.snap(w)
+    p.own = rect(-3.0 * width, if p.zoomed { 0.0 } else { p.snap(top) }, width, p.snap(h))
+}
+
+/// Where a button of the title bar is, which Windows draws behind the window unless the app does.
+pub fn Pane.button_at<S: std.Copy + std.Eq + std.Storable>(p: Pane<S>, i: u8) -> Rect {
+    if p.own.w > 0.0 { return Rect { x: p.w + p.own.x + p.own.w * i.to_f32(), ..p.own } }
+    let x = p.w + 46.0 * i.to_f32()
+    if p.zoomed { rect(x - 139.0, 0.0, if i == 2 { 47.0 } else { 45.0 }, 29.0) } else { rect(x - 137.0, 0.0, 45.0, 30.0) }
+}
+
+/// Tells screen readers of one of the app's own buttons in the title bar in the words of Windows.
+pub fn Pane.name_button<S: std.Copy + std.Eq + std.Storable>(mut p: Pane<S>, i: u8, at: Rect, title: str) needs { Ink } {
+    let text = [9009u32, if p.zoomed { 9013 } else { 9012 }, 9008][i.to_u64()]
+    p.element(at, win.Control { name: p.system_text("ApplicationFrame.dll", text).replace("%s", title), automation_id: BUTTONS[i.to_u64()], focusable: false })
+}
+
+/// As [[win.system_text]], for what every frame needs.
+pub fn Pane.system_text<S: std.Copy + std.Eq + std.Storable>(mut p: Pane<S>, file: str, id: u32) -> str needs { win.Sys } {
+    let key = "$file/$id"
+    p.texts.get(key) ?? {
+        let text = win.system_text(file, id)
+        p.texts.insert(move key, text.clone())
+        text
+    }
+}
+
+/// From the left.
+const BUTTONS: [str; 3] = ["Minimize", "Maximize", "Close"]
+
+/// Windows doesn't light up its buttons in a maximized window with content in the title bar.
+priv fn Pane.light_button<S: std.Copy + std.Eq + std.Storable>(mut p: Pane<S>, i: u8, dark: bool) {
+    let at = p.button_at(i)
+    if i < 2 { return p.fill(at, if dark { 0x10FFFFFF } else { 0x0A000000 }) }
+    p.fill(at, 0xFFC42B1C)
+    let (x, y) = (at.x + 17.5, at.y + 9.5)
+    p.line([(x, y), (x + 9.0, y + 9.0)], 1.0, 0xFFFFFFFF)
+    p.line([(x, y + 9.0), (x + 9.0, y)], 1.0, 0xFFFFFFFF)
+}
+
+priv fn Pane.begin<S: std.Copy + std.Eq + std.Storable>(mut p: Pane<S>, w: win.Window, scale: f32) needs { Ink } {
+    let (size, rise) = (w.size(), if p.rises { w.rise() } else { 0 })
+    if size != (p.columns, p.lines) || scale != p.scale || rise != p.rise { p.shown.clear() }
+    let last = p.now
+    p.last = last
+    p.slides.retain({ s => s.seen == last })
+    p.turns.retain({ t => t.seen == last && (t.over || last < t.at + 1000) })
+    if p.rest is .Some(r) { if r.seen != last { p.rest = .None } }
+    p.now = win.now()
+    if p.had != p.focus {
+        p.had = p.focus
+        p.came = p.now
+    }
+    p.moves = false
+    p.caret = .None
+    p.wait = 0
+    p.surface(size, scale, rise)
+    let room = w.room()
+    p.room = Rect { x: room.left.to_f32() / scale, y: (room.top + p.rise).to_f32() / scale, w: (room.right - room.left).to_f32() / scale, h: (room.bottom - room.top).to_f32() / scale }
+    p.sheets.clear()
+    p.flat = false
+    p.flyouts = 0
+    p.lends = false
+    p.contrast = Contrast.now(w.focused())
+    if p.contrast is .Some(c) {
+        if w.layer != 0 { p.contrast = .Some(Contrast { title: c.text, ..c }) }
+        else { p.commands.push(Command { shape: .Fill, at: Box { t: p.title, ..p.clip }, seen: Box { t: p.title, ..p.clip }, color: c.window }) }
+    }
+    p.reading = w.reading()
+    p.active = w.focused()
+    p.finger = w.pointer() == .Touch
+    p.composition = w.composition()
+    p.renews = false
+    p.zoomed = w.zoomed()
+    p.button = w.button()
+    p.pressed = w.pressed()
+    p.own = rect(0.0, 0.0, 0.0, 0.0)
+    p.asked = p.asks
+    p.asks = false
+    p.covered = p.covers
+    p.cover()
+    p.covers = 0
+    if p.shy != p.focus { p.shy = .None }
+    if p.settled != p.focus { p.settled = .None }
+    p.tip = .None
+    p.pen = .None
+}
+
+/// Says that the caret is in an area, whether it can be seen at the moment or not.
+pub fn Pane.writes<S: std.Copy + std.Eq + std.Storable>(mut p: Pane<S>, at: Rect, font: Font) { p.pen = .Some((p.box(at), font)) }
+
+priv fn Pane.surface<S: std.Copy + std.Eq + std.Storable>(mut p: Pane<S>, size: (i32, i32), scale: f32, rise: i32 = 0) needs { Ink } {
+    p.contrast = .None
+    p.columns = size.0
+    p.lines = size.1
+    p.rise = rise
+    p.scale = scale
+    p.letters.trim(scale)
+    p.w = size.0.to_f32() / scale
+    p.h = (size.1 + rise).to_f32() / scale
+    p.x = 0.0
+    p.y = 0.0
+    p.clip = Box { l: 0, t: 0, r: size.0, b: size.1 }
+    p.commands.clear()
+    p.groups.clear()
+    p.pictures.clear()
+    p.points.clear()
+}
+
+/// Paints the groups of this frame unless that is done.
+priv fn Pane.prepare<S: std.Copy + std.Eq + std.Storable>(mut p: Pane<S>) needs { Ink } {
+    for i in p.pictures.len()..p.groups.len() {
+        let at = p.groups[i].at
+        p.canvas.open(at.w(), at.h())
+        p.play(p.groups[i].commands, Box.new(0, 0, at.w(), at.h()), [])
+        let image = p.canvas.picture()
+        if p.groups[i].turn is .Some(r) { p.pictures.push(r.paint(image)) }
+        else { p.pictures.push(move image) }
+    }
+}
+
+/// Paints a picture between frames, at one pixel per point regardless of the window's screen.
+pub fn Pane.render<S: std.Copy + std.Eq + std.Storable>(mut p: Pane<S>, w: i32, h: i32, draw: (mut Pane<S>) -> ()) -> win.Image needs { Ink } {
+    let picture = win.Image { w: 0, h: 0, pixels: [] }
+    p.renew(mut picture, w, h, draw)
+    p.canvas.shut()
+    picture
+}
+
+/// The same for a picture that changes often. It takes the place of the one before, and the memory for painting is kept until [[win.Event.Idle]].
+pub fn Pane.renew<S: std.Copy + std.Eq + std.Storable>(mut p: Pane<S>, mut picture: win.Image, w: i32, h: i32, draw: (mut Pane<S>) -> ()) needs { Ink } {
+    p.surface((w, h), 1.0)
+    draw(mut p)
+    p.prepare()
+    p.canvas.open(w, h)
+    p.play(p.commands, p.clip, [])
+    p.canvas.copy_into(mut picture)
+    p.stale = true
+}
+
+/// Draws on the page of a printer, `w` by `h` of its pixels large. Only areas and text come out.
+pub fn Pane.print<S: std.Copy + std.Eq + std.Storable>(mut p: Pane<S>, dc: u64, w: i32, h: i32, scale: f32, draw: (mut Pane<S>) -> ()) needs { Ink, Press } {
+    p.surface((w, h), scale)
+    draw(mut p)
+    let fonts: Vec<u64> = []
+    let _ = Gdi.back_mode(dc, 1)
+    // Text stands on its base line.
+    let _ = Press.align(dc, 24)
+    for c in p.commands {
+        match c.shape {
+            .Fill if c.color >> 24 != 0 => {
+                let _ = Press.brush_color(dc, on_paper(c.color))
+                let _ = Press.fill(dc, c.seen.pixels(), Press.stock(18))
+            }
+            .Text { run, x, y } => p.letters.print(dc, run, x, y, on_paper(c.color), mut fonts)
+            _ => {}
+        }
+    }
+    let _ = Gdi.select(dc, Press.stock(13))
+    for font in fonts { if font != 0 { let _ = Gdi.delete(font) } }
+    p.stale = true
+}
+
+/// Paints what changed, and says where.
+priv fn Pane.paint<S: std.Copy + std.Eq + std.Storable>(mut p: Pane<S>, w: win.Window, dark: bool) -> Vec<Box> needs { Ink } {
+    let hwnd = w.hwnd
+    if p.shown.is_empty() { p.behind.clear() }
+    let changed = p.compare()
+    if changed.len() == 0 { return changed }
+    p.prepare()
+    p.canvas.open(p.columns, p.lines)
+    p.glaze(mut changed, if dark { 32.0 } else { 243.0 })
+    if w.layer != 0 {
+        // Windows takes it as a whole.
+        p.play(p.commands, Box.new(0, 0, p.columns, p.lines), p.glass)
+        w.show_layer(p.canvas.dc)
+    } else {
+        for area in changed { p.play(p.commands, area, p.glass) }
+        p.canvas.show(hwnd, changed)
+    }
+    // Even the slowest graph refresh (4 s) can reuse the bitmap.
+    w.idle_after(std.num.max(4500u32, p.wait.saturating_add(500)))
+    changed
+}
+
+/// What the window itself shows in an area, unless it reaches outside or lets see through.
+fn Pane.below<S: std.Copy + std.Eq + std.Storable>(mut p: Pane<S>, at: Box) -> Option<win.Image> needs { Ink } {
+    if at.meet(Box.new(0, 0, p.columns, p.lines)) != at { return .None }
+    p.canvas.open(p.columns, p.lines)
+    p.play(p.commands, at, p.glass)
+    let picture = p.canvas.part(at)
+    if picture.pixels.any({ c => c >> 24 != 255 }) { .None } else { .Some(picture) }
+}
+
+/// Renews the glass in the window over what has changed. Where the window is translucent, Mica of a brightness of `mica` shines through.
+priv fn Pane.glaze<S: std.Copy + std.Eq + std.Storable>(mut p: Pane<S>, mut changed: Vec<Box>, mica: f32) needs { Ink } {
+    let n: u64 = 0
+    for i in 0..p.commands.len() {
+        let c = p.commands[i]
+        let at = c.at.meet(p.clip)
+        if c.shape is .Glass { glass, .. } && !at.is_empty() {
+            // Its own shadow doesn't darken it.
+            let under = if i > 0 && p.commands[i - 1].shape is .Shadow { .. } && p.commands[i - 1].at == c.at { i - 1 } else { i }
+            let h = c.hash(p.points, p.letters.runs)
+            for b in p.commands[0..under] { if !b.seen.meet(at).is_empty() { h = stir(h, b.hash(p.points, p.letters.runs)) } }
+            if n == p.behind.len() {
+                p.behind.push(0)
+                p.glass.push(win.Image { w: 0, h: 0, pixels: [] })
+            }
+            if p.behind[n] != h {
+                p.play(p.commands[0..under].to_vec(), at, p.glass)
+                p.behind[n] = h
+                p.glass[n] = frost(p.canvas.part(c.at), glass, .Some(mica))
+                changed.push(at)
+            }
+            n += 1
+        }
+    }
+    p.behind.truncate(n)
+    p.glass.truncate(n)
+}
+
+/// Paints an area anew. Each piece of glass in it is one of `glass`, in this order.
+priv fn Pane.play<S: std.Copy + std.Eq + std.Storable>(mut p: Pane<S>, commands: Vec<Command>, area: Box, glass: [win.Image]) needs { Ink } {
+    let first = 0u64
+    if !commands.is_empty() && commands[0].shape is .Image { id, radius, .. } {
+        let c = commands[0]
+        if c.color == 255 && radius == 0.0 && c.seen.meet(area) == area && p.images.get(id) is .Some(i) && p.canvas.begin_with(i, c.at, area) { first = 1 }
+    }
+    if first == 0 {
+        // What covers all of it at first needs no pass of its own.
+        let color = 0u32
+        for c in commands {
+            let seen = c.seen.meet(area)
+            if c.shape is .Glass { .. } || !seen.is_empty() && !(c.shape is .Fill && seen == area) { break }
+            if !seen.is_empty() { color = mix(color, c.color, c.color >> 24) }
+            first += 1
+        }
+        p.canvas.wipe(area, color)
+    }
+    let waiting = false
+    let panes: u64 = 0
+    for c in commands[first..commands.len()] {
+        if c.shape is .Glass { .. } { panes += 1 }
+        let clip = c.seen.meet(area)
+        if clip.is_empty() { continue }
+        let classic = c.shape is .Text { run, .. } && p.letters.is_classic(run)
+        if waiting && !classic { let _ = Gdi.flush() }
+        waiting = classic
+        match c.shape {
+            .Fill => p.canvas.fill(clip, c.color)
+            .Caret(dark) => if !dark { p.canvas.fill(clip, c.color) }
+            .Invert => p.canvas.invert(clip)
+            .Dots(first) => p.canvas.dots(c.at, clip, c.color, first)
+            .Wave { shift, high } => p.canvas.wave(c.at, clip, c.color, shift, high)
+            .Round { radius, thick } => p.canvas.round(c.at, clip, radius, thick, c.color)
+            .Shadow { radius, blur, dx, dy, alpha } => p.canvas.shadow(c.at, clip, radius, blur, dx, dy, alpha)
+            .Edges { first, n, corners, rule, .. } => p.canvas.shape(p.points[first.to_u64()..(first + n).to_u64()], corners.to_u64(), clip, c.color, mut p.sums, rule)
+            .Text { run, x, y } => p.letters.draw(p.canvas, run, x, y, clip, c.color)
+            .Glass { radius, down, .. } => if panes <= glass.len { p.canvas.panel(c.at, clip, radius, glass[panes - 1], c.color >> 24, down) }
+            .Image { id, radius, .. } => if p.images.fit(id, c.at) is .Some(i) { p.canvas.image(c.at, clip, i, c.color, radius) }
+            .Group { n, .. } => p.canvas.image(c.at, clip, p.pictures[n.to_u64()], c.color)
+        }
+    }
+    if waiting { let _ = Gdi.flush() }
+    // GDI leaves out the opacity.
+    for c in commands { if c.shape is .Text { run, .. } && p.letters.is_classic(run) { p.canvas.close(c.seen.meet(area)) } }
+}
+
+/// Shows what was drawn with [[Pane.float]] over a window that `changed` in some areas.
+priv fn Pane.paint_floats<S: std.Copy + std.Eq + std.Storable>(mut p: Pane<S>, w: win.Window, changed: Vec<Box>) needs { Ink } {
+    let same: u64 = 0
+    while same < p.layers.len() && same < p.sheets.len() && p.layers[same].fits(p.sheets[same]) { same += 1 }
+    for i in same..p.layers.len() { p.layers[i].window.close() }
+    // The next one must not see it behind itself.
+    if same < p.layers.len() && same < p.sheets.len() { let _ = win.Sys.wait_for_frame() }
+    p.layers.truncate(same)
+    for i in 0..p.sheets.len() {
+        let at = p.sheets[i].at
+        if i == p.layers.len() { p.layers.push(Layer { window: w.float(), at, source: p.sheets[i].source() }) }
+        let h: u64 = 1
+        for c in p.sheets[i].commands { h = stir(h, c.hash(p.points, p.letters.runs)) }
+        let fresh = false
+        if p.layers[i].source is .Some((box, glass)) {
+            let spot = box.moved(at.l, at.t)
+            let corner = w.corner()
+            let there = spot.moved(corner.x, corner.y)
+            let behind: Option<win.Image> = if changed.any({ b => b.touches(spot) }) && !p.sheets[0..i].any({ s => s.at.touches(spot) }) && !w.lends(there.pixels()) { p.below(spot) } else { .None }
+            if behind.is_none() && p.layers[i].glass.is_empty() { behind = .Some(p.canvas.look(there)) }
+            if behind is .Some(picture) {
+                p.layers[i].glass = [frost(picture, glass)]
+                fresh = true
+            }
+        }
+        if !fresh && h == p.layers[i].shown && at == p.layers[i].at { continue }
+        p.layers[i].shown = h
+        p.layers[i].at = at
+        p.prepare()
+        p.canvas.open(at.w(), at.h())
+        p.play(p.sheets[i].commands, Box.new(0, 0, at.w(), at.h()), p.layers[i].glass)
+        p.layers[i].window.show(w, at.pixels(), p.canvas.dc)
+        p.canvas.shut()
+    }
+}
+
+/// The areas where the commands differ from those before.
+@overflow(wrap)
+priv fn Pane.compare<S: std.Copy + std.Eq + std.Storable>(mut p: Pane<S>) -> Vec<Box> {
+    let columns = (p.columns + TILE_W - 1) / TILE_W
+    let rows = (p.lines + TILE_H - 1) / TILE_H
+    let n = (columns * rows).to_u64()
+    p.tiles.clear()
+    for _ in 0..n { p.tiles.push(1) }
+    for c in p.commands {
+        let h = c.hash(p.points, p.letters.runs)
+        for row in c.seen.t / TILE_H..(c.seen.b + TILE_H - 1) / TILE_H {
+            for column in c.seen.l / TILE_W..(c.seen.r + TILE_W - 1) / TILE_W {
+                let i = (row * columns + column).to_u64()
+                p.tiles[i] = stir(p.tiles[i], if c.shape is .Fill {
+                    // How far it goes beyond the tile changes nothing here.
+                    let b = c.seen.meet(Box.new(column * TILE_W, row * TILE_H, TILE_W, TILE_H))
+                    stir(stir(c.color.to_u64(), both(b.l, b.t)), both(b.r, b.b))
+                } else { h })
+            }
+        }
+    }
+    let all = p.shown.len() != n
+    let out: Vec<Box> = []
+    for row in 0..rows {
+        let column: i32 = 0
+        while column < columns {
+            let i = (row * columns + column).to_u64()
+            if !all && p.tiles[i] == p.shown[i] {
+                column += 1
+                continue
+            }
+            let end = column + 1
+            while end < columns && (all || p.tiles[(row * columns + end).to_u64()] != p.shown[(row * columns + end).to_u64()]) { end += 1 }
+            let b = Box { l: column * TILE_W, t: row * TILE_H, r: std.num.min(end * TILE_W, p.columns), b: std.num.min((row + 1) * TILE_H, p.lines) }
+            let joined = for x in mut out {
+                if x.b == b.t && x.l == b.l && x.r == b.r {
+                    x.b = b.b
+                    break true
+                }
+            } else { false }
+            if !joined { out.push(b) }
+            column = end
+        }
+    }
+    std.mem.swap(mut p.shown, mut p.tiles)
+    out
+}
+
+@overflow(wrap) @inline
+priv fn stir(h: u64, x: u64) -> u64 {
+    let a = (h ^ x) * 0x9E3779B97F4A7C15
+    a ^ a >> 32
+}
+
+priv fn both(a: i32, b: i32) -> u64 { a.to_u32().to_u64() << 32 | b.to_u32().to_u64() }
+priv fn pair(a: f32, b: f32) -> u64 { std.f32.to_bits(a).to_u64() << 32 | std.f32.to_bits(b).to_u64() }
+
+/// A number that differs for commands that paint something else.
+priv fn Command.hash(c: Command, points: [f32], runs: [Run]) -> u64 {
+    let h = stir(both(c.at.l, c.at.t), both(c.at.r, c.at.b))
+    h = stir(stir(h, both(c.seen.l, c.seen.t)), both(c.seen.r, c.seen.b))
+    h = stir(h, c.color.to_u64())
+    match c.shape {
+        .Fill => stir(h, 1)
+        .Caret(dark) => stir(h, if dark { 15 } else { 1 })
+        .Invert => stir(h, 11)
+        .Round { radius, thick } => stir(stir(h, 2), pair(radius, thick.to_f32()))
+        .Shadow { radius, blur, dx, dy, alpha } => stir(stir(stir(stir(h, 3), pair(radius, blur)), pair(alpha, dy.to_f32())), dx.to_u64())
+        .Edges { first, n, corners, rule, .. } => {
+            for i in first.to_u64()..(first + n).to_u64() { h = stir(h, std.f32.to_bits(points[i]).to_u64()) }
+            stir(stir(h, match rule { .Nonzero => 4, .EvenOdd => 10, .Positive => 13, .Darker => 14 }), corners.to_u64())
+        }
+        .Text { run, x, y } => stir(stir(stir(h, 5), runs[run.to_u64()].key), pair(x, y))
+        .Image { id, version, radius } => stir(stir(stir(h, 6), id.to_u64() << 32 | version.to_u64()), radius.to_bits().to_u64())
+        .Dots(first) => stir(h, if first { 10 } else { 8 })
+        .Wave { shift, high } => stir(h, 12 + shift.to_u64() * 16 + high.to_u64() * 64)
+        .Group { what, .. } => stir(h, what)
+        .Glass { radius, glass, .. } => stir(stir(stir(h, 9 + (glass.veil ?? -1).to_u32().to_u64() * 16), pair(radius, glass.light)), pair(glass.solid, glass.grey))
+    }
+}
+
+/// So many points in whole pixels, which is all that XAML gives rows, columns and margins.
+pub fn Pane.snap<S: std.Copy + std.Eq + std.Storable>(p: Pane<S>, v: f32) -> f32 { std.f32.round(v * p.scale) / p.scale }
+
+/// How high XAML makes a line of a font, which is a whole number of pixels.
+pub fn Font.line_height(font: Font, scale: f32) -> f32 { std.f32.ceil(font.size * 1.33 * scale) / scale }
+pub fn Pane.line_height<S: std.Copy + std.Eq + std.Storable>(p: Pane<S>, font: Font) -> f32 { font.line_height(p.scale) }
+
+/// The area with its edges between pixels.
+pub fn Pane.whole<S: std.Copy + std.Eq + std.Storable>(p: Pane<S>, r: Rect) -> Rect {
+    let (x, y) = (p.snap(r.x), p.snap(r.y))
+    rect(x, y, p.snap(r.x + r.w) - x, p.snap(r.y + r.h) - y)
+}
+
+/// An area in pixels. Lines are never thinner than one.
+pub fn Pane.box<S: std.Copy + std.Eq + std.Storable>(p: Pane<S>, r: Rect) -> Box {
+    let (l, t) = (win.px(p.x + r.x, p.scale), win.px(p.y + r.y, p.scale) - p.rise)
+    Box {
+        l, t
+        r: if r.w > 0.0 && r.w <= 2.0 { l + std.num.max(win.px(r.w, p.scale), 1) } else { win.px(p.x + r.x + r.w, p.scale) }
+        b: if r.h > 0.0 && r.h <= 2.0 { t + std.num.max(win.px(r.h, p.scale), 1) } else { win.px(p.y + r.y + r.h, p.scale) - p.rise }
+    }
+}
+
+/// Where something in pixels is in the window.
+pub fn Pane.points<S: std.Copy + std.Eq + std.Storable>(p: Pane<S>, b: Box) -> Rect {
+    rect(b.l.to_f32() / p.scale, (b.t + p.rise).to_f32() / p.scale, b.w().to_f32() / p.scale, b.h().to_f32() / p.scale)
+}
+
+priv fn Pane.put<S: std.Copy + std.Eq + std.Storable>(mut p: Pane<S>, shape: Shape, at: Box, bounds: Box, color: u32) {
+    let seen = bounds.meet(p.clip)
+    if seen.is_empty() { return }
+    let command = Command { shape, at, seen, color }
+    if p.contrast is .Some(c) {
+        let c = if p.sheet == 0 { c } else { Contrast { title: c.text, ..c } }
+        command = c.turn(command, p.commands, p.scale) ?? { return }
+    }
+    p.commands.push(command.fainter(p.solid))
+}
+
+/// The same with only a part of its opacity.
+priv fn Command.fainter(c: Command, part: f32) -> Command {
+    match c.shape {
+        .Shadow { radius, blur, dx, dy, alpha } => Command { shape: Shape.Shadow { radius, blur, dx, dy, alpha: alpha * part }, ..c }
+        .Image { .. } | .Group { .. } => Command { color: (c.color.to_f32() * part).to_u32(), ..c }
+        _ => Command { color: ((c.color >> 24).to_f32() * part + 0.5).to_u32() << 24 | c.color & 0xFFFFFF, ..c }
+    }
+}
+
+/// Lets `draw` paint a part of the window from its own corner on, and nothing beside it.
+pub fn Pane.area<S: std.Copy + std.Eq + std.Storable>(mut p: Pane<S>, at: Rect, draw: (mut Pane<S>) -> ()) {
+    let (x, y, clip) = (p.x, p.y, p.clip)
+    p.clip = clip.meet(p.box(at))
+    p.x += at.x
+    p.y += at.y
+    draw(mut p)
+    p.x = x
+    p.y = y
+    p.clip = clip
+}
+
+/// Lets `draw` paint into and around `at` in a window of its own, which may reach beyond this one, for menus and lists. Places are those of the whole window, wherever this is called from, and what the user does there is as in this one. It may `leave` with a motion once it is no longer drawn; the id stands for it.
+pub fn Pane.float<S: std.Copy + std.Eq + std.Storable>(mut p: Pane<S>, at: Rect, draw: (mut Pane<S>) -> (), leave: Option<(S, Motion)> = .None) {
+    let (x, y, clip) = (p.x, p.y, p.clip)
+    p.x = 0.0
+    p.y = 0.0
+    if p.flat {
+        p.clip = Box.new(0, 0, p.columns, p.lines)
+        draw(mut p)
+        p.x = x
+        p.y = y
+        p.clip = clip
+        return
+    }
+    let b = p.box(at.within(-AROUND))
+    let (first, point, outer, index, spots, areas) = (p.commands.len(), p.points.len(), p.sheet, p.sheets.len(), p.spots.len(), p.areas.len())
+    // A window opened in draw belongs above this one.
+    p.sheets.push(Sheet { at: b, commands: [] })
+    p.clip = b
+    p.sheet = index.to_u32() + 1
+    draw(mut p)
+    p.sheet = outer
+    p.x = x
+    p.y = y
+    p.clip = clip
+    let commands = p.apart(first, b)
+    if leave is .Some((id, motion)) { let _ = p.note(id, b, motion, commands.clone(), point, true) }
+    p.sheets[index].commands = move commands
+    // What is only to be seen leaves fingers to what lies below.
+    if p.spots.len() != spots {
+        p.areas.insert(areas, win.Area { at: b.pixels() }) ?? { return }
+        p.flyouts += 1
+    }
+}
+
+/// Moves only the edges of these commands. A nested window has already moved its own.
+priv fn Pane.apart<S: std.Copy + std.Eq + std.Storable>(mut p: Pane<S>, first: u64, at: Box) -> Vec<Command> {
+    let out = Vec.with_capacity<Command>(p.commands.len() - first)
+    for c in p.commands[first..p.commands.len()] {
+        if c.shape is .Edges { first: start, n, .. } {
+            for i in start.to_u64()..(start + n).to_u64() {
+                p.points[i] -= if i % 2 == 0 { at.l.to_f32() } else { at.t.to_f32() }
+            }
+        }
+        out.push(c.moved(-at.l, -at.t))
+    }
+    p.commands.truncate(first)
+    out
+}
+
+/// Draws something around `at` that appears and vanishes with a motion, as one and from the middle of `at` on. It does so even when it is no longer drawn. `id` stands for it.
+pub fn Pane.act<S: std.Copy + std.Eq + std.Storable>(mut p: Pane<S>, id: S, at: Rect, enter: Motion, leave: Motion, draw: (mut Pane<S>) -> ()) {
+    let b = p.box(at.within(-SHADE))
+    let (first, point) = (p.commands.len(), p.points.len())
+    draw(mut p)
+    let since = p.note(id, b, leave, p.commands[first..p.commands.len()].to_vec(), point, false)
+    let (size, part) = enter.after((p.now - since).to_f32())
+    p.resize(first, b, enter.size + (1.0 - enter.size) * size, part)
+}
+
+/// Keeps what is drawn with the points from `point` on, to let it leave later, and tells since when it is there.
+priv fn Pane.note<S: std.Copy + std.Eq + std.Storable>(mut p: Pane<S>, id: S, at: Box, leave: Motion, move commands: Vec<Command>, point: u64, floats: bool) -> u64 {
+    let since = p.now
+    for i in 0..p.acts.len() {
+        if p.acts[i].id == id {
+            if !p.acts[i].gone { since = p.acts[i].since }
+            let _ = p.acts.remove(i) ?? { break }
+            break
+        }
+    }
+    p.acts.push(Act { id, at, floats, runs_version: p.letters.runs_version, leave, since, gone: false, seen: true, commands: move commands, first: point, points: p.points[point..p.points.len()].to_vec() })
+    since
+}
+
+/// Shows what is about to vanish.
+priv fn Pane.leave<S: std.Copy + std.Eq + std.Storable>(mut p: Pane<S>) {
+    let i: u64 = 0
+    while i < p.acts.len() {
+        if p.acts[i].seen {
+            p.acts[i].seen = false
+            i += 1
+            continue
+        }
+        if !p.acts[i].gone {
+            p.acts[i].gone = true
+            p.acts[i].since = p.now
+        }
+        let m = p.acts[i].leave
+        let (size, part) = m.after((p.now - p.acts[i].since).to_f32())
+        if p.acts[i].runs_version != p.letters.runs_version || size == 1.0 || m.fade > 0.0 && part == 1.0 {
+            let _ = p.acts.remove(i) ?? { return }
+            continue
+        }
+        // The first frame of an exit still has the original size and opacity.
+        p.moves = true
+        let (first, point, floats, at) = (p.commands.len(), p.points.len(), p.acts[i].floats, p.acts[i].at)
+        let (up, clip) = if floats { (win.px(m.up * size, p.scale), Box.new(0, 0, at.w(), at.h())) } else { (0i32, p.clip) }
+        if floats {
+            clip.t = at.h()
+            for c in p.acts[i].commands { if !(c.shape is .Shadow { .. }) { clip.t = std.num.min(clip.t, c.seen.t) } }
+        }
+        for c in p.acts[i].commands {
+            if floats && c.shape is .Shadow { .. } { continue }
+            let c = c.moved(0, -up)
+            let seen = c.seen.meet(clip)
+            if seen.is_empty() { continue }
+            let shape = match c.shape {
+                .Edges { first: from, n, corners, rule, filled } => Shape.Edges { first: (from.to_u64() - p.acts[i].first + point).to_u32(), n, corners, rule, filled }
+                .Glass { radius, glass, down } => Shape.Glass { radius, glass, down: down + up }
+                _ => c.shape
+            }
+            p.commands.push(Command { shape, seen, ..c })
+        }
+        for x in p.acts[i].points { p.points.push(if p.points.len() % 2 == 0 { x } else { x - up.to_f32() }) }
+        if floats {
+            p.sheets.push(Sheet { at, commands: p.commands[first..p.commands.len()].to_vec() })
+            p.commands.truncate(first)
+        } else { p.resize(first, at, 1.0 + (m.size - 1.0) * size, 1.0 - part) }
+        i += 1
+    }
+}
+
+/// How far the size and the opacity are after so many milliseconds, from 0 to 1.
+priv fn Motion.after(m: Motion, ms: f32) -> (f32, f32) {
+    (if ms >= m.ms { 1.0 } else { ease(ms / m.ms, m.curve[0], m.curve[1], m.curve[2], m.curve[3]) }, if ms >= m.fade { 1.0 } else { ms / m.fade })
+}
+
+/// Gives what was drawn from `first` on another size and opacity.
+priv fn Pane.resize<S: std.Copy + std.Eq + std.Storable>(mut p: Pane<S>, first: u64, at: Box, size: f32, part: f32) {
+    if size == 1.0 && part == 1.0 { return }
+    p.moves = true
+    if size == 1.0 {
+        for i in first..p.commands.len() { p.commands[i] = p.commands[i].fainter(part) }
+        return
+    }
+    p.shrink(first, at, size, part)
+}
+
+/// Draws something on another size, from the middle of `at` on.
+pub fn Pane.sized<S: std.Copy + std.Eq + std.Storable>(mut p: Pane<S>, at: Rect, size: f32, draw: (mut Pane<S>) -> ()) {
+    let first = p.commands.len()
+    draw(mut p)
+    if size != 1.0 { p.shrink(first, p.box(at), size, 1.0) }
+}
+
+priv fn Pane.shrink<S: std.Copy + std.Eq + std.Storable>(mut p: Pane<S>, first: u64, at: Box, size: f32, part: f32) {
+    let (x, y, w, h) = ((at.l + at.r).to_f32() / 2.0, (at.t + at.b).to_f32() / 2.0, at.w().to_f32() * size / 2.0, at.h().to_f32() * size / 2.0)
+    let to = Box { l: std.f32.round(x - w).to_i32(), t: std.f32.round(y - h).to_i32(), r: std.f32.round(x + w).to_i32(), b: std.f32.round(y + h).to_i32() }
+    p.group(first, at, to, part)
+}
+
+/// Like [[Pane.area]], with opacity `part` and scale `size` from the corner.
+/// A positive `angle` turns the result clockwise about its middle, in radians.
+pub fn Pane.layer<S: std.Copy + std.Eq + std.Storable>(mut p: Pane<S>, at: Rect, part: f32, draw: (mut Pane<S>) -> (), size: f32 = 1.0, angle: f32 = 0.0) {
+    let clip = p.clip
+    let b = if angle == 0.0 { p.box(at).meet(clip) } else { p.box(at) }
+    if b.is_empty() { return }
+    let to = if size == 1.0 { b } else { Box.new(b.l, b.t, std.f32.round(b.w().to_f32() * size).to_i32(), std.f32.round(b.h().to_f32() * size).to_i32()) }
+    let turn: Option<Rotation> = .None
+    if angle != 0.0 {
+        if to.is_empty() { return }
+        let r = Rotation.new(b, to, clip, angle)
+        if r.target.is_empty() || r.source.is_empty() { return }
+        p.clip = r.source
+        b = r.source
+        to = r.target
+        turn = .Some(r)
+    }
+    let (first, solid) = (p.commands.len(), p.solid)
+    p.solid = 1.0
+    p.area(at, { mut p => draw(mut p) })
+    p.solid = solid
+    p.clip = clip
+    p.group(first, b, to, part, turn)
+}
+
+priv fn Pane.group<S: std.Copy + std.Eq + std.Storable>(mut p: Pane<S>, first: u64, at: Box, to: Box, part: f32, turn: Option<Rotation> = .None) {
+    let what: u64 = 1
+    if turn is .Some(r) {
+        what = stir(stir(stir(what, pair(r.x, r.y)), pair(r.xx, r.xy)), pair(r.yx, r.yy))
+    }
+    for c in p.commands[first..p.commands.len()] { what = stir(what, c.hash(p.points, p.letters.runs)) }
+    let commands = p.apart(first, at)
+    p.put(.Group { n: p.groups.len().to_u32(), what }, to, to, (255.0 * part).to_u32())
+    p.groups.push(Group { at, commands: move commands, turn })
+}
+
+/// How far a movement is at the part `t` of its time, along a cubic Bézier curve as CSS and WinUI give them.
+pub fn ease(t: f32, x1: f32, y1: f32, x2: f32, y2: f32) -> f32 {
+    if t <= 0.0 { return 0.0 }
+    if t >= 1.0 { return 1.0 }
+    let (from, to) = (0.0f32, 1.0f32)
+    for _ in 0..16 {
+        let s = (from + to) / 2.0
+        if bezier(s, x1, x2) < t { from = s } else { to = s }
+    }
+    bezier(to, y1, y2)
+}
+
+priv fn bezier(s: f32, a: f32, b: f32) -> f32 {
+    let r = 1.0 - s
+    3.0 * r * r * s * a + 3.0 * r * s * s * b + s * s * s
+}
+
+
+/// How far the shadow of a [[Pane.float]] can reach.
+const AROUND: f32 = 32.0
+/// And that of a dialog.
+const SHADE: f32 = 100.0
+
+priv fn Command.moved(c: Command, dx: i32, dy: i32) -> Command {
+    let shape = if c.shape is .Text { run, x, y } { Shape.Text { run, x: x + dx.to_f32(), y: y + dy.to_f32() } } else { c.shape }
+    Command { shape, at: c.at.moved(dx, dy), seen: c.seen.moved(dx, dy), ..c }
+}
+
+/// Lets `draw` paint only into an area, but leaves everything where it is.
+/// A scroll viewer can keep its offscreen controls in UI Automation.
+pub fn Pane.within<S: std.Copy + std.Eq + std.Storable>(mut p: Pane<S>, at: Rect, draw: (mut Pane<S>) -> (), keep_offscreen: bool = false) {
+    let (clip, keep) = (p.clip, p.keep_offscreen)
+    p.clip = clip.meet(p.box(at))
+    p.keep_offscreen = keep || keep_offscreen
+    draw(mut p)
+    p.clip = clip
+    p.keep_offscreen = keep
+}
+
+/// Retains children in reading order beyond the clip. Set `scroll` to false for
+/// a list that moves by selection and offers no scroll actions.
+pub fn Pane.viewer<S: std.Copy + std.Eq + std.Storable>(mut p: Pane<S>, at: Rect, move control: win.Control, draw: (mut Pane<S>) -> (), id: Option<S> = .None, scroll: bool = true) {
+    let outer = p.reader.viewer
+    if p.reading {
+        p.element(at, move control, id, true)
+        if scroll { p.reader.regions[p.reader.regions.len() - 1].view = [at.w, at.h] }
+        p.reader.viewer = p.reader.regions.len().to_u32()
+    }
+    p.within(at, draw, true)
+    p.reader.viewer = outer
+}
+
+/// Clips the painting alone. A translucent pane can hide part of a page
+/// while leaving the page's controls whole for UI Automation.
+pub fn Pane.paint_within<S: std.Copy + std.Eq + std.Storable>(mut p: Pane<S>, at: Rect, draw: (mut Pane<S>) -> ()) {
+    let first = p.commands.len()
+    let clip = p.box(at)
+    draw(mut p)
+    let kept = first
+    for i in first..p.commands.len() {
+        let c = p.commands[i]
+        c.seen = c.seen.meet(clip)
+        if c.seen.is_empty() { continue }
+        p.commands[kept] = c
+        kept += 1
+    }
+    p.commands.truncate(kept)
+}
+
+/// Makes everything that `draw` paints transparent but for a `part`.
+pub fn Pane.faded<S: std.Copy + std.Eq + std.Storable>(mut p: Pane<S>, part: f32, draw: (mut Pane<S>) -> ()) {
+    let before = p.solid
+    p.solid *= part
+    draw(mut p)
+    p.solid = before
+}
+
+/// Moves what `draw` paints to the right and down.
+pub fn Pane.shift<S: std.Copy + std.Eq + std.Storable>(mut p: Pane<S>, dx: f32, dy: f32, draw: (mut Pane<S>) -> ()) {
+    p.x += dx
+    p.y += dy
+    draw(mut p)
+    p.x -= dx
+    p.y -= dy
+}
+
+/// Draws something whose colours are its content, like ink, which keeps them in a contrast theme.
+pub fn Pane.as_is<S: std.Copy + std.Eq + std.Storable>(mut p: Pane<S>, draw: (mut Pane<S>) -> ()) {
+    let contrast = p.contrast
+    p.contrast = .None
+    draw(mut p)
+    p.contrast = contrast
+}
+
+/// Colours are `0xAARRGGBB`.
+pub fn Pane.fill<S: std.Copy + std.Eq + std.Storable>(mut p: Pane<S>, at: Rect, color: u32) {
+    let b = p.box(at)
+    if color >> 24 != 0 { p.put(.Fill, b, b, color) }
+}
+
+/// The negative of what has been drawn at `at` on an opaque background.
+pub fn Pane.invert<S: std.Copy + std.Eq + std.Storable>(mut p: Pane<S>, at: Rect) {
+    let b = p.box(at)
+    p.put(.Invert, b, b, 0)
+}
+
+/// One of the lines a box consists of, each a point high but in whole pixels, counted from its upper edge or, if negative, from its lower one.
+pub fn Pane.row<S: std.Copy + std.Eq + std.Storable>(p: Pane<S>, at: Rect, n: i32) -> Rect {
+    let (b, line) = (p.box(at), std.num.max(win.px(1.0, p.scale), 1))
+    Rect { y: (if n < 0 { b.b } else { b.t } + n * line + p.rise).to_f32() / p.scale - p.y, h: line.to_f32() / p.scale, ..at }
+}
+
+/// Fills a box with round corners, which may have a line around it. As in WinUI a radius is that of the middle of such a line.
+pub fn Pane.round<S: std.Copy + std.Eq + std.Storable>(mut p: Pane<S>, at: Rect, radius: f32, color: u32) {
+    let b = p.box(at)
+    if color >> 24 != 0 { p.put(.Round { radius: (radius + 0.5) * p.scale, thick: 0 }, b, b, color) }
+}
+
+/// Draws a line along the inside of a box with round corners.
+pub fn Pane.ring<S: std.Copy + std.Eq + std.Storable>(mut p: Pane<S>, at: Rect, radius: f32, color: u32, thick: f32 = 1.0) {
+    let b = p.box(at)
+    if color >> 24 != 0 { p.put(.Round { radius: if radius == 0.0 { 0.0 } else { (radius + 0.5) * p.scale }, thick: std.num.max(win.px(thick, p.scale), 1) }, b, b, color) }
+}
+
+/// Fills what is inside of a [[Pane.ring]] in the same place.
+pub fn Pane.inside<S: std.Copy + std.Eq + std.Storable>(mut p: Pane<S>, at: Rect, radius: f32, color: u32) {
+    let thick = std.num.max(win.px(1.0, p.scale), 1)
+    let b = p.box(at).grown(-thick)
+    if color >> 24 != 0 { p.put(.Round { radius: std.num.max((radius + 0.5) * p.scale - thick.to_f32(), 0.0), thick: 0 }, b, b, color) }
+}
+
+/// Fills a box with round corners with acrylic, in front of what the window shows there or, once in each [[Pane.float]], of what the screen shows. Such a window may slide to its place, `down` from here, with what is behind it there.
+pub fn Pane.glass<S: std.Copy + std.Eq + std.Storable>(mut p: Pane<S>, at: Rect, radius: f32, glass: Glass, down: f32 = 0.0) {
+    let b = p.box(at)
+    p.put(.Glass { radius: radius * p.scale, glass, down: win.px(p.y + at.y + down, p.scale) - p.rise - b.t }, b, b, 0xFF000000)
+}
+
+/// The shadow of an opaque box, `dy` points below it and `dx` to the right.
+pub fn Pane.shadow<S: std.Copy + std.Eq + std.Storable>(mut p: Pane<S>, at: Rect, radius: f32, blur: f32, dy: f32, alpha: f32, dx: f32 = 0.0) {
+    let (b, blur, dx, dy) = (p.box(at), blur * p.scale, win.px(dx, p.scale), win.px(dy, p.scale))
+    p.put(.Shadow { radius: radius * p.scale, blur, dx, dy, alpha }, b, shade(b, blur, dx, dy), 0)
+}
+
+/// Fills the area between straight edges from point to point.
+pub fn Pane.shape<S: std.Copy + std.Eq + std.Storable>(mut p: Pane<S>, points: [(f32, f32)], color: u32, rule: FillRule = .Nonzero) { p.edges(points, points.len, color, rule, true) }
+
+priv fn Pane.edges<S: std.Copy + std.Eq + std.Storable>(mut p: Pane<S>, points: [(f32, f32)], corners: u64, color: u32, rule: FillRule = .Nonzero, filled: bool = false) {
+    if points.len < 3 { return }
+    let first = p.points.len()
+    let (l, t, r, b) = (1.0e9f32, 1.0e9f32, -1.0e9f32, -1.0e9f32)
+    for (x, y) in points {
+        let (a, c) = ((p.x + x) * p.scale, (p.y + y) * p.scale - p.rise.to_f32())
+        p.points.push(a)
+        p.points.push(c)
+        l = std.num.min(l, a)
+        r = std.num.max(r, a)
+        t = std.num.min(t, c)
+        b = std.num.max(b, c)
+    }
+    let bounds = Box { l: std.f32.floor(l).to_i32(), t: std.f32.floor(t).to_i32(), r: std.f32.ceil(r).to_i32(), b: std.f32.ceil(b).to_i32() }
+    p.put(.Edges { first: first.to_u32(), n: (points.len * 2).to_u32(), corners: corners.to_u32(), rule, filled }, bounds, bounds, color)
+}
+
+/// Frames a box with every second pixel, as older parts of Windows show what the keyboard acts on.
+pub fn Pane.dots<S: std.Copy + std.Eq + std.Storable>(mut p: Pane<S>, at: Rect, color: u32, first: bool = false) {
+    let b = p.box(at)
+    p.put(.Dots(first), b, b, color)
+}
+
+/// Underlines a mistake with a wave `high` pixels high. Its line begins to show above the height `y`, from `x` on. All waves of a text are parts of one that begins at `start`.
+pub fn Pane.wave<S: std.Copy + std.Eq + std.Storable>(mut p: Pane<S>, x: f32, y: f32, w: f32, start: f32, high: u8, color: u32) {
+    let b = p.box(rect(x, y, w, 0.0))
+    let shift = (b.l - p.box(rect(start, y, 0.0, 0.0)).l) & 3
+    let room = std.f32.ceil(thickness(high.to_f32())).to_i32()
+    let at = Box { l: b.l - 1, t: b.t - room, b: b.t + high.to_i32() + room, ..b }
+    p.put(.Wave { shift: shift.to_u8(), high }, at, at, color)
+}
+
+/// Underlines a part of a row of text like an input method. The letters stand `base` points below its top.
+pub fn Pane.underline<S: std.Copy + std.Eq + std.Storable>(mut p: Pane<S>, how: win.Under, at: Rect, base: f32, font: Font, color: u32) needs { Ink } {
+    let dot = 1.0 / p.scale
+    if how is .Thin | .Thick | .Low {
+        // Where the fonts for these languages have a line.
+        let y = at.y + base + std.f32.round(p.letters.size(font) * if how == .Low { 0.195 } else { 0.1001 }) * dot
+        return p.fill(if how == .Thick { Rect { y: y - dot, h: 2.0 * dot, ..at } } else { Rect { y, h: dot, ..at } }, color)
+    }
+    let (y, high) = p.letters.below(font)
+    if how == .Wave && p.letters.faces[font.face.to_u64()].kind == .Sharp { return p.wave(at.x, at.y + base + y, at.w - dot, at.x, high, color) }
+    // Where it is in each row of pixels, and how wide. That comes again after some pixels.
+    let (parts, step): (Vec<(f32, f32, f32)>, f32) = if how == .Wave { ([(1.0, 0.0, 3.0), (0.0, 1.0, 2.0), (3.0, 1.0, 2.0), (0.0, 2.0, 1.0), (4.0, 2.0, 2.0), (7.0, 2.0, 1.0), (5.0, 3.0, 3.0)], 8.0) } else { ([(0.0, 0.0, 3.0), (0.0, 1.0, 3.0)], 6.0) }
+    let from: f32 = 0.0
+    while from < at.w * p.scale {
+        for (x, row, w) in parts {
+            let room = at.w - (from + x) * dot
+            if room > 0.0 { p.fill(rect(at.x + at.w - room, at.y + base + y + row * dot, std.num.min(w * dot, room), dot), color) }
+        }
+        from += step
+    }
+}
+
+/// Draws a line from point to point that is there for `on` points and then not for `off`, again and again. It begins `start` points into this pattern.
+pub fn Pane.dashes<S: std.Copy + std.Eq + std.Storable>(mut p: Pane<S>, points: [(f32, f32)], thick: f32, on: f32, off: f32, color: u32, start: f32 = 0.0) {
+    let at = start
+    for i in 1..std.num.max(points.len, 1) {
+        let ((ax, ay), (bx, by)) = (points[i - 1], points[i])
+        let long = std.f32.sqrt((bx - ax) * (bx - ax) + (by - ay) * (by - ay))
+        let done: f32 = 0.0
+        while done < long {
+            let here = at % (on + off)
+            let step = std.num.min(if here < on { on - here } else { on + off - here }, long - done)
+            let (from, to) = (done / long, (done + step) / long)
+            if here < on { p.line([(ax + (bx - ax) * from, ay + (by - ay) * from), (ax + (bx - ax) * to, ay + (by - ay) * to)], thick, color) }
+            done += std.num.max(step, 0.01)
+            at += std.num.max(step, 0.01)
+        }
+    }
+}
+
+/// Draws a line from point to point.
+pub fn Pane.line<S: std.Copy + std.Eq + std.Storable>(mut p: Pane<S>, points: [(f32, f32)], thick: f32, color: u32) {
+    let out: Vec<(f32, f32)> = []
+    for i in 1..std.num.max(points.len, 1) {
+        let ((ax, ay), (bx, by)) = (points[i - 1], points[i])
+        let (dx, dy) = (bx - ax, by - ay)
+        let long = std.f32.sqrt(dx * dx + dy * dy)
+        if long < 0.001 { continue }
+        // The ends stick out a little, so that no gap is left where the line turns.
+        let (ux, uy) = (dx / long * thick / 2.0, dy / long * thick / 2.0)
+        for q in [(ax - ux + uy, ay - uy - ux), (bx + ux + uy, by + uy - ux), (bx + ux - uy, by + uy + ux), (ax - ux - uy, ay - uy + ux)] { out.push(q) }
+    }
+    p.edges(out, 4, color)
+}
+
+/// The same with round ends and corners.
+pub fn Pane.stroke<S: std.Copy + std.Eq + std.Storable>(mut p: Pane<S>, points: [(f32, f32)], thick: f32, color: u32) {
+    if points.len < 2 { return }
+    let out: Vec<(f32, f32)> = []
+    // The edge runs along one side and back along the other.
+    let way = points.to_vec()
+    for i in 2..points.len { way.push(points[points.len - i]) }
+    let n = way.len()
+    for i in 0..n {
+        let ((ax, ay), (bx, by), (cx, cy)) = (way[i], way[(i + 1) % n], way[(i + 2) % n])
+        let (long, next) = (std.f32.sqrt((bx - ax) * (bx - ax) + (by - ay) * (by - ay)), std.f32.sqrt((cx - bx) * (cx - bx) + (cy - by) * (cy - by)))
+        if long < 0.001 || next < 0.001 { continue }
+        let (ux, uy, vx, vy) = ((bx - ax) / long, (by - ay) / long, (cx - bx) / next, (cy - by) / next)
+        let turn = std.f32.atan2(ux * vy - uy * vx, ux * vx + uy * vy)
+        // At an end it is half a turn, whose sign is left to rounding.
+        if turn < -3.14 { turn = -turn }
+        if turn < 0.0 {
+            for q in [(bx + uy * thick / 2.0, by - ux * thick / 2.0), (bx, by), (bx + vy * thick / 2.0, by - vx * thick / 2.0)] { out.push(q) }
+            continue
+        }
+        // As many steps as it takes to stay within a thousandth of a pixel of the arc.
+        let steps = std.f32.clamp(std.f32.ceil(turn * 8.0 * std.f32.sqrt(thick * p.scale)), 1.0, 6.0)
+        for k in 0..steps.to_u64() + 1 {
+            let a = turn * k.to_f32() / steps
+            let (c, s) = (std.f32.cos(a) * thick / 2.0, std.f32.sin(a) * thick / 2.0)
+            out.push((bx + uy * c + ux * s, by - ux * c + uy * s))
+        }
+    }
+    p.edges(out, out.len(), color)
+}
+
+/// Sweeps an upright nib from point to point, whose ink only darkens what it covers.
+pub fn Pane.nib<S: std.Copy + std.Eq + std.Storable>(mut p: Pane<S>, points: [(f32, f32)], w: f32, h: f32, color: u32) {
+    let out: Vec<(f32, f32)> = []
+    let (x, y) = (w / 2.0, h / 2.0)
+    for i in std.num.min(1, points.len - 1)..points.len {
+        let ((ax, ay), (bx, by)) = (points[i.saturating_sub(1)], points[i])
+        if ax > bx { std.mem.swap(mut ax, mut bx); std.mem.swap(mut ay, mut by) }
+        for q in if ay <= by { [(ax - x, ay - y), (ax + x, ay - y), (bx + x, by - y), (bx + x, by + y), (bx - x, by + y), (ax - x, ay + y)] }
+            else { [(ax - x, ay - y), (bx - x, by - y), (bx + x, by - y), (bx + x, by + y), (ax + x, ay + y), (ax - x, ay + y)] } { out.push(q) }
+    }
+    p.edges(out, 6, color, .Darker)
+}
+
+/// Writes one line of text that screen readers find, too.
+pub fn Pane.label<S: std.Copy + std.Eq + std.Storable>(mut p: Pane<S>, text: str, font: Font, color: u32, at: Rect, automation_id: str = "", align: Align = .Left) needs { Ink } {
+    if p.reading { p.element(at, win.Control { role: .Text, automation_id: automation_id.clone(), name: text.clone() }) }
+    p.text(text, font, color, at, align)
+}
+
+/// Centers an icon from a symbol font in its control.
+pub fn Pane.glyph<S: std.Copy + std.Eq + std.Storable>(mut p: Pane<S>, icon: str, font: Font, color: u32, at: Rect) needs { Ink } {
+    p.text(icon, font, color, Rect { y: at.y + (at.h - font.size) / 2.0, h: font.size, ..at }, .Middle)
+}
+
+/// Writes one line of text into `at`, which cuts it off. Unless it is `loose` it has a box of whole pixels, and starts at one if it isn't on the right.
+pub fn Pane.text<S: std.Copy + std.Eq + std.Storable>(mut p: Pane<S>, text: str, font: Font, color: u32, at: Rect, align: Align = .Left, loose: bool = false) needs { Ink } {
+    let b = p.box(at)
+    if text == "" || b.meet(p.clip).is_empty() { return }
+    let run = p.letters.run(text, font, b.w())
+    let free = b.w().to_f32() - p.letters.runs[run.to_u64()].w
+    let x = if loose { (p.x + at.x) * p.scale } else { b.l.to_f32() } + match align { .Left => 0.0, .Middle => if loose { free / 2.0 } else { std.f32.round(free / 2.0) }, .Right => free }
+    if p.reading && color >> 24 != 0 {
+        let left = std.f32.floor(x).to_i32()
+        let right = std.f32.ceil(x + p.letters.runs[run.to_u64()].w).to_i32()
+        p.reader.caption(Box { l: left, r: right, ..b }.meet(p.clip).meet(b), p.sheet, text.clone(), font, color)
+    }
+    // Letters can reach over the edge a little, and need all of the height that rounding may have taken from the box.
+    p.put(.Text { run, x, y: if loose { (p.y + at.y) * p.scale - p.rise.to_f32() } else { b.t.to_f32() } }, b, Box { l: b.l - 2, r: b.r + 2, b: std.num.max(b.b, b.t + std.f32.ceil(at.h * p.scale).to_i32()) + 2, ..b }, color)
+}
+
+/// Draws what [[Letters.sign]] finds in the first of these fonts that has it, standing at `x`, `y`.
+pub fn Pane.sign<S: std.Copy + std.Eq + std.Storable>(mut p: Pane<S>, code: u32, fonts: [Font], color: u32, x: f32, y: f32) needs { Ink } {
+    for font in fonts {
+        let run = p.letters.sign(code, font) ?? { continue }
+        let b = p.box(rect(x, y, 0.0, 0.0))
+        let k = p.letters.alphabet(font)
+        let (up, down) = (p.letters.alphabets[k].up.to_i32(), p.letters.alphabets[k].down.to_i32())
+        let at = Box { l: b.l - 8, t: b.t - up, r: b.r + 8, b: b.t + down }
+        return p.put(.Text { run, x: b.l.to_f32(), y: at.t.to_f32() }, at, at, color)
+    }
+}
+
+/// Breaks lines at spaces, after hyphens and slashes, before path separators, and within a word only if it is wider than a line.
+pub fn Pane.wrap<S: std.Copy + std.Eq + std.Storable>(mut p: Pane<S>, text: str, font: Font, w: f32) -> Vec<str> needs { Ink } {
+    p.lines(text, font, w, std.u64.MAX)
+}
+
+/// Fits a label to a few lines like [[Pane.wrap]], or like GDI, which breaks no word at its `signs`. The last line keeps the rest for ellipsis.
+pub fn Pane.lines<S: std.Copy + std.Eq + std.Storable>(mut p: Pane<S>, text: str, font: Font, w: f32, limit: u64, signs: bool = true) -> Vec<str> needs { Ink } {
+    let out: Vec<str> = []
+    if text == "" || limit == 0 { return out }
+    for paragraph in text.split("\n") {
+        if out.len() == limit {
+            out[limit - 1].push(" ")
+            out[limit - 1].push(paragraph)
+            continue
+        }
+        let line = ""
+        let breaks = ""
+        let before: u32 = ' '
+        for c in paragraph.chars() {
+            if signs && (c == '\\' || before is '-' | '/' && c != before && !(c >= '0' && c <= '9')) { breaks.push("\u{200B}") }
+            let _ = breaks.push_scalar(c)
+            before = c + 0
+        }
+        let gap = ""
+        for word in breaks.split(" ") {
+            for part in word.split("\u{200B}") {
+                if out.len() + 1 < limit && line != "" && p.width("$line$gap$part", font) > w {
+                    out.push(line)
+                    line = ""
+                    gap = ""
+                }
+                let first = line == ""
+                line.push(gap)
+                line.push(part)
+                gap = ""
+                if first {
+                    // Keep the last fragment on the current line so the next word can still fit.
+                    while out.len() + 1 < limit && p.width(line, font) > w {
+                        let end = p.prefix(line, font, w)
+                        if end == 0 { break }
+                        out.push(line[0..end].clone())
+                        line = line[end..].clone()
+                    }
+                }
+            }
+            gap = " "
+        }
+        out.push(line)
+    }
+    out
+}
+
+priv fn Pane.prefix<S: std.Copy + std.Eq + std.Storable>(mut p: Pane<S>, line: str, font: Font, width: f32) -> u64 needs { Ink } {
+    let (at, end) = (1u64, line.len())
+    while at < end {
+        let mid = (at + end) / 2
+        if p.width(line[0..line.floor_char_boundary(mid)], font) > width { end = mid }
+        else { at = mid + 1 }
+    }
+    line.floor_char_boundary(at - 1)
+}
+
+/// The width of a text.
+pub fn Pane.width<S: std.Copy + std.Eq + std.Storable>(mut p: Pane<S>, text: str, font: Font) -> f32 needs { Ink } { p.letters.width(text, font) }
+
+/// Paints the image `id`, if there is one, with round corners if it has a `radius`.
+pub fn Pane.image<S: std.Copy + std.Eq + std.Storable>(mut p: Pane<S>, id: u32, at: Rect, alpha: u32 = 255, radius: f32 = 0.0) {
+    let b = p.box(at)
+    if p.images.version(id) is .Some(version) { p.put(.Image { id, version, radius: radius * p.scale }, b, b, alpha) }
+}
+
+/// Keeps an image under a number of the app's choice.
+pub fn Pane.keep<S: std.Copy + std.Eq + std.Storable>(mut p: Pane<S>, id: u32, move image: win.Image) {
+    p.images.insert(id, move image)
+    p.stale = true
+}
+
+/// Borrows the pixels kept for [[Pane.image]].
+pub fn Pane.kept<S: std.Copy + std.Eq + std.Storable>(p: Pane<S>, id: u32) -> Option<view win.Image> from { p } { p.images.get(id) }
+
+/// Gives back a picture, releasing its place in the cache.
+pub fn Pane.take<S: std.Copy + std.Eq + std.Storable>(mut p: Pane<S>, id: u32) -> Option<win.Image> {
+    let image = p.images.remove(id) ?? { return .None }
+    p.stale = true
+    .Some(image)
+}
+
+/// Keeps a part of Windows' visual style. Some parts only reveal their glyph at the control's actual size in pixels.
+pub fn Pane.keep_part<S: std.Copy + std.Eq + std.Storable>(mut p: Pane<S>, id: u32, class: str, part: i32, state: i32, pixels: Option<(i32, i32)> = .None) needs { Ink } {
+    let theme = win.Sys.open_theme(0, win.wide(class))
+    defer { let _ = win.Sys.close_theme(theme) }
+    let size = win.Point { x: 0, y: 0 }
+    if pixels is .Some((w, h)) { size = win.Point { x: w, y: h } }
+    else { let _ = win.Sys.theme_size(theme, 0, part, state, 0, 1, mut size) }
+    if size.x <= 0 || size.y <= 0 { return }
+    p.canvas.open(size.x, size.y)
+    let _ = win.Sys.draw_theme(theme, p.canvas.dc, part, state, win.Rect { left: 0, top: 0, right: size.x, bottom: size.y }, 0)
+    p.keep(id, p.canvas.picture())
+    p.canvas.shut()
+}
+
+/// Later areas lie on top. A background hit target can opt out of UI Automation. Some controls also take what is up to `reach` beside them.
+pub fn Pane.spot<S: std.Copy + std.Eq + std.Storable>(mut p: Pane<S>, at: Rect, id: S, control: bool = true, reach: f32 = 0.0) -> Lit {
+    let area = p.box(at.within(-reach))
+    let b = area.meet(p.clip)
+    if !b.is_empty() { p.spots.push(Spot { id, at: p.box(at).meet(p.clip), hit: b, floats: p.sheet != 0 }) }
+    if p.reading && control { p.reader.add(b, p.sheet, win.Control {}, .Some(id), if p.keep_offscreen { .Some(area) } else { .None }) }
+    if p.points_at(b) { p.tip = .None }
+    let over = p.hot == .Some(id) && (p.held.is_none() || p.held == .Some(id))
+    let down = over && (p.held.is_some() || p.finger && p.touched == .Some(id))
+    let i = 0u64
+    while i < p.turns.len() && p.turns[i].id != id { i += 1 }
+    if i == p.turns.len() {
+        if !over { return Lit { over, down } }
+        p.turns.push(Turn { id, over: false, down: false, at: p.now, seen: p.now })
+    }
+    let t: Turn<S> = p.turns[i].clone()
+    if (t.over, t.down) != (over, down) { t = Turn { over, down, was_over: t.over, was_down: t.down, at: p.now, pressed: if t.down != down { p.now } else { t.pressed }, ..t } }
+    t.seen = p.now
+    p.turns[i] = t.clone()
+    Lit { over, down, ms: if t.pressed == 0 { 1.0e9 } else { (p.now - t.pressed).to_f32() }, was_over: t.was_over, was_down: t.was_down, since: (p.now - t.at).to_f32() }
+}
+
+/// Lets the Tab key reach a spot, in the order they are drawn. Whether it should be marked.
+pub fn Pane.stop<S: std.Copy + std.Eq + std.Storable>(mut p: Pane<S>, id: S) -> bool {
+    if !p.parted { p.stops.push(id.clone()) }
+    p.marks(id)
+}
+
+/// Whether the keyboard acts on a spot and that should be seen.
+pub fn Pane.marks<S: std.Copy + std.Eq + std.Storable>(p: Pane<S>, id: S) -> bool { !p.lent && p.led && p.focus == .Some(id) && p.shy != .Some(id) }
+
+/// Lets an open list have the keyboard in place of what has the focus. Whether that would be marked.
+pub fn Pane.lend<S: std.Copy + std.Eq + std.Storable>(mut p: Pane<S>) -> bool {
+    p.lends = true
+    p.led && p.shy != p.focus
+}
+
+/// Moves the keyboard to the next spot it can reach, or back.
+pub fn Pane.step<S: std.Copy + std.Eq + std.Storable>(mut p: Pane<S>, back: bool) {
+    let n = p.stops.len()
+    if n == 0 { return }
+    let i = if back { n } else { n - 1 }
+    for k in 0..n { if p.focus == .Some(p.stops[k]) { i = k } }
+    let next = p.stops[(i + if back { n - 1 } else { 1 }) % n]
+    if p.focus != .Some(next) { p.focus = .Some(next); p.stale = true }
+}
+
+/// Parts what was drawn so far from what follows: the Tab key goes round only among those where the keyboard is.
+pub fn Pane.part<S: std.Copy + std.Eq + std.Storable>(mut p: Pane<S>) {
+    let id = p.focus ?? { return }
+    if p.stops.contains(id) { p.parted = true } else { p.stops.clear() }
+}
+
+/// Says how a window of WinUI 3 was opened. If the mouse did it, all of its dialogs mark where the keyboard is, or else those until the first press.
+pub fn Pane.opened<S: std.Copy + std.Eq + std.Storable>(mut p: Pane<S>, by_mouse: bool) {
+    p.marking = if by_mouse { .Always } else { .TillPress }
+    p.cues = !by_mouse
+}
+
+/// Keeps the user from what has been drawn so far, for what `id` stands for.
+pub fn Pane.open_over<S: std.Copy + std.Eq + std.Storable>(mut p: Pane<S>, id: S) {
+    let known = false
+    for a in p.acts { if a.id == id && !a.gone { known = true } }
+    if !known {
+        p.still = true
+        p.over = .Some((id, p.led))
+        if p.led { p.marking = .TillPress } else if p.marking != .Never { p.led = true }
+    }
+    let lit = false
+    for s in p.spots { if p.hot == .Some(s.id) { lit = true } }
+    p.cover()
+    p.flat = false
+    p.beneath = lit
+}
+
+/// Marks what the keyboard acts on as before a dialog that has closed. Whether one has.
+priv fn Pane.give_back<S: std.Copy + std.Eq + std.Storable>(mut p: Pane<S>) -> bool {
+    let (id, led) = p.over ?? { return false }
+    for a in p.acts { if a.id == id && a.seen { return false } }
+    p.led = led
+    p.over = .None
+    true
+}
+
+/// Keeps the user from what has been drawn so far. A list that Tab dismisses can keep the underlying tab order.
+pub fn Pane.cover<S: std.Copy + std.Eq + std.Storable>(mut p: Pane<S>, keep_stops: bool = false) {
+    p.covers += 1
+    p.beneath = false
+    p.spots.clear()
+    if p.reading { p.reader.clear() }
+    p.wheels.clear()
+    p.areas.clear()
+    if !keep_stops { p.stops.clear() }
+    p.parted = keep_stops
+}
+
+/// How far something has turned on or off, from 0 to 1: that starts `before` or `after` milliseconds after `on` has changed and takes `long`. Several things about one `id` are told apart by `which`.
+pub fn Pane.turned<S: std.Copy + std.Eq + std.Storable>(mut p: Pane<S>, id: S, on: bool, before: f32, after: f32, long: f32, which: u8 = 1) -> f32 {
+    let i = p.slide(id, on, which)
+    let s: Slide<S> = p.slides[i].clone()
+    let goal: f32 = if s.on { 1.0 } else { 0.0 }
+    let gone = (p.now - s.at).to_f32() - if s.on { before } else { after }
+    let lasts = if s.on == on { long } else { s.long }
+    let part = if gone < 0.0 { s.from } else if gone >= lasts { goal } else { s.from + (goal - s.from) * gone / lasts }
+    if s.on != on {
+        p.slides[i] = Slide { on, from: part, at: p.now, ..s }
+        return p.turned(id, on, before, after, long, which)
+    }
+    p.slides[i].long = long
+    if part != goal { if gone < 0.0 { p.later((-gone).to_u32() + 1) } else { p.moves = true } }
+    part
+}
+
+/// For how many milliseconds something has been drawn.
+pub fn Pane.age<S: std.Copy + std.Eq + std.Storable>(mut p: Pane<S>, id: S) -> f32 {
+    let i = p.slide(id, false, 0)
+    (p.now - p.slides[i].at).to_f32()
+}
+
+/// For how many milliseconds keys have had the keyboard on the same spot in an area.
+pub fn Pane.dwells<S: std.Copy + std.Eq + std.Storable>(p: Pane<S>, at: Rect) -> f32 {
+    let (id, area) = (p.focus ?? { return std.f32.INFINITY }, p.box(at))
+    if p.led && p.spots.any({ s => s.id == id && !s.at.meet(area).is_empty() }) { (p.now - p.came).to_f32() } else { std.f32.INFINITY }
+}
+
+/// For how many milliseconds the pointer hasn't moved in an area, or if it `leaves`, has been elsewhere. Resting where the area comes doesn't count.
+pub fn Pane.rests<S: std.Copy + std.Eq + std.Storable>(mut p: Pane<S>, id: S, at: Rect, leaves: bool = true) -> f32 {
+    let (over, known) = (p.is_over(at) && !p.is_covered(), p.slides.len())
+    let i = p.slide(id, over, 2)
+    if i == known { p.slides[i].at = 0 } else if over { if p.moved >= p.last { p.slides[i].at = p.moved } } else if p.slides[i].on && leaves { p.slides[i].at = p.now }
+    p.slides[i].on = over
+    (p.now - p.slides[i].at).to_f32()
+}
+
+/// For how many milliseconds a finger hasn't slid what is in an area anymore, or endlessly if none did.
+pub fn Pane.slides_since<S: std.Copy + std.Eq + std.Storable>(p: Pane<S>, at: Rect) -> f32 {
+    let (x, y) = p.slid_from ?? { return std.f32.INFINITY }
+    if p.is_covered() || !p.box(at).meet(p.clip).holds(x, y) { return std.f32.INFINITY }
+    (p.now - (p.slid_until ?? p.now)).to_f32()
+}
+
+/// For how many milliseconds something has had the same value.
+pub fn Pane.keeps<S: std.Copy + std.Eq + std.Storable>(mut p: Pane<S>, id: S, value: f32) -> f32 {
+    let known = p.slides.len()
+    let i = p.slide(id, false, 3)
+    if i == known { p.slides[i].at = 0 } else if p.slides[i].from != value { p.slides[i].at = p.now }
+    p.slides[i].from = value
+    (p.now - p.slides[i].at).to_f32()
+}
+
+/// How much is to be seen of what has been `gone` for so many milliseconds, or will be after as many below none, and takes `long` to fade.
+pub fn Pane.fades<S: std.Copy + std.Eq + std.Storable>(mut p: Pane<S>, gone: f32, long: f32) -> f32 {
+    if gone < 0.0 { p.later((-gone).to_u32() + 1) } else if gone < long { p.moves = true }
+    std.num.clamp(1.0 - gone / long, 0.0, 1.0)
+}
+
+/// Where the notes about `id` are, which was as it is now before it was drawn first.
+priv fn Pane.slide<S: std.Copy + std.Eq + std.Storable>(mut p: Pane<S>, id: S, on: bool, which: u8) -> u64 {
+    for i in 0..p.slides.len() {
+        if p.slides[i].id == id && p.slides[i].which == which {
+            p.slides[i].seen = p.now
+            return i
+        }
+    }
+    p.slides.push(Slide { id, which, on, from: if on { 1.0 } else { 0.0 }, at: p.now, seen: p.now })
+    p.slides.len() - 1
+}
+
+/// Whether it is time to explain a spot the way WinUI does, and what to draw that for: from 800 ms after the pointer or the keyboard has come, 400 after a finger or for the pointer if something else was explained just before, until a key or another button than the right one is pressed, the pointer is on something else that is explained, or it is found neither there nor on the explanation when that is looked at once a second. `marked` says that the keyboard is on it in an open list, which leaves the focus where it was.
+pub fn Pane.explains<S: std.Copy + std.Eq + std.Storable>(mut p: Pane<S>, id: S, marked: bool = false) -> Option<Near> {
+    let near = p.hovering(id, marked)
+    if p.reading && near.is_none() { .Some(Near { only_name: true }) } else { near }
+}
+
+/// What there can be to explain, for who asks that in one place: what is under the pointer, what has the focus, and what is being explained.
+pub fn Pane.explainable<S: std.Copy + std.Eq + std.Storable>(p: Pane<S>) -> Vec<S> {
+    let ids: Vec<S> = []
+    let shown: Option<S> = if p.rest is .Some(r) && r.shown > 0 { .Some(r.id) } else { .None }
+    for id in [p.hot, p.focus, shown] { if id is .Some(id) && !ids.contains(id) { ids.push(id) } }
+    ids
+}
+
+/// Says where the explanation lies. Clicks reach what is below.
+pub fn Pane.explained<S: std.Copy + std.Eq + std.Storable>(mut p: Pane<S>, at: Rect) { if p.rest is .Some(r) { p.rest = .Some(Rest { at: p.box(at), ..r }) } }
+
+priv fn Pane.hovering<S: std.Copy + std.Eq + std.Storable>(mut p: Pane<S>, id: S, marked: bool) -> Option<Near> {
+    // A button held down on something else keeps the pointer there.
+    let on = if p.keyed { marked || p.marks(id) } else { p.hot == .Some(id) && (p.held ?? id) == id }
+    // A key may leave what explains something to the pointer.
+    if p.rest is .Some(r) { if r.id == id && r.shown > 0 && !r.keyed { on = p.hot == .Some(id) } }
+    let long: u64 = if p.finger && !p.keyed { 400 } else { 800 }
+    let r: Rest<S> = p.rest ?? {
+        if !on || p.quiet && !p.keyed { return .None }
+        // What was explained before has taken a part of the time to vanish.
+        Rest { id, since: if !p.keyed && !p.finger && p.now < p.rested + 200 { p.now - 500 } else { p.now } }
+    }
+    if r.id != id {
+        if !on { return .None }
+        if r.shown > 0 {
+            p.hush()
+            p.moves = true
+            return .None
+        }
+        if p.quiet && !p.keyed { p.rest = .None; return .None }
+        r = Rest { id, since: p.now }
+    }
+    if r.shown == 0 {
+        if !on {
+            p.rest = .None
+            return .None
+        }
+        if r.gone == 0 && p.now >= r.since + long {
+            let (x, y) = p.mouse()
+            r = Rest { shown: p.now, keyed: p.keyed, near: if p.finger { Near { x, y: y - 6.0, across: 44.0, along: 44.0 } } else { Near { x, y } }, ..r }
+            if p.keyed { if p.place(id) is .Some(b) {
+                r.near = Near { x: b.x + b.w / 2.0, y: b.y + b.h / 2.0, across: b.w / 2.0 + 12.0, along: b.h / 2.0 + 12.0 }
+            } }
+        } else if r.gone == 0 { p.later((r.since + long - p.now).to_u32()) }
+    } else if r.gone == 0 && !on {
+        if r.left == 0 || !r.keyed && p.points_at(r.at) { r.left = p.now }
+        let end = r.shown + ((r.left - r.shown) / 1000 + 1) * 1000
+        if p.now >= end || r.keyed && p.keyed { r.gone = p.now } else { p.later((end - p.now).to_u32()) }
+    } else { r.left = 0 }
+    r.seen = p.now
+    let part = if r.shown == 0 { 0.0 } else if r.gone == 0 { std.num.min((p.now - r.shown).to_f32() / FADE, 1.0) } else { 1.0 - (p.now - r.gone).to_f32() / FADE }
+    if r.shown > 0 {
+        if part < 1.0 || r.gone > 0 { p.moves = true }
+        if part <= 0.0 && r.gone > 0 {
+            // It does not come back before the pointer does.
+            r.shown = 0
+            p.rested = p.now
+        }
+    }
+    p.rest = .Some(r)
+    if r.shown > 0 { .Some(Near { part, ..r.near }) } else { .None }
+}
+
+/// Milliseconds an explanation takes to appear or vanish.
+const FADE: f32 = 167.0
+
+/// Ends the explanation, or keeps it from appearing.
+priv fn Pane.hush<S: std.Copy + std.Eq + std.Storable>(mut p: Pane<S>) { if p.rest is .Some(r) { if r.gone == 0 { p.rest = .Some(Rest { gone: p.now, ..r }) } } }
+
+/// Draws the window again in so many milliseconds.
+pub fn Pane.later<S: std.Copy + std.Eq + std.Storable>(mut p: Pane<S>, ms: u32) { p.wait = if p.wait == 0 { ms } else { std.num.min(p.wait, ms) } }
+
+/// Draws the caret, which blinks `since` then.
+pub fn Pane.caret<S: std.Copy + std.Eq + std.Storable>(mut p: Pane<S>, at: Rect, color: u32, since: u64) {
+    let b = p.box(at)
+    if b.meet(p.clip).is_empty() { return }
+    p.put(.Caret(is_dark(since)), b, b, color)
+    p.caret = .Some(since)
+}
+priv fn is_dark(since: u64) -> bool { (win.now() - since) / BLINK % 2 == 1 }
+priv fn turn(mut commands: Vec<Command>, dark: bool) -> bool {
+    for c in mut commands { if c.shape is .Caret(was) && was != dark { c.shape = .Caret(dark); return true } }
+    false
+}
+
+/// Lets the caret blink, without another frame, and says in how many milliseconds something changes by itself, or 0.
+pub fn Pane.blink<S: std.Copy + std.Eq + std.Storable>(mut p: Pane<S>, w: win.Window) -> u32 needs { Ink } {
+    let since = p.caret ?? { return p.wait }
+    let dark = is_dark(since)
+    if !p.stale && (turn(mut p.commands, dark) || p.sheets.len() > 0 && turn(mut p.sheets[p.sheets.len() - 1].commands, dark)) {
+        let changed = p.paint(w, p.dark)
+        p.paint_floats(w, changed)
+    }
+    let ms = (BLINK - (win.now() - since) % BLINK).to_u32()
+    if p.wait == 0 { ms } else { std.num.min(p.wait, ms) }
+}
+
+/// Lets a spot act again while it is held down: after `wait` milliseconds, and then after `every` so many.
+pub fn Pane.repeat<S: std.Copy + std.Eq + std.Storable>(mut p: Pane<S>, id: S, wait: u64, every: u64) {
+    if p.held != .Some(id) || p.hot != p.held { return }
+    let at = if p.again is .Some((_, _, at)) { at } else { p.now + wait }
+    p.again = .Some((id, every, at))
+    p.later(std.num.clamp(at.saturating_sub(p.now), 1, std.u32.MAX.to_u64()).to_u32())
+}
+
+/// Where a finger slides something. Across that it acts like the mouse.
+@derive(Copy, Eq)
+pub enum Way { Any, Upright, Sideways }
+
+/// Lets the wheel turn something, wherever in an area the pointer is. A finger slides it one `way`, too.
+pub fn Pane.wheel<S: std.Copy + std.Eq + std.Storable>(mut p: Pane<S>, at: Rect, id: S, way: Way = .Any) {
+    let b = p.box(at).meet(p.clip)
+    p.wheels.push(Spot { id, at: b, hit: b, floats: p.sheet != 0 })
+    p.touchable(b, win.Area { at: win.NO_RECT, slides: match way { .Any => 6, .Upright => 2, .Sideways => 4 } })
+}
+
+/// Lets a finger drag what is in an area instead of sliding what that lies on. If it `zooms`, two fingers slide it and turn the wheel there by parts of notches, each of which makes it [[win.NOTCH]] times as large.
+pub fn Pane.grip<S: std.Copy + std.Eq + std.Storable>(mut p: Pane<S>, at: Rect, zooms: bool = false) { p.touchable(p.box(at).meet(p.clip), win.Area { at: win.NO_RECT, drags: 1, zooms: if zooms { 1 } else { 0 } }) }
+
+/// Lets fingers act on an area as on Windows' own controls, where a menu opens when one that stayed lifts.
+pub fn Pane.classic<S: std.Copy + std.Eq + std.Storable>(mut p: Pane<S>, at: Rect) { p.touchable(p.box(at).meet(p.clip), win.Area { at: win.NO_RECT, classic: 1 }) }
+
+priv fn Pane.touchable<S: std.Copy + std.Eq + std.Storable>(mut p: Pane<S>, b: Box, a: win.Area) { if !b.is_empty() { p.areas.push(win.Area { at: b.pixels(), ..a }) } }
+
+/// Explains an area while the pointer rests on it and no key was pressed since, below the pointer or, for what is cut off there, `over` it. Boxes for text are `light` about it in the dark theme too.
+pub fn Pane.tip<S: std.Copy + std.Eq + std.Storable>(mut p: Pane<S>, at: Rect, text: str, over: bool = false, light: bool = false, style: win.TipStyle = win.TipStyle {}) {
+    let b = p.box(at).meet(p.clip)
+    if p.reading && p.reader.at(b, p.sheet) is .Some(i) { p.reader.regions[i].hint = text.clone() }
+    if text != "" && !p.keyed && p.points_at(b) { p.tip = .Some(Tip { at: b, text: text.clone(), over, light, style }) }
+}
+
+priv fn Pane.points_at<S: std.Copy + std.Eq + std.Storable>(p: Pane<S>, b: Box) -> bool {
+    let (x, y) = p.pointer ?? { return false }
+    b.holds(x, y)
+}
+
+/// Whether the pointer is in an area.
+pub fn Pane.is_over<S: std.Copy + std.Eq + std.Storable>(p: Pane<S>, at: Rect) -> bool { p.points_at(p.box(at).meet(p.clip)) }
+
+/// Whether what is drawn now lies under a dialog or the like, as far as the last frame tells.
+pub fn Pane.is_covered<S: std.Copy + std.Eq + std.Storable>(p: Pane<S>) -> bool { p.covers < p.covered }
+
+/// Whether the user has just moved the pointer there.
+pub fn Pane.enters<S: std.Copy + std.Eq + std.Storable>(p: Pane<S>, at: Rect) -> bool { !p.still && !p.keyed && p.is_over(at) }
+
+/// Where the pointer is, in points of the window.
+pub fn Pane.mouse<S: std.Copy + std.Eq + std.Storable>(p: Pane<S>) -> (f32, f32) {
+    let (x, y) = p.pointer ?? (0, 0)
+    (x.to_f32() / p.scale, (y + p.rise).to_f32() / p.scale)
+}
+
+/// Visible hit regions in paint order, in pixels of the window.
+pub fn Pane.hits<S: std.Copy + std.Eq + std.Storable>(p: Pane<S>) -> [Spot<S>] from { p } { p.spots }
+
+/// The part of the window a spot takes.
+pub fn Pane.place<S: std.Copy + std.Eq + std.Storable>(p: Pane<S>, id: S) -> Option<Rect> {
+    for s in p.spots { if s.id == id { return .Some(p.points(s.at)) } }
+    .None
+}
+
+/// The lower left corner of a spot in pixels, where Windows opens its menus for the keyboard.
+pub fn Pane.corner<S: std.Copy + std.Eq + std.Storable>(p: Pane<S>, id: S) -> Option<(i32, i32)> {
+    let b = p.box(p.place(id)?)
+    .Some((b.l, b.b))
+}
+
+/// Whether something in a window of its own is under the pointer.
+priv fn Pane.floats_under<S: std.Copy + std.Eq + std.Storable>(p: Pane<S>) -> bool {
+    for s in p.spots { if s.floats && p.points_at(s.hit) { return true } }
+    false
+}
+
+/// Finds out what is under the pointer, and whether that has changed.
+priv fn Pane.look_under<S: std.Copy + std.Eq + std.Storable>(mut p: Pane<S>) -> bool {
+    let now: Option<S> = if p.still && p.beneath { p.hot } else { .None }
+    let covered = p.still && p.floats_under()
+    for s in p.spots { if p.points_at(s.hit) && (!p.still || (s.floats || !covered) && p.hot == .Some(s.id)) { now = .Some(s.id) } }
+    let changed = now != p.hot
+    p.hot = now
+    changed
+}
+
+/// Lets the keyboard act on a spot again, marked as before but without explaining it.
+pub fn Pane.hand_back<S: std.Copy + std.Eq + std.Storable>(mut p: Pane<S>, id: S) {
+    p.focus = .Some(id)
+    p.rest = .Some(Rest { id, since: p.now, gone: p.now, seen: p.now })
+}
+
+/// Lets the keyboard act on a spot the user didn't choose. Its mark goes when the pointer moves.
+pub fn Pane.settle<S: std.Copy + std.Eq + std.Storable>(mut p: Pane<S>, id: S) {
+    p.focus = .Some(id)
+    p.settled = .Some(id)
+    p.shy = .None
+}
+
+/// Notes that the keyboard is in use, for keys that [[Pane.on]] isn't told of.
+pub fn Pane.lead<S: std.Copy + std.Eq + std.Storable>(mut p: Pane<S>) {
+    p.led = true
+    p.keyed = true
+    p.shy = .None
+    p.hush()
+}
+
+/// Lets what has opened while a finger stays have the click that follows when it lifts.
+pub fn Pane.catch<S: std.Copy + std.Eq + std.Storable>(mut p: Pane<S>, id: S) { if p.touched.is_some() { p.touched = .Some(id) } }
+
+/// What the user does with a spot, if it is that.
+pub fn Pane.on<S: std.Copy + std.Eq + std.Storable>(mut p: Pane<S>, e: win.Event) -> Option<Touch<S>> needs { Gdi } {
+    match e {
+        .Idle => {
+            p.canvas.shut()
+            if p.letters.rest() { p.stale = true }
+            .None
+        }
+        .Access { key, action } => p.access(key, action)
+        .Move { x, y } => {
+            // Windows also tells of a pointer that rests, first of all where a window opens.
+            let moved = p.pointer is .Some(at) && at != (x, y)
+            if moved {
+                if p.quiet { p.quiet = false; p.stale = true }
+                p.still = false
+                p.keyed = false
+                p.touched = .None
+                if p.settled is .Some(id) {
+                    if p.settled == p.focus { p.shy = .Some(id); p.stale = true }
+                    p.settled = .None
+                }
+                // What went while it rested comes back.
+                let now = win.now()
+                if now > p.moved + 2000 { p.stale = true }
+                p.moved = now
+            }
+            p.pointer = .Some((x, y))
+            if p.look_under() || p.told.is_some() || p.tip.is_some() { p.stale = true }
+            if moved && p.held is .Some(id) { p.about(id, .Drag { dx: (x - p.from_x).to_f32() / p.scale, dy: (y - p.from_y).to_f32() / p.scale }) } else { .None }
+        }
+        .Leave => {
+            p.pointer = .None
+            if p.look_under() { p.stale = true }
+            .None
+        }
+        .Given(_) => {
+            p.led = false
+            .None
+        }
+        .Finger { x, y, down } => {
+            p.pointer = if down { .Some((x, y)) } else { .None }
+            p.stale = true
+            p.still = false
+            p.quiet = false
+            let _ = p.look_under()
+            if down { p.keyed = false; p.touched = p.hot } else { p.hush() }
+            .None
+        }
+        .Down { button, x, y, times } => {
+            p.still = false
+            p.quiet = true
+            p.pointer = .Some((x, y))
+            let _ = p.look_under()
+            p.stale = true
+            p.keyed = false
+            // A finger only presses what it has touched, not what has opened there since.
+            if button == .Left && p.finger && p.touched is .Some(id) {
+                p.touched = .None
+                if p.hot != .Some(id) { return .None }
+            }
+            if p.marking == .TillPress { p.marking = .Never }
+            // One that closes a menu doesn't count for what lies under that.
+            if times == 1 || p.struck != p.hot { p.astray = times - 1 }
+            p.struck = p.hot
+            let times = times - p.astray
+            p.times = times
+            if button != .Right { p.hush() }
+            let id = p.hot ?? { return .None }
+            p.led = false
+            if button == .Left {
+                p.held = .Some(id)
+                p.again = .None
+                p.from_x = x
+                p.from_y = y
+            }
+            p.about(id, match button { .Left => if times == 2 { .Twice } else { .Press }, .Right => .Right, .Middle => .Middle })
+        }
+        .Up { button, x, y } => {
+            p.pointer = .Some((x, y))
+            if button == .Right { return p.about(p.hot ?? { return .None }, .Menu) }
+            if button == .Middle { return .None }
+            p.still = false
+            let _ = p.look_under()
+            p.stale = true
+            let id = p.held ?? { return .None }
+            p.held = .None
+            p.about(id, if p.hot == .Some(id) { .Click } else { .Drop })
+        }
+        .Wheel { x, y, by, sideways, ctrl } => {
+            p.still = false
+            p.pointer = .Some((x, y))
+            let (id, notches) = (p.turned_at() ?? { return .None }, by.to_f32() / 120.0)
+            p.about(id, .Wheel { dx: if sideways { notches } else { 0.0 }, dy: if sideways { 0.0 } else { -notches }, ctrl, finger: false })
+        }
+        .Slide { x, y, begins, ends, .. } => {
+            p.pointer = .Some((x, y))
+            defer { p.pointer = .None }
+            if ends {
+                p.slid_until = .Some(win.now())
+                p.stale = true
+            }
+            if begins {
+                p.slid = if p.turned_at() is .Some(id) { .Some((id, x, y)) } else { .None }
+                p.slid_from = .Some((x, y))
+                p.slid_until = .None
+                p.touched = .None
+                p.hush()
+                p.stale = true
+                return .None
+            }
+            let (id, from_x, from_y) = p.slid ?? { return .None }
+            p.slid = .Some((id, x, y))
+            p.about(id, .Wheel { dx: (from_x - x).to_f32() / p.scale, dy: (from_y - y).to_f32() / p.scale, ctrl: false, finger: true })
+        }
+        .Key { code, keys } => {
+            let seen = p.rest
+            p.cues = true
+            // Shift, Ctrl and Alt alone don't count.
+            if code >= 16 && code <= 18 {
+                p.hush()
+            } else {
+                // The key may have moved it already.
+                let shy = if p.led { p.shy } else { p.had }
+                p.lead()
+                p.shy = shy
+            }
+            // As in WinUI, the keys that move about leave what explains something open.
+            if code == 8 || code == 18 || code >= 32 && code <= 40 || code == 45 || code == 46 { if seen is .Some(r) { if r.shown > 0 { p.rest = seen } } }
+            // Enter and the space bar press a button.
+            if code != 13 && code != 32 { return .None }
+            let id = p.focus ?? { return .None }
+            if p.stops.contains(id) { p.about(id, .Click) } else { .None }
+        }
+        .Changed => {
+            p.stale = true
+            .None
+        }
+        .Wake => {
+            let now = win.now()
+            if p.wait > 0 { if now < p.due { p.wait = (p.due - now).to_u32() } else { p.stale = true } }
+            let (id, every, at) = p.again ?? { return .None }
+            if now < at || p.held != .Some(id) || p.hot != .Some(id) { return .None }
+            p.again = .Some((id, every, now + every))
+            p.about(id, .Press)
+        }
+        .Paint => {
+            p.shown.clear()
+            p.stale = true
+            .None
+        }
+        _ => .None
+    }
+}
+
+/// The whole rows in what the wheel or a finger moves something that only shows whole ones, which leaves the `rest` for the next time.
+pub fn whole(mut rest: f32, by: f32) -> f32 {
+    let n = std.f32.trunc(rest + by)
+    rest += by - n
+    n
+}
+
+/// What the wheel turns at the pointer.
+priv fn Pane.turned_at<S: std.Copy + std.Eq + std.Storable>(p: Pane<S>) -> Option<S> {
+    let id: Option<S> = .None
+    for s in p.wheels { if p.points_at(s.at) { id = .Some(s.id.clone()) } }
+    id
+}
+
+/// Hands a press on `over` to what lies under it, if that is one of what `reaches` names.
+pub fn Pane.press_under<S: std.Copy + std.Eq + std.Storable>(mut p: Pane<S>, over: S, reaches: (S) -> bool) -> Option<Touch<S>> {
+    let under: Option<S> = .None
+    for s in p.spots {
+        if s.id == over { break }
+        if p.points_at(s.hit) { under = .Some(s.id) }
+    }
+    let id = under ?? { return .None }
+    if !reaches(id) { return .None }
+    p.hot = .Some(id)
+    p.held = p.hot
+    p.struck = p.hot
+    p.about(id, .Press)
+}
+
+priv fn Pane.about<S: std.Copy + std.Eq + std.Storable>(p: Pane<S>, id: S, kind: TouchKind) -> Option<Touch<S>> {
+    let (x, y) = p.pointer ?? (0, 0)
+    for s in p.spots { if s.id == id { return .Some(Touch { id, kind, x: (x - s.at.l).to_f32() / p.scale, y: (y - s.at.t).to_f32() / p.scale }) } }
+    .Some(Touch { id, kind, x: 0.0, y: 0.0 })
+}
+
+/// A document supplies its text on first use and after edits, its viewport each frame.
+pub fn Pane.story<S: std.Copy + std.Eq + std.Storable>(mut p: Pane<S>, id: S, move story: win.Story) {
+    if !p.reading { return }
+    let i = p.reader.spot(id) ?? { return }
+    p.reader.attach(i, move story)
+}
+
+pub fn Pane.story_version<S: std.Copy + std.Eq + std.Storable>(p: Pane<S>, id: S) -> Option<u64> {
+    for m in p.reader.last { if m.id == .Some(id) { return m.version } }
+    .None
+}
+
+/// Returns the target of an Access event, including controls that leave focus on their editor.
+pub fn Pane.access_id<S: std.Copy + std.Eq + std.Storable>(p: Pane<S>, key: u32) -> Option<S> {
+    if !p.reading { return .None }
+    for m in p.reader.last { if m.key == key { return m.id.clone() } }
+    .None
+}
+
+/// Requests from a text provider run on the window thread before the field is drawn.
+pub fn Pane.text_request<S: std.Copy + std.Eq + std.Storable>(mut p: Pane<S>, id: S) -> Option<win.TextRequest> {
+    for i in 0..p.reader.requests.len() {
+        if p.reader.requests[i].0 == id {
+            let (_, r) = p.reader.requests.remove(i) ?? { return .None }
+            return .Some(r)
+        }
+    }
+    .None
+}
+
+fn Pane.editor<S: std.Copy + std.Eq + std.Storable>(mut p: Pane<S>, at: Rect, text: str) -> Option<(S, Box)> {
+    let b = p.box(at).meet(p.clip)
+    if b.is_empty() { return .None }
+    let i = p.reader.at(b, p.sheet) ?? { return .None }
+    let id = p.reader.regions[i].id ?? { return .None }
+    p.reader.regions[i].control.role = .Edit
+    p.reader.regions[i].control.value = text.clone()
+    .Some((id, b))
+}
+
+/// Saves a control's identity and description before a popup covers it.
+pub fn Pane.owner<S: std.Copy + std.Eq + std.Storable>(p: Pane<S>, id: S) -> (S, win.Control) {
+    if p.reading && p.reader.spot(id) is .Some(i) { return (id, p.reader.regions[i].control.clone()) }
+    (id, win.Control {})
+}
+
+/// Adds the semantics the spot's label and rectangle cannot express. Some controls act on press.
+pub fn Pane.describe<S: std.Copy + std.Eq + std.Storable>(mut p: Pane<S>, id: S, move control: win.Control, press: bool = false) {
+    if !p.reading { return }
+    let i = p.reader.spot(id) ?? { return }
+    if control.class_name == "" { control.class_name = p.reader.regions[i].control.class_name.clone() }
+    if control.help == "" { control.help = p.reader.regions[i].control.help.clone() }
+    p.reader.regions[i].control = move control
+    p.reader.regions[i].press = press
+}
+
+/// A control can report its full bounds or just the part inside the current clip.
+pub fn Pane.bounds<S: std.Copy + std.Eq + std.Storable>(mut p: Pane<S>, id: S, at: Rect, clip: bool = false) {
+    if !p.reading { return }
+    let i = p.reader.spot(id) ?? { return }
+    if p.reader.regions[i].at.is_empty() { return }
+    let b = p.box(at)
+    if clip { b = b.meet(p.clip) }
+    p.reader.regions[i].bounds = .Some(if b.is_empty() && clip { win.NO_RECT } else { b.pixels() })
+}
+
+/// A focused list can report its current row to UI Automation without adding a tab stop.
+pub fn Pane.active_descendant<S: std.Copy + std.Eq + std.Storable>(mut p: Pane<S>, id: S) {
+    if p.reading && p.reader.spot(id) is .Some(i) { p.reader.active = i.to_u32() + 1 }
+}
+
+/// A label or other control without a pointer target. An optional id receives automation actions.
+/// Use `keep_offscreen` for lists that expose their items to automation even outside the viewport.
+pub fn Pane.element<S: std.Copy + std.Eq + std.Storable>(mut p: Pane<S>, at: Rect, move control: win.Control, id: Option<S> = .None, keep_offscreen: bool = false) {
+    if !p.reading { return }
+    let b = p.box(at)
+    p.reader.add(b.meet(p.clip), p.sheet, move control, id, if keep_offscreen || p.keep_offscreen { .Some(b) } else { .None })
+}
+
+/// An element that only has a name, for the many that say nothing else.
+pub fn Pane.named<S: std.Copy + std.Eq + std.Storable>(mut p: Pane<S>, at: Rect, role: win.Role, name: str, automation_id: str = "", class_name: str = "") {
+    if p.reading { p.element(at, win.Control { role, name: name.clone(), automation_id: automation_id.clone(), class_name: class_name.clone() }) }
+}
+
+/// A grid node with full automation bounds. Pass the returned number as its children's parent.
+/// Hidden children of a collapsed row stay offscreen even if their rectangle meets the viewport.
+pub fn Pane.node<S: std.Copy + std.Eq + std.Storable>(mut p: Pane<S>, at: Rect, move control: win.Control, parent: u64 = 0, id: Option<S> = .None, hidden: bool = false) -> u64 {
+    if !p.reading { return 0 }
+    p.reader.node(p.box(at), p.clip, p.sheet, move control, parent, id, hidden)
+}
+
+/// Names a control that has no text, such as a glyph, by what explains it.
+pub fn Pane.hint<S: std.Copy + std.Eq + std.Storable>(mut p: Pane<S>, id: S, text: str) {
+    if !p.reading { return }
+    let i = p.reader.spot(id) ?? { return }
+    p.reader.regions[i].hint = text.clone()
+}
+
+priv fn Pane.access<S: std.Copy + std.Eq + std.Storable>(mut p: Pane<S>, key: u32, action: win.Action) -> Option<Touch<S>> {
+    if !p.reading { return .None }
+    for i in 0..p.reader.last.len() {
+        if p.reader.last[i].key != key || i >= p.reader.regions.len() { continue }
+        let entry = p.reader.regions[i]
+        let id = entry.id.clone() ?? {
+            if action is .Press { p.chosen = entry.title_button(); p.stale = true }
+            return .None
+        }
+        let (w, h) = (entry.at.w().to_f32() / p.scale, entry.at.h().to_f32() / p.scale)
+        p.stale = true
+        if action is .Text(request) {
+            p.reader.requests.push((id, request))
+            return .None
+        }
+        let scroll = entry.control.role is .ScrollBar | .RepeatButton
+        if !scroll && entry.control.focusable {
+            p.focus = .Some(id)
+            p.hush()
+        }
+        let (x, y) = (w / 2.0, h / 2.0)
+        let part = 0.0f32
+        if action is .Position(value) {
+            let range = entry.control.range
+            if range.max <= range.min { return .None }
+            part = std.f64.clamp((value - range.min) / (range.max - range.min), 0.0, 1.0).to_f32()
+            let inset = range.inset
+            if range.vertical { y = h - inset - (h - inset * 2.0) * part }
+            else { x = inset + (w - inset * 2.0) * part }
+        }
+        let kind: TouchKind = match action {
+            .Focus | .Replace => return .None
+            .Position(_) if entry.control.role == .ScrollBar => .Position(part)
+            .Press if entry.control.role == .RepeatButton => .Step
+            .Press | .Position(_) => .Press
+            .Expand(_) if entry.control.role == .TreeItem => .Twice
+            .Expand(on) if entry.control.role == .MenuItem && !entry.control.invoke => .Expand(on)
+            // Windows actions arrive as a press (or position) and a release.
+            _ if entry.press || scroll => return .None
+            _ => .Click
+        }
+        return .Some(Touch { id, kind, x, y })
+    }
+    .None
+}
+
+/// Tells which key chooses a control after Alt.
+pub fn Pane.unlock<S: std.Copy + std.Eq + std.Storable>(mut p: Pane<S>, id: S, key: str) {
+    if !p.reading || key == "" { return }
+    let i = p.reader.spot(id) ?? { return }
+    p.reader.regions[i].control.access = "Alt, $key"
+}
+
+/// A control can supply its role through the box of a glyph inside the spot.
+pub fn Pane.describe_at<S: std.Copy + std.Eq + std.Storable>(mut p: Pane<S>, at: Rect, move control: win.Control) {
+    if !p.reading { return }
+    let b = p.box(at).meet(p.clip)
+    if b.is_empty() { return }
+    if p.reader.at(b, p.sheet) is .Some(i) {
+        let prior = p.reader.regions[i].control
+        if control.name == "" { control.name = prior.name.clone() }
+        if control.automation_id == "" { control.automation_id = prior.automation_id.clone() }
+        if control.class_name == "" { control.class_name = prior.class_name.clone() }
+        if control.help == "" { control.help = prior.help.clone() }
+        p.reader.regions[i].control = move control
+    }
+    else { p.reader.add(b, p.sheet, move control) }
+}
+
+/// Supplies the automation id and optionally a localized name for an existing control.
+pub fn Pane.identify<S: std.Copy + std.Eq + std.Storable>(mut p: Pane<S>, id: S, automation_id: str, name: str = "") {
+    if !p.reading { return }
+    let i = p.reader.spot(id) ?? { return }
+    p.reader.regions[i].control.automation_id = automation_id.clone()
+    if name != "" { p.reader.regions[i].control.name = name.clone() }
+}
+
+test "a pane sliding in or out has exactly zero extent while closed" {
+    for (time, position) in [(-0.1f32, 0.0f32), (0.0, 0.0), (1.0, 1.0), (1.1, 1.0)] {
+        assert ease(time, 0.1, 0.9, 0.2, 1.0) == position
+    }
+    assert ease(0.5, 0.5, 0.0, 0.5, 1.0) == 0.5
+}
+
+test "invoking an on-screen key leaves focus in the editor" {
+    provide { std.Unsafe } { provide { Gdi, Write, win.Sys, win.Ordinals } {
+        let p: Pane<u32> = Pane.new([])
+        p.reading = true
+        p.focus = .Some(1)
+        p.reader.add(Box.new(0, 0, 40, 40), 0, win.Control { focusable: false }, .Some(2))
+        p.reader.last = [Marker { id: .Some(2u32), key: 7, name: "" }]
+        let touch = p.access(7, .Click) ?? { assert false; return }
+        assert touch.kind == .Click && touch.id == 2 && p.focus == .Some(1)
+        assert p.access_id(7) == .Some(2) && p.access_id(8).is_none()
+        p.reader.regions[0].control.focusable = true
+        let _ = p.access(7, .Click)
+        assert p.focus == .Some(2)
+    } }
+}
+
+test "a tooltip drawn in a flyout keeps its own layer above both parts of the flyout" {
+    provide { std.Unsafe } { provide { Gdi, Write, win.Sys, win.Ordinals } {
+        let p: Pane<u32> = Pane.new([])
+        p.reading = true
+        let box = rect(50.0, 60.0, 120.0, 100.0)
+        let tip = rect(80.0, 54.0, 40.0, 30.0)
+        p.float(box, { mut p =>
+            p.fill(box, 0xFFFFFFFF)
+            let _ = p.spot(box, 1)
+            p.float(tip, { mut p =>
+                p.shape([(80.0, 54.0), (92.0, 60.0), (80.0, 66.0)], 0xFF000000)
+                p.element(tip, win.Control { role: .ToolTip })
+            })
+            let _ = p.spot(box, 2)
+        })
+        assert p.sheets.len() == 2 && p.sheets[0].commands[0].shape is .Fill
+        assert p.sheets[1].commands[0].shape is .Edges { .. }
+        assert p.points[0] == AROUND && p.points[1] == AROUND
+        assert p.reader.regions[0].layer == 1 && p.reader.regions[1].layer == 2 && p.reader.regions[2].layer == 1
+    } }
+}
+
+test "what floats on a page under a dialog is drawn into its window" {
+    provide { std.Unsafe } { provide { Gdi, Write, win.Sys, win.Ordinals } {
+        let p: Pane<u32> = Pane.new([])
+        p.columns = 100
+        p.lines = 100
+        p.flat = true
+        let box = rect(10.0, 10.0, 20.0, 20.0)
+        p.float(box, { mut p => p.fill(box, 0xFFFFFFFF) })
+        assert p.sheets.is_empty() && p.commands.len() == 1
+        p.open_over(1)
+        p.float(box, { mut p => p.fill(box, 0xFFFFFFFF) })
+        assert p.sheets.len() == 1 && p.commands.len() == 1
+    } }
+}
+
+test "a flyout that opens under a resting pointer takes it from what it covers and keeps it on its own buttons" {
+    provide { std.Unsafe } { provide { Gdi, Write, win.Sys, win.Ordinals } {
+        let p: Pane<u32> = Pane.new([])
+        p.pointer = .Some((5, 5))
+        p.hot = .Some(1)
+        p.still = true
+        p.spots.push(Spot { id: 1, at: Box.new(0, 0, 20, 20), hit: Box.new(0, 0, 20, 20), floats: false })
+        assert !p.look_under() && p.hot == .Some(1)
+        p.spots.push(Spot { id: 2, at: Box.new(0, 0, 20, 20), hit: Box.new(0, 0, 20, 20), floats: true })
+        assert p.look_under() && p.hot.is_none()
+        p.hot = .Some(2)
+        assert !p.look_under() && p.hot == .Some(2)
+    } }
+}
+
+test "a pointer that rests where something comes doesn't count as moving there" {
+    provide { std.Unsafe } { provide { Gdi, Write, win.Sys, win.Ordinals } {
+        let p: Pane<u32> = Pane.new([])
+        let at = rect(0.0, 0.0, 10.0, 10.0)
+        p.pointer = .Some((5, 5))
+        p.clip = Box.new(0, 0, 10, 10)
+        p.moved = 5000
+        p.last = 5100
+        p.now = 5116
+        assert p.rests(1, at) > 5000.0
+        p.last = 5116
+        p.moved = 5120
+        p.now = 5130
+        assert p.rests(1, at) == 10.0
+    } }
+}
+
+test "what turns off faster than on starts from where it had come" {
+    provide { std.Unsafe } { provide { Gdi, Write, win.Sys, win.Ordinals } {
+        let p: Pane<u32> = Pane.new([])
+        for (ms, on, part) in [(1000u64, false, 0.0f32), (1000, true, 0.0), (1100, true, 0.5), (1100, false, 0.5), (1125, false, 0.375), (1200, false, 0.0)] {
+            p.now = ms
+            assert p.turned(1, on, 0.0, 0.0, if on { 200.0 } else { 100.0 }) == part
+        }
+    } }
+}
+
+test "a scroll viewer retains clipped controls for automation but only visible spots take clicks" {
+    provide { std.Unsafe } { provide { Gdi, Write, win.Sys, win.Ordinals } {
+        let p: Pane<u32> = Pane.new([])
+        p.clip = Box.new(0, 0, 120, 90)
+        p.reading = true
+        let view = rect(0.0, 0.0, 120.0, 40.0)
+        let row = rect(0.0, 60.0, 120.0, 20.0)
+        p.viewer(view, win.Control { role: .Pane }, { mut p =>
+            let part = rect(0.0, 30.0, 120.0, 20.0)
+            let _ = p.spot(part, 1)
+            p.bounds(1, part.within(-4.0), true)
+            assert p.reader.regions[1].bounds == .Some(Box.new(0, 26, 120, 14).pixels())
+            p.bounds(1, part)
+            let _ = p.spot(row, 2)
+            p.bounds(2, row)
+            p.within(row, { mut p => p.element(row, win.Control { role: .Text }) })
+        })
+        p.within(view, { mut p => let _ = p.spot(row, 3) })
+        assert p.place(1) == .Some(rect(0.0, 30.0, 120.0, 10.0)) && p.place(2).is_none()
+        assert p.reader.regions.len() == 4 && p.reader.spot(3).is_none() && p.reader.viewer == 0
+        assert p.reader.regions[1].bounds == .Some(Box.new(0, 30, 120, 20).pixels())
+        assert p.reader.regions[2].bounds.is_none()
+        for i in 2..4u64 {
+            assert p.reader.regions[i].viewer == 1
+            assert p.reader.regions[i].at.is_empty() && p.reader.regions[i].layout == .Some(p.box(row))
+        }
+        p.viewer(view, win.Control { role: .List }, { mut p => let _ = p.spot(row, 4) }, .None, false)
+        assert p.reader.regions[0].view == [120.0f32, 40.0]
+        assert p.reader.regions[4].view == [0.0f32, 0.0]
+        assert p.reader.regions[5].viewer == 5 && p.reader.regions[5].layout == .Some(p.box(row))
+    } }
+}
+
+test "a finger slides what the wheel turns, unless something there is dragged" {
+    provide { std.Unsafe } { provide { Gdi, Write, win.Sys, win.Ordinals } {
+        let p: Pane<u32> = Pane.new([])
+        p.clip = Box.new(0, 0, 120, 90)
+        p.wheel(rect(0.0, 0.0, 120.0, 90.0), 2)
+        p.grip(rect(100.0, 0.0, 20.0, 90.0))
+        // Something above that counts only if it does something itself.
+        p.float(rect(20.0, 20.0, 9.0, 9.0), { mut p => p.fill(rect(20.0, 20.0, 9.0, 9.0), 0xFFFFFFFF) })
+        assert [a.slides for a in p.areas] == [6u16, 0]
+        p.float(rect(20.0, 20.0, 9.0, 9.0), { mut p => { let _ = p.spot(rect(20.0, 20.0, 9.0, 9.0), 3) } })
+        assert [a.slides for a in p.areas] == [6u16, 0, 0]
+        assert p.on(.Slide { x: 50, y: 80, begins: true, ends: false }).is_none()
+        // It goes on where the finger has left that.
+        for (y, dy) in [(70i32, 10.0f32), (30, 40.0), (-20, 50.0), (0, -20.0)] {
+            assert p.on(.Slide { x: 50, y, begins: false, ends: false }) is .Some(t) && t.id == 2 && t.kind == .Wheel { dx: 0.0, dy, ctrl: false, finger: true }
+        }
+        assert p.pointer.is_none()
+        assert p.on(.Slide { x: 50, y: 95, begins: true, ends: false }).is_none() && p.on(.Slide { x: 50, y: 50, begins: false, ends: false }).is_none()
+    } }
+}
+
+test "a finger only presses what it has touched, and not what opens while it stays" {
+    provide { std.Unsafe } { provide { Gdi, Write, win.Sys, win.Ordinals } {
+        for opens in [false, true] {
+            let p: Pane<u32> = Pane.new([])
+            p.clip = Box.new(0, 0, 90, 90)
+            p.finger = true
+            let at = rect(0.0, 0.0, 90.0, 90.0)
+            let _ = p.spot(at, 1)
+            assert p.on(.Finger { x: 50, y: 50, down: true }).is_none()
+            let lit = p.spot(at, 1)
+            assert lit.down && p.held.is_none()
+            if opens { let _ = p.spot(at, 2) }
+            assert p.on(.Finger { x: 50, y: 50, down: false }).is_none() && p.hot.is_none()
+            let _ = p.on(.Move { x: 50, y: 50 })
+            let press = p.on(.Down { button: .Left, x: 50, y: 50, times: 1 })
+            let click = p.on(.Up { button: .Left, x: 50, y: 50 })
+            assert press.is_none() == opens && click.is_none() == opens
+        }
+    } }
+}
+
+test "Tab can leave a covered combo without exposing the underlying controls" {
+    provide { std.Unsafe } { provide { Gdi, Write, win.Sys, win.Ordinals } {
+        let p: Pane<u32> = Pane.new([])
+        p.clip = Box.new(0, 0, 120, 32)
+        p.reading = true
+        let box = rect(0.0, 0.0, 120.0, 32.0)
+        let _ = p.spot(box, 2)
+        p.wheel(box, 2)
+        for id in 1u32..4u32 { let _ = p.stop(id) }
+        p.focus = .Some(2)
+        p.describe(2, win.Control { role: .ComboBox, name: "Unit" })
+        let (id, box_control) = p.owner(2)
+        assert p.place(2).is_some() && p.reader.spot(2).is_some()
+        p.cover(true)
+        assert id == 2 && box_control.role == .ComboBox && box_control.name == "Unit"
+        let _ = p.stop(4)
+        assert p.place(2).is_none() && p.reader.spot(2).is_none() && p.wheels.is_empty()
+        p.step(false)
+        assert p.focus == .Some(3)
+        p.step(false)
+        assert p.focus == .Some(1)
+        p.cover()
+        let _ = p.stop(4)
+        p.step(true)
+        assert p.focus == .Some(4)
+    } }
+}
+
+test "stepping between tab stops requests a frame only when focus moves" {
+    provide { std.Unsafe } { provide { Gdi, Write, win.Sys, win.Ordinals } {
+        let p: Pane<u32> = Pane.new([])
+        p.stale = false
+        p.step(false)
+        assert !p.stale
+        let _ = p.stop(1)
+        p.step(false)
+        assert p.focus == .Some(1) && p.stale
+        p.stale = false
+        p.step(true)
+        assert !p.stale
+        let _ = p.stop(2)
+        p.step(true)
+        assert p.focus == .Some(2) && p.stale
+        p.stale = false
+        p.step(false)
+        assert p.focus == .Some(1) && p.stale
+    } }
+}
+
+test "a pointer that rests drags nothing" {
+    provide { std.Unsafe } { provide { Gdi, Write, win.Sys, win.Ordinals } {
+        let p: Pane<u32> = Pane.new([])
+        p.held = .Some(1)
+        p.pointer = .Some((5, 5))
+        assert p.on(.Move { x: 5, y: 5 }) is .None
+        assert p.on(.Move { x: 6, y: 5 }) is .Some(t) && t.kind is .Drag { .. }
+    } }
+}
+
+test "nothing is explained while something else is dragged over it" {
+    provide { std.Unsafe } { provide { Gdi, Write, win.Sys, win.Ordinals } {
+        let p: Pane<u32> = Pane.new([])
+        p.hot = .Some(2)
+        p.held = .Some(1)
+        p.now = 5000
+        assert p.explains(2) is .None
+        p.now = 5800
+        assert p.explains(2) is .None
+        p.held = .None
+        assert p.explains(2) is .None
+        p.now = 6600
+        assert p.explains(2) is .Some(_)
+    } }
+}
+
+test "an explanation stays while the pointer is on it, until something else is to be explained" {
+    provide { std.Unsafe } { provide { Gdi, Write, win.Sys, win.Ordinals } {
+        let p: Pane<u32> = Pane.new([])
+        for other in [Option<u32>.None, .Some(2)] {
+            p.hot = .Some(1)
+            p.rest = .Some(Rest { id: 1, since: 1000, shown: 1800, at: Box.new(0, 0, 9, 9) })
+            p.pointer = .Some((5, 5))
+            p.hot = other
+            p.now = 9000
+            assert p.explainable().contains(1) && p.explains(1) is .Some(_)
+            if other is .Some(id) { assert p.explains(id) is .None && p.rest is .Some(r) && r.id == 1 && r.gone == 9000 }
+            else {
+                p.pointer = .Some((50, 5))
+                p.now = 9700
+                assert p.explains(1) is .Some(_) && p.rest is .Some(r) && r.gone == 0
+                p.now = 9900
+                assert p.explains(1) is .Some(_) && p.rest is .Some(r) && r.gone == 9900
+            }
+        }
+    } }
+}
+
+test "a click that closes a menu only counts for what lies under it if that is handed the press" {
+    provide { std.Unsafe } { provide { Gdi, Write, win.Sys, win.Ordinals } {
+        for hands in [false, true] {
+            let p: Pane<u32> = Pane.new([])
+            for id in [1u32, 2] { p.spots.push(Spot { id, at: Box.new(0, 0, 9, 9), hit: Box.new(0, 0, 9, 9), floats: false }) }
+            assert p.on(.Down { button: .Left, x: 5, y: 5, times: 1 }) is .Some(t) && t.id == 2
+            assert p.press_under(2, { id => id != 1 }).is_none() && p.held == .Some(2)
+            if hands { assert p.press_under(2, { id => id == 1 }) is .Some(t) && t.id == 1 && p.held == .Some(1) }
+            p.spots.truncate(1)
+            assert p.on(.Down { button: .Left, x: 5, y: 5, times: 2 }) is .Some(t) && t.kind == if hands { .Twice } else { .Press }
+        }
+    } }
+}
+
+test "what had the keyboard before a dialog is marked afterwards if it was before" {
+    provide { std.Unsafe } { provide { Gdi, Write, win.Sys, win.Ordinals } {
+        let p: Pane<u32> = Pane.new([])
+        p.focus = .Some(1)
+        for led in [false, true] {
+            p.led = led
+            p.open_over(2)
+            p.act(2, rect(0.0, 0.0, 9.0, 9.0), Motion {}, Motion {}, { _ => })
+            p.led = true
+            assert !p.give_back() && p.marks(1)
+            p.leave()
+            assert p.give_back() && p.marks(1) == led
+            assert !p.give_back()
+            p.leave()
+        }
+    } }
+}
+
+test "keys only mark what they move to themselves" {
+    provide { std.Unsafe } { provide { Gdi, Write, win.Sys, win.Ordinals } {
+        let p: Pane<u32> = Pane.new([])
+        p.focus = .Some(1)
+        p.had = p.focus
+        let _ = p.on(.Key { code: 27, keys: win.NO_KEYS })
+        assert !p.marks(1)
+        p.focus = .Some(2)
+        assert p.marks(2)
+        p.spots.push(Spot { id: 3, at: Box.new(0, 0, 9, 9), hit: Box.new(0, 0, 9, 9), floats: false })
+        let _ = p.on(.Down { button: .Left, x: 9, y: 9, times: 1 })
+        assert p.marks(2)
+        let _ = p.on(.Down { button: .Left, x: 0, y: 0, times: 1 })
+        p.focus = .Some(3)
+        p.had = p.focus
+        let _ = p.on(.Key { code: 18, keys: win.NO_KEYS })
+        assert !p.marks(3)
+        p.focus = .Some(2)
+        let _ = p.on(.Key { code: 39, keys: win.NO_KEYS })
+        assert p.marks(2)
+        p.settle(3)
+        assert p.marks(3)
+        let _ = p.on(.Move { x: 20, y: 20 })
+        assert !p.marks(3)
+    } }
+}
+
+test "UI Automation sends an explicit state to a submenu and a click to a menu bar item" {
+    provide { std.Unsafe } { provide { Gdi, Write, win.Sys, win.Ordinals } {
+        let p: Pane<u32> = Pane.new([])
+        p.reading = true
+        let item = win.Control { role: .MenuItem, expandable: true, invoke: false }
+        p.reader.add(Box.new(0, 0, 120, 32), 0, move item, .Some(1))
+        p.reader.last = [Marker { id: .Some(1u32), key: 7, name: "" }]
+        for on in [true, false] {
+            let touch = p.access(7, .Expand(on)) ?? { assert false; return }
+            assert touch.kind == .Expand(on)
+        }
+        p.reader.regions[0].control.invoke = true
+        assert p.access(7, .Expand(false)) is .Some(click) && click.kind == .Click
+    } }
+}
+
+test "content below a line that is thinner than its scale moves up and still reaches the lower edge" {
+    provide { std.Unsafe } { provide { Gdi, Write, win.Sys, win.Ordinals } {
+        let p: Pane<u32> = Pane.new([])
+        p.surface((96, 64), 1.5, 1)
+        assert p.box(rect(0.0, 0.0, p.w, p.h)) == Box { l: 0, t: -1, r: 96, b: 64 }
+        let at = rect(0.0, 8.0, 10.0, 20.0)
+        let _ = p.spot(at, 1)
+        assert p.box(at) == Box { l: 0, t: 11, r: 15, b: 41 } && p.place(1) == .Some(at)
+        assert p.box(p.row(at, -1)) == Box { l: 0, t: 39, r: 15, b: 41 }
+        p.pointer = .Some((3, 11))
+        assert p.mouse() == (2.0, 8.0)
+    } }
+}
+
+test "UI Automation places a slider thumb between its insets along either axis" {
+    provide { std.Unsafe } { provide { Gdi, Write, win.Sys, win.Ordinals } {
+        let p: Pane<u32> = Pane.new([])
+        p.scale = 1.5
+        p.reading = true
+        for vertical in [false, true] {
+            p.reader.clear()
+            let at = if vertical { Box.new(30, 45, 48, 183) } else { Box.new(30, 45, 183, 48) }
+            let range = win.Range { value: 0.0, min: -50.0, max: 30.0, inset: 11.0, vertical }
+            p.reader.add(at, 0, win.Control { role: .Slider, range }, .Some(1))
+            p.reader.last = [Marker { id: .Some(1u32), key: 7, name: "" }]
+            let touch = p.access(7, .Position(-30.0)) ?? { assert false; return }
+            assert touch.kind == .Press
+            if vertical { assert touch.x == 16.0 && touch.y == 86.0 }
+            else { assert touch.x == 36.0 && touch.y == 16.0 }
+            p.reader.regions[0].control.role = .ScrollBar
+            let scroll = p.access(7, .Position(-30.0)) ?? { assert false; return }
+            assert scroll.kind == .Position(0.25)
+        }
+    } }
+}
+
+test "reusing a text run number redraws only what changed" {
+    provide { std.Unsafe } { provide { Gdi, Write, win.Sys, win.Ordinals } {
+        let p: Pane<u32> = Pane.new([Face { family: "Segoe UI" }])
+        let at = rect(2.0, 3.0, 90.0, 22.0)
+        let font = Font { face: 0, size: 14.0 }
+        for i in 0..3 {
+            p.surface((96, 32), 1.0)
+            assert p.letters.runs.is_empty()
+            if i == 2 { let _ = p.width("other", font) }
+            p.text(if i == 0 { "one" } else { "two" }, font, 0xFFFFFFFF, at)
+            assert p.compare().is_empty() == (i == 2)
+            let run = p.letters.runs[0]
+            while p.letters.runs.len() < 6000 { p.letters.runs.push(run) }
+        }
+        p.letters.change(0, Face { family: "Segoe UI", weight: 700 })
+        p.surface((96, 32), 1.0)
+        p.text("two", font, 0xFFFFFFFF, at)
+        assert !p.compare().is_empty()
+    } }
+}
+
+test "a window at rest gives back the memory of many texts and keeps its look" {
+    provide { std.Unsafe } { provide { Gdi, Write, win.Sys, win.Ordinals } {
+        let p: Pane<u32> = Pane.new([Face { family: "Segoe UI" }])
+        for many in [false, true] {
+            p.surface((96, 32), 1.0)
+            p.text("one", Font { face: 0, size: 14.0 }, 0xFFFFFFFF, rect(2.0, 3.0, 90.0, 22.0))
+            assert p.compare().is_empty() == many
+            p.stale = false
+            let glyph = p.letters.glyphs[0]
+            if many { while p.letters.glyphs.len() < 100000 { p.letters.glyphs.push(glyph) } }
+            let _ = p.on(.Idle)
+            assert p.stale == many && p.letters.glyphs.is_empty() == many
+        }
+        p.surface((96, 32), 1.0)
+        p.text("one", Font { face: 0, size: 14.0 }, 0xFFFFFFFF, rect(2.0, 3.0, 90.0, 22.0))
+        assert p.compare().is_empty()
+    } }
+}
+
+test "another picture under the same number redraws only its place" {
+    provide { std.Unsafe } { provide { Gdi, Write, win.Sys, win.Ordinals } {
+        let p: Pane<u32> = Pane.new([])
+        let at = rect(2.0, 3.0, 4.0, 4.0)
+        for i in 0..3u32 {
+            if i != 2 { p.keep(7, win.Image { w: 1, h: 1, pixels: [0xFF000000 + i] }) }
+            p.surface((960, 640), 1.0)
+            p.image(7, at)
+            let changed = p.compare()
+            assert i != 1 || changed.len() == 1 && changed[0].r < 960 && changed[0].b < 640
+            assert i != 2 || changed.is_empty()
+        }
+    } }
+}
+
+test "a closing dialog cannot borrow another label from a rebuilt text cache" {
+    provide { std.Unsafe } { provide { Gdi, Write, win.Sys, win.Ordinals } {
+        let p: Pane<u32> = Pane.new([Face { family: "Segoe UI" }])
+        let at = rect(2.0, 3.0, 90.0, 22.0)
+        let font = Font { face: 0, size: 14.0 }
+        p.surface((96, 32), 1.0)
+        p.act(1, at, Motion {}, Motion { ms: 200.0, fade: 100.0 }, { mut p => p.text("old", font, 0xFFFFFFFF, at) })
+        p.leave()
+        p.surface((96, 32), 1.5)
+        let _ = p.width("other", font)
+        p.leave()
+        assert p.commands.is_empty()
+    } }
+}
+
+test "a motion counts from when its first frame was on the screen" {
+    provide { std.Unsafe } { provide { Gdi, Write, win.Sys, win.Ordinals } {
+        let p: Pane<u32> = Pane.new([])
+        let _ = p.age(1)
+        p.now = 500
+        let _ = p.age(2)
+        p.began = 500
+        p.ended = 740
+        p.start_motions()
+        p.now = 750
+        assert p.age(1) == 750.0 && p.age(2) == 10.0
+    } }
+}
+
+test "a menu goes back under its upper edge without its shadow while its glass stays" {
+    provide { std.Unsafe } { provide { Gdi, Write, win.Sys, win.Ordinals } {
+        let p: Pane<u32> = Pane.new([])
+        p.surface((96, 64), 1.0)
+        let at = rect(20.0, 20.0, 40.0, 30.0)
+        p.float(at, { mut p =>
+            p.shadow(at, 4.0, 8.0, 4.0, 0.2)
+            p.within(at, { mut p =>
+                p.glass(at, 4.0, Glass { light: 252.0, solid: 0.85, grey: 0.0 })
+                p.fill(rect(24.0, 24.0, 8.0, 8.0), 0xFFFF0000)
+                p.shape([(24.0, 40.0), (32.0, 40.0), (28.0, 48.0)], 0xFFFF0000)
+            })
+        }, .Some((1u32, Motion { ms: 100.0, up: 30.0 })))
+        let (source, top, y) = (p.sheets[0].source(), p.sheets[0].commands[2].at.t, p.points[1])
+        p.leave()
+        for ms in [0u64, 50, 100] {
+            p.now = ms
+            p.surface((96, 64), 1.0)
+            p.sheets.clear()
+            p.leave()
+            if ms == 100 { assert p.sheets.is_empty(); break }
+            let up = (ms * 3 / 10).to_i32()
+            assert p.commands.is_empty() && p.sheets.len() == 1 && p.sheets[0].source() == source
+            let left = p.sheets[0].commands
+            assert left.len() == if ms == 0 { 3u64 } else { 2 }
+            assert left[left.len() - 1].shape is .Edges { .. } && p.points[1] == y - up.to_f32()
+            assert ms != 0 || left[1].at.t == top
+        }
+    } }
+}
+
+test "a dialog closing as the window leaves full screen fades inside the new window" {
+    provide { std.Unsafe } { provide { Gdi, Write, win.Sys, win.Ordinals } {
+        let p: Pane<u32> = Pane.new([])
+        p.surface((192, 112), 1.0)
+        let cover = rect(0.0, 0.0, p.w, p.h)
+        p.act(1, cover, Motion {}, Motion { ms: 200.0, fade: 100.0 }, { mut p =>
+            p.fill(cover, 0x80000000)
+            p.fill(rect(140.0, 80.0, 16.0, 16.0), 0xFFFFFFFF)
+        })
+        p.leave()
+        for ms in [0u64, 50, 100] {
+            p.now = ms
+            p.surface((98, 59), 1.0)
+            p.leave()
+            if ms < 100 { assert p.commands.len() == 1 && p.commands[0].seen == p.clip }
+            else { assert p.commands.is_empty() }
+            assert !p.compare().is_empty()
+        }
+    } }
+}
+
+test "rotating a partly visible layer redraws its old and new corners" {
+    provide { std.Unsafe } { provide { Gdi, Write, win.Sys, win.Ordinals } {
+        let p: Pane<u32> = Pane.new([])
+        let at = rect(24.0, 22.0, 208.0, 16.0)
+        let red = 0xFFFF0000u32
+        let bar = rect(0.0, 0.0, at.w, at.h)
+        let straight = p.render(152, 160, { mut p => p.layer(at, 1.0, { mut p => p.fill(bar, red) }, 0.5) })
+        let _ = p.compare()
+        let up = p.render(152, 160, { mut p => p.layer(at, 1.0, { mut p => p.fill(bar, red) }, 0.5, -0.75) })
+        let removed = p.compare()
+        let down = p.render(152, 160, { mut p => p.layer(at, 1.0, { mut p => p.fill(bar, red) }, 0.5, 0.75) })
+        let changed = p.compare()
+        assert !removed.is_empty() && !changed.is_empty() && p.compare().is_empty()
+        let partial = false
+        for i in 0..down.pixels.len() {
+            let (x, y) = ((i % 152).to_i32(), (i / 152).to_i32())
+            let pixel = Box.new(x, y, 1, 1)
+            if straight.pixels[i] != up.pixels[i] { assert removed.any({ r => !r.meet(pixel).is_empty() }) }
+            if up.pixels[i] != down.pixels[i] { assert changed.any({ r => !r.meet(pixel).is_empty() }) }
+            let c = down.pixels[i]
+            assert c >> 24 == (c >> 16 & 255)
+            if c != 0 && c != red { partial = true }
+        }
+        assert partial
+    } }
+}
+
+test "an area that grows is redrawn only around its new edge" {
+    provide { std.Unsafe } { provide { Gdi, Write, win.Sys, win.Ordinals } {
+        let p: Pane<u32> = Pane.new([])
+        let changed: Vec<Box> = []
+        for w in [300.0f32, 310.0] {
+            let _ = p.render(640, 160, { mut p => p.fill(rect(0.0, 0.0, w, 160.0), 0xFFFF0000) })
+            changed = p.compare()
+        }
+        assert changed == [Box.new(256, 0, 64, 160)]
+    } }
+}
+
+test "glass in a window shows what is painted behind it, and is renewed only when that changes" {
+    provide { std.Unsafe } { provide { Gdi, Write, win.Sys, win.Ordinals } {
+        let p: Pane<u32> = Pane.new([])
+        let clear = Glass { light: 0.0, solid: 0.0, grey: 0.0, grain: false }
+        let at = rect(10.0, 4.0, 20.0, 12.0)
+        for (color, on_top, renewed) in [(0xFF204060u32, 0xFFFFFFFFu32, 1u64), (0xFF204060, 0xFF000000, 0), (0xFF806040, 0xFF000000, 1)] {
+            p.surface((40, 20), 1.0)
+            p.fill(rect(0.0, 0.0, 40.0, 20.0), color)
+            p.glass(at, 0.0, clear)
+            p.fill(rect(10.0, 4.0, 4.0, 12.0), on_top)
+            p.canvas.open(40, 20)
+            let changed: Vec<Box> = []
+            p.glaze(mut changed, 0.0)
+            assert changed.len() == renewed
+            p.play(p.commands, p.clip, p.glass)
+            let got = p.canvas.picture()
+            assert got.pixels[10 * 40 + 11] == on_top && got.pixels[10 * 40 + 16] == color && got.pixels[10 * 40 + 29] == color
+        }
+        p.canvas.shut()
+    } }
+}

@@ -1,0 +1,580 @@
+/// Text as Windows' own apps draw it, to the pixel: with DirectWrite in shades of grey like WinUI, with GDI and ClearType like everything older, or with DirectWrite and ClearType like RichEdit.
+namespace pane
+
+@derive(Copy, Eq)
+pub enum Kind { Smooth, Classic, Sharp }
+
+/// A font that is installed, or one of a `file`. `stretch` is how wide it is, from 1 on with 5 in the middle. Without that its letters are made for their size on a display with 100 %, or for the size `made_for`.
+@derive(Eq)
+pub struct Face {
+    family: str
+    weight: i32 = 400
+    italic: bool = false
+    stretch: i32 = 0
+    kind: Kind = .Smooth
+    file: str = ""
+    made_for: f32 = 0.0
+    /// Whether a Sharp face isn't only as large as whole pixels, like that of pictures in RichEdit.
+    exact: bool = false
+    /// GDI underlines the visible text of a Classic face, including its ellipsis.
+    underline: bool = false
+}
+
+/// One of [[Letters.faces]], its size in points, whether its text is read from right to left, and whether its digits are equally wide.
+@derive(Copy, Eq)
+pub struct Font { face: u8, size: f32, back: bool = false, tabular: bool = false }
+
+/// A text laid out in a font: `n` entries of `Letters.units` or `Letters.glyphs` from `first` on, and its width in pixels.
+@derive(Copy)
+struct Run { font: Font, first: u32, n: u32, w: f32, key: u64 = 0 }
+
+/// A glyph of a font face, by its place in `Letters.cuts`, right of where the text starts and below its top.
+@derive(Copy, Eq)
+struct Glyph { cut: u16, id: u16, x: f32, y: f32 }
+
+/// A font face of DirectWrite and its size in pixels.
+@derive(Copy, Eq)
+struct Cut { face: u64, size: f32, sharp: bool }
+
+/// Sharp letters from 100 pixels on are drawn as shapes in shades of grey, as Direct2D does it.
+fn Cut.is_shape(c: Cut) -> bool { c.sharp && c.size >= 100.0 }
+
+/// The same as [[pane_take_run]] writes it down.
+@repr(C) @derive(Copy)
+struct Told { face: u64, size: f32, x: f32, y: f32, id: u32 }
+
+/// A drawn glyph: where it is from the start of its line, and which part of `Letters.ink` or which of `Letters.pictures` it is.
+@derive(Copy)
+struct Mark { at: Box, ink: u32, colors: bool = false }
+
+pub struct Letters {
+    faces: Vec<Face>
+    /// Pixels per point.
+    scale: f32 = 1.0
+    priv dc: u64
+    /// The fonts of GDI and the text formats of DirectWrite, by face and size.
+    priv fonts: std.Map<u64, u64>
+    /// The places of the runs. Every map here leads from a number to a number, as each kind of map is code of its own.
+    priv found: std.Map<u64, u64>
+    /// Trimming reuses run numbers. Changing fonts or scale also changes what the same text draws.
+    priv runs_version: u64 = 0
+    priv fonts_version: u64 = 0
+    runs: Vec<Run> = []
+    priv units: Vec<u16> = []
+    glyphs: Vec<Glyph> = []
+    cuts: Vec<Cut> = []
+    alphabets: Vec<Alphabet> = []
+    /// The places of the alphabets, by face and size.
+    known: std.Map<u64, u64>
+    /// The places of what is drawn already in `marks`.
+    priv drawn: std.Map<u64, u64>
+    priv marks: Vec<Mark> = []
+    /// How far right of where they start some texts can be seen first, as the bits of a number.
+    priv leads: std.Map<u64, u64>
+    priv ink: Vec<u8> = []
+    priv pictures: Vec<win.Image> = []
+    /// How much of a colour each part of 255 of a covered pixel shows.
+    priv tones: Vec<[u8; 256]> = []
+    /// The places of the colours in `tones`.
+    priv mixed: std.Map<u64, u64>
+    factory: u64 = 0
+    /// Draws the pictures of a frame.
+    priv painter: u64 = 0
+    /// The `Renderer` DirectWrite tells the glyphs of a text, and where they are written down.
+    priv renderer: u64 = 0
+    priv told: u64 = 0
+}
+
+const MOST_TOLD: u64 = 8192
+
+pub fn Letters.new(move faces: Vec<Face>, dc: u64) -> Letters { Letters { faces, dc, fonts: std.Map.new<u64, u64>(), found: std.Map.new<u64, u64>(), known: std.Map.new<u64, u64>(), drawn: std.Map.new<u64, u64>(), mixed: std.Map.new<u64, u64>(), leads: std.Map.new<u64, u64>() } }
+
+/// Has DirectWrite load the fonts beside everything else, which takes longer than opening a window.
+fn hurry() needs { Write } { let _ = Write.close(Write.thread(0, 0, Write.warm_up().raw(), 0, 0, 0)) }
+
+@c_fn("pane_warm_up")
+pub fn warm_up(_given: u64) -> u32 {
+    provide { std.Unsafe } { provide { win.Sys, win.Ordinals, Gdi, Write } {
+        let l = Letters.new([Face { family: "Segoe UI Variable" }], 0)
+        let _ = l.width("x", Font { face: 0, size: 14.0 })
+        // The factory stays, and with it what it has loaded.
+        l.free()
+        let _ = Write.free(l.renderer)
+        let _ = Write.free(l.told)
+        0
+    } }
+}
+
+/// Forgets all texts if there are too many, or for another scale, and what draws pictures. Call it between frames.
+pub fn Letters.trim(mut l: Letters, scale: f32) needs { Ink } {
+    if l.painter != 0 {
+        let _ = Write.release(method(l.painter, 2), l.painter)
+        l.painter = 0
+    }
+    if scale == l.scale && l.runs.len() < 6000 && l.ink.len() < 3000000 && l.pictures.len() < 200 { return }
+    if scale != l.scale { l.free() }
+    l.scale = scale
+    l.forget()
+}
+
+/// Gives back the memory of far more texts than a window shows, and says whether it did. The window has to be drawn again then.
+fn Letters.rest(mut l: Letters) -> bool {
+    if l.glyphs.cap() * std.mem.size_of<Glyph>() + l.ink.cap() <= 1048576 { return false }
+    l.forget()
+    l.glyphs = []
+    l.ink = []
+    true
+}
+
+/// Takes another font for one of the faces.
+pub fn Letters.change(mut l: Letters, face: u8, move to: Face) needs { Ink } {
+    l.free()
+    l.forget()
+    l.faces[face.to_u64()] = to
+}
+
+priv fn Letters.free(mut l: Letters) needs { Ink } {
+    l.fonts_version += 1
+    for (key, font) in l.fonts.entries() { if l.faces[key >> 24].kind == .Classic { let _ = Gdi.delete(font) } else { let _ = Write.release(method(font, 2), font) } }
+    l.fonts.clear()
+    l.known.clear()
+    l.alphabets.clear()
+}
+
+priv fn Letters.forget(mut l: Letters) {
+    l.runs_version += 1
+    l.found.clear()
+    l.runs.clear()
+    l.units.clear()
+    l.glyphs.clear()
+    l.drawn.clear()
+    l.leads.clear()
+    l.marks.clear()
+    l.ink.clear()
+    l.pictures.clear()
+}
+
+/// The address of a COM object's method.
+fn method(object: u64, i: u64) -> u64 needs { Ink } {
+    let table: [u64; 1] = [0]
+    let _ = Write.read_table(mut table, object, 8)
+    let at = table[0] + i * 8
+    let _ = Write.read_table(mut table, at, 8)
+    table[0]
+}
+
+@overflow(wrap)
+fn Letters.run_key(l: Letters, text: str, font: Font, room: i32) -> u64 {
+    let h = (font.face.to_u64() << 32 | std.f32.to_bits(font.size).to_u64()) ^ (room + 1).to_u64() << 40 ^ if font.back { 1u64 << 39 } else { 0 } ^ if font.tabular { 1u64 << 38 } else { 0 }
+    h ^= l.fonts_version * 0x9E3779B97F4A7C15
+    let bytes: [u8] = text
+    for b in bytes { h = (h ^ b.to_u64()) * 0x100000001B3 }
+    h ^ h >> 29
+}
+
+/// The text laid out as an index of `runs`, cut off with `…` where it is wider than `room` pixels.
+pub fn Letters.run(mut l: Letters, text: str, font: Font, room: i32 = -1) -> u32 needs { Ink } {
+    let key = l.run_key(text, font, room)
+    if l.found.lookup(key) is .Some(i) { return i.to_u32() }
+    let i = match l.faces[font.face.to_u64()].kind {
+        .Classic => l.classic_run(std.utf16.utf8_to_utf16(text), font, room)
+        .Smooth => l.smooth_run(std.utf16.utf8_to_utf16(text), font, room)
+        .Sharp => l.sharp_run(text, font)
+    }
+    l.runs[i.to_u64()].key = key
+    l.found.insert(key, i.to_u64())
+    i
+}
+
+/// True for one DirectWrite glyph other than the missing-character box.
+pub fn Letters.has_glyph(mut l: Letters, text: str, font: Font) -> bool needs { Ink } {
+    if text.is_empty() || l.faces[font.face.to_u64()].kind == .Classic { return false }
+    let i = l.run(text, font)
+    let run = l.runs[i.to_u64()]
+    run.n == 1 && l.glyphs[run.first.to_u64()].id != 0
+}
+
+/// The width of a text in points.
+pub fn Letters.width(mut l: Letters, text: str, font: Font) -> f32 needs { Ink } {
+    if text == "" { return 0.0 }
+    if l.faces[font.face.to_u64()].kind == .Sharp {
+        let i = l.alphabet(font)
+        let w = l.alphabets[i].width(text)
+        if w != NONE { return w / l.scale }
+        w = 0.0
+        if l.knows(i, text, font) {
+            for c in text.chars() { w += l.wide(i, c) }
+            return w / l.scale
+        }
+    }
+    let i = l.run(text, font)
+    l.runs[i.to_u64()].w / l.scale
+}
+
+/// The height of a line in points.
+pub fn Letters.height(mut l: Letters, font: Font) -> f32 needs { Ink } {
+    if l.faces[font.face.to_u64()].kind != .Classic { return l.measure("x", font, 60)[4] / l.scale }
+    let f = l.font(font)
+    let _ = Gdi.select(l.dc, f)
+    let at = win.NO_RECT
+    win.Sys.draw_text(l.dc, [0x78], 1, mut at, ONE_LINE | 0x400).to_f32() / l.scale
+}
+
+/// How far below the height on which letters stand the wave below a mistake is, in points, and how high in pixels.
+pub fn Letters.below(mut l: Letters, font: Font) -> (f32, u8) needs { Ink } {
+    let (under, thick) = l.alphabets[l.alphabet(font)].under
+    (std.num.max(under + std.num.min(thick, 3.0) - 3.0, 0.0) / l.scale, (std.num.max(thick, 3.0) - 1.0).to_u8())
+}
+
+/// How far right of where it starts a text can be seen first, in points.
+pub fn Letters.lead(mut l: Letters, text: str, font: Font) -> f32 needs { Ink } {
+    let key = l.run_key(text, font, -1)
+    let bits = l.leads.lookup(key) ?? {
+        let first = std.f32.to_bits(-l.measure(text, font, 61)[0] / l.scale).to_u64()
+        l.leads.insert(key, first)
+        first
+    }
+    std.f32.from_bits(bits.to_u32())
+}
+
+priv fn Letters.measure(mut l: Letters, text: str, font: Font, how: u64) -> [f32; 9] needs { Ink } {
+    let layout = l.arrange(std.utf16.utf8_to_utf16(text), font)
+    let m: [f32; 9] = [0.0; 9]
+    let _ = Write.metrics(method(layout, how), layout, mut m)
+    let _ = Write.release(method(layout, 2), layout)
+    m
+}
+
+fn Letters.key(l: Letters, font: Font) -> u64 { font.face.to_u64() << 24 | if font.back { 1u64 << 23 } else { 0 } | if font.tabular { 1u64 << 22 } else { 0 } | (l.size(font) * 64.0).to_u64() }
+fn Letters.size(l: Letters, font: Font) -> f32 {
+    let f = l.faces[font.face.to_u64()]
+    if f.kind == .Sharp && !f.exact { std.f32.round(font.size * l.scale) } else { font.size * l.scale }
+}
+
+/// The font of GDI, or the format of DirectWrite.
+priv fn Letters.font(mut l: Letters, font: Font) -> u64 needs { Ink } {
+    let key = l.key(font)
+    if l.fonts.lookup(key) is .Some(f) { return f }
+    let face = l.faces[font.face.to_u64()].clone()
+    let out: u64 = 0
+    if face.kind == .Classic {
+        out = Gdi.font(-std.f32.round(l.size(font)).to_i32(), 0, 0, 0, face.weight, 0, if face.underline { 1 } else { 0 }, 0, 1, 0, 0, 0, 0, win.wide(face.family))
+    } else {
+        l.start()
+        if face.stretch > 0 {
+            let _ = Write.classic_format(method(l.factory, 15), l.factory, win.wide(face.family), 0, face.weight, if face.italic { 2 } else { 0 }, face.stretch, l.size(font), [0], mut out)
+        } else {
+            let _ = Write.format(method(l.factory, 54), l.factory, win.wide(face.family), l.fonts_of(font.face), [0x74686777, std.f32.to_bits(face.weight.to_f32()), 0x7A73706F, std.f32.to_bits(if face.made_for == 0.0 { font.size * 0.75 } else { face.made_for })], 2, l.size(font), [0], mut out)
+        }
+        // One line without breaks, from the right if it is read from there.
+        let _ = Write.set(method(out, 5), out, 1)
+        if font.back { let _ = Write.set(method(out, 6), out, 1) }
+    }
+    l.fonts.insert(key, out)
+    out
+}
+
+/// The fonts in the file of a face, or 0 for those that are installed. They are kept like a format without a size.
+priv fn Letters.fonts_of(mut l: Letters, face: u8) -> u64 needs { Ink } {
+    let (file, key) = (l.faces[face.to_u64()].file.clone(), face.to_u64() << 24)
+    if file == "" { return 0 }
+    if l.fonts.lookup(key) is .Some(f) { return f }
+    let (builder, set, fonts) = (0u64, 0u64, 0u64)
+    let _ = Write.make(method(l.factory, 53), l.factory, mut builder)
+    let _ = Write.add_file(method(builder, 9), builder, win.wide(file))
+    let _ = Write.make(method(builder, 6), builder, mut set)
+    let _ = Write.collect(method(l.factory, 52), l.factory, set, 0, mut fonts)
+    for object in [builder, set] { let _ = Write.release(method(object, 2), object) }
+    l.fonts.insert(key, fonts)
+    fonts
+}
+
+/// `DrawTextW` without `&` meaning anything and without cutting off letters. Unlike simpler functions it moves pairs like `AV` together.
+const ONE_LINE: u32 = 0x920
+
+priv fn Letters.classic_run(mut l: Letters, units: [u16], font: Font, room: i32) -> u32 needs { Ink } {
+    let f = l.font(font)
+    let _ = Gdi.select(l.dc, f)
+    let first = l.units.len().to_u32()
+    for u in units { l.units.push(u) }
+    // Without `room` it is as wide as it needs to be.
+    let at = win.Rect { left: 0, top: 0, right: room, bottom: 0 }
+    let _ = win.Sys.draw_text(l.dc, units, units.len.to_i32(), mut at, if room < 0 { ONE_LINE | 0x400 } else { ONE_LINE | 0x8400 })
+    l.runs.push(Run { font, first, n: units.len.to_u32(), w: at.right.to_f32() })
+    l.runs.len().to_u32() - 1
+}
+
+priv fn Letters.smooth_run(mut l: Letters, units: [u16], font: Font, room: i32) -> u32 needs { Ink } {
+    let run = l.lay_out(units, font)
+    // Rounding its box to pixels can have taken up to one of them. A symbol stays whole.
+    if room >= 0 && units.len > 1 && run.w >= room.to_f32() + 1.0 {
+        // The longest start that leaves room for the dots.
+        let (fits, not) = (0u64, units.len)
+        while fits + 1 < not {
+            let n = (fits + not) / 2
+            let start = units[0..n].to_vec()
+            start.push(0x2026)
+            l.glyphs.truncate(run.first.to_u64())
+            run = l.lay_out(start, font)
+            if run.w > room.to_f32() { not = n } else { fits = n }
+        }
+        while fits > 0 && units[fits - 1] == 32 { fits -= 1 }
+        let start = units[0..fits].to_vec()
+        start.push(0x2026)
+        l.glyphs.truncate(run.first.to_u64())
+        run = l.lay_out(start, font)
+    }
+    l.runs.push(run)
+    l.runs.len().to_u32() - 1
+}
+
+/// Lets DirectWrite choose and place the glyphs of a text, at the end of `glyphs`.
+fn Letters.lay_out(mut l: Letters, units: [u16], font: Font) -> Run needs { Ink } {
+    let sharp = l.faces[font.face.to_u64()].kind == .Sharp
+    let layout = l.arrange(units, font)
+    let first = l.glyphs.len().to_u32()
+    let run = Run { font, first, n: 0, w: 0.0 }
+    if layout == 0 { return run }
+    defer { let _ = Write.release(method(layout, 2), layout) }
+    let m: [f32; 9] = [0.0; 9]
+    let _ = Write.metrics(method(layout, 60), layout, mut m)
+    count(l.told).write(0)
+    let _ = Write.draw(method(layout, 58), layout, l.told, l.renderer, 0.0, 0.0)
+    let told = std.ffi.Ptr.from_raw<Told>(l.told + 8)
+    run.n = count(l.told).read().to_u32()
+    for i in 0..run.n.to_u64() {
+        let t = told.read_at(i)
+        l.glyphs.push(Glyph { cut: l.cut(Cut { face: t.face, size: t.size, sharp }), id: t.id.to_u16(), x: t.x, y: t.y })
+    }
+    run.w = m[3]
+    run
+}
+
+/// A text on one line as DirectWrite sees it, to be released. RichEdit shows characters that control something as boxes, like those no font has.
+fn Letters.arrange(mut l: Letters, units: [u16], font: Font) -> u64 needs { Ink } {
+    let format = l.font(font)
+    let layout: u64 = 0
+    if l.faces[font.face.to_u64()].kind == .Sharp {
+        let shown: Vec<u16> = [if u < 32 && u != 9 || u >= 0x7F && u < 0xA0 || u == 0xFFFD { 0xE000 } else { u } for u in units]
+        let _ = Write.classic_layout(method(l.factory, 19), l.factory, shown, units.len.to_u32(), format, 1.0e6, 1.0e6, 1.0, 0, 0, mut layout)
+    } else {
+        let _ = Write.layout(method(l.factory, 18), l.factory, units, units.len.to_u32(), format, 1.0e6, 1.0e6, mut layout)
+    }
+    if font.tabular && layout != 0 {
+        let figures: u64 = 0
+        let _ = Write.typography(method(l.factory, 16), l.factory, mut figures)
+        let _ = Write.add_feature(method(figures, 3), figures, 1u64 << 32 | 0x6D756E74)
+        let _ = Write.set_typography(method(layout, 40), layout, figures, units.len << 32)
+        let _ = Write.release(method(figures, 2), figures)
+    }
+    if font.back && layout != 0 {
+        // What starts at the right of its room starts at 0 only in as much as it needs.
+        let m: [f32; 9] = [0.0; 9]
+        let _ = Write.metrics(method(layout, 60), layout, mut m)
+        let _ = Write.set_room(method(layout, 28), layout, m[3])
+    }
+    layout
+}
+
+/// The place of a font face in `cuts`.
+priv fn Letters.cut(mut l: Letters, cut: Cut) -> u16 needs { Ink } {
+    for i in 0..l.cuts.len() { if l.cuts[i] == cut { return i.to_u16() } }
+    let _ = Write.add_ref(method(cut.face, 1), cut.face)
+    l.cuts.push(cut)
+    l.cuts.len().to_u16() - 1
+}
+
+/// Gets DirectWrite ready.
+priv fn Letters.start(mut l: Letters) needs { Ink } {
+    if l.factory != 0 { return }
+    // `IDWriteFactory6`.
+    let _ = Write.factory(0, [0x42EB21F7F3744D80, 0x23C22FC75B995DB3], mut l.factory)
+    l.told = Write.alloc(0, 8 + MOST_TOLD * std.mem.size_of<Told>())
+    l.renderer = Write.alloc(0, std.mem.size_of<Renderer>())
+    let ignore = Write.ignore().raw()
+    let _ = Write.put_renderer(l.renderer, Renderer {
+        table: l.renderer + 8
+        methods: [Write.refuse().raw(), ignore, ignore, Write.tell_yes().raw(), Write.tell_same().raw(), Write.tell_one().raw(), Write.take_run().raw(), ignore, ignore, ignore]
+    }, std.mem.size_of<Renderer>())
+}
+
+priv fn count(told: u64) -> std.ffi.MutPtr<u64> needs { std.Unsafe } { std.ffi.MutPtr.from_raw<u64>(told) }
+
+/// Writes down the glyphs of a run: how many there are in all, and then each as [[Told]].
+@c_fn("pane_take_run")
+pub fn take_run(_this: u64, told: u64, x: f32, y: f32, _measuring: i32, run: std.ffi.Ptr<GlyphRun>, _about: u64, _effect: u64) -> i32 {
+    provide { std.Unsafe } {
+        let r = run.read()
+        let n = count(told).read()
+        let out = std.ffi.MutPtr.from_raw<Told>(told + 8)
+        let right = r.level & 1 != 0
+        let at = x
+        for i in 0..std.num.min(r.n.to_u64(), MOST_TOLD - n) {
+            let wide = std.ffi.Ptr.from_raw<f32>(r.advances).read_at(i)
+            let (along, up) = if r.offsets == 0 { (0.0f32, 0.0f32) } else { (std.ffi.Ptr.from_raw<f32>(r.offsets).read_at(2 * i), std.ffi.Ptr.from_raw<f32>(r.offsets).read_at(2 * i + 1)) }
+            if right { at -= wide }
+            out.write_at(n + i, Told { face: r.face, size: r.size, x: at + if right { -along } else { along }, y: y - up, id: std.ffi.Ptr.from_raw<u16>(r.ids).read_at(i).to_u32() })
+            if !right { at += wide }
+        }
+        count(told).write(std.num.min(n + r.n.to_u64(), MOST_TOLD))
+        0
+    }
+}
+
+/// Answers whether to leave out rounding to pixels, which [[Letters.draw]] does for where the text is then.
+@c_fn("pane_tell_yes")
+pub fn tell_yes(_this: u64, _told: u64, out: std.ffi.MutPtr<i32>) -> i32 {
+    provide { std.Unsafe } { out.write(1) }
+    0
+}
+/// Answers how many pixels a point has.
+@c_fn("pane_tell_one")
+pub fn tell_one(_this: u64, _told: u64, out: std.ffi.MutPtr<f32>) -> i32 {
+    provide { std.Unsafe } { out.write(1.0) }
+    0
+}
+/// Answers how the text is turned.
+@c_fn("pane_tell_same")
+pub fn tell_same(_this: u64, _told: u64, out: std.ffi.MutPtr<[f32; 6]>) -> i32 {
+    provide { std.Unsafe } { out.write([1.0, 0.0, 0.0, 1.0, 0.0, 0.0]) }
+    0
+}
+@c_fn("pane_ignore")
+pub fn ignore(_this: u64) -> i32 { 0 }
+/// It is nothing else than a text renderer.
+@c_fn("pane_refuse")
+pub fn refuse(_this: u64, _interface: u64, out: std.ffi.MutPtr<u64>) -> i32 {
+    provide { std.Unsafe } { out.write(0) }
+    -2147467262
+}
+
+/// Whether GDI draws a text. It paints when it is flushed, and without opacity.
+fn Letters.is_classic(l: Letters, run: u32) -> bool { l.faces[l.runs[run.to_u64()].font.face.to_u64()].kind == .Classic }
+
+/// Paints a text whose line starts at `x`, `y`, as far as it is in `clip`.
+pub fn Letters.draw(mut l: Letters, c: Canvas, run: u32, x: f32, y: f32, clip: Box, color: u32) needs { Ink } {
+    let r = l.runs[run.to_u64()]
+    let (from, to) = (r.first.to_u64(), (r.first + r.n).to_u64())
+    if l.is_classic(run) {
+        let _ = Gdi.select(l.dc, l.font(r.font))
+        let _ = Gdi.text_color(l.dc, color >> 16 & 255 | color & 0xFF00 | (color & 255) << 16)
+        let left = std.f32.round(x).to_i32()
+        let at = win.Rect { left, top: std.f32.round(y).to_i32(), right: left + r.w.to_i32(), bottom: 0 }
+        let _ = Gdi.clip(l.dc, clip.l, clip.t, clip.r, clip.b)
+        let _ = win.Sys.draw_text(l.dc, l.units[from..to], r.n.to_i32(), mut at, ONE_LINE | 0x8000)
+        let _ = Gdi.clip_to(l.dc, 0)
+        return
+    }
+    if r.n > 0 && l.cuts[l.glyphs[from].cut.to_u64()].sharp {
+        let parts = [l.sharp_tones(color, 16), l.sharp_tones(color, 8), l.sharp_tones(color, 0)]
+        let even: [u8; 256] = [0; 256]
+        let shapes = l.cuts[l.glyphs[from].cut.to_u64()].is_shape()
+        if shapes { for i in 0..256u32 { even[i.to_u64()] = part(color >> 24, i).to_u8() } }
+        for i in from..to {
+            let g = l.glyphs[i]
+            let m = l.mark(g, 0)
+            let b = m.at.moved(std.f32.round(x + g.x).to_i32(), std.f32.round(y + g.y).to_i32())
+            if m.colors { c.image(b, clip, l.pictures[m.ink.to_u64()], 255) } else if shapes { c.stamp(b, clip, l.ink, m.ink, even, color) } else { c.stamp_parts(b, clip, l.ink, m.ink, parts, color) }
+        }
+        return
+    }
+    let tones = l.tones(color)
+    for i in from..to {
+        let g = l.glyphs[i]
+        // Windows places letters at quarters of a pixel.
+        let at = std.f32.floor((x + g.x) * 4.0 + 0.5).to_i32()
+        let m = l.mark(g, (at & 3).to_u32())
+        let b = m.at.moved(at >> 2, std.f32.round(y + g.y).to_i32())
+        if m.colors { c.image(b, clip, l.pictures[m.ink.to_u64()], 255) } else { c.stamp(b, clip, l.ink, m.ink, tones, color) }
+    }
+}
+
+/// A glyph drawn `quarter` quarters of a pixel to the right.
+@overflow(wrap)
+priv fn Letters.mark(mut l: Letters, g: Glyph, quarter: u32) -> Mark needs { Ink } {
+    let key = g.cut.to_u64() << 32 | g.id.to_u64() << 8 | quarter.to_u64()
+    if l.drawn.lookup(key) is .Some(i) { return l.marks[i] }
+    let m = l.draw_mark(g, quarter)
+    l.drawn.insert(key, l.marks.len())
+    l.marks.push(m)
+    m
+}
+
+priv fn Letters.draw_mark(mut l: Letters, g: Glyph, quarter: u32) -> Mark needs { Ink } {
+    let cut = l.cuts[g.cut.to_u64()]
+    let id: [u16; 1] = [g.id]
+    let analysis: u64 = 0
+    let ids = Write.address(id, 0, 0)
+    let run = GlyphRun { face: cut.face, size: cut.size, n: 1, ids, advances: 0, offsets: 0, sideways: 0, level: 0 }
+    if has_pictures(cut.face) {
+        // Pictures stand on whole pixels.
+        if quarter != 0 { return l.mark(g, 0) }
+        if l.painter == 0 { l.painter = painter() }
+        if picture(l.painter, run) is .Some((at, image)) {
+            let m = Mark { at, ink: l.pictures.len().to_u32(), colors: true }
+            l.pictures.push(image)
+            return m
+        }
+    }
+    let parted = cut.sharp && !cut.is_shape()
+    if parted {
+        // As GDI does it, a third of a pixel at a time.
+        let _ = Write.analyze(method(l.factory, 31), l.factory, run, 0, 2, 1, 0, 0, 0.0, 0.0, mut analysis)
+    } else {
+        // Symmetric smoothing on the pixels of the screen, in shades of grey. Shapes don't keep to the grid.
+        let _ = Write.analyze(method(l.factory, 31), l.factory, run, 0, 5, 0, if cut.sharp { 1 } else { 2 }, 1, quarter.to_f32() / 4.0, 0.0, mut analysis)
+    }
+    let (kind, parts) = if parted { (1i32, 3i32) } else { (0i32, 1i32) }
+    let at = win.NO_RECT
+    let m = Mark { at: Box { l: 0, t: 0, r: 0, b: 0 }, ink: l.ink.len().to_u32() }
+    if analysis != 0 {
+        let _ = Write.bounds(method(analysis, 3), analysis, kind, mut at)
+        m.at = Box { l: at.left, t: at.top, r: at.right, b: at.bottom }
+        if !m.at.is_empty() {
+            let cover: Vec<u8> = Vec.filled((m.at.w() * m.at.h() * parts).to_u64(), 0u8)
+            let bytes = cover.len().to_u32()
+            let _ = Write.pixels(method(analysis, 4), analysis, kind, at, mut cover, bytes)
+            l.ink.append_copy(cover)
+        }
+        let _ = Write.release(method(analysis, 2), analysis)
+    }
+    m
+}
+
+/// How opaque a colour gets where a letter covers parts of 255 of a pixel, by DirectWrite's correction for a gamma of 1.8.
+priv fn Letters.tones(mut l: Letters, color: u32) -> [u8; 256] {
+    let key = color.to_u64()
+    if l.mixed.lookup(key) is .Some(i) { return l.tones[i] }
+    let out: [u8; 256] = [0; 256]
+    let (r, g, b) = ((color >> 16 & 255).to_f32() / 255.0, (color >> 8 & 255).to_f32() / 255.0, (color & 255).to_f32() / 255.0)
+    let contrast = std.num.clamp(3.0 - 4.0 * (0.3 * r + 0.59 * g + 0.11 * b), 0.0, 1.0)
+    let light = 0.25 * r + 0.5 * g + 0.25 * b
+    let (odd, even) = (65536.0f32 / 65025.0, 256.0f32 / 255.0)
+    for i in 0..256u64 {
+        let a = i.to_f32() / 255.0
+        a = a * (contrast + 1.0) / (a * contrast + 1.0)
+        a += a * (1.0 - a) * ((odd * 0.1469 * light - even * 0.8911) * a + odd * 1.4644 * light - even * 0.3234)
+        out[i] = (std.num.clamp(a, 0.0, 1.0) * (color >> 24).to_f32() + 0.5).to_u8()
+    }
+    l.mixed.insert(key, l.tones.len())
+    l.tones.push(out)
+    out
+}
+
+/// The same for the red, green or blue part of a sharp letter, for a gamma of 1.2.
+priv fn Letters.sharp_tones(mut l: Letters, color: u32, shift: u32) -> [u8; 256] {
+    let light = (color >> shift & 255).to_f32() / 255.0
+    // No other key is without an opacity.
+    let key = (color >> 24 << 8 | color >> shift & 255).to_u64()
+    if l.mixed.lookup(key) is .Some(i) { return l.tones[i] }
+    let out: [u8; 256] = [0; 256]
+    let (odd, even) = (65536.0f32 / 65025.0, 256.0f32 / 255.0)
+    for i in 0..256u64 {
+        let a = i.to_f32() / 255.0
+        a += a * (1.0 - a) * ((odd * 0.035 * light - even * 0.176) * a + odd * 0.4325 * light - even * 0.137)
+        out[i] = (std.num.clamp(a, 0.0, 1.0) * (color >> 24).to_f32() + 0.5).to_u8()
+    }
+    l.mixed.insert(key, l.tones.len())
+    l.tones.push(out)
+    out
+}

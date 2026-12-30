@@ -1,0 +1,81 @@
+/// The app's images by numbers of its choice. A kind of `Map` of their own would add 5 KB to each program.
+namespace pane
+
+struct Images {
+    priv places: std.Map<u64, u64>
+    priv all: Vec<win.Image> = []
+    /// How many had been kept when each of them was, which tells it from the others under its number.
+    priv versions: Vec<u32> = []
+    priv kept: u32 = 0
+    /// Where another image has been removed.
+    priv free: Vec<u64> = []
+    priv smaller: Vec<Smaller> = []
+}
+
+/// The image at a place after it was halved some times.
+struct Smaller { place: u64, times: i32, image: win.Image }
+
+fn Images.new() -> Images { Images { places: std.Map.new<u64, u64>() } }
+
+fn Images.get(m: Images, id: u32) -> Option<view win.Image> from { m } {
+    let i = m.places.lookup(id.to_u64()) ?? { return .None }
+    .Some(m.all[i])
+}
+
+fn Images.version(m: Images, id: u32) -> Option<u32> { .Some(m.versions[m.places.lookup(id.to_u64())?]) }
+
+fn Images.insert(mut m: Images, id: u32, move image: win.Image) {
+    m.kept = m.kept.wrapping_add(1)
+    let i = m.places.lookup(id.to_u64()) ?? m.free.pop() ?? m.all.len()
+    m.smaller.retain({ s => s.place != i })
+    m.places.insert(id.to_u64(), i)
+    if i < m.all.len() { m.all[i] = move image; m.versions[i] = m.kept } else { m.all.push(move image); m.versions.push(m.kept) }
+}
+
+fn Images.remove(mut m: Images, id: u32) -> Option<win.Image> {
+    let i = m.places.remove(id.to_u64()) ?? { return .None }
+    m.smaller.retain({ s => s.place != i })
+    m.free.push(i)
+    .Some(std.mem.replace(mut m.all[i], win.Image { w: 0, h: 0, pixels: [] }))
+}
+
+/// An image for a box. If that is far smaller, the image has been halved until none of its pixels goes unseen.
+fn Images.fit(mut m: Images, id: u32, box: Box) -> Option<view win.Image> from { m } {
+    let i = m.places.lookup(id.to_u64()) ?? { return .None }
+    let times = 0
+    while m.all[i].w >> times + 1 >= box.w() && m.all[i].h >> times + 1 >= box.h() && box.w() > 0 && box.h() > 0 { times += 1 }
+    if times == 0 { return .Some(m.all[i]) }
+    for k in 0..m.smaller.len() { if m.smaller[k].place == i && m.smaller[k].times == times { return .Some(m.smaller[k].image) } }
+    let image = halved(m.all[i])
+    for _ in 1..times { image = halved(image) }
+    m.smaller.push(Smaller { place: i, times, image })
+    .Some(m.smaller[m.smaller.len() - 1].image)
+}
+
+/// Each pixel is the mean of four.
+fn halved(image: win.Image) -> win.Image {
+    let (w, h, all) = (image.w.to_u64() / 2, image.h.to_u64() / 2, image.w.to_u64())
+    let pixels = Vec.filled(w * h, 0u32)
+    for y in 0..h { halve_rows(image.pixels[2 * y * all..(2 * y + 1) * all], image.pixels[(2 * y + 1) * all..(2 * y + 2) * all], mut pixels[y * w..(y + 1) * w]) }
+    win.Image { w: w.to_i32(), h: h.to_i32(), pixels }
+}
+
+@overflow(wrap)
+priv fn halve_rows(upper: [u32], lower: [u32], mut out: [u32]) {
+    for x in 0..out.len {
+        let (a, b, c, d) = (upper[2 * x], upper[2 * x + 1], lower[2 * x], lower[2 * x + 1])
+        let low = (a & 0xFF00FF) + (b & 0xFF00FF) + (c & 0xFF00FF) + (d & 0xFF00FF) + 0x20002
+        let high = (a >> 8 & 0xFF00FF) + (b >> 8 & 0xFF00FF) + (c >> 8 & 0xFF00FF) + (d >> 8 & 0xFF00FF) + 0x20002
+        out[x] = low >> 2 & 0xFF00FF | (high >> 2 & 0xFF00FF) << 8
+    }
+}
+
+test "lines as fine as a pixel become grey in a box of half the size and stay as they are in a larger one" {
+    let m = Images.new()
+    m.insert(1, win.Image { w: 8, h: 8, pixels: [if i % 2 == 0 { 0xFF000000u32 } else { 0xFFFFFFFF } for i in 0..64u64] })
+    assert m.fit(1, Box.new(0, 0, 2, 2)) is .Some(i) && i.w == 2 && i.pixels == [0xFF808080, 0xFF808080, 0xFF808080, 0xFF808080]
+    assert m.fit(1, Box.new(0, 0, 3, 4)) is .Some(i) && i.w == 4 && i.pixels[5] == 0xFF808080
+    assert m.fit(1, Box.new(0, 0, 5, 5)) is .Some(i) && i.w == 8
+    m.insert(1, win.Image { w: 8, h: 8, pixels: Vec.filled(64, 0xFF102030u32) })
+    assert m.fit(1, Box.new(0, 0, 4, 4)) is .Some(i) && i.pixels[15] == 0xFF102030
+}

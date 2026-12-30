@@ -1,0 +1,265 @@
+/// Letters at whole pixels with ClearType, as RichEdit shows them, and where they are, for editors.
+namespace pane
+
+/// Letters with codes below this are placed without asking DirectWrite each time.
+pub const QUICK: u32 = 0x250
+
+/// How far the lines of a font reach above and below the one its letters stand on, where it is underlined and struck through below that and how thickly, and the glyphs and widths of the first letters of Unicode, in pixels. A letter it doesn't have is as wide as `NONE`. `pitch` is how wide all of ASCII is, or 0 if that differs.
+pub struct Alphabet { up: f32, down: f32, under: (f32, f32), strike: (f32, f32), wide: Vec<f32>, priv pitch: f32, priv cut: u16, priv ids: Vec<u16>, priv others: Vec<Other>, priv places: std.Map<u64, u64> }
+
+pub const NONE: f32 = -1.0
+
+/// The soft hyphen, which only shows where a row ends with it.
+pub const HYPHEN: u32 = 0xAD
+
+/// One of the other letters, maybe of another font: its glyph, how wide it is, and how far its line reaches above and below the one it stands on.
+@derive(Copy)
+struct Other { cut: u16, id: u16, w: f32, up: f32, down: f32 }
+
+/// Units of a text that belong together, and whether a line can or has to end after them.
+@derive(Copy)
+pub struct Cluster { w: f32, n: u16, breaks: bool, blank: bool, ends: bool }
+
+/// `DWRITE_CLUSTER_METRICS`.
+@repr(C) @derive(Copy)
+struct ClusterMetrics { w: f32, n: u16, flags: u16 }
+
+/// `DWRITE_HIT_TEST_METRICS`.
+@repr(C) @derive(Copy)
+pub struct Hit { at: u32, n: u32, x: f32, y: f32, w: f32, h: f32, level: u32, is_text: i32, is_cut: i32 }
+
+pub const NO_HIT: Hit = Hit { at: 0, n: 0, x: 0.0, y: 0.0, w: 0.0, h: 0.0, level: 0, is_text: 0, is_cut: 0 }
+
+/// The place of a font's alphabet in `alphabets`.
+pub fn Letters.alphabet(mut l: Letters, font: Font) -> u64 needs { Ink } {
+    let key = l.key(font)
+    if l.known.lookup(key) is .Some(i) { return i }
+    let run = l.lay_out([120], font)
+    let cut = if run.n > 0 { l.glyphs[run.first.to_u64()].cut } else { 0 }
+    l.glyphs.truncate(run.first.to_u64())
+    let (face, size) = (l.cuts[cut.to_u64()].face, l.cuts[cut.to_u64()].size)
+    let codes: Vec<u32> = [i for i in 0..QUICK]
+    let ids: Vec<u16> = Vec.filled(QUICK.to_u64(), 0u16)
+    let _ = Write.glyphs(method(face, 11), face, codes, QUICK, mut ids)
+    let sizes: Vec<u32> = Vec.filled(QUICK.to_u64() * 7, 0u32)
+    let _ = Write.glyph_metrics(method(face, 17), face, size, 1.0, 0, 0, ids, QUICK, mut sizes, 0)
+    let about: [u16; 10] = [0; 10]
+    // RichEdit rounds how high a line is with the scale of the display applied twice.
+    let _ = Write.font_metrics(method(face, 16), face, size, l.scale, 0, mut about)
+    let part = size / about[0].to_f32()
+    let wide: Vec<f32> = [if ids[i] == 0 || i < 32 || i == 0xAD { NONE } else { std.f32.round(sizes[i * 7 + 1].to_f32() * part) } for i in 0..QUICK.to_u64()]
+    let below = [(std.f32.round((0x8000 - (about[i] ^ 0x8000).to_i32()).to_f32() * part), std.num.max(std.f32.round(about[i + 1].to_f32() * part), 1.0)) for i in [6u64, 8]]
+    let pitch = if wide[32..127].any({ w => w != wide[32] }) { 0.0 } else { std.num.max(wide[32], 0.0) }
+    l.alphabets.push(Alphabet { pitch, up: std.f32.round(about[1].to_f32() * part), down: std.f32.round(about[2].to_f32() * part), under: below[0], strike: below[1], wide, cut, ids, others: [], places: std.Map.new<u64, u64>() })
+    l.known.insert(key, l.alphabets.len() - 1)
+    l.alphabets.len() - 1
+}
+
+/// How wide a text is that consists of the first letters of Unicode, or `NONE` if it has others or some that the font doesn't have.
+pub fn Alphabet.width(a: Alphabet, text: str) -> f32 {
+    let bytes: [u8] = text
+    let (w, high, i) = (0.0f32, 0u64, 0u64)
+    while i < bytes.len {
+        if a.pitch > 0.0 && i + 16 <= bytes.len {
+            let c = std.simd.u8x16.load_slice(bytes, i)
+            if ((c < 32) | (c > 126)).bitmask() == 0 {
+                w += 16.0 * a.pitch
+                i += 16
+                continue
+            }
+        }
+        let b = bytes[i]
+        i += 1
+        if b > 0xC8 { return NONE }
+        if b >= 0xC0 {
+            high = (b.to_u64() - 0xC0) << 6
+            continue
+        }
+        let one = a.wide[if b < 0x80 { b.to_u64() } else { high + (b.to_u64() & 63) }]
+        if one < 0.0 { return NONE }
+        w += one
+    }
+    w
+}
+pub fn Alphabet.has(a: Alphabet, text: str) -> bool { a.width(text) != NONE }
+
+/// Whether a letter always looks the same and never joins with the ones beside it: accents that stand alone, Greek and Cyrillic, punctuation and signs, Chinese, Japanese and Korean, pictures, and the boxes for characters of control.
+priv fn stands_alone(c: u32) -> bool {
+    c < 9 || c > 13 && c < 32 || c >= 0x7F && c < 0xA0 || c == HYPHEN || c >= 0x2B0 && c < 0x300 || c >= 0x370 && c < 0x483 || c >= 0x48A && c < 0x530 || c >= 0x2010 && c < 0x2028 || c >= 0x2030 && c < 0x205F || c >= 0x20A0 && c < 0x20C0 || c >= 0x2100 && c < 0x2C00
+        || c >= 0x2E80 && c < 0x302A || c >= 0x3030 && c < 0x3099 || c >= 0x309B && c < 0xA000 || c >= 0xAC00 && c < 0xD7A4 || c >= 0xF900 && c < 0xFB00 || c >= 0xFF01 && c < 0xFFE7
+        || c >= 0x1F300 && c < 0x1F3FB || c >= 0x1F400 && c < 0x1FB00 || c >= 0x20000 && c < 0x32000
+}
+
+/// Whether a text only has letters that stand alone, of which [[Letters.wide]] tells the widths. DirectWrite is asked once for each of them, as it takes long to find a font.
+pub fn Letters.knows(mut l: Letters, i: u64, text: str, font: Font) -> bool needs { Ink } {
+    if l.alphabets[i].has(text) { return true }
+    for c in text.chars() {
+        if l.alphabets[i].is_quick(c) { continue }
+        if !stands_alone(c) || l.other(i, c, font).w == NONE { return false }
+    }
+    true
+}
+
+priv fn Alphabet.is_quick(a: Alphabet, c: u32) -> bool { c < QUICK && a.wide[c.to_u64()] != NONE }
+
+pub fn Letters.wide(l: Letters, i: u64, c: u32) -> f32 { if l.alphabets[i].is_quick(c) { l.alphabets[i].wide[c.to_u64()] } else if l.alphabets[i].places.lookup(c.to_u64()) is .Some(k) { l.alphabets[i].others[k].w } else { NONE } }
+
+/// The letter at a place in a text whose widths [[Letters.wide]] tells, and where that starts, or the end of the text.
+pub fn Letters.letter_at(l: Letters, i: u64, text: str, x: f32) -> (u64, f32) {
+    let (at, from) = (0u64, 0.0f32)
+    // Long texts are passed over in large steps.
+    while at + 4096 < text.len() {
+        let end = text.floor_char_boundary(at + 4096)
+        let w = l.alphabets[i].width(text[at..end])
+        if w == NONE || from + w > x { break }
+        at = end
+        from += w
+    }
+    for c in text[at..text.len()].chars() {
+        let w = l.wide(i, c)
+        if from + w > x { return (at, from) }
+        at += if c < 0x80 { 1 } else if c < 0x800 { 2 } else if c < 0x10000 { 3 } else { 4 }
+        from += w
+    }
+    (at, from)
+}
+
+priv fn Letters.other(mut l: Letters, i: u64, c: u32, font: Font) -> Other needs { Ink } {
+    if l.alphabets[i].places.lookup(c.to_u64()) is .Some(k) { return l.alphabets[i].others[k] }
+    let run = l.lay_out(units_of(c), font)
+    let (up, down) = l.reach_of(units_of(c), font)
+    let o = Other { cut: 0, id: 0, w: NONE, up, down }
+    if run.n == 0 && c == HYPHEN { o.w = 0.0 }
+    if run.n == 1 {
+        let g = l.glyphs[run.first.to_u64()]
+        o = Other { cut: g.cut, id: g.id, w: run.w, up, down }
+    }
+    l.glyphs.truncate(run.first.to_u64())
+    let n = l.alphabets[i].others.len()
+    l.alphabets[i].places.insert(c.to_u64(), n)
+    l.alphabets[i].others.push(o)
+    o
+}
+
+priv fn units_of(c: u32) -> Vec<u16> { if c < 0x10000 { [c.to_u16()] } else { [(0xD7C0 + (c >> 10)).to_u16(), (0xDC00 + (c & 0x3FF)).to_u16()] } }
+
+fn Letters.sharp_run(mut l: Letters, text: str, font: Font) -> u32 needs { Ink } {
+    let i = l.alphabet(font)
+    if !font.back && l.knows(i, text, font) {
+        let (x, y) = (0.0f32, l.reach(text, font).0)
+        let first = l.glyphs.len().to_u32()
+        for c in text.chars() {
+            let (cut, id, w) = if l.alphabets[i].is_quick(c) { (l.alphabets[i].cut, l.alphabets[i].ids[c.to_u64()], l.alphabets[i].wide[c.to_u64()]) } else {
+                let o = l.other(i, c, font)
+                if o.w == 0.0 { continue }
+                (o.cut, o.id, o.w)
+            }
+            l.glyphs.push(Glyph { cut, id, x, y })
+            x += w
+        }
+        l.runs.push(Run { font, first, n: l.glyphs.len().to_u32() - first, w: x })
+    } else {
+        let run = l.lay_out(std.utf16.utf8_to_utf16(text), font)
+        l.runs.push(run)
+    }
+    l.runs.len().to_u32() - 1
+}
+
+/// The glyph of an alphabet's font for a character, or 0 if it has none.
+priv fn Letters.glyph(l: Letters, i: u64, code: u32) -> u16 needs { Ink } {
+    let face = l.cuts[l.alphabets[i].cut.to_u64()].face
+    let id: [u16; 1] = [0]
+    let _ = Write.glyphs(method(face, 11), face, [code], 1, mut id)
+    id[0]
+}
+
+/// Whether a font has a character itself.
+pub fn Letters.owns(mut l: Letters, code: u32, font: Font) -> bool needs { Ink } {
+    let i = l.alphabet(font)
+    l.glyph(i, code) != 0
+}
+
+/// The glyph a font has for a character that DirectWrite hides in texts, if there is one, as an index of `runs`. It takes no room.
+fn Letters.sign(mut l: Letters, code: u32, font: Font) -> Option<u32> needs { Ink } {
+    let key = l.run_key("", font, code.to_i32())
+    if l.found.lookup(key) is .Some(i) { return .Some(i.to_u32()) }
+    let i = l.alphabet(font)
+    let id = l.glyph(i, code)
+    if id == 0 { return .None }
+    l.glyphs.push(Glyph { cut: l.alphabets[i].cut, id, x: 0.0, y: l.alphabets[i].up })
+    l.runs.push(Run { font, first: l.glyphs.len().to_u32() - 1, n: 1, w: 0.0, key })
+    l.found.insert(key, l.runs.len() - 1)
+    .Some(l.runs.len().to_u32() - 1)
+}
+
+/// What DirectWrite puts together in a text on one line.
+pub fn Letters.clusters(mut l: Letters, units: [u16], font: Font) -> Vec<Cluster> needs { Ink } {
+    let layout = l.arrange(units, font)
+    defer { let _ = Write.release(method(layout, 2), layout) }
+    let n: u32 = 0
+    let out: Vec<ClusterMetrics> = Vec.filled(units.len, ClusterMetrics { w: 0.0, n: 0, flags: 0 })
+    let _ = Write.clusters(method(layout, 62), layout, mut out, units.len.to_u32(), mut n)
+    [Cluster { w: c.w, n: c.n, breaks: c.flags & 1 != 0, blank: c.flags & 2 != 0, ends: c.flags & 4 != 0 } for c in out[0..n.to_u64()]]
+}
+
+/// How far a text on one line reaches above and below the line its letters stand on.
+pub fn Letters.reach(mut l: Letters, text: str, font: Font) -> (f32, f32) needs { Ink } {
+    let (i, up, down) = (l.alphabet(font), 0.0f32, 0.0f32)
+    if text != "" && l.alphabets[i].has(text) { return (l.alphabets[i].up, l.alphabets[i].down) }
+    if !l.knows(i, text, font) { return l.reach_of(std.utf16.utf8_to_utf16(text), font) }
+    for c in text.chars() {
+        let own = if l.alphabets[i].is_quick(c) { (l.alphabets[i].up, l.alphabets[i].down) } else {
+            let o = l.other(i, c, font)
+            (o.up, o.down)
+        }
+        up = std.num.max(up, own.0)
+        down = std.num.max(down, own.1)
+    }
+    (up, down)
+}
+
+fn Letters.reach_of(mut l: Letters, units: [u16], font: Font) -> (f32, f32) needs { Ink } {
+    let layout = l.arrange(units, font)
+    defer { let _ = Write.release(method(layout, 2), layout) }
+    let (line, n) = ([0u32; 6], 0u32)
+    let _ = Write.lines(method(layout, 59), layout, mut line, 1, mut n)
+    let (h, up) = (std.f32.from_bits(line[3]), std.f32.from_bits(line[4]))
+    (up, h - up)
+}
+
+/// The unit in front of which the caret goes for the place `x` of a text on one line, scrolled by `scroll` pixels.
+pub fn Letters.unit_at(mut l: Letters, units: [u16], font: Font, x: f32, scroll: f32 = 0.0) -> u64 needs { Ink } {
+    let layout = l.arrange(units, font)
+    defer { let _ = Write.release(method(layout, 2), layout) }
+    let (after, inside, hit) = (0i32, 0i32, NO_HIT)
+    let _ = Write.hit_point(method(layout, 64), layout, x + scroll, 1.0, mut after, mut inside, mut hit)
+    // RichEdit chooses the nearer of the two visible caret positions. A tie goes to the first.
+    let past = if inside == 0 { after != 0 } else {
+        let middle = (std.f32.round(hit.x - scroll) + std.f32.round(hit.x + hit.w - scroll)) / 2.0
+        if hit.level & 1 == 0 { x > middle } else { x < middle }
+    }
+    (hit.at + if past { hit.n } else { 0 }).to_u64()
+}
+
+/// Where the caret in front of a unit is.
+pub fn Letters.place_of(mut l: Letters, units: [u16], font: Font, unit: u64) -> f32 needs { Ink } {
+    let layout = l.arrange(units, font)
+    defer { let _ = Write.release(method(layout, 2), layout) }
+    let (x, y, hit) = (0.0f32, 0.0f32, NO_HIT)
+    let _ = Write.hit_unit(method(layout, 65), layout, unit.to_u32(), 0, mut x, mut y, mut hit)
+    x
+}
+
+/// Where the parts of a text on one line end that run in one direction, and their levels as Unicode has them: odd ones run from right to left.
+pub fn Letters.turns(mut l: Letters, units: [u16], font: Font) -> Vec<(u64, u8)> needs { Ink } {
+    let layout = l.arrange(units, font)
+    defer { let _ = Write.release(method(layout, 2), layout) }
+    let (hits, n): (Vec<Hit>, u32) = (Vec.filled(32, NO_HIT), 0)
+    let all = units.len.to_u32()
+    if Write.hit_range(method(layout, 66), layout, 0, all, 0.0, 0.0, mut hits, 32, mut n) != 0 {
+        hits = Vec.filled(n.to_u64(), NO_HIT)
+        let room = n + 0
+        let _ = Write.hit_range(method(layout, 66), layout, 0, all, 0.0, 0.0, mut hits, room, mut n)
+    }
+    [((h.at + h.n).to_u64(), h.level.to_u8()) for h in hits[0..n.to_u64()]]
+}

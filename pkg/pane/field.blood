@@ -1,0 +1,544 @@
+/// A line of text the user edits.
+namespace pane
+
+/// Places in the text are counted in bytes and always lie between characters.
+pub struct Field {
+    text: str = ""
+    caret: u64 = 0
+    /// Where the selection starts that ends at the caret.
+    anchor: u64 = 0
+    /// How far it is scrolled to the left, in points.
+    priv aside: f32 = 0.0
+    /// Whether it wraps, and where its lines start then.
+    priv wraps: bool = false
+    priv starts: Vec<u64> = []
+    priv undone: Vec<(str, u64, u64)> = []
+    priv done: Vec<(str, u64, u64)> = []
+    /// Whether the latest change was a typed letter, so that the next is undone together with it.
+    priv typing: bool = false
+    /// The first half of a character that takes two units.
+    priv half: u16 = 0
+    /// When the caret last moved and began to blink, in milliseconds.
+    lit: u64 = 0
+    /// The text and selection without what an input method puts together, and what that is.
+    priv without: Option<(str, u64, u64)> = .None
+    priv composition: win.Composition = win.Composition {}
+    /// What several clicks have selected. It stays so while the selection grows by whole words.
+    priv held: Option<(u64, u64)> = .None
+}
+
+pub fn Field.new() -> Field { Field {} }
+
+const BLINK: u64 = 530
+// How high a line is, by the size of its letters.
+const LINE: f32 = 1.33
+
+/// The selection, from its start to its end.
+pub fn Field.chosen(f: Field) -> (u64, u64) { (std.num.min(f.caret, f.anchor), std.num.max(f.caret, f.anchor)) }
+
+/// Shows what an input method puts together in the place of the selection, until that is typed or given up. Whether the text has changed.
+priv fn Field.compose(mut f: Field, with: win.Composition) -> bool {
+    if f.composition == with { return false }
+    let _ = f.settle()
+    f.composition = with.clone()
+    if with.text == "" { return true }
+    let (a, b) = f.chosen()
+    f.without = .Some((f.text.clone(), f.caret, f.anchor))
+    f.text = "${f.text[0..a]}${with.text}${f.text[b..f.text.len()]}"
+    f.starts.clear()
+    f.caret = a + with.caret
+    f.anchor = f.caret
+    f.lit = win.now()
+    true
+}
+
+/// Leaves it as it was before an input method began to put something together.
+priv fn Field.settle(mut f: Field) -> bool {
+    f.composition = win.Composition {}
+    let (text, caret, anchor) = std.mem.take(mut f.without) ?? { return false }
+    f.text = text
+    f.starts.clear()
+    f.caret = caret
+    f.anchor = anchor
+    true
+}
+
+/// Where the parts of that are, and how each is underlined.
+priv fn Field.composed(f: Field) -> Vec<(u64, u64, win.Under)> {
+    let .Some((_, caret, anchor)) = f.without else { return [] }
+    let at = std.num.min(caret, anchor)
+    [(at + if i > 0 { f.composition.parts[i - 1].0 } else { 0 }, at + f.composition.parts[i].0, f.composition.parts[i].1) for i in 0..f.composition.parts.len()]
+}
+
+/// What the field takes of a text: all of it if it wraps, otherwise the first line.
+priv fn Field.taken(f: Field, text: str) -> str {
+    if f.wraps { return text.replace("\r\n", "\n").replace("\r", "\n") }
+    let end = text.len()
+    for sign in ["\r", "\n", "\u{B}", "\u{2028}"] { end = text[..end].find(sign) ?? end }
+    text[..end].clone()
+}
+
+/// Sets another text, which cannot be undone.
+pub fn Field.set(mut f: Field, text: str) {
+    f.without = .None
+    f.composition = win.Composition {}
+    f.text = f.taken(text)
+    f.starts.clear()
+    f.done.clear()
+    f.undone.clear()
+    f.go(text.len(), false)
+}
+
+priv fn Field.go(mut f: Field, to: u64, extend: bool) {
+    f.caret = to
+    if !extend { f.anchor = to }
+    f.lit = win.now()
+    f.typing = false
+    f.held = .None
+}
+
+pub fn Field.select_all(mut f: Field) {
+    f.anchor = 0
+    f.go(f.text.len(), true)
+}
+
+/// Puts `with` in the place of everything.
+pub fn Field.replace_all(mut f: Field, with: str) {
+    f.select_all()
+    f.replace(with)
+}
+
+/// Puts `with` in the place of the selection.
+pub fn Field.replace(mut f: Field, with: str) {
+    let (a, b) = f.chosen()
+    if a == b && with == "" { return }
+    f.done.push((f.text.clone(), f.caret, f.anchor))
+    f.undone.clear()
+    f.text = "${f.text[0..a]}$with${f.text[b..f.text.len()]}"
+    f.starts.clear()
+    f.go(a + with.len(), false)
+}
+
+priv fn Field.before(f: Field, at: u64) -> u64 {
+    let i = at.saturating_sub(1)
+    while i > 0 && f.text.byte(i) & 0xC0 == 0x80 { i -= 1 }
+    i
+}
+
+priv fn Field.after(f: Field, at: u64) -> u64 {
+    let i = std.num.min(at + 1, f.text.len())
+    while i < f.text.len() && f.text.byte(i) & 0xC0 == 0x80 { i += 1 }
+    i
+}
+
+/// The start of the word before, or after.
+priv fn Field.word(f: Field, at: u64, forward: bool) -> u64 needs { win.Sys } {
+    let (i, end) = (at, if forward { f.text.len() } else { 0 })
+    while i != end {
+        i = if forward { f.after(i) } else { f.before(i) }
+        if i != end && win.ends_word(f.text, i) { break }
+    }
+    i
+}
+
+/// Takes a UTF-16 unit the user has typed. Whether the text has changed.
+pub fn Field.type(mut f: Field, unit: u16) -> bool {
+    if unit < 32 || unit == 127 { return false }
+    let _ = f.settle()
+    let typed = win.completed(mut f.half, unit)
+    if typed == "" { return false }
+    let together = f.typing && f.caret == f.anchor
+    f.replace(typed)
+    if together { f.done.truncate(f.done.len() - 1) }
+    f.typing = true
+    true
+}
+
+// An empty or unavailable clipboard must leave the selection intact.
+priv fn Field.paste(mut f: Field, hwnd: u64) needs { win.Sys } {
+    let text = f.taken(win.paste(hwnd))
+    if !text.is_empty() { f.replace(text) }
+}
+
+/// Takes a key, by its `VK_` number. Whether it means something here.
+pub fn Field.press(mut f: Field, code: u32, keys: win.Keys, hwnd: u64) -> bool needs { win.Sys } {
+    let _ = f.settle()
+    let (a, b) = f.chosen()
+    if keys.alt { return false }
+    if keys.ctrl {
+        match code {
+            0x41u32 => f.select_all()
+            0x43u32 | 0x58u32 | 0x2Du32 => {
+                if a < b { win.copy(hwnd, f.text[a..b]) }
+                if code == 0x58 { f.replace("") }
+            }
+            0x56u32 => f.paste(hwnd)
+            0x5Au32 => if keys.shift { f.step_forward() } else { f.step_back() }
+            0x59u32 => f.step_forward()
+            0x25u32 | 0x27u32 => {
+                let right = code == 0x27
+                if a == b || keys.shift { f.go(f.word(f.caret, right), keys.shift) }
+                else {
+                    let (start, end) = f.word_at(if right { b } else { a })
+                    f.go(if right && b != start { end } else { start }, false)
+                }
+            }
+            0x24u32 => f.go(0, keys.shift)
+            0x23u32 => f.go(f.text.len(), keys.shift)
+            0x08u32 | 0x2Eu32 => {
+                if a == b { f.anchor = f.word(f.caret, code == 0x2E) }
+                f.replace("")
+            }
+            _ => return false
+        }
+        return true
+    }
+    let (home, end) = f.line(f.row())
+    match code {
+        0x25u32 => f.go(if a < b && !keys.shift { a } else { f.before(f.caret) }, keys.shift)
+        0x27u32 => f.go(if a < b && !keys.shift { b } else { f.after(f.caret) }, keys.shift)
+        0x24u32 => f.go(home, keys.shift)
+        0x23u32 => f.go(if end < f.text.len() { f.before(end) } else { end }, keys.shift)
+        0x08u32 => {
+            if a == b { f.anchor = f.before(f.caret) }
+            f.replace("")
+        }
+        0x2Eu32 => {
+            if keys.shift { if a == b { return true }; win.copy(hwnd, f.text[a..b]) }
+            if a == b { f.anchor = f.after(f.caret) }
+            f.replace("")
+        }
+        0x2Du32 if keys.shift => f.paste(hwnd)
+        _ => return false
+    }
+    true
+}
+
+test "Ctrl and an arrow start at the outer edge of a selection unless Shift extends it" {
+    provide { std.Unsafe } { provide { win.Sys } {
+        let f = Field.new()
+        f.set("red green blue gold")
+        let ctrl = win.Keys { ctrl: true, shift: false, alt: false }
+        for (start, end, left, right) in [(4u64, 10u64, 4u64, 10u64), (5, 12, 4, 15), (10, 10, 4, 15)] {
+            for (a, b) in [(start, end), (end, start)] {
+                for (key, to) in [(0x25u32, left), (0x27u32, right)] {
+                    f.go(a, false)
+                    f.go(b, true)
+                    assert f.press(key, ctrl, 0) && f.chosen() == (to, to)
+                }
+            }
+        }
+        f.go(4, false)
+        f.go(10, true)
+        assert f.press(0x27, win.Keys { shift: true, ..ctrl }, 0) && f.chosen() == (4u64, 15u64)
+        f.set("red green,  blue")
+        f.go(4, false)
+        f.go(9, true)
+        assert f.press(0x27, ctrl, 0) && f.caret == 9
+        assert f.press(0x27, ctrl, 0) && f.caret == 12
+    } }
+}
+
+pub fn Field.can_undo(f: Field) -> bool { f.done.len() > 0 }
+pub fn Field.can_redo(f: Field) -> bool { f.undone.len() > 0 }
+
+pub fn Field.step_back(mut f: Field) {
+    let (text, caret, anchor) = f.done.pop() ?? { return }
+    f.undone.push((f.text.clone(), f.caret, f.anchor))
+    f.text = text
+    f.starts.clear()
+    f.anchor = anchor
+    f.go(caret, true)
+}
+
+pub fn Field.step_forward(mut f: Field) {
+    let (text, caret, anchor) = f.undone.pop() ?? { return }
+    f.done.push((f.text.clone(), f.caret, f.anchor))
+    f.text = text
+    f.starts.clear()
+    f.anchor = anchor
+    f.go(caret, true)
+}
+
+test "undo restores the selection that typing replaced" {
+    let f = Field.new()
+    f.set("one two")
+    f.anchor = 4
+    assert f.type(97) && f.type(98) && f.text == "one ab"
+    assert f.can_undo() && !f.can_redo()
+    f.step_back()
+    assert f.text == "one two" && f.chosen() == (4u64, 7u64)
+    assert !f.can_undo() && f.can_redo()
+    f.step_forward()
+    assert f.text == "one ab" && f.chosen() == (6u64, 6u64)
+}
+
+test "a field takes the first line of a text unless it wraps" {
+    let f = Field.new()
+    for (text, line) in [("one\r\ntwo", "one"), ("one\u{2028}two\u{B}three", "one"), ("\ntwo", ""), ("one", "one")] { assert f.taken(text) == line }
+    f.wraps = true
+    assert f.taken("one\r\ntwo\rthree") == "one\ntwo\nthree"
+}
+
+test "what an input method puts together is only shown until it is typed" {
+    let f = Field.new()
+    f.set("one two")
+    f.anchor = 4
+    assert f.compose(win.Composition { text: "한", caret: 3 }) && f.compose(win.Composition { text: "한구", caret: 6, parts: [(6, .Thin)] })
+    assert f.text == "one 한구" && f.caret == 10 && f.composed()[0].0 == 4 && f.composed()[0].1 == 10
+    assert f.type(0xD55C) && f.text == "one 한"
+    assert f.compose(win.Composition { text: "ㄱ", caret: 3 }) && f.compose(win.Composition {}) && !f.compose(win.Composition {})
+    assert f.text == "one 한"
+    f.step_back()
+    assert f.text == "one two" && f.chosen() == (4u64, 7u64)
+}
+
+/// Puts the caret where the pointer is, `x` points right of and `y` below where the field starts, or selects up to there.
+pub fn Field.point<S: std.Copy + std.Eq + std.Storable>(mut f: Field, mut p: Pane<S>, font: Font, x: f32, extend: bool, y: f32 = 0.0) needs { Ink } {
+    let line = std.num.min(std.num.max(y / (LINE * font.size), 0.0).to_u64(), f.starts.len().saturating_sub(1))
+    let (start, end) = f.line(line)
+    let units = std.utf16.utf8_to_utf16(f.text[start..end])
+    let at = start + if units.is_empty() { 0u64 } else { std.utf16.utf16_to_utf8_lossy(units[0..p.letters.unit_at(units, font, x * p.scale, f.aside * p.scale)]).len() }
+    // The end of a line would be the start of the next one.
+    if at == end && line + 1 < f.starts.len() { at = f.before(at) }
+    let .Some((from, to)) = f.held else { return f.go(at, extend) }
+    if !extend { return f.go(at, false) }
+    f.anchor = if at < from { to } else { from }
+    f.go(if at < from { f.word_at(at).0 } else if at > to { f.word_at(at).1 } else { to }, true)
+    f.held = .Some((from, to))
+}
+
+/// The word at a place, with the space after it.
+priv fn Field.word_at(f: Field, at: u64) -> (u64, u64) needs { win.Sys } {
+    let start = f.word(if win.is_blank(f.text, at) { at } else { f.after(at) }, false)
+    (start, f.word(start, true))
+}
+
+/// Selects what that many clicks in a row do: the word at the caret or everything.
+pub fn Field.pick(mut f: Field, times: u8) needs { win.Sys } {
+    if times < 2 { return }
+    let (from, to) = if times == 2 { f.word_at(f.caret) } else { (0u64, f.text.len()) }
+    f.anchor = from
+    f.go(to, true)
+    f.held = .Some((from, to))
+}
+
+test "a click goes to the nearer visible caret, with ties going to the first" {
+    provide { std.Unsafe } { provide { win.Sys, win.Ordinals, Gdi, Write } {
+        let p: Pane<u8> = Pane.new([Face { family: "Segoe UI" }])
+        let font = Font { face: 0, size: 14.0 }
+        let f = Field.new()
+        f.set("red green blue gold")
+        let x = 0.0f32
+        let at = 0u64
+        for c in p.letters.clusters(std.utf16.utf8_to_utf16(f.text), font) {
+            let middle = std.f32.floor((std.f32.round(x) + std.f32.round(x + c.w)) / 2.0)
+            f.point(mut p, font, middle, false)
+            assert f.caret == at
+            f.point(mut p, font, middle + 1.0, false)
+            at += c.n.to_u64()
+            assert f.caret == at
+            x += c.w
+        }
+    } }
+}
+
+test "a selection made by two clicks grows by words, and by three it stays" {
+    provide { std.Unsafe } { provide { win.Sys, win.Ordinals, Gdi, Write } {
+        let p: Pane<u8> = Pane.new([Face { family: "Consolas" }])
+        let font = Font { face: 0, size: 14.0 }
+        let f = Field.new()
+        f.set("alpha beta, gamma delta")
+        let x = [p.width("m", font) * (at.to_f32() + 0.4) for at in 0..24u64]
+        f.point(mut p, font, x[2], false)
+        f.pick(2)
+        f.point(mut p, font, x[6], true)
+        assert f.chosen() == (0u64, 6u64)
+        f.point(mut p, font, x[7], true)
+        assert f.chosen() == (0u64, 10u64)
+        f.point(mut p, font, x[12], true)
+        assert f.chosen() == (0u64, 18u64)
+        f.point(mut p, font, x[8], false)
+        f.pick(2)
+        assert f.chosen() == (6u64, 10u64)
+        f.point(mut p, font, x[14], true)
+        assert f.chosen() == (6u64, 18u64)
+        f.point(mut p, font, x[10], true)
+        assert f.chosen() == (6u64, 10u64)
+        f.point(mut p, font, x[2], true)
+        assert f.chosen() == (0u64, 10u64) && f.caret == 0
+        f.pick(3)
+        f.point(mut p, font, x[14], true)
+        assert f.chosen() == (0u64, 23u64)
+        f.point(mut p, font, x[8], false)
+        f.point(mut p, font, x[14], true)
+        assert f.chosen() == (8u64, 14u64)
+    } }
+}
+
+test "a wrapped field breaks after a space and points into its lines" {
+    provide { std.Unsafe } { provide { win.Sys, win.Ordinals, Gdi, Write } {
+        let p: Pane<u8> = Pane.new([Face { family: "Consolas" }])
+        let font = Font { face: 0, size: 14.0 }
+        let (w, line) = (p.width("m", font), LINE * font.size)
+        let f = Field.new()
+        f.set("alpha beta gamma")
+        assert f.wrap(mut p, w * 10.5, font) == (line, 2.0 * line) && f.starts == [0u64, 11]
+        f.point(mut p, font, w * 2.4, false, line * 1.5)
+        assert f.caret == 13
+        f.point(mut p, font, w * 30.0, false, 1.0)
+        assert f.caret == 10
+        assert f.press(0x24, win.NO_KEYS, 0) && f.caret == 0 && f.press(0x23, win.NO_KEYS, 0) && f.caret == 10
+        // A word too long for a line is broken anywhere.
+        f.set("abcdefghijkl")
+        assert f.wrap(mut p, w * 5.5, font) == (2.0 * line, 3.0 * line) && f.starts == [0u64, 5, 10]
+        f.go(0, false)
+        assert f.wrap(mut p, w * 5.5, font) == (0.0, 3.0 * line)
+        f.set("one\r\ntwo\n")
+        assert f.wrap(mut p, w * 5.5, font) == (2.0 * line, 3.0 * line) && f.starts == [0u64, 4, 8]
+    } }
+}
+
+/// The caret's position from the left edge of the field, after scrolling.
+pub fn Field.cursor<S: std.Copy + std.Eq + std.Storable>(f: Field, mut p: Pane<S>, font: Font) -> f32 needs { Ink } {
+    p.width(f.text[0..f.caret], font) - f.aside
+}
+
+/// Scrolls it so that the caret is in view when it is `w` points wide.
+pub fn Field.fit<S: std.Copy + std.Eq + std.Storable>(mut f: Field, mut p: Pane<S>, w: f32, font: Font) needs { Ink } {
+    let caret = p.width(f.text[0..f.caret], font)
+    f.aside = std.num.max(std.num.min(f.aside, caret), std.num.max(caret - w + 1.0, 0.0))
+    f.aside = std.num.min(f.aside, std.num.max(p.width(f.text, font) - w + 1.0, 0.0))
+}
+
+/// Wraps it into lines `w` points wide, and returns how far down the one with the caret is and how high all are.
+pub fn Field.wrap<S: std.Copy + std.Eq + std.Storable>(mut f: Field, mut p: Pane<S>, w: f32, font: Font) -> (f32, f32) needs { Ink } {
+    let units = std.utf16.utf8_to_utf16(f.text)
+    f.starts = [0]
+    f.wraps = true
+    let (offset, x) = (0u32, 0.0f32)
+    // The last place to break at, and how wide the text is from there.
+    let (gap, rest) = (0u32, 0.0f32)
+    if !units.is_empty() {
+        for c in p.letters.clusters(units, font) {
+            if !c.blank && x + c.w > w * p.scale && x > 0.0 {
+                if gap == 0 { gap = offset; rest = 0.0 }
+                f.starts.push(field_byte(units, gap))
+                x = rest
+                gap = 0
+            }
+            x += c.w
+            rest += c.w
+            offset += c.n.to_u32()
+            if c.ends { f.starts.push(field_byte(units, offset)); x = 0.0; gap = 0 }
+            else if c.breaks { gap = offset; rest = 0.0 }
+        }
+    }
+    let line = LINE * font.size
+    (f.row().to_f32() * line, f.starts.len().to_f32() * line)
+}
+
+/// The line with the caret.
+priv fn Field.row(f: Field) -> u64 {
+    let i = 0u64
+    while i + 1 < f.starts.len() && f.starts[i + 1] <= f.caret { i += 1 }
+    i
+}
+
+/// From where to where one of its lines goes.
+priv fn Field.line(f: Field, i: u64) -> (u64, u64) {
+    let end = if i + 1 < f.starts.len() { f.starts[i + 1] } else { f.text.len() }
+    (if i < f.starts.len() { f.starts[i] } else { 0 }, end)
+}
+
+priv fn field_byte(units: [u16], offset: u32) -> u64 {
+    let at = std.num.min(offset.to_u64(), units.len)
+    if at > 0 && at < units.len && units[at] & 0xFC00 == 0xDC00 { at -= 1 }
+    std.utf16.utf16_to_utf8_lossy(units[0..at]).len()
+}
+
+priv fn Field.read<S: std.Copy + std.Eq + std.Storable>(mut f: Field, mut p: Pane<S>, at: Rect, font: Font, color: u32) needs { Ink } {
+    // The first line can be out of view.
+    let (id, _) = p.editor(Rect { h: std.num.max(at.h, f.starts.len().to_f32() * LINE * font.size), ..at }, f.text) ?? { return }
+    let box = p.box(at)
+    let units = std.utf16.utf8_to_utf16(f.text)
+    while p.text_request(id) is .Some(request) {
+        let from = field_byte(units, request.from)
+        let to = field_byte(units, request.to)
+        if request.action == .Select {
+            f.go(from, false)
+            f.go(to, true)
+            f.fit(mut p, at.w, font)
+        } else {
+            let x = if request.action == .Top { p.width(f.text[0..from], font) } else { p.width(f.text[0..to], font) - at.w }
+            f.aside = std.num.max(0.0f32, std.num.min(x, p.width(f.text, font) - at.w))
+        }
+    }
+    let face = p.letters.faces[font.face.to_u64()]
+    let style = win.TextStyle { size: font.size.to_f64() * 0.75, weight: face.weight, italic: face.italic, color }
+    let anchor = std.utf16.utf8_to_utf16(f.text[0..f.anchor]).len().to_u32()
+    let caret = std.utf16.utf8_to_utf16(f.text[0..f.caret]).len().to_u32()
+    let story = win.Story { family: face.family.clone(), style, selection: .Some((anchor, caret)) }
+    let left = box.l.to_f32() - f.aside * p.scale
+    let offset = 0u32
+    for i in 0..std.num.max(1, f.starts.len()) {
+        let (start, end) = f.line(i)
+        let (x, from, first) = (left, offset, story.stops.len().to_u32())
+        story.stops.push(win.TextStop { x: std.f32.round(x), offset })
+        if start < end {
+            for c in p.letters.clusters(std.utf16.utf8_to_utf16(f.text[start..end]), font) {
+                x += c.w
+                offset += c.n.to_u32()
+                story.stops.push(win.TextStop { x: std.f32.round(x), offset })
+            }
+        }
+        let down = win.px(i.to_f32() * LINE * font.size, p.scale)
+        let bounds = win.Rect { left: std.f32.round(left).to_i32(), top: box.t + down, right: std.f32.ceil(x).to_i32(), bottom: box.b + down }
+        story.rows.push(win.TextRow { from, to: offset, at: bounds, first, count: story.stops.len().to_u32() - first })
+    }
+    p.story(id, move story)
+}
+
+/// Paints the text, whose first line is in `at`, and if the user is `typing` in it the selection or the caret. Neither another window nor its menu leave it the caret.
+pub fn Field.draw<S: std.Copy + std.Eq + std.Storable>(mut f: Field, mut p: Pane<S>, at: Rect, font: Font, color: u32, typing: bool, back: u32, highlight: u32 = 0xFFFFFFFF) needs { Ink } {
+    let changed = if typing { f.compose(p.composition) } else { f.settle() }
+    p.renews = p.renews || changed
+    if p.reading { f.read(mut p, at, font, color) }
+    let composed = f.composed()
+    if f.starts.len() < 2 { f.paint(mut p, at, font, color, typing, back, highlight, composed); return }
+    let ((a, b), row) = (f.chosen(), f.row())
+    for i in 0..f.starts.len() {
+        let place = Rect { y: at.y + std.f32.floor(i.to_f32() * LINE * font.size), ..at }
+        if p.box(place).meet(p.clip).is_empty() { continue }
+        let (start, end) = f.line(i)
+        let part = Field { text: f.text[start..end].clone(), caret: std.num.clamp(f.caret, start, end) - start, anchor: std.num.clamp(f.anchor, start, end) - start, lit: f.lit }
+        part.paint(mut p, place, font, color, typing && (if a < b { a < end && b > start } else { i == row }), back, highlight, [(std.num.max(from, start) - start, std.num.min(to, end) - start, under) for (from, to, under) in composed if from < end && to > start])
+    }
+}
+
+priv fn Field.paint<S: std.Copy + std.Eq + std.Storable>(f: Field, mut p: Pane<S>, at: Rect, font: Font, color: u32, typing: bool, back: u32, highlight: u32, composed: [(u64, u64, win.Under)]) needs { Ink } {
+    let caret = f.cursor(mut p, font)
+    let all = p.width(f.text, font)
+    let (a, b) = f.chosen()
+    let (text, aside) = (f.text.clone(), f.aside)
+    let whole = rect(-aside, 0.0, all + 4.0, at.h)
+    let writes = typing && p.active && !p.asked
+    p.area(at, { mut p =>
+        let (bar, base) = (caret, p.letters.alphabets[p.letters.alphabet(font)].up / p.scale)
+        for (from, to, under) in composed {
+            let x = p.width(text[0..from], font) - aside
+            if from == composed[0].0 || under == .Thick { bar = x }
+            p.underline(under, rect(x, 0.0, p.width(text[0..to], font) - aside - x, at.h), base, font, color | 0xFF000000)
+        }
+        // There an input method shows its suggestions.
+        if writes { p.writes(rect(bar, 0.0, 1.0, at.h), font) }
+        p.text(text, font, color, whole)
+        if typing && a < b {
+            let l = p.width(text[0..a], font) - aside
+            // The end can be seen to be selected too.
+            let r = if b == text.len() { std.f32.ceil(all - aside) + 1.0 } else { p.width(text[0..b], font) - aside }
+            p.fill(rect(l, 0.0, r - l, at.h), back)
+            p.area(rect(l, 0.0, r - l, at.h), { mut p => p.text(text, font, highlight, Rect { x: -aside - l, ..whole }) })
+        } else if writes { p.caret(rect(caret, 0.0, 1.0, at.h), color | 0xFF000000, f.lit) }
+    })
+}

@@ -1,0 +1,372 @@
+/// Read the SVG paths in Windows' packaged icons and illustrations.
+namespace pane
+
+/// An icon from a packaged SVG, with its outlines already flattened.
+pub struct Symbol { priv paths: Vec<Outline> = [] }
+struct Outline { points: Vec<(f32, f32)>, color: u32, stroke: bool, rule: FillRule = .Nonzero, image: Option<(u32, Rect)> = .None }
+struct PathData { data: str, at: u64 = 0 }
+
+priv fn paint(tag: str, name: str) -> u32 {
+    let s = win.attribute(tag, name)
+    let alpha = std.num.parse_f64(win.attribute(tag, if name == "stop-color" { "stop-opacity" } else { "fill-opacity" })) ?? 1.0
+    let color = std.f32.round(std.num.clamp(alpha.to_f32(), 0.0, 1.0) * 255.0).to_u32() << 24
+    if s == "black" { return color }
+    if s == "white" { return color | 0xFFFFFF }
+    if !s.starts_with("#") || s.len() != 4 && s.len() != 7 { return 0 }
+    for i in 1..s.len() {
+        let c = s.byte(i)
+        let digit = if c >= '0' && c <= '9' { c - '0' } else if c >= 'a' && c <= 'f' { c - 'a' + 10 }
+                  else if c >= 'A' && c <= 'F' { c - 'A' + 10 } else { return 0 }
+        let offset = (s.len() - i - 1).to_u32()
+        color |= if s.len() == 4 { digit.to_u32() * 17 << (offset * 8) } else { digit.to_u32() << (offset * 4) }
+    }
+    color
+}
+
+/// A symbol with no paths.
+pub fn Symbol.empty() -> Symbol { Symbol {} }
+
+/// Scale a flat icon to the middle of a square.
+pub fn Symbol.parse(xml: str, side: f32 = 16.0) -> Symbol {
+    let symbol = Symbol.empty()
+    let view = PathData { data: win.attribute(xml, "viewBox") }
+    let _ = view.number()
+    let _ = view.number()
+    let (w, h) = (view.number(), view.number())
+    if w <= 0.0 || h <= 0.0 { return symbol }
+    let scale = side / std.num.max(w, h)
+    for tag in xml.split("<") {
+        if tag.starts_with("defs") { break }
+        if !tag.starts_with("path ") { continue }
+        let stroke = win.attribute(tag, "stroke") != ""
+        let color = paint(tag, if stroke { "stroke" } else { "fill" })
+        let data = PathData { data: win.attribute(tag, "d") }
+        let rule = if win.attribute(tag, "fill-rule") == "evenodd" { FillRule.EvenOdd } else { FillRule.Nonzero }
+        let paths = data.paths(stroke)
+        for part in paths {
+            let points = [((x - w / 2.0) * scale + side / 2.0, (y - h / 2.0) * scale + side / 2.0) for (x, y) in part]
+            symbol.paths.push(Outline { points, color, stroke, rule })
+        }
+    }
+    symbol
+}
+
+/// Draw the symbol at the given origin in points, in its own colours or all in one `ink`.
+pub fn Symbol.draw<S: std.Copy + std.Eq + std.Storable>(icon: Symbol, mut p: Pane<S>, x: f32, y: f32, alpha: u32 = 255, ink: u32 = 0) {
+    p.shift(x, y, { mut p =>
+        for part in icon.paths {
+            let color = if ink != 0 { ink } else { part.color & 0xFFFFFF | (((part.color >> 24) * alpha + 127) / 255) << 24 }
+            if part.image is .Some((id, at)) { p.image(id, at, alpha) }
+            else if part.stroke { p.stroke(part.points, 1.0, color) }
+            else { p.shape(part.points, color, part.rule) }
+        }
+    })
+}
+
+/// Draws the black shadow of a symbol of `side` points as a Gaussian blur of `blur` points makes it, and keeps it as image `id`.
+pub fn Symbol.shadow<S: std.Copy + std.Eq + std.Storable>(icon: Symbol, mut p: Pane<S>, id: u32, x: f32, y: f32, side: f32, blur: f32, alpha: f32) needs { Ink } {
+    let edge = std.f32.ceil(blur * 1.5 * p.scale)
+    let wide = std.f32.ceil(side * p.scale) + 2.0 * edge
+    let known = if p.kept(id) is .Some(pic) { pic.w == wide.to_i32() } else { false }
+    if !known { p.keep(id, icon.cast(p.scale, wide.to_i32(), edge, blur * 0.5 * p.scale, alpha)) }
+    p.image(id, rect(x - edge / p.scale, y - edge / p.scale, wide / p.scale, wide / p.scale))
+}
+
+fn Symbol.cast(icon: Symbol, scale: f32, n: i32, edge: f32, deviation: f32, alpha: f32) -> win.Image needs { Ink } {
+    let canvas = Canvas.new()
+    defer { canvas.shut(); let _ = win.Sys.delete_dc(canvas.dc) }
+    canvas.open(n, n)
+    let area = Box.new(0, 0, n, n)
+    canvas.wipe(area)
+    let sums: Vec<f32> = []
+    for part in icon.paths {
+        let points: Vec<f32> = []
+        for (x, y) in part.points { points.push(x * scale + edge); points.push(y * scale + edge) }
+        canvas.shape(points, part.points.len(), area, 0xFFFFFFFF, mut sums, part.rule)
+    }
+    let image = canvas.picture()
+    let reach = edge.to_i32()
+    let weights = [std.f32.exp(-(i * i).to_f32() / (2.0 * deviation * deviation)) for i in -reach..reach + 1]
+    let total = 0.0f32
+    for weight in weights { total += weight }
+    let tones = [(pixel >> 24).to_f32() for pixel in image.pixels]
+    // Along the lines, and turned over along the columns.
+    for _ in 0..2 {
+        let turned = Vec.filled(tones.len(), 0.0f32)
+        for y in 0..n {
+            for x in 0..n {
+                let sum = 0.0f32
+                for i in std.num.max(-reach, -x)..std.num.min(reach + 1, n - x) { sum += tones[(y * n + x + i).to_u64()] * weights[(i + reach).to_u64()] }
+                turned[(x * n + y).to_u64()] = sum / total
+            }
+        }
+        tones = move turned
+    }
+    for i in 0..tones.len() { image.pixels[i] = (tones[i] * alpha + 0.5).to_u32() << 24 }
+    image
+}
+
+priv fn PathData.peek(mut d: PathData) -> u8 {
+    while d.at < d.data.len() {
+        let c = d.data.byte(d.at)
+        if c > ' ' && c != ',' { return c }
+        d.at += 1
+    }
+    0
+}
+
+priv fn PathData.number(mut d: PathData) -> f32 {
+    let negative = d.peek() == '-'
+    if negative { d.at += 1 }
+    let (value, factor) = (0.0f32, 0.0f32)
+    while d.at < d.data.len() {
+        let c = d.data.byte(d.at)
+        if c == '.' && factor == 0.0 { factor = 1.0 }
+        else if c >= '0' && c <= '9' {
+            value = value * 10.0 + (c - '0').to_f32()
+            factor *= 10.0
+        } else { break }
+        d.at += 1
+    }
+    if factor > 0.0 { value /= factor }
+    if negative { -value } else { value }
+}
+
+priv fn PathData.paths(mut d: PathData, stroke: bool, scale: f32 = 0.0) -> Vec<Vec<(f32, f32)>> {
+    let out: Vec<Vec<(f32, f32)>> = []
+    let path: Vec<(f32, f32)> = []
+    let (x, y, first, cmd) = (0.0f32, 0.0f32, (0.0f32, 0.0f32), 0u8)
+    let bow: Option<(f32, f32)> = .None
+    while true {
+        let c = d.peek()
+        if c == 0 { break }
+        if c >= 'A' { cmd = c; d.at += 1 }
+        let (ox, oy) = if cmd >= 'a' { (x, y) } else { (0.0f32, 0.0f32) }
+        let start = d.at
+        let past = bow
+        bow = .None
+        match cmd {
+            'M' | 'm' => {
+                if stroke && !path.is_empty() { out.push(move path); path = [] }
+                first = (ox + d.number(), oy + d.number())
+                x = first.0
+                y = first.1
+                cmd = if cmd == 'M' { 'L' } else { 'l' }
+            }
+            'V' | 'v' => y = oy + d.number()
+            'H' | 'h' => x = ox + d.number()
+            'L' | 'l' => { x = ox + d.number(); y = oy + d.number() }
+            'C' | 'c' | 'S' | 's' => {
+                // A smooth curve goes on in the direction of the one before.
+                let (a, b) = if cmd is 'C' | 'c' { (ox + d.number(), oy + d.number()) } else { past ?? (x, y) }
+                let (e, f) = (ox + d.number(), oy + d.number())
+                let (u, v) = (ox + d.number(), oy + d.number())
+                let bend = std.num.max(std.f32.abs(x + e - 2.0 * a) + std.f32.abs(y + f - 2.0 * b),
+                                       std.f32.abs(a + u - 2.0 * e) + std.f32.abs(b + v - 2.0 * f))
+                let steps = std.num.clamp(std.f32.ceil(std.f32.sqrt(bend * scale * 9.0)).to_u64(), 8, 96)
+                for j in 1..steps {
+                    let t = j.to_f32() / steps.to_f32()
+                    let s = 1.0 - t
+                    path.push((x * s * s * s + 3.0 * t * s * (a * s + e * t) + u * t * t * t, y * s * s * s + 3.0 * t * s * (b * s + f * t) + v * t * t * t))
+                }
+                x = u
+                y = v
+                bow = .Some((2.0 * u - e, 2.0 * v - f))
+            }
+            'A' | 'a' => {
+                let r = d.number()
+                let _ = d.number()
+                let _ = d.number()
+                let (large, clockwise) = (d.number() != 0.0, d.number() != 0.0)
+                let (u, v) = (ox + d.number(), oy + d.number())
+                arc(mut path, x, y, u, v, r, large, clockwise)
+                x = u
+                y = v
+            }
+            'Z' | 'z' => {
+                x = first.0
+                y = first.1
+                path.push(first)
+                // Travel to each subpath and back over the same edge to leave holes.
+                if !stroke && !path.is_empty() { path.push(path[0]) }
+                cmd = 0
+                continue
+            }
+            _ => break
+        }
+        if d.at == start { break }
+        path.push((x, y))
+    }
+    if !path.is_empty() { out.push(move path) }
+    out
+}
+
+/// The arcs in the command icons are circular.
+priv fn arc(mut path: Vec<(f32, f32)>, x: f32, y: f32, u: f32, v: f32, r: f32, large: bool, clockwise: bool) {
+    let (dx, dy) = (u - x, v - y)
+    let square = dx * dx + dy * dy
+    if square == 0.0 || r == 0.0 { return }
+    let offset = std.f32.sqrt(std.num.max(0.0, r * r / square - 0.25)) * if clockwise == large { -1.0 } else { 1.0 }
+    let (cx, cy) = ((x + u) / 2.0 - dy * offset, (y + v) / 2.0 + dx * offset)
+    let start = std.f32.atan2(y - cy, x - cx)
+    let sweep = std.f32.atan2(v - cy, u - cx) - start
+    if clockwise && sweep < 0.0 { sweep += 6.2831853 }
+    if !clockwise && sweep > 0.0 { sweep -= 6.2831853 }
+    let count = std.f32.ceil(std.f32.abs(sweep) * std.f32.sqrt(r) * 3.0).to_u64()
+    for j in 1..std.num.max(count, 1) {
+        let a = start + sweep * j.to_f32() / count.to_f32()
+        path.push((cx + std.f32.cos(a) * r, cy + std.f32.sin(a) * r))
+    }
+}
+
+/// Keep the gradient fills of an illustration at the current scale, starting at image id `first`.
+pub fn Symbol.illustration<S: std.Copy + std.Eq + std.Storable>(mut p: Pane<S>, xml: str, size: (f32, f32), first: u32, zoom: f32 = 1.0) -> Symbol needs { Ink } {
+    let symbol = Symbol.empty()
+    let mask = false
+    let image = first
+    for tag in xml.split("<") {
+        if tag.starts_with("defs") { break }
+        if tag.starts_with("mask ") { mask = true }
+        if tag.starts_with("/mask") { mask = false }
+        if mask || !tag.starts_with("path ") { continue }
+        let fill = win.attribute(tag, "fill")
+        for pen in ["fill", "stroke"] {
+            let stroke = pen == "stroke"
+            let color = paint(tag, pen)
+            let shaded = !stroke && fill.starts_with("url(#") && fill.ends_with(")")
+            if color == 0 && !shaded { continue }
+            let data = PathData { data: win.attribute(tag, "d") }
+            let paths = data.paths(stroke, zoom * p.scale)
+            for points in move paths {
+                if shaded {
+                    let brush = Gradient.read(xml, fill[5..fill.len() - 1]) ?? { continue }
+                    let (at, pixels) = shaded_fill(points, brush, size, zoom, p.scale) ?? { continue }
+                    p.keep(image, move pixels)
+                    symbol.paths.push(Outline { points: [], color, stroke, image: .Some((image, at)) })
+                    image += 1
+                } else {
+                    if zoom != 1.0 { for x in mut points { x = (x.0 * zoom, x.1 * zoom) } }
+                    symbol.paths.push(Outline { points, color, stroke })
+                }
+            }
+        }
+    }
+    symbol
+}
+
+/// Whether an icon or illustration has anything to draw.
+pub fn Symbol.is_empty(icon: Symbol) -> bool { icon.paths.is_empty() }
+
+/// Release the cached gradient fills when an illustration leaves the page.
+pub fn Symbol.clear<S: std.Copy + std.Eq + std.Storable>(mut icon: Symbol, mut p: Pane<S>) {
+    for part in icon.paths {
+        if part.image is .Some((id, _)) { let _ = p.take(id) }
+    }
+    icon.paths.clear()
+}
+
+struct Gradient {
+    x: f32, y: f32
+    ux: f32, uy: f32
+    vx: f32 = 0.0, vy: f32 = 0.0
+    stops: Vec<(f32, u32)> = []
+}
+
+priv fn transform_args(text: str, name: str) -> PathData {
+    let at = text.find("$name(") ?? { return PathData { data: "" } }
+    PathData { data: text.clone(), at: at + name.len() + 1 }
+}
+
+fn Gradient.read(xml: str, id: str) -> Option<Gradient> {
+    let linear = (try xml.find("<linearGradient id=\"$id\"")).ok()
+    let at = linear ?? { xml.find("<radialGradient id=\"$id\"") ?? { return .None } }
+    let rest = xml[at..xml.len()]
+    let tag = rest[0..rest.find(">") ?? rest.len()]
+    let g = if linear.is_some() {
+        let v = [(std.num.parse_f64(win.attribute(tag, key)) ?? 0.0).to_f32() for key in ["x1", "y1", "x2", "y2"]]
+        let (dx, dy) = (v[2] - v[0], v[3] - v[1])
+        let square = std.num.max(0.01f32, dx * dx + dy * dy)
+        Gradient { x: v[0], y: v[1], ux: dx / square, uy: dy / square }
+    } else {
+        // The packaged radial gradients transform a unit circle. Map each
+        // sample back through the translation, rotation and elliptical scale.
+        let transform = win.attribute(tag, "gradientTransform")
+        let center = transform_args(transform, "translate")
+        let rotate = transform_args(transform, "rotate")
+        let size = transform_args(transform, "scale")
+        let angle = rotate.number() * std.f32.PI / 180.0
+        let (sin, cos) = (std.f32.sin(angle), std.f32.cos(angle))
+        let (rx, ry) = (size.number(), size.number())
+        if rx == 0.0 || ry == 0.0 { return .None }
+        Gradient { x: center.number(), y: center.number(), ux: cos / rx, uy: sin / rx, vx: -sin / ry, vy: cos / ry }
+    }
+    let stops = rest[0..rest.find("</") ?? rest.len()].clone()
+    for stop in stops.split("<stop") {
+        if !stop.contains("stop-color") { continue }
+        let offset = std.num.parse_f64(win.attribute(stop, "offset")) ?? 0.0
+        g.stops.push((offset.to_f32(), paint(stop, "stop-color")))
+    }
+    if g.stops.is_empty() { .None } else { .Some(g) }
+}
+
+fn Gradient.pixel(g: Gradient, x: f32, y: f32, coverage: u32) -> u32 {
+    let u = (x - g.x) * g.ux + (y - g.y) * g.uy
+    let v = (x - g.x) * g.vx + (y - g.y) * g.vy
+    let t = if g.vx == 0.0 && g.vy == 0.0 { u } else { std.f32.sqrt(u * u + v * v) }
+    let (a, start) = g.stops[0]
+    let (end, part) = (start, 0.0f32)
+    for i in 1..g.stops.len() {
+        let (b, next) = g.stops[i]
+        end = next
+        if t < b {
+            if t > a { part = (t - a) / (b - a) }
+            break
+        }
+        a = b
+        start = next
+    }
+    let scale = coverage.to_f32() / 255.0
+    let pixel = 0u32
+    for shift in [24u32, 16u32, 8u32, 0u32] {
+        let value = (start >> shift & 255).to_f32() * (1.0 - part) + (end >> shift & 255).to_f32() * part
+        pixel = pixel << 8 | std.f32.round(value * scale).to_u32()
+        if shift == 24 { scale *= value / 255.0 }
+    }
+    pixel
+}
+
+priv fn shaded_fill(path: [(f32, f32)], gradient: Gradient, size: (f32, f32), zoom: f32, scale: f32) -> Option<(Rect, win.Image)> needs { Ink } {
+    if path.len < 3 { return .None }
+    let (left, top, right, bottom) = (size.0, size.1, 0.0f32, 0.0f32)
+    for (x, y) in path {
+        left = std.num.min(left, x)
+        top = std.num.min(top, y)
+        right = std.num.max(right, x)
+        bottom = std.num.max(bottom, y)
+    }
+    let k = zoom * scale
+    let l = std.f32.floor(std.num.max(left, 0.0) * k)
+    let t = std.f32.floor(std.num.max(top, 0.0) * k)
+    let w = (std.f32.ceil(std.num.min(right, size.0) * k) - l).to_i32()
+    let h = (std.f32.ceil(std.num.min(bottom, size.1) * k) - t).to_i32()
+    if w <= 0 || h <= 0 { return .None }
+    let canvas = Canvas.new()
+    defer { canvas.shut(); let _ = win.Sys.delete_dc(canvas.dc) }
+    canvas.open(w, h)
+    let area = Box.new(0, 0, w, h)
+    canvas.wipe(area)
+    let points: Vec<f32> = []
+    let sums: Vec<f32> = []
+    for (x, y) in path { points.push(x * k - l); points.push(y * k - t) }
+    canvas.shape(points, path.len, area, 0xFFFFFFFF, mut sums)
+    let image = canvas.picture()
+    for i in 0..image.pixels.len() {
+        let alpha = image.pixels[i] >> 24
+        if alpha == 0 { continue }
+        let x = (i % w.to_u64()).to_f32() + 0.5 + l
+        let y = (i / w.to_u64()).to_f32() + 0.5 + t
+        image.pixels[i] = gradient.pixel(x / k, y / k, alpha)
+    }
+    let at = rect(l / scale, t / scale, w.to_f32() / scale, h.to_f32() / scale)
+    .Some((at, move image))
+}
