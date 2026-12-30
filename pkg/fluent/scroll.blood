@@ -1,0 +1,301 @@
+/// WinUI's scroll bars and how what they belong to moves.
+namespace fluent
+
+/// The edge of something along which its scroll bar is.
+@derive(Copy, Eq)
+pub enum Edge { Right, Left, Bottom }
+
+/// The parts of a scroll bar, from its start to its end.
+@derive(Copy, Eq)
+pub enum BarPart { Back, Before, Thumb, After, On }
+
+/// How far something is scrolled.
+@derive(Copy)
+pub struct Scroll {
+    to: f32 = 0.0
+    /// Where the wheel found it, and when, in milliseconds.
+    from: f32 = 0.0
+    at: u64 = 0
+    /// Where it was when its thumb was pressed.
+    held: f32 = 0.0
+    /// Page keys glide according to distance.
+    page: bool = false
+}
+
+/// Where it is `now`.
+pub fn Scroll.place(s: Scroll, now: u64) -> f32 {
+    if s.from == s.to || now <= s.at { return s.from }
+    let elapsed = (now - s.at).to_f32()
+    if s.page {
+        // UWP takes about 1.5 ms per point, within 200 to 500 ms.
+        let duration = std.num.clamp(1.5 * std.f32.abs(s.to - s.from), 200.0, 500.0)
+        if elapsed >= duration { return s.to }
+        return s.from + (s.to - s.from) * pane.ease(elapsed / duration, 0.25, 0.15, 0.0, 1.0)
+    }
+    let rest = 1.0 - std.num.min(elapsed / 250.0, 1.0)
+    s.to + (s.from - s.to) * rest * rest * rest
+}
+
+/// Goes there at once, as far as `view` of `all` points can.
+pub fn Scroll.jump(mut s: Scroll, to: f32, view: f32, all: f32) {
+    s.to = std.num.clamp(to, 0.0, std.num.max(all - view, 0.0))
+    s.from = s.to
+}
+
+/// Goes just as far as it takes to see `high` points from `y`, or the first of them if there are too many, and then `margin` more.
+pub fn Scroll.show(mut s: Scroll, y: f32, high: f32, view: f32, all: f32, margin: f32 = 0.0) {
+    if y < s.to || high > view { s.jump(y - margin, view, all) } else if y + high > s.to + view { s.jump(y + high + margin - view, view, all) }
+}
+
+/// Goes there after a moment.
+pub fn Scroll.glide(mut s: Scroll, to: f32, view: f32, all: f32, now: u64, page: bool = false) {
+    let from = s.place(now)
+    s.jump(to, view, all)
+    s.from = from
+    s.at = now
+    s.page = page
+}
+
+/// Stays within `all` points when they or the `view` change.
+pub fn Scroll.fit(mut s: Scroll, view: f32, all: f32) { if s.to > std.num.max(all - view, 0.0) { s.jump(s.to, view, all) } }
+
+/// Does what WinUI does with a key that nothing in it takes, and says whether that is anything.
+/// UWP rounds each arrow step and also glides on Page Up, Page Down, Home and End.
+pub fn Scroll.key(mut s: Scroll, code: u32, view: f32, all: f32, now: u64, glide_pages: bool = false) -> bool {
+    let to = match code {
+        0x21u32 => s.to - view
+        0x22u32 => s.to + view
+        0x23u32 => all
+        0x24u32 => 0.0
+        0x26u32 | 0x28u32 => {
+            let line = if glide_pages { std.f32.ceil(view * 3.0 / 20.0 - 0.5) } else { 0.15 * view }
+            if code == 0x26 { s.to - line } else { s.to + line }
+        }
+        _ => return false
+    }
+    let page = code <= 0x24
+    if page && !glide_pages { s.jump(to, view, all) }
+    else { s.glide(to, view, all, now, page) }
+    true
+}
+
+// WinUI's automation buttons use the range steps even on a bar that scrolls by pages.
+const SMALL_STEP: f64 = 0.1
+const LARGE_STEP: f64 = 1.0
+
+/// Does what the user wants from a part of its bar, or with the wheel from anything in it.
+pub fn Scroll.touch(mut s: Scroll, part: BarPart, kind: pane.TouchKind, view: f32, all: f32, now: u64, edge: Edge = .Right) {
+    if all <= view { s.jump(0.0, view, all); return }
+    match kind {
+        .Position(fraction) => s.jump(fraction * (all - view), view, all)
+        .Press | .Twice | .Step => {
+            let (line, page) = if kind == .Step { (SMALL_STEP.to_f32(), LARGE_STEP.to_f32()) } else { (16.0f32, view) }
+            s.held = s.to
+            s.jump(s.to + match part { .Back => -line, .Before => -page, .Thumb => 0.0, .After => page, .On => line }, view, all)
+        }
+        .Drag { dx, dy } if part == .Thumb => {
+            let (_, long) = thumb(view, view, all, 0.0)
+            s.jump(s.held + (if edge == .Bottom { dx } else { dy }) * (all - view) / (view - 2.0 * BUTTON - long), view, all)
+        }
+        .Wheel { dx, dy, finger: true, .. } => s.jump(s.place(now) + if edge == .Bottom { dx } else { dy }, view, all)
+        .Wheel { dx, dy, .. } => s.glide(s.to + (if edge == .Bottom { dx } else { dy }) * 0.15 * view, view, all, now)
+        _ => {}
+    }
+}
+
+test "arrow keys glide by a part of the view, others jump" {
+    let s = Scroll {}
+    assert s.key(0x28, 400.0, 1000.0, 1000)
+    assert std.f32.round(s.to) == 60.0 && s.place(1000) == 0.0 && s.place(1250) == s.to
+    assert s.key(0x23, 400.0, 1000.0, 1250)
+    assert s.place(1250) == 600.0
+    s.fit(500.0, 1000.0)
+    assert s.to == 500.0 && !s.key(0x41, 500.0, 1000.0, 1250)
+}
+
+test "repeated UWP arrows round each step, with half points toward zero" {
+    for (view, by) in [(390.0f32, 58.0f32), (391.0, 59.0), (410.0, 61.0), (424.0, 64.0)] {
+        let s = Scroll {}
+        assert s.key(40, view, 1000.0, 0, true)
+        assert s.key(40, view, 1000.0, 500, true) && s.to == 2.0 * by
+        assert s.key(38, view, 1000.0, 1000, true) && s.to == by
+    }
+}
+
+test "page glides are shorter over small distances and an arrow can interrupt them" {
+    let s = Scroll {}
+    for (distance, ms) in [(50.0f32, 200u64), (200.0, 300), (400.0, 500)] {
+        s.jump(0.0, distance, 1000.0)
+        assert s.key(0x22, distance, 1000.0, 1000, true)
+        assert s.place(1000) == 0.0 && s.place(1000 + ms) == distance
+        let half = s.place(1000 + ms / 2)
+        assert half > distance * 0.87 && half < distance * 0.91
+    }
+    assert s.key(0x24, 400.0, 1000.0, 1500, true)
+    let at = s.place(1750)
+    assert s.key(0x28, 400.0, 1000.0, 1750, true)
+    assert s.place(1750) == at && std.f32.round(s.place(2000)) == 60.0
+}
+
+test "setting the scroll range replaces a pending wheel movement and follows a resized view" {
+    let s = Scroll {}
+    s.touch(.Thumb, .Wheel { dx: 0.0, dy: 1.0, ctrl: false, finger: false }, 400.0, 1000.0, 1000)
+    s.touch(.Thumb, .Position(0.5), 400.0, 1000.0, 1050)
+    assert s.place(1050) == 300.0 && s.to == 300.0
+    s.touch(.Thumb, .Position(1.0), 500.0, 1000.0, 1060, .Bottom)
+    assert s.to == 500.0
+    s.touch(.Back, .Step, 500.0, 1000.0, 1060)
+    s.touch(.Before, .Step, 500.0, 1000.0, 1060)
+    assert s.to == 498.9
+    s.touch(.Before, .Press, 500.0, 1000.0, 1060)
+    assert s.to == 0.0
+    s.touch(.Thumb, .Position(1.0), 1200.0, 1000.0, 1070)
+    assert s.to == 0.0
+    s.touch(.Thumb, .Press, 400.0, 1000.0, 1080)
+    s.touch(.Thumb, .Drag { dx: 0.0, dy: 45.0 }, 1000.0, 1000.0, 1090)
+    assert s.place(1090) == 0.0
+}
+
+/// The height of the arrows and the width of the bar.
+const BUTTON: f32 = 12.0
+
+/// Where the thumb of a bar `long` points long starts, and its length.
+priv fn thumb(long: f32, view: f32, all: f32, offset: f32, button: f32 = BUTTON) -> (f32, f32) {
+    let track = long - 2.0 * button
+    let size = std.num.max(track * view / all, 30.0)
+    (button + (track - size) * offset / (all - view), size)
+}
+
+/// Where the bar at an `edge` of `at` is.
+pub fn bar_place(edge: Edge, at: pane.Rect) -> pane.Rect { along(edge, at, 0.0, if edge == .Bottom { at.w } else { at.h }, 0.0, BUTTON) }
+
+/// What is from `from` to `to` along the bar at an `edge` of `at`, `aside` points into it and `wide` points wide.
+priv fn along(edge: Edge, at: pane.Rect, from: f32, to: f32, aside: f32, wide: f32) -> pane.Rect {
+    match edge {
+        .Bottom => pane.rect(at.x + from, at.y + at.h - BUTTON + aside, to - from, wide)
+        _ => pane.rect((if edge == .Left { at.x } else { at.x + at.w - BUTTON }) + aside, at.y + from, wide, to - from)
+    }
+}
+
+priv fn scroll_button<S: std.Copy + std.Eq + std.Storable>(mut p: pane.Pane<S>, edge: Edge, part: BarPart, at: pane.Rect, id: S) needs { pane.Ink } {
+    let (suffix, n) = match part {
+        .Back => ("SmallDecrease", 5296u32)
+        .Before => ("LargeDecrease", 5295u32)
+        .Thumb => return
+        .After => ("LargeIncrease", 5293u32)
+        .On => ("SmallIncrease", 5294u32)
+    }
+    let horizontal = edge == .Bottom
+    p.element(at, win.Control {
+        role: .RepeatButton
+        automation_id: if horizontal { "Horizontal$suffix" } else { "Vertical$suffix" }
+        name: p.system_text("Windows.UI.Xaml.dll", if horizontal { n } else { n + 5 })
+    }, .Some(id))
+}
+
+priv fn indicator(long: f32, all: f32, offset: f32) -> (f32, f32) {
+    let size = std.num.clamp(std.f32.ceil(long * long / all), std.num.min(long, 32.0), long)
+    (std.f32.round((long - size) * offset / (all - long)), size)
+}
+
+/// Tab briefly replaces the pointer's bar with a full-track thumb.
+priv fn keyboard_thumb(keys: f32, rest: f32, ran: f32, inside: bool) -> Option<f32> {
+    if keys >= rest || keys > ran || inside && keys >= 700.0 && rest < 3100.0 { return .None }
+    .Some(keys - 530.0)
+}
+
+test "the keyboard thumb fades after 530 ms and gives way to the pointer" {
+    assert indicator(646.0, 1345.0, 293.0) == (140.0f32, 311.0f32)
+    assert indicator(115.0, 764.0, 649.0) == (83.0f32, 32.0f32)
+    let age = 4000.0f32
+    assert keyboard_thumb(0.0, age, 0.0, false) == .Some(-530.0)
+    assert keyboard_thumb(530.0, age, age, true) == .Some(0.0)
+    assert (keyboard_thumb(600.0, age, age, false) ?? 0.0) >= 62.0
+    assert keyboard_thumb(250.0, 40.0, age, true).is_none()
+    assert keyboard_thumb(750.0, 950.0, age, true).is_none()
+}
+
+/// How long a bar stays without the pointer over it: as in `Long` lists while the pointer moves in what it scrolls, `Always`, always unfolded as `Open`, since the pointer moved in a text so many milliseconds ago, or since the user `Scrolled`, whatever the pointer does.
+pub enum Stay { Long, Always, Open, Since(f32), Scrolled(f32) }
+
+/// The bar along an `edge` of `at`, which shows a part of something `all` points long from `offset` on. It is there while the pointer moves, something scrolls or keys lead into it, and unfolds beneath the pointer. Without that it is only a thumb.
+/// A viewer retains the range after the bar disappears. During keyboard navigation only the indicator has bounds.
+pub fn Theme.scroll_bar<S: std.Copy + std.Eq + std.Storable>(t: Theme, mut p: pane.Pane<S>, at: pane.Rect, all: f32, offset: f32, id: (BarPart) -> S, edge: Edge = .Right, stay: Stay = .Long, viewer: bool = false) needs { pane.Ink } {
+    let long = if edge == .Bottom { at.w } else { at.h }
+    let fits = all <= long
+    if fits && !viewer { return }
+    let (from, size) = if fits { (BUTTON, 0.0f32) } else { thumb(long, long, all, offset) }
+    let parts = [(BarPart.Back, 0.0f32, BUTTON), (BarPart.Before, BUTTON, from), (BarPart.Thumb, from, from + size), (BarPart.After, from + size, long - BUTTON), (BarPart.On, long - BUTTON, long)]
+    let over: Option<BarPart> = .None
+    let held = false
+    for (part, _, _) in parts {
+        if p.held == .Some(id(part)) { held = true }
+        if p.hot == .Some(id(part)) { over = .Some(part) }
+    }
+    // A bar at the bottom leaves room beside it for the other one, which belongs to it as well.
+    let near = if edge == .Bottom { pane.rect(at.x - 15.0, at.y, at.w + 30.0, at.h) } else { at }
+    // Fingers scroll in the text itself, so its bar stays thin.
+    let finger = p.finger && stay is .Since(_)
+    let lit = !finger && (held || over.is_some())
+    let rest = match stay { .Always | .Open => 0.0, .Since(ms) | .Scrolled(ms) if !finger => ms, _ => p.rests(id(.Back), near) }
+    let (long_stay, ran, inside) = (stay is .Long, p.keeps(id(.On), offset), p.is_over(near) && !p.is_covered())
+    let slid = p.slides_since(near)
+    let slides = !lit && !finger && slid < 592.0 && slid < rest
+    if fits && !p.reading { return }
+    let keys = if long_stay && !fits && !lit { p.dwells(near) } else { std.f32.INFINITY }
+    let keyboard = keyboard_thumb(keys, rest, ran, inside)
+    if keyboard.is_some() && inside && rest < 3100.0 { p.later((700.0 - keys).to_u32() + 1) }
+    let gone = if finger { std.num.min(rest, ran) - 2100.0 } else { rest - if stay is .Since(_) | .Scrolled(_) { 2100.0 } else if !inside { 2000.0 } else if long_stay { 3100.0 } else { 2100.0 } }
+    let bare = slides || !lit && !finger && ran < rest && (!long_stay || gone >= 0.0)
+    if !long_stay && bare && !(stay is .Scrolled(_)) { gone = ran - 530.0 }
+    let since = if slides { slid - 530.0 } else if !long_stay || viewer && !inside { gone } else { std.num.min(gone, ran - 1900.0) }
+    let shown = if lit || stay is .Always | .Open { 1.0 } else { p.fades(keyboard ?? since, 62.0) }
+    let track = bar_place(edge, at)
+    if keyboard.is_some() && shown > 0.0 {
+        let (from, size) = indicator(long, all, offset)
+        track = along(edge, at, from, from + size, 8.0, 2.0)
+        p.fill(track, fade(t.strong(), shown))
+    }
+    // The range remains available after the bar fades away.
+    if p.reading {
+        let horizontal = edge == .Bottom
+        let hidden = viewer && shown == 0.0
+        let range = win.Range { value: if fits { 0.0 } else { offset.to_f64() }, max: std.num.max(0.0, all - long).to_f64(), small: SMALL_STEP, large: LARGE_STEP }
+        let bounds = if hidden { pane.rect(at.x, at.y, 0.0, 0.0) } else { track }
+        p.element(bounds, win.Control {
+            role: .ScrollBar, range
+            automation_id: if horizontal { "HorizontalScrollBar" } else { "VerticalScrollBar" }
+            name: p.system_text("Windows.UI.Xaml.dll", if horizontal { 5282 } else { 5281 })
+        }, .Some(id(.Thumb)), hidden)
+        if hidden { return }
+    }
+    if keyboard.is_some() || shown == 0.0 && !p.reading { return }
+    for (part, start, end) in parts {
+        let area = along(edge, at, start, end, 0.0, BUTTON)
+        if !fits && shown != 0.0 {
+            let _ = p.spot(area, id(part), false)
+            if part != .Thumb { p.repeat(id(part), 500, 50) }
+        }
+        if p.reading { scroll_button(mut p, edge, part, area, id(part)) }
+    }
+    if fits || shown == 0.0 { return }
+    if bare {
+        let (from, size) = thumb(long, long, all, offset, 0.0)
+        oval(mut p, along(edge, at, from, from + size, 8.0, 2.0), if edge == .Bottom { 3.0 } else { 1.0 }, if edge == .Bottom { 1.0 } else { 3.0 }, fade(t.strong(), shown))
+        return
+    }
+    let lit = lit || stay is .Open
+    let wide = p.turned(id(.Thumb), lit, 400.0, 500.0, t.lasts(167.0))
+    let clear = std.num.clamp(if lit { 2.0 * wide } else { 2.0 * wide - 1.0 }, 0.0, 1.0)
+    p.round(along(edge, at, 0.0, long, 0.0, BUTTON), 5.5, fade(t.flyout(), clear))
+    let open = settled(wide, lit)
+    let wide = 2.0 + 4.0 * open
+    let start = if edge == .Bottom { at.x } else { at.y }
+    let from = std.f32.round(start + from + 3.0) - start
+    let (across, down) = if edge == .Bottom { (3.0f32, wide / 2.0) } else { (wide / 2.0, 3.0f32) }
+    oval(mut p, along(edge, at, from, from + std.f32.round(size - 6.0), 7.0 - 4.0 * open, wide), across, down, fade(t.strong(), shown))
+    if clear == 0.0 { return }
+    for (part, glyph, start) in if edge == .Bottom { [(BarPart.Back, "\u{EDD9}", 4.0f32), (BarPart.On, "\u{EDDA}", long - 12.0)] } else { [(BarPart.Back, "\u{EDDB}", 4.0f32), (BarPart.On, "\u{EDDC}", long - 12.0)] } {
+        p.text(glyph, glyphs(8.0), fade(if over == .Some(part) { t.text_secondary() } else { t.strong() }, clear), along(edge, at, start, start + 8.0, 2.0, 8.0))
+    }
+}

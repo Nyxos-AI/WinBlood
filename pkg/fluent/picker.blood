@@ -1,0 +1,174 @@
+/// Date and time wheels with keyboard and pointer input.
+namespace fluent
+
+@derive(Copy)
+pub struct Picker {
+    column: u64 = 0
+    /// Minutes after midnight.
+    time: i32 = 0
+    date: Option<Date> = .None
+    order: [u64; 3] = [0, 1, 2]
+    dragged: i32 = 0
+}
+
+@derive(Copy, Eq)
+pub enum PickPart { Away, Back, Cell(u64, i32), Accept, Cancel }
+
+/// LOCALE_IDATE gives the user's order of month, day and year.
+pub fn Picker.calendar(date: Date, order: str) -> Picker {
+    let picker = Picker { date: .Some(date) }
+    if order == "0" { picker.order = [1, 0, 2] }
+    if order == "2" { picker.order = [2, 1, 0] }
+    picker
+}
+
+priv fn wrap(value: i32, distance: i32, count: i32) -> i32 { (value + distance % count + count) % count }
+
+/// Each wheel wraps independently. The day moves only if the new month is shorter.
+pub fn Picker.adjust(mut pick: Picker, column: u64, distance: i32, twelve: bool) {
+    if column >= pick.columns(twelve) { return }
+    pick.column = column
+    if distance == 0 { return }
+    if pick.date is .Some(date) {
+        let d = date
+        match pick.order[column] {
+            0u64 => d.day = 1 + wrap(d.day - 1, distance, d.month_days())
+            1u64 => d.month = 1 + wrap(d.month - 1, distance, 12)
+            _ => d.year = std.num.clamp(d.year + std.num.clamp(distance, -9999, 9999), 1601, 9999)
+        }
+        d.day = std.num.min(d.day, d.month_days())
+        pick.date = .Some(d)
+        return
+    }
+    let m = pick.time
+    if column == 2 { pick.time = (m + 720) % 1440 }
+    else if column == 1 { pick.time = m / 60 * 60 + wrap(m % 60, distance, 60) }
+    else {
+        let hours = if twelve { 12i32 } else { 24i32 }
+        pick.time = m / (60 * hours) * (60 * hours) + wrap(m / 60 % hours, distance, hours) * 60 + m % 60
+    }
+}
+
+fn Picker.columns(p: Picker, twelve: bool) -> u64 { if p.date.is_some() || twelve { 3 } else { 2 } }
+
+fn Picker.width(p: Picker, col: u64, w: f32, twelve: bool) -> f32 {
+    if p.date.is_some() { if p.order[col] == 1 { w - 158.0 } else { 79.0 } }
+    else { w / p.columns(twelve).to_f32() }
+}
+
+pub fn Picker.label(p: Picker, col: u64, twelve: bool) -> str needs { win.Sys } {
+    if p.date is .Some(d) {
+        return match p.order[col] {
+            0u64 => "${d.day}"
+            1u64 => d.format("MMMM")
+            _ => "${d.year}"
+        }
+    }
+    let h = p.time / 60
+    if col == 1 { return "${p.time % 60 / 10}${p.time % 10}" }
+    if col == 2 { return win.locale(if h < 12 { 0x28 } else { 0x29 }) }
+    if twelve { "${(h + 11) % 12 + 1}" } else { "$h" }
+}
+
+/// Some(true) accepts and Some(false) dismisses. Otherwise keep the picker open.
+pub fn Picker.key(mut pick: Picker, code: u32, keys: win.Keys, twelve: bool) -> Option<bool> {
+    match code {
+        13u32 | 32u32 | 27u32 => { return .Some(code != 27) }
+        38u32 | 40u32 => pick.adjust(pick.column, if code == 40 { 1 } else { -1 }, twelve)
+        37u32 | 39u32 | 9u32 => {
+            let count = pick.columns(twelve)
+            let step = if code == 37 || code == 9 && keys.shift { count - 1 } else { 1u64 }
+            pick.column = (pick.column + step) % count
+        }
+        _ => {}
+    }
+    .None
+}
+
+pub fn Picker.touch(mut pick: Picker, part: PickPart, kind: pane.TouchKind, twelve: bool) -> Option<bool> {
+    if part is .Cell(column, offset) {
+        match kind {
+            .Click => pick.adjust(column, offset, twelve)
+            .Wheel { dy, .. } => pick.adjust(column, dy.to_i32(), twelve)
+            .Press => { pick.dragged = 0; pick.column = column }
+            .Drag { dy, .. } => {
+                let rows = -std.f32.round(dy / 40.0).to_i32()
+                pick.adjust(column, rows - pick.dragged, twelve)
+                pick.dragged = rows
+            }
+            _ => {}
+        }
+    } else if part == .Away && kind is .Press | .Right { return .Some(false) }
+    else if kind == .Click && part is .Accept | .Cancel { return .Some(part == .Accept) }
+    .None
+}
+
+/// Shows a date or time in the box that opens the wheels.
+pub fn Picker.show<S: std.Copy + std.Eq + std.Storable>(pick: Picker, mut p: pane.Pane<S>, t: Theme, at: pane.Rect, twelve: bool, id: S) needs { pane.Ink } {
+    let lit = p.spot(at, id)
+    t.control(mut p, at, pane.Lit { over: lit.over, down: lit.down })
+    let x = at.x + 1.0
+    for i in 0..pick.columns(twelve) {
+        let w = pick.width(i, at.w - 2.0, twelve)
+        if i > 0 { p.fill(pane.rect(x, at.y + 1.0, 1.0, at.h - 2.0), t.divider()) }
+        let month = pick.date.is_some() && pick.order[i] == 1
+        let pad = if month { 11.0f32 } else { 0.0f32 }
+        p.text(pick.label(i, twelve), BODY, t.text(), pane.rect(x + pad, at.y + 4.0, w - pad, 20.0), if month { .Left } else { .Middle })
+        x += w
+    }
+    t.stop(mut p, at, id)
+}
+
+/// Places the chosen row over the control that opened it.
+pub fn Picker.draw<S: std.Copy + std.Eq + std.Storable>(pick: Picker, mut p: pane.Pane<S>, t: Theme, box: pane.Rect, twelve: bool, id: (PickPart) -> S) needs { pane.Ink } {
+    let w = box.w
+    let x = std.num.clamp(box.x, p.room.x, p.room.x + p.room.w - w)
+    let y = std.num.clamp(box.y + box.h / 2.0 - 179.0, p.room.y + 4.0, p.room.y + p.room.h - 402.0)
+    let area = pane.rect(x, y, w, 398.0)
+    p.cover()
+    let _ = p.spot(pane.rect(0.0, 0.0, p.w, p.h), id(.Away))
+    t.popup(mut p, area, area, 1.0, { mut p =>
+        let _ = p.spot(area, id(.Back))
+        p.round(pane.rect(x + 4.0, y + 159.0, w - 8.0, 40.0), 4.0, t.accent())
+        p.within(pane.rect(x + 1.0, y + 1.0, w - 2.0, 356.0), { mut p =>
+            let left = x + 1.0
+            for col in 0..pick.columns(twelve) {
+                let step = pick.width(col, w - 2.0, twelve)
+                if col != 0 { p.fill(pane.rect(left, y + 1.0, 1.0, 356.0), t.divider()) }
+                let stripe = pane.rect(left, y + 1.0, step, 356.0)
+                p.wheel(stripe, id(.Cell(col, 0)))
+                p.grip(stripe)
+                let month = pick.date.is_some() && pick.order[col] == 1
+                let pad = if month { 15.0f32 } else { 0.0f32 }
+                for i in -4i32..5i32 {
+                    if pick.date.is_none() && col == 2 && i != 0 && i != if pick.time >= 720 { -1 } else { 1 } { continue }
+                    let row = pane.rect(left, y + 159.0 + i.to_f32() * 40.0, step, 40.0)
+                    let lit = p.spot(row, id(.Cell(col, i)))
+                    t.subtle(mut p, row.within(3.0), lit)
+                    let value = pick
+                    value.adjust(col, i, twelve)
+                    let text = value.label(col, twelve)
+                    p.text(text, BODY, if i == 0 { t.text_on_accent() } else { t.text() },
+                           pane.rect(left + pad, row.y + 10.0, step - pad, 20.0), if month { .Left } else { .Middle })
+                }
+                if p.is_over(stripe) {
+                    for up in [true, false] {
+                        let at = pane.rect(left, if up { y + 1.0 } else { y + 321.0 }, step, 36.0)
+                        let lit = p.spot(at, id(.Cell(col, if up { -1 } else { 1 })))
+                        p.fill(at, t.flyout())
+                        t.subtle(mut p, at.within(3.0), lit)
+                        p.text(if up { "\u{F090}" } else { "\u{F08E}" }, glyphs(8.0), t.text_secondary(), pane.rect(left, at.y + 14.0, step, 8.0), .Middle)
+                    }
+                }
+                left += step
+            }
+        })
+        p.fill(pane.rect(x + 1.0, y + 356.0, w - 2.0, 1.0), t.divider())
+        for confirm in [true, false] {
+            let at = pane.rect(x + if confirm { 1.0 } else { w / 2.0 }, y + 357.0, w / 2.0 - 1.0, 40.0)
+            let lit = p.spot(at, id(if confirm { .Accept } else { .Cancel }))
+            t.subtle(mut p, at.within(3.0), lit)
+            p.text(if confirm { "\u{E73E}" } else { "\u{E711}" }, glyphs(16.0), t.text(), pane.rect(at.x, at.y + 12.0, at.w, 16.0), .Middle)
+        }
+    })
+}

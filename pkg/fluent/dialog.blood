@@ -1,0 +1,415 @@
+/// Boxes for text, and dialogs.
+namespace fluent
+
+/// The radius for a mark with square corners, as around what has none of its own.
+pub const SQUARE: f32 = -3.0
+
+/// Lets the Tab key reach what is in an area, and marks it when the keyboard acts on it. The mark stays in the `room` there is around it.
+pub fn Theme.stop<S: std.Copy + std.Eq + std.Storable>(t: Theme, mut p: pane.Pane<S>, at: pane.Rect, id: S, radius: f32 = OWN, room: Option<pane.Rect> = .None) {
+    if p.stop(id) { t.focus(mut p, at, radius, room) }
+}
+
+/// Marks an area as where the keyboard is, with square corners for a radius of -3.
+pub fn Theme.focus<S: std.Copy + std.Eq + std.Storable>(t: Theme, mut p: pane.Pane<S>, at: pane.Rect, radius: f32 = OWN, room: Option<pane.Rect> = .None) {
+    let radius = t.corner(radius)
+    let at = at.within(-3.0)
+    if room is .Some(r) {
+        let (x, y) = (std.num.max(at.x, r.x), std.num.max(at.y, r.y))
+        at = pane.rect(x, y, std.num.min(at.x + at.w, r.x + r.w) - x, std.num.min(at.y + at.h, r.y + r.h) - y)
+    }
+    p.ring(at, radius + 3.0, t.text(), 2.0)
+    p.ring(at.within(2.0), std.num.max(radius + 1.0, 0.0), t.any(0xB3FFFFFF, 0xB3000000, { c => c.window }), 1.0)
+}
+
+/// A [[Theme.text_box]] leaves `rest` points free on its right and `lead` before its text. While it `lends` the keyboard to another part of the window it looks as if it had none, but keeps the button that empties it. Under Windows.UI.Xaml its hint gets fainter while one types there.
+@derive(Copy)
+pub struct BoxOptions { rest: f32 = 0.0, lead: f32 = 0.0, lends: bool = false, uwp: bool = false }
+
+/// A box for a line of text, with a `hint` while it is empty. `id` stands for it, and `clear` for the button that empties it.
+pub fn Theme.text_box<S: std.Copy + std.Eq + std.Storable>(t: Theme, mut p: pane.Pane<S>, at: pane.Rect, mut f: pane.Field, hint: str, id: S, clear: S, options: BoxOptions = BoxOptions {}) needs { pane.Ink } {
+    let BoxOptions { rest, lead, lends, uwp } = options
+    let own = p.focus == .Some(id) && !lends
+    let lit = p.spot(at, id)
+    if p.reading { p.describe(id, win.Control { role: .Edit, name: hint.clone(), value: f.text.clone() }) }
+    let typing = own && p.active
+    t.input(mut p, at, lit, typing)
+    let _ = p.stop(id)
+    let erase = (own || lends) && !p.asked && f.text != "" && at.w - rest >= 64.0
+    // The line around it and its margin are in whole pixels each.
+    let line = p.snap(1.0)
+    let text = pane.rect(at.x + lead + line + p.snap(10.0), at.y + line + p.snap(5.0), at.w - rest - lead - if erase { 49.0 } else { 17.0 }, 1.33 * TYPED.size)
+    if f.text == "" { p.text(hint, BODY, if typing && uwp { t.text_tertiary() } else { t.text_secondary() }, text) }
+    t.typed(mut p, text, mut f, own)
+    if !erase { return }
+    let button = pane.rect(at.x + at.w - rest - 33.0, at.y + 4.0, 30.0, 24.0)
+    let lit = p.spot(button, clear)
+    if p.reading { p.identify(clear, "DeleteButton", p.system_text("Windows.UI.Xaml.dll", 5286)) }
+    t.subtle(mut p, button, lit)
+    p.text("\u{E894}", glyphs(12.0), t.text_secondary(), pane.Rect { y: button.y + 6.0, h: 12.0, ..button }, .Middle)
+}
+
+/// What lies behind the text of a box, with the line below it.
+pub fn Theme.input<S: std.Copy + std.Eq + std.Storable>(t: Theme, mut p: pane.Pane<S>, at: pane.Rect, lit: pane.Lit, typing: bool) {
+    let line = t.pick(0x0F000000, 0x12FFFFFF)
+    if typing { return t.field(mut p, at, lit, true, line) }
+    // The line below it is strong and fades where it turns up.
+    for (n, line) in [(-1i32, t.strong()), (-2i32, t.pick(0x40000000, 0x4FFFFFFF))] { p.within(p.row(at, n), { mut p => p.ring(at, t.round, line) }) }
+    p.within(pane.Rect { h: p.row(at, -2).y - at.y, ..at }, { mut p => p.ring(at, t.round, line) })
+    p.inside(at, t.round, t.control_fill(pane.Lit { down: false, ..lit }))
+}
+
+/// The text in such a box, and the caret while the user is `typing`.
+pub fn Theme.typed<S: std.Copy + std.Eq + std.Storable>(t: Theme, mut p: pane.Pane<S>, at: pane.Rect, mut f: pane.Field, typing: bool, dim: bool = false, font: pane.Font = TYPED) needs { pane.Ink } {
+    f.fit(mut p, at.w, font)
+    let ink = if dim { t.text_secondary() } else { t.text() }
+    f.draw(mut p, at, font, ink, typing, t.accents[3], if dim { ink | 0x00FFFFFF } else { 0xFFFFFFFF })
+}
+
+/// Puts the caret of a [[Theme.text_box]] where the pointer is, or selects with it.
+pub fn touch_text<S: std.Copy + std.Eq + std.Storable>(mut f: pane.Field, mut p: pane.Pane<S>, touch: pane.Touch<S>, shift: bool, padding: f32 = 11.0, font: pane.Font = TYPED, top: f32 = 0.0) needs { pane.Ink } {
+    let y = touch.y - top
+    match touch.kind {
+        // Behind the text there is no word.
+        .Twice => if f.caret < f.text.len() || touch.x - padding < f.cursor(mut p, font) { f.pick(2) }
+        .Press => {
+            f.point(mut p, font, touch.x - padding, shift, y)
+            f.pick(p.times)
+        }
+        .Drag { .. } => f.point(mut p, font, touch.x - padding, true, y)
+        _ => return
+    }
+    p.focus = .Some(touch.id)
+}
+
+/// A question or a message, which ends with its `bold` part. `body` points are left for what else it shows, which is at least `wide`. A `plain` one has the colour of windows and an edge of that colour.
+pub struct Ask<S> { title: str, heading: pane.Font = SUBTITLE, text: str = "", bold: str = "", buttons: Vec<(str, S)>, first: First = .Enter, body: f32 = 0.0, wide: f32 = 0.0, smoke: bool = true, plain: Option<u32> = .None }
+
+/// The first button of a dialog: Enter presses it, something is missing for that, or it is one like the others.
+@derive(Copy, Eq)
+pub enum First { Enter, Waits, Plain, Disabled }
+
+pub const DIALOG_PAD: f32 = 25.0
+/// As measured: 501.5 fits into a row, 502 does not.
+pub const DIALOG_TEXT: f32 = 501.75
+const TITLE_LINE: f32 = 26.6
+/// The part with the buttons.
+const DIALOG_FOOT: f32 = 82.0
+
+/// How a dialog goes away.
+const DISMISSED: pane.Motion = pane.Motion { ms: 167.0, size: 1.05, curve: [0.0, 0.0, 0.0, 1.0], fade: 83.0 }
+
+/// The wrapped title and text of a dialog, and the space they take before the buttons.
+pub struct DialogText {
+    priv titles: Vec<str>
+    priv heading: pane.Font
+    priv inset: f32
+    priv plain: u64
+    lines: Vec<str>
+    width: f32
+    top: f32
+    end: f32
+    /// Where the text ends if the heights of title and text are rounded up on their own, as Windows does for what follows.
+    paragraph: f32
+    /// The full title before wrapping, and the window's id for UI Automation.
+    priv name: str
+    automation_id: str = ""
+    class_name: str = ""
+}
+
+pub fn dialog_text<S: std.Copy + std.Eq + std.Storable>(mut p: pane.Pane<S>, title: str, text: str, wide: f32 = 0.0, inset: f32 = 0.0, wrap: f32 = DIALOG_TEXT, bold: str = "", heading: pane.Font = SUBTITLE) -> DialogText needs { pane.Ink } {
+    let titles = p.wrap(title, heading, DIALOG_TEXT - inset)
+    let lines = p.wrap(text, BODY, wrap)
+    let plain = lines.len()
+    let w = std.num.max(wide, 270.0)
+    for x in titles { w = std.num.max(w, inset + std.f32.ceil(p.width(x, heading))) }
+    for x in lines { w = std.num.max(w, std.f32.ceil(p.width(x, BODY))) }
+    for x in p.wrap(bold, BODY_BOLD, wrap) {
+        w = std.num.max(w, std.f32.ceil(p.width(x, BODY_BOLD)))
+        lines.push(x.clone())
+    }
+    let (top, height) = (37.0 + titles.len().to_f32() * TITLE_LINE, lines.len().to_f32() * BODY_LINE)
+    DialogText { titles, heading, inset, plain, lines, width: w, top, end: top + height, paragraph: std.f32.ceil(top) + std.f32.ceil(height), name: if p.reading { title.clone() } else { "" } }
+}
+
+/// A dialog with buttons below `top`. The text starts at `from` unless the caller draws it, for instance when it scrolls.
+pub fn Theme.dialog_frame<S: std.Copy + std.Eq + std.Storable>(t: Theme, mut p: pane.Pane<S>, text: DialogText, top: f32, from: Option<f32>, id: (bool) -> S, body: (mut pane.Pane<S>) -> (), foot: f32 = DIALOG_FOOT, smoke: bool = true, plain: Option<u32> = .None) needs { pane.Ink } {
+    t.dialog_surface(mut p, text, top, id, { mut p =>
+        t.dialog_heading(mut p, text)
+        if from is .Some(y) { t.dialog_lines(mut p, text, y) }
+        body(mut p)
+    }, foot, smoke, plain)
+}
+
+priv fn Theme.dialog_surface<S: std.Copy + std.Eq + std.Storable>(t: Theme, mut p: pane.Pane<S>, text: DialogText, top: f32, id: (bool) -> S, body: (mut pane.Pane<S>) -> (), foot: f32, smoke: bool, plain: Option<u32>, caption: f32 = 0.0, popup: bool = false) needs { pane.Ink } {
+    let w = text.width
+    let (dw, dh) = (w + 2.0 * DIALOG_PAD, top + foot)
+    let at = pane.rect(std.f32.ceil((p.w - dw) / 2.0), std.f32.round((p.h + caption - dh) / 2.0), dw, dh)
+    let leave = if t.animated { DISMISSED } else { pane.Motion {} }
+    p.open_over(id(true))
+    let title: Option<str> = if popup && p.reading { .Some(text.name.clone()) } else { .None }
+    if p.reading && !popup { p.element(at, win.Control { role: .Dialog, name: text.name.clone(), automation_id: text.automation_id.clone(), class_name: text.class_name.clone() }) }
+    p.act(id(true), pane.rect(0.0, 0.0, p.w, p.h), pane.Motion {}, pane.Motion { size: 1.0, ..leave }, { mut p => p.as_is({ mut p => p.fill(pane.rect(0.0, 0.0, p.w, p.h), if smoke { t.smoke() } else { 0 }) }) })
+    p.act(id(false), at, pane.Motion {}, leave, { mut p => t.dialog_panel(mut p, at, foot, smoke, plain, body, title) })
+}
+
+priv fn Theme.dialog_panel<S: std.Copy + std.Eq + std.Storable>(t: Theme, mut p: pane.Pane<S>, at: pane.Rect, foot: f32, smoke: bool, plain: Option<u32>, body: (mut pane.Pane<S>) -> (), title: Option<str>) needs { pane.Ink } {
+    t.raised(mut p, at, foot, plain, smoke)
+    if title is .Some(name) {
+        let popup = win.Control { role: .Dialog, class_name: "Popup", name: name.clone() }
+        p.viewer(pane.rect(0.0, 1.0, p.w, p.h - 1.0), move popup, { mut p => p.shift(at.x, at.y, body) })
+    } else { p.shift(at.x, at.y, body) }
+}
+
+priv fn Theme.dialog_heading<S: std.Copy + std.Eq + std.Storable>(t: Theme, mut p: pane.Pane<S>, text: DialogText) needs { pane.Ink } {
+    for i in 0..text.titles.len() {
+        let y = std.f32.floor(25.58 + i.to_f32() * TITLE_LINE)
+        p.text(text.titles[i], text.heading, t.text(), pane.rect(DIALOG_PAD + text.inset, y, text.width + 2.0, 28.0))
+    }
+}
+
+priv fn Theme.dialog_lines<S: std.Copy + std.Eq + std.Storable>(t: Theme, mut p: pane.Pane<S>, text: DialogText, y: f32) needs { pane.Ink } {
+    for i in 0..text.lines.len() {
+        let top = std.f32.floor(y + i.to_f32() * BODY_LINE)
+        p.text(text.lines[i], if i < text.plain { BODY } else { BODY_BOLD }, t.text(), pane.rect(DIALOG_PAD, top, text.width + 2.0, 20.0))
+    }
+}
+
+priv fn DialogText.describe_title<S: std.Copy + std.Eq + std.Storable>(text: DialogText, mut p: pane.Pane<S>, full: bool = false) needs { pane.Ink } {
+    if !p.reading || text.name == "" { return }
+    let width = if full { text.width } else { 0.0f32 }
+    for line in text.titles { width = std.num.max(width, p.width(line, text.heading)) }
+    let title = pane.rect(DIALOG_PAD, DIALOG_PAD, std.f32.ceil(width), std.f32.ceil(text.titles.len().to_f32() * TITLE_LINE))
+    p.element(title, win.Control { role: .Text, name: text.name.clone() })
+}
+
+priv fn DialogText.describe_body<S: std.Copy + std.Eq + std.Storable>(text: DialogText, mut p: pane.Pane<S>, ask: Ask<S>) {
+    if !p.reading || text.lines.is_empty() { return }
+    let y = std.f32.ceil(text.top)
+    let name = if ask.bold == "" { ask.text.clone() } else if ask.text == "" { ask.bold.clone() } else { "${ask.text}\n${ask.bold}" }
+    p.element(pane.rect(DIALOG_PAD, y, text.width, text.paragraph - y), win.Control { role: .Text, name })
+}
+
+/// Shows a dialog over what has been drawn so far. `id` stands for it and for the smoke around it, and `body` draws what else it shows.
+pub fn Theme.dialog_box<S: std.Copy + std.Eq + std.Storable>(t: Theme, mut p: pane.Pane<S>, ask: Ask<S>, id: (bool) -> S, body: (mut pane.Pane<S>, pane.Rect) -> ()) needs { pane.Ink } {
+    let text = dialog_text(mut p, ask.title, ask.text, ask.wide, 0.0, DIALOG_TEXT, ask.bold, ask.heading)
+    let w = text.width
+    let top = std.f32.ceil(text.paragraph + ask.body + 24.0)
+    let foot = DIALOG_FOOT - if ask.smoke { 0.0 } else { 1.0 }
+    t.dialog_frame(mut p, text, top, .Some(text.paragraph - text.lines.len().to_f32() * BODY_LINE + 0.5), id, { mut p =>
+        if p.reading {
+            let frame = pane.rect(1.0, 1.0, w + 2.0 * DIALOG_PAD - 2.0, top)
+            p.element(frame, win.Control { role: .Pane, class_name: "ScrollViewer", automation_id: "ContentScrollViewer" })
+            text.describe_title(mut p)
+            text.describe_body(mut p, ask)
+        }
+        body(mut p, pane.rect(DIALOG_PAD, std.f32.round(text.end), w, ask.body))
+        t.dialog_buttons(mut p, ask, w, top + foot - 57.0)
+    }, foot, ask.smoke, ask.plain)
+}
+
+/// Shows how far something long has come, `part` of 1, and a button that stops it. `id` is that of [[Theme.dialog_box]].
+pub fn Theme.progress_dialog<S: std.Copy + std.Eq + std.Storable>(t: Theme, mut p: pane.Pane<S>, move title: str, move stop: (str, S), part: f32, id: (bool) -> S) needs { pane.Ink } {
+    t.dialog_box(mut p, Ask<S> { title, body: 38.0, buttons: [stop], first: .Plain }, { smoke => id(smoke) }, { mut p, at =>
+        p.round(pane.rect(at.x, at.y + 14.0, at.w, 4.0), 2.0, t.strong())
+        p.round(pane.rect(at.x, at.y + 14.0, at.w * part, 4.0), 2.0, t.accent())
+        p.text("${(part * 100.0).to_u32()}%", CAPTION, t.text(), pane.rect(at.x, at.y + 21.0, at.w, 16.0), .Middle)
+    })
+}
+
+priv fn Theme.dialog_buttons<S: std.Copy + std.Eq + std.Storable>(t: Theme, mut p: pane.Pane<S>, ask: Ask<S>, w: f32, y: f32) needs { pane.Ink } {
+    // The first button stands out unless the keyboard is at another.
+    let first = ask.first
+    for i in 1..ask.buttons.len() { if first == .Enter && p.focus == .Some(ask.buttons[i].1) { first = .Plain } }
+    // One button takes the right half, and more share the width, but none is narrower than its text needs.
+    let n = std.num.max(ask.buttons.len(), 2)
+    let (x, left) = (DIALOG_PAD, w - 8.0 * (n - 1).to_f32())
+    if ask.buttons.len() == 1 {
+        let half = std.f32.round(left / 2.0)
+        x += half + 8.0
+        left -= half
+    }
+    for i in 0..ask.buttons.len() {
+        let size = std.num.max(std.f32.round(left / (ask.buttons.len() - i).to_f32()), std.f32.ceil(p.width(ask.buttons[i].0, BODY)) + 24.0)
+        let at = pane.rect(x, y, size, 32.0)
+        let style: First = if i == 0 { first } else { .Plain }
+        t.button(mut p, at, ask.buttons[i].0, ask.buttons[i].1, style)
+        if p.reading {
+            let automation_id = if i + 1 == ask.buttons.len() { "CloseButton" } else if i == 0 { "PrimaryButton" } else { "SecondaryButton" }
+            p.describe_at(at, win.Control { automation_id, disabled: style is .Disabled | .Waits })
+        }
+        x += size + 8.0
+        left -= size
+    }
+}
+
+/// A long message can scroll as a whole, or only between its heading and buttons, where it can take the `whole` width.
+pub struct DialogScroll {
+    caption: f32 = 0.0
+    fixed_title: bool = false
+    whole: bool = false
+    automation_id: str = "ContentScrollViewer"
+    bar: Scroll = Scroll {}
+    visible: f32 = 0.0
+    content: f32 = 0.0
+}
+
+pub fn DialogScroll.key(mut s: DialogScroll, code: u32, now: u64) -> bool {
+    s.bar.key(code, s.visible, s.content, now, true)
+}
+
+pub fn DialogScroll.touch(mut s: DialogScroll, part: BarPart, kind: pane.TouchKind, now: u64) {
+    s.bar.touch(part, kind, s.visible, s.content, now)
+}
+
+/// The title and buttons stay inside the client area even in a short window.
+pub fn Theme.scroll_dialog<S: std.Copy + std.Eq + std.Storable>(t: Theme, mut p: pane.Pane<S>, ask: Ask<S>, id: (bool) -> S, mut s: DialogScroll, bar: (BarPart) -> S, viewer: Option<S> = .None) needs { pane.Ink } {
+    t.scroll_box(mut p, ask, id, mut s, bar, 0.0, { _, _ => }, { _, _ => }, viewer)
+}
+
+/// A custom heading stays above the controls as they scroll. Their full height goes in `ask.body`.
+pub fn Theme.scroll_box<S: std.Copy + std.Eq + std.Storable>(t: Theme, mut p: pane.Pane<S>, ask: Ask<S>, id: (bool) -> S, mut s: DialogScroll, bar: (BarPart) -> S, heading: f32, head: (mut pane.Pane<S>, pane.Rect) -> (), body: (mut pane.Pane<S>, pane.Rect) -> (), viewer: Option<S> = .None) needs { pane.Ink } {
+    let w = std.num.min(if ask.wide == 0.0 { DIALOG_TEXT } else { ask.wide }, p.w - 2.0 * DIALOG_PAD)
+    let custom = heading > 0.0
+    let fixed = s.fixed_title && !custom
+    let start = DIALOG_PAD + heading + 12.0
+    let text = dialog_text(mut p, ask.title, ask.text, w, 0.0, w, ask.bold, ask.heading)
+    let natural = if custom { start + ask.body } else { text.paragraph }
+    let h = std.num.min(std.num.min(natural + 24.0 + DIALOG_FOOT, 756.0), p.h - s.caption - 1.0)
+    let top = h - DIALOG_FOOT
+    let y = std.f32.ceil(text.top)
+    let named = s.automation_id == "" && !custom
+    let area = if custom { pane.rect(1.0, start, w + 2.0 * DIALOG_PAD - 2.0, top - start) }
+        else if fixed && s.whole { pane.rect(1.0, y, w + 2.0 * DIALOG_PAD - 2.0, top - y) }
+        else if fixed { pane.rect(DIALOG_PAD, y, w, top - y - if named { 0.0 } else { 24.0 }) }
+        else { pane.rect(1.0, 1.0, w + 2.0 * DIALOG_PAD - 2.0, top - 1.0) }
+    s.visible = area.h
+    s.content = if custom { ask.body + 24.0 } else { text.paragraph + if fixed && s.whole { 24.0 - y } else if fixed { -y } else { 23.0 } }
+    s.bar.fit(s.visible, s.content)
+    let offset = s.bar.place(win.now())
+    if offset != s.bar.to { p.moves = true }
+    t.dialog_surface(mut p, text, top, id, { mut p =>
+        if custom { head(mut p, pane.rect(DIALOG_PAD, DIALOG_PAD, w, heading)) }
+        else if fixed {
+            t.dialog_heading(mut p, text)
+            text.describe_title(mut p, true)
+        }
+        if viewer is .Some(focus) {
+            let _ = p.spot(area, focus, false)
+            if p.stop(focus) { t.focus(mut p, area.within(if s.whole { 3.0 } else { 4.0 }), -3.0) }
+        }
+        p.wheel(area, bar(.Thumb))
+        let dy = -std.f32.round(offset)
+        if custom {
+            p.within(area, { mut p =>
+                p.shift(0.0, dy, { mut p => body(mut p, pane.rect(DIALOG_PAD, start, w, ask.body)) })
+                if s.content > s.visible { t.scroll_bar(mut p, area, s.content, offset, bar, .Right, .Long, true) }
+            }, true)
+        } else {
+            let control = if named { win.Control { role: .Group, name: ask.text.clone() } }
+                else { win.Control { role: .Pane, class_name: "ScrollViewer", automation_id: s.automation_id.clone() } }
+            p.viewer(area, move control, { mut p =>
+                p.shift(0.0, dy, { mut p =>
+                    if !fixed {
+                        t.dialog_heading(mut p, text)
+                        text.describe_title(mut p)
+                    }
+                    text.describe_body(mut p, ask)
+                    t.dialog_lines(mut p, text, text.paragraph - text.lines.len().to_f32() * BODY_LINE + 0.5)
+                })
+                t.scroll_bar(mut p, area.within(1.0), s.content - 2.0, offset, bar, .Right, .Long, !named)
+            }, viewer)
+        }
+        t.dialog_buttons(mut p, ask, w, h - 57.0)
+    }, DIALOG_FOOT, ask.smoke, ask.plain, s.caption + if custom { 1.0 } else { 0.0 }, custom)
+}
+
+/// A button with a text.
+pub fn Theme.button<S: std.Copy + std.Eq + std.Storable>(t: Theme, mut p: pane.Pane<S>, at: pane.Rect, label: str, id: S, first: First = .Plain) needs { pane.Ink } {
+    let place = pane.rect(at.x + 8.0, at.y + 6.0, at.w - 16.0, 20.0)
+    if p.reading && first is .Disabled | .Waits { p.element(at, win.Control { name: label.clone(), disabled: true }) }
+    if first == .Disabled {
+        t.disabled(mut p, at)
+        p.text(label, BODY, t.text_disabled(), place, .Middle)
+        return
+    }
+    if first == .Waits {
+        p.round(at, t.round, t.any(0x37000000, 0x28FFFFFF, { c => c.face }))
+        p.text(label, BODY, t.any(0xFFFFFFFF, 0x87FFFFFF, { c => c.grey }), place, .Middle)
+        return
+    }
+    let lit = p.spot(at, id)
+    if first == .Enter {
+        // It gets its colour only after it has appeared.
+        let part = if t.animated { std.num.min(p.age(id) / 83.0, 1.0) } else { 1.0 }
+        if part < 1.0 { p.moves = true }
+        p.faded(part, { mut p => t.accent_control(mut p, at, lit) })
+    } else { t.control(mut p, at, lit) }
+    p.text(label, BODY, if first == .Enter { t.text_on_accent(lit.down) } else { t.text_of(lit) }, place, .Middle)
+    t.stop(mut p, at, id)
+}
+
+test "a dialog has room for any number of buttons" {
+    provide { std.Unsafe } { provide { win.Sys, win.Ordinals, pane.Gdi, pane.Write } {
+        let t = Theme { dark: false, accents: [0; 7], animated: false }
+        let p = pane.Pane.new<u32>(faces())
+        for n in 1..5u32 {
+            let ask = Ask<u32> { title: "Title", buttons: [("Button", i) for i in 0..n] }
+            let width = 0.0f32
+            t.dialog_box(mut p, ask, { smoke => if smoke { 10 } else { 11 } }, { _, at => width = at.w })
+            assert width >= 270.0
+        }
+    } }
+}
+
+test "a long dialog keeps its buttons in the window and pages only the visible text" {
+    provide { std.Unsafe } { provide { win.Sys, win.Ordinals, pane.Gdi, pane.Write } {
+        let t = Theme { dark: false, accents: [0; 7], animated: false }
+        let p = pane.Pane.new<u32>(faces())
+        p.w = 500.0
+        p.h = 519.0
+        let s = DialogScroll {}
+        let ask = Ask<u32> { title: "Notices", text: std.text.join(["A line of text." for _ in 0..60], "\n"), first: .Plain, buttons: [("Close", 0)] }
+        t.scroll_dialog(mut p, ask, { smoke => if smoke { 10 } else { 11 } }, mut s, { _ => 12 }, .Some(1))
+        assert s.visible == 435.0 && s.content > s.visible
+        p.focus = .Some(0)
+        p.step(false)
+        assert p.focus == .Some(1)
+        assert s.key(40, 1000) && s.bar.to == 65.0
+        s.touch(.Thumb, .Position(1.0), 2000)
+        assert s.bar.to == s.content - s.visible
+        s = DialogScroll { fixed_title: true, caption: 30.0, automation_id: "ThirdPartyScrollViewer" }
+        ask.title = ""
+        t.scroll_dialog(mut p, ask, { smoke => if smoke { 10 } else { 11 } }, mut s, { _ => 12 }, .Some(1))
+        assert s.visible == 345.0
+        s = DialogScroll {}
+        ask.body = 248.0
+        for (height, visible) in [(519.0f32, 272.0f32), (359.0, 199.0)] {
+            p.h = height
+            t.scroll_box(mut p, ask, { smoke => if smoke { 10 } else { 11 } }, mut s, { _ => 12 }, 40.0, { _, at =>
+                assert at.y == 25.0 && at.h == 40.0
+            }, { _, at =>
+                assert at.x == 25.0 && at.y == 77.0 && at.w == 450.0 && at.h == 248.0
+            })
+            assert s.visible == visible && s.content == 272.0
+        }
+    } }
+}
+
+test "a dialog marks its button if a key opened it, or if the mouse opened the window" {
+    provide { std.Unsafe } { provide { win.Sys, win.Ordinals, pane.Gdi, pane.Write } {
+        let t = Theme { dark: false, accents: [0; 7], animated: false }
+        // The mouse opens the first one, a key the second and the mouse the third.
+        let cases: [(Option<bool>, bool); 3] = [(.None, false), (.Some(false), false), (.Some(true), true)]
+        for (by_mouse, marks) in cases {
+            let p = pane.Pane.new<u32>(faces())
+            if by_mouse is .Some(yes) { p.opened(yes) }
+            p.focus = .Some(0)
+            for (n, marked) in [(20u32, marks), (30, true), (40, false)] {
+                let _ = p.render(9, 9, { mut p => let _ = p.spot(pane.rect(0.0, 0.0, 9.0, 9.0), 1) })
+                let _ = p.on(if n == 30 { .Key { code: 13, keys: win.NO_KEYS } } else { .Down { button: .Left, x: 0, y: 0, times: 1 } })
+                t.dialog_box(mut p, Ask<u32> { title: "Title", buttons: [("Button", 0)] }, { smoke => if smoke { n } else { n + 1 } }, { _, _at => })
+                assert p.marks(0) == marked
+            }
+        }
+    } }
+}
