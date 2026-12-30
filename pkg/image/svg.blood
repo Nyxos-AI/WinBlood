@@ -1,0 +1,81 @@
+namespace image
+
+/// The size a drawing states in pixels. The shape of its content tells a side it leaves out.
+priv fn svg_frame(xml: str) -> Option<(f32, f32)> {
+    let from = xml.find("<svg") ?? { return .None }
+    let tag = xml[from..xml.find_from(">", from) ?? from].clone()
+    let side: fn(str) -> Option<f32> = { text => match svg_measure(text, 16.0, 0.0) { .Some(n) => if n > 0.0 { .Some(n) } else { .None }, .None => .None } }
+    let (w, h) = (side(win.attribute(tag, "width")), side(win.attribute(tag, "height")))
+    if w.is_some() && h.is_some() { return .Some((w?, h?)) }
+    let content = [std.num.parse_f64(part) ?? 0.0 for part in win.attribute(tag, "viewBox").replace(",", " ").split(" ") if part != ""]
+    if content.len() != 4 || !(content[2] > 0.0 && content[3] > 0.0) { return .None }
+    let shape = (content[2] / content[3]).to_f32()
+    if w is .Some(w) { .Some((w, w / shape)) } else { .Some((h? * shape, h?)) }
+}
+
+/// What Direct2D reads itself if it isn't UTF-8.
+priv fn svg_text(path: str) -> str needs { win.Sys } { win.file_text(path, 64 * 1048576) ?? "" }
+
+/// The size to show a drawing in, which browsers take to be 300 by 150 unless it states one.
+pub fn svg_size(path: str) -> (u32, u32) needs { win.Sys } {
+    let (w, h) = svg_frame(svg_text(path)) ?? (300.0, 150.0)
+    (std.f32.max(std.f32.round(w), 1.0).to_u32(), std.f32.max(std.f32.round(h), 1.0).to_u32())
+}
+
+/// Render a packaged SVG into a transparent bitmap, using Direct2D's software target.
+pub fn svg(path: str, w: u32, h: u32) -> Option<win.Image> needs { Imaging } {
+    let (across, down) = svg_frame(svg_text(path)) ?? (w.to_f32(), h.to_f32())
+    let at = 0u64
+    if win.Sys.stream(win.wide(path), 0x20, 0, 0, 0, mut at) != 0 { return .None }
+    paint(at, across, down, w, h)
+}
+
+/// As [[svg]] for a drawing of any origin, with the text and style sheets that Direct2D leaves out.
+pub fn any_svg(path: str, w: u32, h: u32) -> Option<win.Image> needs { Imaging } {
+    let xml = svg_text(path)
+    let (across, down) = svg_frame(xml) ?? (w.to_f32(), h.to_f32())
+    let ready = svg_ready(xml, (across, down))
+    if ready != xml {
+        let bytes = std.bytes.of_str(ready)
+        defer win.keep(bytes)
+        if paint(Wic.input(Wic.bytes(bytes, 0, 0), bytes.len().to_u32()), across, down, w, h) is .Some(pic) { return .Some(pic) }
+    }
+    svg(path, w, h)
+}
+
+priv fn paint(source: u64, across: f32, down: f32, w: u32, h: u32) -> Option<win.Image> needs { Imaging } {
+    if source == 0 { return .None }
+    let at = 0u64
+    let stream = win.Object { at: source }
+    defer stream.release()
+    if w == 0 || h == 0 || w.to_u64() * h.to_u64() > std.u32.MAX.to_u64() / 4 { return .None }
+    let module = win.Sys.load_library(win.wide("d2d1.dll"), 0, 0x800)
+    if module == 0 { return .None }
+    defer { let _ = win.Sys.unload(module) }
+    let create = win.symbol(module, "D2D1CreateFactory")
+    if create == 0 || Wic.drawing(create, 0, [0x465A6F5006152247, 0x07603BFD8B114592], 0, mut at) != 0 { return .None }
+    let drawing = win.Object { at }
+    defer drawing.release()
+    let f = factory() ?? { return .None }
+    defer f.release()
+    if Wic.empty(f.method(17), f.at, w, h, PBGRA, 2, mut at) != 0 { return .None }
+    let bitmap = win.Object { at }
+    defer bitmap.release()
+    if Wic.target(drawing.method(13), drawing.at, bitmap.at, [0, 87, 1, 0, 0, 0, 0], mut at) != 0 { return .None }
+    let target = win.Object { at }
+    defer target.release()
+    // ID2D1DeviceContext5. D2D1_SIZE_F is passed by value.
+    let dc = target.cast([0x4DF668CC7836D248, 0xB72EF61B99DEE8B9]) ?? { return .None }
+    defer dc.release()
+    let scale = std.num.min(w.to_f32() / across, h.to_f32() / down)
+    let size = std.f32.to_bits(across).to_u64() | std.f32.to_bits(down).to_u64() << 32
+    if Wic.document(dc.method(115), dc.at, stream.at, size, mut at) != 0 { return .None }
+    let doc = win.Object { at }
+    defer doc.release()
+    let _ = dc.call(48)
+    let _ = dc.call(47)
+    if scale != 1.0 { Wic.turn(dc.method(30), dc.at, [scale, 0.0, 0.0, scale, (w.to_f32() - across * scale) / 2.0, (h.to_f32() - down * scale) / 2.0]) }
+    let _ = dc.call(116, doc.at)
+    if dc.call(49) != 0 { return .None }
+    pixels(bitmap, w, h)
+}

@@ -1,0 +1,428 @@
+namespace image
+
+test "a stream over an embedded picture has its own beginning and end" {
+    provide { std.Unsafe } { provide { Wic, win.Sys, win.Ordinals, std.sys.Host } {
+        let com = win.Apartment.new()
+        defer com.close()
+        let dir = std.r#test.TempDir.with_prefix("region")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("Picture.bin")?
+        let pic = win.Image { w: 2, h: 3, pixels: Vec.filled(6, 0xFF223344u32) }
+        let png = encoded("Test.png", pic) ?? { assert false; return }
+        let file = win.Pending.open(path) ?? { assert false; return }
+        let ok = file.write([1, 2, 3]) && file.write(png) && file.write([4, 5])
+        assert file.finish(ok)
+        let f = factory() ?? { assert false; return }
+        defer f.release()
+        let stream = file_region(path, 3, png.len()) ?? { assert false; return }
+        let size = 0u64
+        assert Wic.seek(stream.method(5), stream.at, 0, 2, mut size) == 0 && size == png.len()
+        assert stream.call(5, 0, 0, 0) == 0
+        let result = from_stream(f, stream.at, 0) ?? { assert false; return }
+        assert result.w == 2 && result.h == 3 && result.pixels == pic.pixels
+    } }
+}
+
+test "a JPEG made from another keeps its date but not how it was turned" {
+    provide { std.Unsafe } { provide { Wic, win.Sys, win.Ordinals, std.sys.Host } {
+        let com = win.Apartment.new()
+        defer com.close()
+        let dir = std.r#test.TempDir.with_prefix("exif")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let (path, copy) = (dir.join("Picture.jpg")?, dir.join("Copy.jpg")?)
+        let pic = win.Image { w: 17, h: 13, pixels: Vec.filled(221, 0xFF223344u32) }
+        assert save(path, pic) && set_date_taken(path, 133000000000000000, { => true }) && rotate(path, { => true })
+        for from in [path.clone(), "nothing.jpg"] {
+            let file = win.Pending.open(copy) ?? { assert false; return }
+            assert write(file.stream, copy, pic, 95, from) && file.finish(true, true)
+            let store = win.property_store(copy) ?? { assert false; return }
+            let (date, turn) = (store.property_number(exif(36867)), store.property_number(exif(274)))
+            store.release()
+            if from == path { assert date == 133000000000000000 && turn == 1 } else { assert date == 0 }
+        }
+        let result = read(copy) ?? { assert false; return }
+        assert result.w == 17 && result.h == 13
+    } }
+}
+
+test "a rejected EXIF update leaves the original bytes and removes its working copy" {
+    provide { std.Unsafe } { provide { Wic, win.Sys, win.Ordinals, std.sys.Host } {
+        let com = win.Apartment.new()
+        defer com.close()
+        let dir = std.r#test.TempDir.with_prefix("exif")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("Picture.jpg")?
+        assert save(path, win.Image { w: 17, h: 13, pixels: Vec.filled(221, 0xFF223344u32) })
+        let bytes = std.sys.Fs.read(path)?
+        assert !rotate(path, { => false })
+        assert bytes == std.sys.Fs.read(path)?
+        assert rotate(path, { => true })
+        let result = read(path) ?? { assert false; return }
+        assert result.w == 13 && result.h == 17
+        assert std.sys.Fs.list(dir.path())?.len() == 1
+    } }
+}
+
+test "a turned HEIC keeps its compressed picture and finds it again" {
+    let file: Vec<u8> = [0, 0, 0, 12, 'f', 't', 'y', 'p', 'h', 'e', 'i', 'c', 0, 0, 0, 104, 'm', 'e', 't', 'a', 0, 0, 0, 0
+        0, 0, 0, 14, 'p', 'i', 't', 'm', 0, 0, 0, 0, 0, 1
+        0, 0, 0, 30, 'i', 'l', 'o', 'c', 0, 0, 0, 0, 0x44, 0, 0, 1, 0, 1, 0, 0, 0, 1, 0, 0, 0, 124, 0, 0, 0, 3
+        0, 0, 0, 48, 'i', 'p', 'r', 'p', 0, 0, 0, 16, 'i', 'p', 'c', 'o', 0, 0, 0, 8, 'p', 'i', 'x', 'i'
+        0, 0, 0, 24, 'i', 'p', 'm', 'a', 0, 0, 0, 0, 0, 0, 0, 2, 0, 2, 1, 129, 0, 1, 1, 129
+        0, 0, 0, 11, 'm', 'd', 'a', 't', 7, 8, 9]
+    let once = heif_turned(file.clone()) ?? { assert false; return }
+    assert once[12..38] == [0, 0, 0, 114, 'm', 'e', 't', 'a', 0, 0, 0, 0, 0, 0, 0, 14, 'p', 'i', 't', 'm', 0, 0, 0, 0, 0, 1]
+    assert once[60..137] == [0, 0, 0, 134, 0, 0, 0, 3
+        0, 0, 0, 58, 'i', 'p', 'r', 'p', 0, 0, 0, 25, 'i', 'p', 'c', 'o', 0, 0, 0, 8, 'p', 'i', 'x', 'i', 0, 0, 0, 9, 'i', 'r', 'o', 't', 3
+        0, 0, 0, 25, 'i', 'p', 'm', 'a', 0, 0, 0, 0, 0, 0, 0, 2, 0, 2, 1, 129, 0, 1, 2, 129, 130
+        0, 0, 0, 11, 'm', 'd', 'a', 't', 7, 8, 9]
+    let twice = heif_turned(once.clone()) ?? { assert false; return }
+    assert twice.len() == once.len() && twice[100] == 2
+    for n in 0..file.len() { let _ = heif_turned(file[0..n].to_vec()) }
+}
+
+test "every kind of file turns clockwise without losing anything of its picture" {
+    provide { std.Unsafe } { provide { Wic, win.Sys, win.Ordinals, std.sys.Host } {
+        let com = win.Apartment.new()
+        defer com.close()
+        let dir = std.r#test.TempDir.with_prefix("turn")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let pixels = [0xFF073150u32 + i.to_u32() * 7919 for i in 0..1734]
+        for ext in ["png", "jpg", "bmp", "tif", "jxr", "webp"] {
+            let path = dir.join("Test.$ext")?
+            assert save(path, win.Image { w: 51, h: 34, pixels: pixels.clone() })
+            // What the file is counts, not its name.
+            if ext == "png" { path = dir.join("Other.jpg")?; assert win.copy_file(dir.join("Test.png")?, path) }
+            let before = read(path) ?? { assert false; return }
+            for _ in 0..4 {
+                assert rotate(path, { => true })
+                let after = read(path) ?? { assert false; return }
+                assert after.w == before.h && after.h == before.w
+                assert after.pixels == [before.pixels[((before.h - 1 - i % after.w) * before.w + i / after.w).to_u64()] for i in 0..after.w * after.h]
+                before = move after
+            }
+        }
+        assert std.sys.Fs.list(dir.path())?.len() == 7
+    } }
+}
+
+test "a shared PNG can be read from its first byte without a file" {
+    provide { std.Unsafe } { provide { Wic, win.Sys, win.Ordinals } {
+        let com = win.Apartment.new()
+        defer com.close()
+        let pic = win.Image { w: 1, h: 2, pixels: [0xFFBB2299, 0x80004080] }
+        let stream = png_stream(pic) ?? { assert false; return }
+        defer stream.release()
+        let f = factory() ?? { assert false; return }
+        defer f.release()
+        let at = 0u64
+        assert Wic.from_stream(f.method(4), f.at, stream.at, 0, 0, mut at) == 0
+        let source = win.Object { at }
+        defer source.release()
+        let png = first_frame(f, source, 0) ?? { assert false; return }
+        assert png.w == 1 && png.h == 2 && png.pixels == pic.pixels
+    } }
+}
+
+test "a failed save leaves the old picture and any neighbouring file alone" {
+    provide { std.Unsafe } { provide { Wic, win.Sys, win.Ordinals, std.sys.Host } {
+        let com = win.Apartment.new()
+        defer com.close()
+        let dir = std.r#test.TempDir.with_prefix("image")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("Test.png")?
+        let pid = win.Sys.pid()
+        let neighbour = "$path.$pid.0.tmp"
+        std.sys.write_text(neighbour, "untouched")?
+        let a = win.Image { w: 2, h: 1, pixels: [0xFF123456, 0x80004080] }
+        let b = win.Image { w: 1, h: 1, pixels: [0xFF908070] }
+        assert save(path, a)
+        let pending = win.Pending.open(path) ?? { assert false; return }
+        assert write(pending.stream, path, b)
+        assert !pending.finish(false, true)
+        let source = Source.open(path) ?? { assert false; return }
+        assert source.frames() == 1 && source.size() == (2, 1)
+        source.close()
+        assert !save(path, b)
+        assert !save(path, win.Image { w: 2, h: 1, pixels: [] }, true)
+        let old = read(path) ?? { assert false; return }
+        assert old.w == 2 && old.h == 1 && old.pixels == a.pixels
+        assert save(path, b, true)
+        let new = read(path) ?? { assert false; return }
+        assert new.pixels == b.pixels
+        assert std.sys.Fs.read_text(neighbour)? == "untouched"
+        assert std.sys.Fs.list(dir.path())?.len() == 2
+    } }
+}
+
+test "Windows decodes a reduced copy of each format without losing the narrow side" {
+    provide { std.Unsafe } { provide { Wic, win.Sys, win.Ordinals, std.sys.Host } {
+        let com = win.Apartment.new()
+        defer com.close()
+        let dir = std.r#test.TempDir.with_prefix("codecs")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let pic = win.Image { w: 1, h: 17, pixels: Vec.filled(17, 0xFFDF3172u32) }
+        for ext in ["jpg", "gif", "bmp", "tiff", "png"] {
+            let path = dir.join("Test.$ext")?
+            assert save(path, pic)
+            let small = read(path, 3) ?? { assert false; return }
+            assert small.w == 1 && small.h == 3 && small.pixels.len() == 3
+        }
+    } }
+}
+
+test "the eight EXIF orientations put the right corner at the top left" {
+    provide { std.Unsafe } { provide { Wic, win.Sys, win.Ordinals, std.sys.Host } {
+        let com = win.Apartment.new()
+        defer com.close()
+        let dir = std.r#test.TempDir.with_prefix("orientation")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("Test.jpg")?
+        let pixels: Vec<u32> = []
+        for y in 0..32 { for x in 0..16 {
+            pixels.push(0xFF000000 | ((x / 8 + 2 * (y / 16)).to_u32() * 0x555555))
+        } }
+        assert save(path, win.Image { w: 16, h: 32, pixels })
+        let jpeg = std.sys.Fs.read(path)?
+        let corner: [u32; 8] = [0, 1, 3, 2, 0, 2, 3, 1]
+        for i in 0..8 {
+            let bytes: Vec<u8> = [255, 216, 255, 225, 0, 34, 69, 120, 105, 102, 0, 0, 73, 73, 42, 0, 8, 0, 0, 0,
+                1, 0, 18, 1, 3, 0, 1, 0, 0, 0, i.to_u8() + 1, 0, 0, 0, 0, 0, 0, 0]
+            for byte in jpeg[2..jpeg.len()] { bytes.push(byte) }
+            std.sys.Fs.write(path, bytes)?
+            let pic = read(path) ?? { assert false; return }
+            let header = Source.open(path) ?? { assert false; return }
+            assert header.size() == (pic.w, pic.h)
+            header.close()
+            assert pic.w == if i < 4 { 16 } else { 32 }
+            assert ((pic.pixels[0] & 255) + 42) / 85 == corner[i]
+            let small = read(path, 8) ?? { assert false; return }
+            assert small.w * 4 == pic.w && small.h * 4 == pic.h
+            assert ((small.pixels[0] & 255) + 42) / 85 == corner[i]
+        }
+    } }
+}
+
+test "printing preserves the physical aspect ratio and shows the paper through transparent pixels" {
+    assert fit_page(600, 300, 2400, 3300, 300, 300) == (0, 1050, 2400, 1200)
+    assert fit_page(300, 600, 4800, 3300, 600, 300) == (750, 0, 3300, 3300)
+    assert fit_page(1, 100000, 900, 1024, 600, 600) == (449, 0, 1, 1024)
+    assert on_paper(0) == 0xFFFFFF && on_paper(0xFF073047) == 0x073047
+    assert on_paper(0x80004080) == 0x7FBFFF
+}
+
+test "looping GIF export keeps its dimensions and individual frame delays" {
+    provide { std.Unsafe } { provide { Wic, win.Sys, win.Ordinals, std.sys.Host } {
+        let com = win.Apartment.new()
+        defer com.close()
+        let dir = std.r#test.TempDir.with_prefix("gif")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("Two.gif")?
+        let target = Gif.open(path, 64, 32, 32) ?? { assert false; return }
+        assert target.w == 32 && target.h == 16
+        assert target.frame(Vec.filled(2048, 0x00FF0000u32), 8)
+        assert target.frame(Vec.filled(2048, 0x000000FFu32), 9)
+        assert !(std.sys.Fs.exists(path)?) && target.finish()
+        let bytes = std.sys.Fs.read(path)?
+        let playback = Animation.open(path) ?? { assert false; return }
+        let current = win.Image { w: 0, h: 0, pixels: [] }
+        for ms in [80u32, 90u32, 80u32] { assert playback.advance(mut current) == .Some(ms) }
+        playback.close()
+        let cancelled = Gif.open(path, 2, 1) ?? { assert false; return }
+        assert cancelled.frame([0x00FF0000, 0x0000FF00], 10)
+        cancelled.discard()
+        assert std.sys.Fs.list(dir.path())?.len() == 1 && std.sys.Fs.read(path)? == bytes
+        let f = factory() ?? { assert false; return }
+        defer f.release()
+        let at = 0u64
+        assert Wic.decoder(f.method(3), f.at, win.wide(path), 0, 0x80000000, 0, mut at) == 0
+        let decoder = win.Object { at }
+        defer decoder.release()
+        let n = 0u64
+        assert decoder.get(12, mut n) == 0 && n == 2
+        assert decoder.get(8, mut at) == 0
+        let metadata = win.Object { at }
+        defer metadata.release()
+        let repeat_data: [u64; 3] = [0; 3]
+        assert Wic.metadata(metadata.method(5), metadata.at, win.wide("/appext/Data"), mut repeat_data) == 0
+        defer { let _ = win.Sys.clear_variant(mut repeat_data) }
+        assert repeat_data[0] == 0x1011 && repeat_data[1] == 4 && std.ffi.Ptr.from_raw<u32>(repeat_data[2]).read() == 0x0103
+        for i in 0..n {
+            assert decoder.ask(13, i, mut at) == 0
+            let frame = win.Object { at }
+            defer frame.release()
+            let image = decode(f, frame, 0) ?? { assert false; return }
+            assert image.w == 32 && image.h == 16
+            assert image.pixels[0] == if i == 0 { 0xFFFF0000u32 } else { 0xFF0000FFu32 }
+            assert frame.get(8, mut at) == 0
+            let reader = win.Object { at }
+            defer reader.release()
+            let delay: [u64; 3] = [0; 3]
+            assert Wic.metadata(reader.method(5), reader.at, win.wide("/grctlext/Delay"), mut delay) == 0
+            defer { let _ = win.Sys.clear_variant(mut delay) }
+            assert delay[0] == 18 && delay[1] == 8 + i
+        }
+    } }
+}
+
+test "a JPEG in memory is the file it would be saved as" {
+    provide { std.Unsafe } { provide { Wic, win.Sys, win.Ordinals, std.sys.Host } {
+        let com = win.Apartment.new()
+        defer com.close()
+        let dir = std.r#test.TempDir.with_prefix("resize")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("Picture.jpg")?
+        let pixels: Vec<u32> = []
+        for i in 0..4096 { pixels.push(0xFF000000 | ((i.to_u32() * 11413) & 0xFFFFFF)) }
+        let pic = win.Image { w: 64, h: 64, pixels }
+        let low = encoded(path, pic, 10) ?? { assert false; return }
+        let high = encoded(path, pic, 95) ?? { assert false; return }
+        assert low.len() < high.len() && save(path, pic, false, 95)
+        assert std.sys.Fs.read(path)? == high
+        assert !save(path, pic, true, 110) && std.sys.Fs.read(path)? == high
+        let tiny = resize(win.Image { w: 2, h: 1, pixels: [0, 0xFFFF0000] }, 1, 1) ?? { assert false; return }
+        assert tiny.pixels[0] == 0x80800000 || tiny.pixels[0] == 0x7F7F0000
+        let big = resize(pic, 145, 75) ?? { assert false; return }
+        assert big.w == 145 && big.h == 75
+    } }
+}
+
+test "JPEG XR and WebP encode to the selected container and round trip their dimensions" {
+    provide { std.Unsafe } { provide { Wic, win.Sys, win.Ordinals, std.sys.Host } {
+        let apt = win.Apartment.new()
+        defer apt.close()
+        let dir = std.r#test.TempDir.with_prefix("wide")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let pic = win.Image { w: 72, h: 57, pixels: Vec.filled(4104, 0xFF387ACA) }
+        for suffix in [".jxr", ".webp"] {
+            let path = dir.join("Test$suffix")?
+            let quality = if suffix == ".webp" { 100u32 } else { 93 }
+            let bytes = encoded(path, pic, quality) ?? { assert false; return }
+            assert save(path, pic, false, quality)
+            assert std.sys.Fs.read(path)? == bytes
+            if suffix == ".webp" && win.Package.find("Microsoft.WebpImageExtension_8wekyb3d8bbwe").is_none() { continue }
+            let result = read(path) ?? { assert false; return }
+            assert result.w == pic.w && result.h == pic.h
+            if suffix == ".webp" { assert result.pixels == pic.pixels }
+        }
+    } }
+}
+
+test "WebP preserves every channel value, repeated rows and partial transparency" {
+    provide { std.Unsafe } { provide { Wic, win.Sys, win.Ordinals, std.sys.Host } {
+        let apt = win.Apartment.new()
+        defer apt.close()
+        let values: Vec<u32> = []
+        for y in 0..6 {
+            for v in 0u32..256 {
+                let color = if y < 2 { 0xFF000000 | ((255 - v) << 16) | (v << 8) | v }
+                    else if y == 2 { (v << 24) | (v << 16) | ((v / 3) << 8) | (v / 2) }
+                    else if y == 3 { 0u32 }
+                    else { 0xFF00FF00 | (v / 7) }
+                values.push(color)
+            }
+        }
+        let pic = win.Image { w: 256, h: 6, pixels: values }
+        let bytes = webp(pic) ?? { assert false; return }
+        assert bytes.len() < 3 * pic.pixels.len() && bytes.len() % 2 == 0
+        let compact = webp(pic, 30) ?? { assert false; return }
+        assert compact.len() < bytes.len()
+        if win.Package.find("Microsoft.WebpImageExtension_8wekyb3d8bbwe").is_none() { return }
+        let dir = std.r#test.TempDir.with_prefix("alpha")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("Ramp.webp")?
+        std.sys.Fs.write(path, bytes)?
+        let result = read(path) ?? { assert false; return }
+        for i in 0..pic.pixels.len() { assert result.pixels[i] == pic.pixels[i] }
+        std.sys.Fs.write(path, compact)?
+        let reduced = read(path) ?? { assert false; return }
+        for i in 512..1024 { if pic.pixels[i] >> 24 < 255 { assert reduced.pixels[i] == pic.pixels[i] } }
+        assert reduced.pixels[0] == 0xFFFF0000 && reduced.pixels[255] == 0xFF00FFFF
+    } }
+}
+
+test "partial GIF frames can restore the previous colour or clear just their own rectangle" {
+    provide { std.Unsafe } { provide { Wic, win.Sys, win.Ordinals, std.sys.Host } {
+        let com = win.Apartment.new()
+        defer com.close()
+        let dir = std.r#test.TempDir.with_prefix("frames")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("Parts.gif")?
+        // A three-pixel screen and a palette of black, red, green and blue.
+        let bytes: Vec<u8> = [71,73,70,56,57,97, 3,0,1,0,129,0,0, 0,0,0, 255,0,0, 0,255,0, 0,0,255]
+        for (x, colour, disposal) in [(1u8,1u8,1u8), (1,2,3), (2,3,2), (0,0,1)] {
+            // LZW codes 4 (clear), colour and 5 (end), three bits each.
+            let frame: [u8; 23] = [33,249,4,disposal*4+1,7,0,0,0, 44,x,0,0,0,1,0,1,0,0, 2,2,64+4+colour*8,1,0]
+            for b in frame { bytes.push(b) }
+        }
+        bytes.push(59)
+        std.sys.Fs.write(path, bytes)?
+        let a = Animation.open(path) ?? { assert false; return }
+        defer a.close()
+        let pic = win.Image { w: 0, h: 0, pixels: [] }
+        for pixels in [[0u32,0xFFFF0000u32,0u32], [0,0xFF00FF00,0], [0,0xFFFF0000,0xFF0000FF], [0,0xFFFF0000,0]] {
+            assert a.advance(mut pic) == .Some(70)
+            assert pic.w == 3 && pic.h == 1 && pic.pixels == pixels.to_vec()
+        }
+        assert a.advance(mut pic) is .None
+    } }
+}
+
+test "an SVG scales its view box and leaves the rest of the picture transparent" {
+    provide { std.Unsafe } { provide { Wic, win.Sys, win.Ordinals, std.sys.Host } {
+        let com = win.Apartment.new()
+        defer com.close()
+        let dir = std.r#test.TempDir.with_prefix("image")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("test.svg")?
+        std.sys.write_text(path, r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 2 1"><path d="M0 0H1V1H0Z" fill="red"/></svg>"#)?
+        let pic = svg(path, 8, 4) ?? { assert false; return }
+        assert pic.w == 8 && pic.h == 4 && pic.pixels[18] == 0xFFFF0000 && pic.pixels[22] == 0 && svg_size(path) == (300, 150)
+        std.sys.write_text(path, r#"<svg stroke-width="9" width='1in' height="47.2px"><path d="M0 0H48V48H0Z" fill="red"/></svg>"#)?
+        let half = svg(path, 48, 24) ?? { assert false; return }
+        assert svg_size(path) == (96, 47) && half.pixels[48 * 4 + 20] == 0xFFFF0000 && half.pixels[48 * 4 + 28] == 0
+        for (frame, w, h) in [("width='200' viewBox='0 0 40 30'", 200u32, 150u32), ("height='30' width='100%' viewBox='0,0,40,30'", 40, 30), ("width='100%' height='100%' viewBox='0 0 40 30'", 300, 150), ("width='200.6' height='150.4'", 201, 150)] {
+            std.sys.write_text(path, "<svg $frame></svg>")?
+            assert svg_size(path) == (w, h)
+        }
+        std.sys.write_text(path, r#"<svg width="3" height="1"><style>rect{fill:lime} .a, .b { fill: red }#c{fill:blue}</style><rect width="3" height="1"/><rect class="x b" width="2" height="1"/><rect class="a" id="c" width="1" height="1"/></svg>"#)?
+        let styled = any_svg(path, 3, 1) ?? { assert false; return }
+        assert styled.pixels == [0xFF0000FFu32, 0xFFFF0000, 0xFF00FF00]
+        std.sys.write_text(path, r#"<svg width="3" height="1" style="--ink: var(--pen, red)"><style>:root{--pen:lime;--far:blue}</style><mask id="m"><rect width="2" height="1" fill="white"/></mask><g mask="url(#m)"><rect width="1" height="1" fill="var(--pen, rgb(1, 2, 3))"/><rect x="1" width="2" height="1" style="fill:var(--none, var(--far))"/></g></svg>"#)?
+        let masked = any_svg(path, 3, 1) ?? { assert false; return }
+        assert masked.pixels == [0xFF00FF00u32, 0xFF0000FF, 0]
+    } }
+}
+
+test "text in an SVG becomes the outlines of its letters where it stands" {
+    provide { std.Unsafe } { provide { Wic, win.Sys, win.Ordinals } {
+        let left = ready("<g font-size='10'><text x='50%' y='2em' fill='red'>I</text></g>")
+        assert left.starts_with("<svg><g font-size='10'><g x='50%' y='2em' fill='red'><path d=\"M5") && left.ends_with("Z\"/></g></g></svg>")
+        // Spaces are one, and those at the ends none, so both are as far from the middle.
+        let lines = ready("<text x='50' text-anchor='middle'> A \n A </text><text x='50' text-anchor='middle'>A A</text>").split("<path")
+        assert lines.len() == 3 && lines[1].split("/>")[0] == lines[2].split("/>")[0]
+        // Rules reach into what is inside and give way to more special ones and the element's own style.
+        assert ready("<style>g .a{fill:red}rect{fill:blue}</style><g><rect class='b a' style='stroke:lime'/></g><rect class='a'/>").ends_with(
+            "<g><rect class='b a' style=\"fill:blue;fill:red;stroke:lime\"/></g><rect style=\"fill:blue;\" class='a'/></svg>")
+    } }
+}
+
+priv fn ready(inside: str) -> str needs { Imaging } { svg_ready("<svg>$inside</svg>", (100.0, 50.0)) }
+
+test "a kept picture is the decoded one until its file changes" {
+    provide { std.Unsafe } { provide { Wic, win.Sys, win.Ordinals, std.sys.Host } {
+        let com = win.Apartment.new()
+        defer com.close()
+        let dir = std.r#test.TempDir.with_prefix("image")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let (path, folder) = (dir.join("Test.png")?, dir.join("kept")?)
+        let pic = win.Image { w: 2, h: 1, pixels: [0xFF123456, 0x80004080] }
+        assert save(path, pic)
+        for _ in 0..2 {
+            let seen = read_kept(path, 20, folder) ?? { assert false; return }
+            assert seen.w == 2 && seen.h == 1 && seen.pixels == pic.pixels
+        }
+        assert win.write_bytes(path, [1, 2, 3])
+        assert read_kept(path, 20, folder).is_none()
+    } }
+}

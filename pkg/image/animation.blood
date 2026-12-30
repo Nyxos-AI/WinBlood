@@ -1,0 +1,112 @@
+namespace image
+
+/// Only the current picture and the part that may have to be restored are kept.
+pub struct Animation {
+    priv source: Source
+    priv frames: u64
+    priv next: u64 = 0
+    priv plays: u32
+    priv previous: Patch = Patch {}
+    priv saved: Vec<u32> = []
+    w: i32
+    h: i32
+    priv gif: bool
+}
+
+@derive(Copy)
+struct Patch { x: u32 = 0, y: u32 = 0, w: u32 = 0, h: u32 = 0, disposal: u32 = 0 }
+
+pub fn Animation.open(path: str) -> Option<Animation> needs { Imaging } {
+    let source = Source.open(path) ?? { return .None }
+    let frames = source.frames()
+    if frames < 2 { source.close(); return .None }
+    let (w, h) = source.size()
+    let (at, gif, plays) = (0u64, false, 0u32)
+    if source.decoder.get(8, mut at) == 0 {
+        let reader = win.Object { at }
+        defer reader.release()
+        if number(reader, "/logscrdesc/Width") is .Some(width) {
+            gif = true
+            w = width.to_i32()
+            h = (number(reader, "/logscrdesc/Height") ?? 0).to_i32()
+            plays = repetitions(reader)
+        } else { plays = number(reader, "/ANIM/LoopCount") ?? 0 }
+    }
+    if w < 1 || h < 1 || w.to_u64() * h.to_u64() > 0x7FFFFFFF / 4 { source.close(); return .None }
+    .Some(Animation { source, frames, w, h, gif, plays })
+}
+
+pub fn Animation.close(a: Animation) needs { Imaging } { a.source.close() }
+
+priv fn repetitions(reader: win.Object) -> u32 needs { Imaging } {
+    let value: [u64; 3] = [0; 3]
+    if Wic.metadata(reader.method(5), reader.at, win.wide("/appext/Data"), mut value) != 0 { return 1 }
+    defer { let _ = win.Sys.clear_variant(mut value) }
+    if value[0] != 0x1011 || value[1] < 4 || value[2] == 0 { return 1 }
+    let data: [u64; 1] = [0]
+    let _ = win.Sys.read(mut data, value[2], 4)
+    if data[0] & 65535 != 259 { return 1 }
+    let repeats = (data[0] >> 16).to_u32()
+    if repeats == 0 { 0 } else { repeats + 1 }
+}
+
+/// The delay until the next frame, in milliseconds. Pass the same picture back each time.
+pub fn Animation.advance(mut a: Animation, mut pic: win.Image) -> Option<u32> needs { Imaging } {
+    if a.next == a.frames {
+        if a.plays == 1 { return .None }
+        if a.plays > 1 { a.plays -= 1 }
+        a.next = 0
+    }
+    let at = 0u64
+    if a.source.decoder.ask(13, a.next, mut at) != 0 { return .None }
+    let frame = win.Object { at }
+    defer frame.release()
+    if frame.get(8, mut at) != 0 { return .None }
+    let reader = win.Object { at }
+    defer reader.release()
+    let delay = 0u32
+    if a.gif {
+        let tile = decode(a.source.factory, frame, 0) ?? { return .None }
+        let patch = Patch { x: number(reader, "/imgdesc/Left") ?? 0, y: number(reader, "/imgdesc/Top") ?? 0,
+            w: tile.w.to_u32(), h: tile.h.to_u32(), disposal: number(reader, "/grctlext/Disposal") ?? 0 }
+        if !a.apply(mut pic, patch, tile) { return .None }
+        delay = (number(reader, "/grctlext/Delay") ?? 0) * 10
+    } else {
+        // Windows' WebP codec already returns a complete, composited picture.
+        delay = number(reader, "/ANMF/FrameDuration") ?? { return .None }
+        let source = in_srgb(a.source.factory, frame) ?? frame
+        defer { if source.at != frame.at { source.release() } }
+        pic = decode(a.source.factory, source, 0) ?? { return .None }
+    }
+    a.next += 1
+    .Some(if delay <= 10 { 100 } else { delay })
+}
+
+priv fn Animation.apply(mut a: Animation, mut pic: win.Image, patch: Patch, tile: win.Image) -> bool {
+    if patch.x + patch.w > a.w.to_u32() || patch.y + patch.h > a.h.to_u32() { return false }
+    if a.next == 0 {
+        pic = win.Image { w: a.w, h: a.h, pixels: Vec.filled(a.w.to_u64() * a.h.to_u64(), 0u32) }
+    } else {
+        if pic.w != a.w || pic.h != a.h || pic.pixels.len() != a.w.to_u64() * a.h.to_u64() { return false }
+        let old = a.previous
+        if old.disposal == 2 || old.disposal == 3 {
+            for y in 0..old.h.to_u64() {
+                let row = (old.y.to_u64() + y) * a.w.to_u64() + old.x.to_u64()
+                for x in 0..old.w.to_u64() {
+                    pic.pixels[row + x] = if old.disposal == 2 { 0 } else { a.saved[y * old.w.to_u64() + x] }
+                }
+            }
+        }
+    }
+    a.saved.clear()
+    for y in 0..patch.h.to_u64() {
+        let row = (patch.y.to_u64() + y) * a.w.to_u64() + patch.x.to_u64()
+        for x in 0..patch.w.to_u64() {
+            if patch.disposal == 3 { a.saved.push(pic.pixels[row + x]) }
+            let pixel = tile.pixels[y * patch.w.to_u64() + x]
+            if pixel >> 24 != 0 { pic.pixels[row + x] = pixel }
+        }
+    }
+    a.previous = patch
+    true
+}

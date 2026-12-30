@@ -1,0 +1,249 @@
+namespace image
+
+pub bundle Imaging = { Wic, win.Sys, win.Ordinals }
+
+pub shareable extern service Wic {
+    @indirect fn decoder(f: u64, factory: u64, @ptr path: [u16], vendor: u64, access: u32, metadata: u32, mut out: u64) -> i32;
+    @indirect fn size(f: u64, source: u64, mut w: u32, mut h: u32) -> i32;
+    @indirect fn metadata(f: u64, reader: u64, @ptr key: [u16], @ptr mut out: [u64]) -> i32;
+    @indirect fn set(f: u64, writer: u64, @ptr key: [u16], @ptr value: [u64]) -> i32;
+    fn bytes(@ptr data: [u8], from: u64, n: u64) -> u64 = "memmove";
+    @indirect fn contexts(f: u64, frame: u64, cap: u32, @ptr contexts: [u64], mut n: u32) -> i32;
+    @indirect fn transform(f: u64, transform: u64, bitmap: u64, from: u64, to: u64, @ptr format: [u64]) -> i32;
+    @indirect fn scale(f: u64, scaler: u64, source: u64, w: u32, h: u32, mode: u32) -> i32;
+    @indirect fn pixels(f: u64, source: u64, rect: u64, stride: u32, bytes: u32, @ptr mut out: [u32]) -> i32;
+    fn convert(@ptr format: [u64], source: u64, mut out: u64) -> i32 = "WICConvertBitmapSource";
+    @indirect fn bitmap(f: u64, factory: u64, w: u32, h: u32, @ptr format: [u64], stride: u32, bytes: u32, @ptr pixels: [u32], mut out: u64) -> i32;
+    @indirect fn cache(f: u64, factory: u64, source: u64, option: u32, mut out: u64) -> i32;
+    @indirect fn encoder(f: u64, factory: u64, @ptr format: [u64], vendor: u64, mut out: u64) -> i32;
+    @indirect fn frame(f: u64, encoder: u64, mut out: u64, mut options: u64) -> i32;
+    @indirect fn property(f: u64, bag: u64, n: u32, @ptr key: [u64], @ptr value: [u64]) -> i32;
+    @indirect fn seek(f: u64, stream: u64, by: i64, origin: u32, mut position: u64) -> i32;
+    @indirect fn format(f: u64, frame: u64, @ptr mut format: [u64]) -> i32;
+    @indirect fn drawing(f: u64, mode: u32, @ptr id: [u64], options: u64, mut out: u64) -> i32;
+    @indirect fn empty(f: u64, factory: u64, w: u32, h: u32, @ptr format: [u64], cache: u32, mut out: u64) -> i32;
+    @indirect fn target(f: u64, factory: u64, bitmap: u64, @ptr properties: [u32], mut out: u64) -> i32;
+    @indirect fn turn(f: u64, context: u64, @ptr matrix: [f32]);
+    @indirect fn document(f: u64, context: u64, stream: u64, viewport: u64, mut out: u64) -> i32;
+    fn memory_stream(memory: u64, release: i32, mut stream: u64) -> i32 = "CreateStreamOnHGlobal";
+    fn memory(stream: u64, mut out: u64) -> i32 = "GetHGlobalFromStream";
+    fn input(at: u64, bytes: u32) -> u64 = "SHCreateMemStream";
+    fn write(to: u64, @ptr from: [u32], bytes: u64) -> u64 = "memmove";
+    fn read(@ptr mut to: [u8], from: u64, bytes: u64) -> u64 = "memmove";
+    @indirect fn from_stream(f: u64, factory: u64, stream: u64, vendor: u64, metadata: u32, mut out: u64) -> i32;
+    fn begin_path(dc: u64) -> i32 = "BeginPath";
+    fn end_path(dc: u64) -> i32 = "EndPath";
+    fn path(dc: u64, @ptr mut points: [i32], @ptr mut kinds: [u8], n: i32) -> i32 = "GetPath";
+    fn face(dc: u64, n: i32, @ptr mut name: [u16]) -> i32 = "GetTextFaceW";
+    fn font_metrics(dc: u64, @ptr mut out: [i32]) -> i32 = "GetTextMetricsW";
+    @indirect fn from_bitmap(f: u64, factory: u64, bitmap: u64, palette: u64, alpha: u32, mut out: u64) -> i32;
+}
+
+// IWICImagingFactory. Images are 32bppPBGRA, as in pane.
+fn factory() -> Option<win.Object> needs { win.Sys } {
+    win.Object.new([0x46159370CACAF262, 0x0A4CDA39559F3BA1], [0x4314C395EC5EC8A9, 0x70FF35A9D754779C])
+}
+
+const PBGRA: [u64; 2] = [0x4BFE4E036FDDC324, 0x10C98D76773D85B1]
+
+/// Decodes the first frame, optionally limiting its longer side in pixels. The calling thread needs a [[win.Apartment]].
+pub fn read(path: str, limit: u32 = 0) -> Option<win.Image> needs { Imaging } {
+    let source = Source.open(path) ?? { return .None }
+    defer source.close()
+    source.read(limit)
+}
+
+/// Decodes the first frame from encoded bytes, with the same size limit as [[read]].
+pub fn from_bytes(bytes: [u8], limit: u32 = 0) -> Option<win.Image> needs { Imaging } {
+    if bytes.len() == 0 || bytes.len() > std.u32.MAX.to_u64() { return .None }
+    let f = factory() ?? { return .None }
+    defer f.release()
+    from_stream(f, Wic.input(Wic.bytes(bytes, 0, 0), bytes.len().to_u32()), limit)
+}
+
+/// An IStream over one part of a file, for media embedded in a picture.
+pub fn file_region(path: str, offset: u64, size: u64) -> Option<win.Object> needs { win.Sys, win.Ordinals } {
+    let f = factory()?
+    defer f.release()
+    let at = 0u64
+    if win.Sys.stream(win.wide(path), 0x40, 0, 0, 0, mut at) < 0 { return .None }
+    let file = win.Object { at }
+    defer file.release()
+    if f.get(14, mut at) < 0 { return .None }
+    let stream = win.Object { at }
+    if stream.call(17, file.at, offset, size) >= 0 { return .Some(stream) }
+    stream.release()
+    .None
+}
+
+fn from_stream(f: win.Object, at: u64, limit: u32) -> Option<win.Image> needs { Imaging } {
+    if at == 0 { return .None }
+    let stream = win.Object { at }
+    defer stream.release()
+    let source = 0u64
+    if Wic.from_stream(f.method(4), f.at, stream.at, 0, 0, mut source) != 0 { return .None }
+    let decoder = win.Object { at: source }
+    defer decoder.release()
+    first_frame(f, decoder, limit)
+}
+
+/// Keep a decoder open between reading the header, a preview and the full picture.
+pub struct Source { priv factory: win.Object, priv decoder: win.Object }
+
+pub fn Source.open(path: str) -> Option<Source> needs { Imaging } {
+    let f = factory() ?? { return .None }
+    let at = 0u64
+    if Wic.decoder(f.method(3), f.at, win.wide(path), 0, 0x80000000, 0, mut at) != 0 { f.release(); return .None }
+    .Some(Source { factory: f, decoder: win.Object { at } })
+}
+
+pub fn Source.close(s: Source) needs { Imaging } {
+    s.decoder.release()
+    s.factory.release()
+}
+
+pub fn Source.read(s: Source, limit: u32 = 0) -> Option<win.Image> needs { Imaging } {
+    first_frame(s.factory, s.decoder, limit)
+}
+
+/// Number of frames or pages. Zero means the decoder did not say.
+pub fn Source.frames(s: Source) -> u64 needs { Imaging } {
+    let frames = 0u64
+    if s.decoder.get(12, mut frames) == 0 { frames } else { 0 }
+}
+
+/// The dimensions after applying the camera's orientation, without decoding the pixels.
+pub fn Source.size(s: Source) -> (i32, i32) needs { Imaging } {
+    let (at, w, h) = (0u64, 0u32, 0u32)
+    if s.decoder.ask(13, 0, mut at) != 0 { return (0, 0) }
+    let frame = win.Object { at }
+    defer frame.release()
+    if Wic.size(frame.method(3), frame.at, mut w, mut h) != 0 || w > 0x7FFFFFFF || h > 0x7FFFFFFF { return (0, 0) }
+    if orientation(frame) & 1 == 1 { (h.to_i32(), w.to_i32()) } else { (w.to_i32(), h.to_i32()) }
+}
+
+fn first_frame(f: win.Object, decoder: win.Object, limit: u32) -> Option<win.Image> needs { Imaging } {
+    let at = 0u64
+    if decoder.ask(13, 0, mut at) != 0 { return .None }
+    let frame = win.Object { at }
+    defer frame.release()
+    let source = in_srgb(f, frame) ?? frame
+    defer { if source.at != frame.at { source.release() } }
+    decode(f, source, limit, orientation(frame))
+}
+
+fn orientation(frame: win.Object) -> u64 needs { Imaging } {
+    let at = 0u64
+    if frame.get(8, mut at) != 0 { return 0 }
+    let reader = win.Object { at }
+    defer reader.release()
+    for key in ["/app1/ifd/{ushort=274}", "/ifd/{ushort=274}", "/eXIf/{ushort=274}"] {
+        let value = number(reader, key) ?? { continue }
+        // EXIF orientations 1 to 8, as WICBitmapTransformOptions.
+        let turns: [u64; 9] = [0, 0, 8, 2, 16, 17, 1, 9, 3]
+        if value.to_u64() < turns.len() { return turns[value.to_u64()] }
+    }
+    0
+}
+
+fn number(reader: win.Object, key: str) -> Option<u32> needs { Imaging } {
+    let value: [u64; 3] = [0; 3]
+    if Wic.metadata(reader.method(5), reader.at, win.wide(key), mut value) != 0 { return .None }
+    defer { let _ = win.Sys.clear_variant(mut value) }
+    if value[0] >= 17 && value[0] <= 19 { .Some(value[1].to_u32()) } else { .None }
+}
+
+priv fn in_srgb(f: win.Object, frame: win.Object) -> Option<win.Object> needs { Imaging } {
+    let (at, n) = (0u64, 0u32)
+    if f.get(15, mut at) != 0 { return .None }
+    let from = win.Object { at }
+    defer from.release()
+    if Wic.contexts(frame.method(9), frame.at, 1, [from.at], mut n) != 0 || n == 0 { return .None }
+    // A round trip through the colour transform can move an sRGB byte by one.
+    let space = 0u64
+    if from.get(8, mut space) == 0 && space == 1 { return .None }
+    if f.get(15, mut at) != 0 { return .None }
+    let to = win.Object { at }
+    defer to.release()
+    if to.call(5, 1) != 0 || f.get(16, mut at) != 0 { return .None }
+    let transform = win.Object { at }
+    if Wic.transform(transform.method(8), transform.at, frame.at, from.at, to.at, PBGRA) == 0 { return .Some(transform) }
+    transform.release()
+    .None
+}
+
+/// Scales premultiplied colours together with alpha so transparent edges stay clear.
+pub fn resize(pic: win.Image, w: i32, h: i32) -> Option<win.Image> needs { Imaging } {
+    if w < 1 || h < 1 || pic.w < 1 || pic.h < 1 || w.to_u64() * h.to_u64() > std.u32.MAX.to_u64() / 4 { return .None }
+    let f = factory() ?? { return .None }
+    defer f.release()
+    let source = bitmap(f, pic.pixels, pic.w.to_u32(), pic.h.to_u32(), PBGRA) ?? { return .None }
+    defer source.release()
+    let target = scaler(f, source, w.to_u32(), h.to_u32(), if w <= pic.w && h <= pic.h { 3 } else { 4 }) ?? { return .None }
+    defer target.release()
+    pixels(target, w.to_u32(), h.to_u32())
+}
+
+priv fn bitmap(f: win.Object, pixels: [u32], width: u32, height: u32, format: [u64; 2]) -> Option<win.Object> needs { Imaging } {
+    let n = pixels.len
+    if width == 0 || height == 0 || width.to_u64() * height.to_u64() != n || n > std.u32.MAX.to_u64() / 4 { return .None }
+    let at = 0u64
+    if Wic.bitmap(f.method(20), f.at, width, height, format, width * 4, n.to_u32() * 4, pixels, mut at) != 0 { return .None }
+    .Some(win.Object { at })
+}
+
+priv fn scaler(f: win.Object, source: win.Object, w: u32, h: u32, mode: u32) -> Option<win.Object> needs { Imaging } {
+    let at = 0u64
+    if f.get(11, mut at) != 0 { return .None }
+    let scale = win.Object { at }
+    if Wic.scale(scale.method(8), scale.at, source.at, w, h, mode) != 0 { scale.release(); return .None }
+    .Some(scale)
+}
+
+priv fn decode(f: win.Object, frame: win.Object, limit: u32, turn: u64 = 0) -> Option<win.Image> needs { Imaging } {
+    let (w, h) = (0u32, 0u32)
+    if Wic.size(frame.method(3), frame.at, mut w, mut h) != 0 || w == 0 || h == 0 { return .None }
+    let side = std.num.max(w, h)
+    let source = frame
+    if limit != 0 && side > limit {
+        w = scaled(w, limit, side)
+        h = scaled(h, limit, side)
+        source = scaler(f, frame, w, h, 1) ?? { return .None }
+    }
+    defer { if source.at != frame.at { source.release() } }
+    if turn == 0 { return pixels(source, w, h) }
+    if w.to_u64() * h.to_u64() > std.u32.MAX.to_u64() / 4 { return .None }
+    let rotated = turned(f, source, turn) ?? { return .None }
+    defer rotated.release()
+    if turn & 1 == 1 { std.mem.swap(mut w, mut h) }
+    pixels(rotated, w, h)
+}
+
+/// A quarter turn reads columns. Without a bitmap, the JPEG decoder starts over for each one.
+fn turned(f: win.Object, source: win.Object, turn: u64) -> Option<win.Object> needs { Imaging } {
+    let at = 0u64
+    if Wic.cache(f.method(18), f.at, source.at, 2, mut at) != 0 { return .None }
+    let cached = win.Object { at }
+    defer cached.release()
+    if f.get(13, mut at) != 0 { return .None }
+    let rotated = win.Object { at }
+    if rotated.call(8, cached.at, turn) == 0 { return .Some(rotated) }
+    rotated.release()
+    .None
+}
+
+priv fn scaled(n: u32, limit: u32, side: u32) -> u32 {
+    std.num.max(((n.to_u64() * limit.to_u64() + (side / 2).to_u64()) / side.to_u64()).to_u32(), 1)
+}
+
+fn pixels(source: win.Object, w: u32, h: u32) -> Option<win.Image> needs { Imaging } {
+    let n = w.to_u64() * h.to_u64()
+    if n > std.u32.MAX.to_u64() / 4 { return .None }
+    let at = 0u64
+    if Wic.convert(PBGRA, source.at, mut at) != 0 { return .None }
+    let bitmap = win.Object { at }
+    defer bitmap.release()
+    let pixels = Vec.filled(n, 0u32)
+    if Wic.pixels(bitmap.method(7), bitmap.at, 0, w * 4, n.to_u32() * 4, mut pixels) != 0 { return .None }
+    .Some(win.Image { w: w.to_i32(), h: h.to_i32(), pixels })
+}

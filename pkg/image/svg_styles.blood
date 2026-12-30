@@ -1,0 +1,229 @@
+namespace image
+
+/// What a style sheet says about the elements a selector fits: names, classes and ids, each inside the one before.
+priv struct Rule { parts: Vec<str>, look: str, rank: u64 }
+
+/// `chosen` says that a `<switch>` has found its one element.
+priv struct Open { name: str, id: str, classes: Vec<str>, kind: u64, chosen: bool = false }
+
+/// The rules in the `<style>` elements of a drawing, the most special ones last.
+priv fn rules(xml: str) -> Vec<Rule> {
+    let found: Vec<Rule> = []
+    let at = 0u64
+    while (try xml.find_from("<style", at)) is .Ok(from) {
+        let start = xml.find_from(">", from) ?? { break }
+        at = xml.find_from("</style", start) ?? { break }
+        for rule in xml[start + 1..at].clone().replace("<![CDATA[", "").replace("]]>", "").split("}") {
+            let open = rule.find("{") ?? { continue }
+            for selector in rule[0..open].clone().split(",") {
+                let parts = [part.clone() for part in selector.replace(">", " > ").replace("\n", " ").split(" ") if part.trim() != ""]
+                let rank = 0u64
+                for part in parts { rank += if part.contains("#") { 10000 } else if part.contains(".") { 100 } else { 1 } }
+                found.push(Rule { parts, look: rule[open + 1..rule.len()].clone().replace("\"", "'"), rank })
+            }
+        }
+    }
+    found.sort_by({ a, b => a.rank.cmp(b.rank) })
+    found
+}
+
+/// Whether one part of a selector, as `rect.wide`, is about an element.
+priv fn Open.fits(e: Open, part: str) -> bool {
+    let from = 0u64
+    for i in 1..part.len() + 1 {
+        if i < part.len() && part.byte(i) != '.' && part.byte(i) != '#' { continue }
+        let one = part[from..i]
+        from = i
+        let ok = if one.starts_with(".") { e.classes.any({ c => c == one[1..one.len()] }) } else if one.starts_with("#") { e.id == one[1..one.len()] } else { one is "*" || one == e.name }
+        if !ok { return false }
+    }
+    true
+}
+
+/// Whether the first `n` parts of a selector lead to the last of the open elements.
+priv fn leads(parts: [str], n: u64, open: [Open]) -> bool {
+    if n == 0 { return true }
+    if open.len == 0 || !open[open.len - 1].fits(parts[n - 1]) { return false }
+    if n == 1 { return true }
+    if parts[n - 2] == ">" { return leads(parts, n - 2, open[0..open.len - 1]) }
+    for k in 1..open.len { if leads(parts, n - 1, open[0..k]) { return true } }
+    false
+}
+
+/// The name in a tag without its prefix, and that.
+priv fn named(tag: str) -> (str, str) {
+    let from = if tag.starts_with("</") { 2u64 } else { 1 }
+    let to = for i in from..tag.len() { if tag.byte(i) <= ' ' || tag.byte(i) == '/' || tag.byte(i) == '>' { break i } } else { tag.len() }
+    let colon = tag[from..to].find(":") ?? { return (tag[from..to].clone(), "") }
+    (tag[from + colon + 1..to].clone(), tag[from..from + colon + 1].clone())
+}
+
+/// Where an element ends whose tag ends at `from`.
+priv fn past(xml: str, from: u64, name: str) -> Option<u64> {
+    let (deep, at) = (1u64, from)
+    while deep > 0 {
+        at = xml.find_from("$name", at) ?? { return .None }
+        let begins = xml.byte(at - 1) == '<'
+        at += name.len()
+        if begins {
+            let end = xml.find_from(">", at) ?? { return .None }
+            if xml.byte(at) is ' ' | '>' && xml.byte(end - 1) != '/' { deep += 1 }
+        } else if xml.byte(at - name.len() - 1) == '/' { deep -= 1 }
+    }
+    .Some((xml.find_from(">", at) ?? { return .None }) + 1)
+}
+
+/// A colour as six digits and its opacity, if it is one Direct2D doesn't know.
+priv fn plain(color: str) -> Option<(str, f32)> {
+    let digits = "0123456789abcdef"
+    if color.starts_with("#") {
+        let n = color.len() - 1
+        if n != 4 && n != 8 { return .None }
+        let alpha = 0u64
+        let low = color.lower()
+        for i in 1 + n / 4 * 3..color.len() { alpha = alpha * 16 + (digits.find(low[i..i + 1]) ?? 0) }
+        return .Some((color[0..1 + n / 4 * 3].clone(), alpha.to_f32() / if n == 4 { 15.0 } else { 255.0 }))
+    }
+    let open = color.find("(") ?? { return .None }
+    let parts = [part.clone() for part in color[open + 1..color.find(")") ?? color.len()].clone().replace(",", " ").replace("/", " ").split(" ") if part != ""]
+    let hue = color.starts_with("hsl")
+    if !hue && !color.starts_with("rgb") || parts.len() < 3 { return .None }
+    let part: fn(str, f32) -> f32 = { text, whole => std.num.clamp(svg_measure(text, 0.0, whole) ?? 0.0, 0.0, whole) }
+    let all = if hue { 360.0f32 } else { 255.0 }
+    let v = [part(parts[0].replace("deg", ""), all), part(parts[1], if hue { 1.0 } else { 255.0 }), part(parts[2], if hue { 1.0 } else { 255.0 })]
+    if hue {
+        let (h, s, l) = (v[0] / 30.0, v[1], v[2])
+        for i in 0..3 {
+            let k = (h + [0.0f32, 8.0, 4.0][i]) % 12.0
+            v[i] = 255.0 * (l - s * std.num.min(l, 1.0 - l) * std.num.clamp(std.num.min(k - 3.0, 9.0 - k), -1.0, 1.0))
+        }
+    }
+    let hex = "#"
+    for n in v { let n = std.f32.round(n).to_u64(); hex.push(digits[n / 16..n / 16 + 1]); hex.push(digits[n % 16..n % 16 + 1]) }
+    .Some((hex, if parts.len() > 3 { part(parts[3], 1.0) } else { 1.0 }))
+}
+
+/// A tag in words Direct2D reads.
+priv fn worded(tag: str) -> str {
+    let (name, prefix) = named(tag)
+    let head = 1 + prefix.len() + name.len()
+    let out = tag.replace("url('", "url(").replace("url(\"", "url(").replace("url(&quot;", "url(").replace("')", ")").replace("&quot;)", ")")
+    let mask = told(out, "mask")
+    if mask.starts_with("url(") && told(out, "clip-path") == "" { out = "${out[0..head]} clip-path=\"$mask\"${out[head..out.len()]}" }
+    if out.contains(" href=") && !out.contains("xlink:href=") { out = out.replace(" href=", " xmlns:xlink=\"http://www.w3.org/1999/xlink\" xlink:href=") }
+    for property in ["fill", "stroke", "stop-color"] {
+        let color = told(out, property)
+        let (hex, alpha) = plain(color) ?? { continue }
+        let opacity = if property == "stop-color" { "stop-opacity" } else { "$property-opacity" }
+        out = out.replace(color, hex)
+        if alpha < 1.0 { out = "${out[0..head]} $opacity=\"$alpha\"${out[head..out.len()]}" }
+    }
+    out
+}
+
+/// A drawing with the values that its style sheets give names like `--ink`, wherever `var(--ink, black)` asks for one.
+priv fn settled(xml: str) -> str {
+    let known: Vec<(str, str)> = []
+    for rule in rules(xml) {
+        for part in rule.look.split(";") {
+            let colon = part.find(":") ?? { continue }
+            if part.trim().starts_with("--") { known.push((part[0..colon].trim().clone(), part[colon + 1..part.len()].trim().clone())) }
+        }
+    }
+    let out = xml.clone()
+    // A value may ask for another one.
+    for _ in 0..256 {
+        let from = out.rfind("var(") ?? { break }
+        let deep: i32 = 0
+        let end = for i in from..out.len() {
+            if out.byte(i) == '(' { deep += 1 } else if out.byte(i) == ')' { deep -= 1; if deep == 0 { break i } }
+        } else { break }
+        let comma = out[from..end].find(",") ?? end - from
+        let name = out[from + 4..from + comma].trim().clone()
+        let value = if comma < end - from { out[from + comma + 1..end].trim().clone() } else { "" }
+        for (one, told) in known { if one == name { value = told.clone() } }
+        out = "${out[0..from]}$value${out[end + 1..out.len()]}"
+    }
+    out
+}
+
+/// What Direct2D doesn't know.
+const FOREIGN: [str; 12] = ["var(", "<mask", "<style", "<text", ":text", "<symbol", "<switch", " href=", "rgba(", "hsl", "url('", "url(&quot;"]
+
+/// A drawing as Direct2D can show it: elements state what style sheets say about them, texts are the outlines of their letters, and what it knows by another name gets that.
+fn svg_ready(source: str, size: (f32, f32)) -> str needs { Imaging } {
+    if !FOREIGN.any({ word => source.contains(word) }) { return source.clone() }
+    let xml = if source.contains("var(") { settled(source) } else { source.clone() }
+    let rules = rules(xml)
+    let p = Pen.new(size.0, size.1)
+    defer p.close()
+    let open: Vec<Open> = [Open { name: "", id: "", classes: [], kind: 0 }]
+    // How many elements are open in a text, or 0.
+    let (inside, done) = (0u64, 0u64)
+    while (try xml.find_from("<", done)) is .Ok(from) {
+        let kind = open[open.len() - 1].kind
+        if inside > 0 { p.write(xml[done..from], kind) } else { p.out.push(xml[done..from].clone()) }
+        let rest = xml[from..std.num.min(from + 9, xml.len())]
+        let close = if rest.starts_with("<!--") { "-->" } else if rest == "<![CDATA[" { "]]>" } else { ">" }
+        let end = xml.find_from(close, from) ?? { break }
+        // A list of entities.
+        if rest == "<!DOCTYPE" && xml[from..end].contains("[") { end = (xml.find_from("]", from) ?? { break }) + 1 }
+        done = end + close.len()
+        let tag = xml[from..done].clone()
+        if tag.starts_with("<!") || tag.starts_with("<?") {
+            if inside == 0 { p.out.push(tag) }
+            continue
+        }
+        let (name, prefix) = named(tag)
+        if tag.starts_with("</") {
+            if open.len() > 1 { let _ = open.pop() ?? { break } }
+            if inside == 0 {
+                p.out.push(match name { "symbol" => "</${prefix}svg></${prefix}defs>", "mask" => "</${prefix}clipPath>", "switch" => "</${prefix}g>", _ => tag })
+                continue
+            }
+            if open.len() < inside { p.place(); inside = 0 }
+            p.out.push("</${prefix}g>")
+            continue
+        }
+        let whole = tag.ends_with("/>")
+        let last = open.len() - 1
+        // Of a switch only the first element that can be shown is, which HTML can't.
+        if name == "foreignObject" || open[last].name == "switch" && open[last].chosen || inside > 0 && !(name is "tspan" | "a") {
+            if !whole { done = past(xml, done, "$prefix$name") ?? { break } }
+            continue
+        }
+        open[last].chosen = true
+        open.push(Open { name: name.clone(), id: win.attribute(tag, "id"), classes: win.attribute(tag, "class").split(" "), kind })
+        let look = ""
+        for rule in rules { if leads(rule.parts, rule.parts.len(), open) { look = "$look${rule.look};" } }
+        if look != "" {
+            let own = win.attribute(tag, "style")
+            let head = 1 + prefix.len() + name.len()
+            tag = if own == "" { "${tag[0..head]} style=\"$look\"${tag[head..tag.len()]}" } else { tag.replace("'$own'", "\"$own\"").replace(own, "$look$own") }
+        }
+        if p.types[kind].inside(tag, p.down) is .Some(t) {
+            p.types.push(move t)
+            kind = p.types.len() - 1
+            open[open.len() - 1].kind = kind
+        }
+        if inside > 0 || name == "text" {
+            if inside == 0 { p.begin(); inside = open.len() }
+            p.step(tag, p.types[kind].size)
+            tag = "<${prefix}g${tag[1 + prefix.len() + name.len()..tag.len()]}"
+        }
+        let rest = worded(tag)
+        p.out.push(match name {
+            "symbol" => "<${prefix}defs><${prefix}svg${rest[1 + prefix.len() + name.len()..rest.len()]}"
+            "switch" => "<${prefix}g>"
+            // Most masks are a white shape that cuts something out.
+            "mask" => "<${prefix}clipPath id=\"${win.attribute(tag, "id")}\"${if whole { "/>" } else { ">" }}"
+            _ => rest
+        })
+        if whole {
+            let _ = open.pop() ?? { break }
+            if open.len() < inside { inside = 0 }
+        }
+    }
+    p.out.push(xml[done..xml.len()].clone())
+    std.text.join(p.out, "")
+}

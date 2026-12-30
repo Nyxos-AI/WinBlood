@@ -1,0 +1,118 @@
+/// Lossless WebP (RFC 9649). Windows supplies a decoder
+/// but no encoder. Keep one set of tables for the whole picture.
+namespace image
+
+struct Bits { bytes: Vec<u8>, pending: u32 = 0, count: u32 = 0 }
+
+priv fn Bits.put(mut b: Bits, value: u32, length: u32) {
+    b.pending |= value << b.count
+    b.count += length
+    while b.count >= 8 {
+        b.bytes.push((b.pending & 255).to_u8())
+        b.pending >>= 8
+        b.count -= 8
+    }
+}
+
+priv fn little_endian(mut bytes: Vec<u8>, at: u64, value: u32) {
+    for i in 0u32..4 { bytes[at + i.to_u64()] = ((value >> (i * 8)) & 255).to_u8() }
+}
+
+/// Canonical codes run most significant bit first within the little-endian bit stream.
+priv fn reverse(x: u32) -> u32 {
+    let v = ((x & 0x55) << 1) | ((x & 0xAA) >> 1)
+    v = ((v & 0x33) << 2) | ((v & 0xCC) >> 2)
+    ((v & 15) << 4) | (v >> 4)
+}
+
+priv fn Bits.green(mut b: Bits, symbol: u32) {
+    if symbol < 232 { b.put(reverse(symbol), 8) }
+    else { b.put(reverse((symbol + 232) >> 1) | ((symbol & 1) << 8), 9) }
+}
+
+priv fn Bits.tables(mut b: Bits, alpha: bool) {
+    b.put(0, 3) // No transform, colour cache or entropy image.
+    // 232 eight-bit codes and 48 nine-bit codes, including the 24 lengths.
+    b.put(18, 5)
+    b.put(0, 18)
+    b.put(0, 15)
+    b.put(9, 7)
+    for _ in 0..232 { b.put(0, 1) }
+    for _ in 0..48 { b.put(1, 1) }
+    for channel in 0..3 {
+        if channel == 2 && !alpha { b.put(0x7FD, 11); continue }
+        // All 256 symbols have length eight.
+        b.put(16, 5)
+        b.put(0, 18)
+        b.put(0, 15)
+        b.put(1, 4)
+    }
+    b.put(19, 12) // Distances 1 and 2, the pixel above and the one on the left.
+}
+
+priv fn Bits.reference(mut b: Bits, length: u32, left: bool) {
+    let n = length - 1
+    if n < 4 { b.green(256 + n) }
+    else {
+        let extra = 1u32
+        while n >> extra >= 4 { extra += 1 }
+        b.green(256 + 2 * extra + (n >> extra))
+        b.put(n & ((1 << extra) - 1), extra)
+    }
+    b.put(if left { 1 } else { 0 }, 1)
+}
+
+priv fn straight_byte(value: u32, a: u32) -> u32 {
+    // Windows truncates when converting the result back to premultiplied alpha.
+    if a == 255 || a == 0 { value } else { std.num.min(255, (value * 255 + a - 1) / a) }
+}
+
+// A lower quality lets close colours share a run. Keep translucent edges exact.
+priv fn grouped(v: u32, mask: u32) -> u32 {
+    if v >> 24 == 255 { v & mask } else { v }
+}
+
+fn webp(pic: win.Image, quality: u32 = 0) -> Option<Vec<u8>> {
+    if pic.w < 1 || pic.h < 1 || pic.w > 16384 || pic.h > 16384 || pic.pixels.len() != pic.w.to_u64() * pic.h.to_u64() { return .None }
+    if quality > 100 { return .None }
+    let bits = if quality == 0 { 0u32 } else { (119 - quality) / 20 }
+    let top = (255u32 >> bits) << bits
+    let mask = 0xFF000000 | top * 0x010101
+    let b = Bits { bytes: Vec.filled(20, 0u8) }
+    let alpha = pic.pixels.any({ pixel => pixel >> 24 != 255 })
+    b.put(0x2F, 8)
+    b.put(pic.w.to_u32() - 1, 14)
+    b.put(pic.h.to_u32() - 1, 14)
+    b.put(if alpha { 1 } else { 0 }, 4)
+    b.tables(alpha)
+    let (i, stride) = (0u64, pic.w.to_u64())
+    while i < pic.pixels.len() {
+        let color = grouped(pic.pixels[i], mask)
+        let delta = if i >= stride && grouped(pic.pixels[i - stride], mask) == color { stride }
+            else if i > 0 && grouped(pic.pixels[i - 1], mask) == color { 1u64 } else { 0u64 }
+        if delta != 0 {
+            let end = std.num.min(i + 4096, pic.pixels.len())
+            let next = i + 1
+            while next < end && grouped(pic.pixels[next], mask) == grouped(pic.pixels[next - delta], mask) { next += 1 }
+            b.reference((next - i).to_u32(), delta == 1)
+            i = next
+            continue
+        }
+        let a = color >> 24
+        let range = if a == 255 { top } else { a }
+        b.green(straight_byte((color >> 8) & 255, range))
+        b.put(reverse(straight_byte((color >> 16) & 255, range)), 8)
+        b.put(reverse(straight_byte(color & 255, range)), 8)
+        if alpha { b.put(reverse(a), 8) }
+        i += 1
+    }
+    if b.count != 0 { b.put(0, 8 - b.count) }
+    let size = b.bytes.len().to_u32() - 20
+    if size % 2 != 0 { b.bytes.push(0) }
+    little_endian(mut b.bytes, 0, 0x46464952)
+    little_endian(mut b.bytes, 4, 12 + size + size % 2)
+    little_endian(mut b.bytes, 8, 0x50424557)
+    little_endian(mut b.bytes, 12, 0x4C385056)
+    little_endian(mut b.bytes, 16, size)
+    .Some(b.bytes)
+}

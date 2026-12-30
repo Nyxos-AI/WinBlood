@@ -1,0 +1,156 @@
+namespace image
+
+const PNG: [u64; 2] = [0x473C713F1B7CFAF4, 0xAFAE5F423761CDBB]
+const GIF: [u64; 2] = [0x4CBD7D4D1F8A5601, 0xA5B9EED4C81B829C]
+const JPEG: [u64; 2] = [0x4FC5566219E4A5AA, 0x57108E025817C0A0]
+const JXR: [u64; 2] = [0x4540367A57A37CAA, 0x4B3A09C583F16B91]
+const TIFF: [u64; 2] = [0x4F0BE2E9163BCC30, 0xA388B7FDE9A31D96]
+const WEBP: [u64; 2] = [0x45B367F2E094B0E2, 0xF37CCA375311EAB0]
+
+/// A PNG ready to read or share. Releasing the last reference to the IStream frees its storage.
+pub fn png_stream(pic: win.Image) -> Option<win.Object> needs { Imaging } {
+    let at = 0u64
+    if Wic.memory_stream(0, 1, mut at) != 0 { return .None }
+    let stream = win.Object { at }
+    if encode(stream, PNG, pic) && stream.call(5, 0, 0, 0) == 0 { return .Some(stream) }
+    stream.release()
+    .None
+}
+
+priv fn container(path: str) -> Option<[u64; 2]> {
+    let name = path.lower()
+    let format: [u64; 2] = if name.ends_with(".png") { PNG }
+        else if name.ends_with(".jpg") || name.ends_with(".jpeg") { JPEG }
+        else if name.ends_with(".jxr") || name.ends_with(".wdp") || name.ends_with(".hdp") { JXR }
+        else if name.ends_with(".webp") { WEBP }
+        else if name.ends_with(".bmp") { [0x4188FCFE0AF1D87E, 0xE3CB716490A7EBBD] }
+        else if name.ends_with(".gif") { GIF }
+        else if name.ends_with(".tif") || name.ends_with(".tiff") { TIFF }
+        else { return .None }
+    .Some(format)
+}
+
+/// The bytes [[save]] would write.
+pub fn encoded(path: str, pic: win.Image, quality: u32 = 0) -> Option<Vec<u8>> needs { Imaging } {
+    let format = container(path) ?? { return .None }
+    if format == WEBP { return webp(pic, quality) }
+    let at = 0u64
+    if Wic.memory_stream(0, 1, mut at) != 0 { return .None }
+    let stream = win.Object { at }
+    defer stream.release()
+    let size = 0u64
+    if !encode(stream, format, pic, quality) || Wic.seek(stream.method(5), stream.at, 0, 2, mut size) != 0 || Wic.memory(stream.at, mut at) != 0 { return .None }
+    let bytes = Vec.filled(size, 0u8)
+    let _ = Wic.read(mut bytes, win.Sys.global_lock(at), size)
+    let _ = win.Sys.global_unlock(at)
+    .Some(bytes)
+}
+
+/// Write beside the destination, then swap. Quality is a percentage or 0 for the codec's default. The tags are texts by their query in WIC's metadata language.
+pub fn save(path: str, pic: win.Image, replace: bool = false, quality: u32 = 0, tags: Vec<(str, str)> = []) -> bool needs { Imaging } {
+    let file = win.Pending.open(path) ?? { return false }
+    let ok = write(file.stream, path, pic, quality, "", tags)
+    file.finish(ok, replace)
+}
+
+/// Encode without committing the stream, so callers can check the original again after a long write. A JPEG made from another JPEG, `from`, keeps what that says about camera, time and place.
+pub fn write(stream: win.Object, path: str, pic: win.Image, quality: u32 = 0, from: str = "", tags: Vec<(str, str)> = []) -> bool needs { Imaging } {
+    let format = container(path) ?? { return false }
+    let source = if format == JPEG && container(from) == .Some(JPEG) { Source.open(from) } else { Option<Source>.None }
+    let ok = encode(stream, format, pic, quality, source, tags)
+    if source is .Some(s) { s.close() }
+    ok
+}
+
+/// Copies the metadata of a picture, if it can be read, for one that stands upright now and that the small picture in there no longer shows.
+priv fn inherit(frame: win.Object, source: Source, w: u32, h: u32) -> bool needs { Imaging } {
+    let at = 0u64
+    if source.decoder.ask(13, 0, mut at) != 0 { return true }
+    let from = win.Object { at }
+    defer from.release()
+    let reader = from.cast([0x43E4B3F3FEAA2A8D, 0xE11A0A99DED15CB2]) ?? { return true }
+    defer reader.release()
+    let writer = frame.cast([0x41E8B44408FB9676, 0xF1BF42A5536ABE8D]) ?? { return true }
+    defer writer.release()
+    if writer.call(7, reader.at) != 0 || frame.get(13, mut at) != 0 { return true }
+    let tags = win.Object { at }
+    defer tags.release()
+    for (key, value) in [("/app1/ifd/{ushort=274}", 1u32), ("/app1/ifd/exif/{ushort=40962}", w), ("/app1/ifd/exif/{ushort=40963}", h)] {
+        if number(tags, key).is_some() && Wic.set(tags.method(7), tags.at, win.wide(key), [if value == 1 { 18 } else { 19 }, value.to_u64(), 0]) != 0 { return false }
+    }
+    let _ = tags.tell(8, "/app1/thumb")
+    true
+}
+
+struct Encoder { factory: win.Object, codec: win.Object }
+
+fn Encoder.open(stream: win.Object, format: [u64; 2]) -> Option<Encoder> needs { Imaging } {
+    let f = factory() ?? { return .None }
+    let at = 0u64
+    if Wic.encoder(f.method(8), f.at, format, 0, mut at) != 0 { f.release(); return .None }
+    let result = Encoder { factory: f, codec: win.Object { at } }
+    if result.codec.call(3, stream.at, 2) != 0 { result.close(); return .None }
+    .Some(result)
+}
+
+fn Encoder.close(e: Encoder) needs { Imaging } {
+    e.codec.release()
+    e.factory.release()
+}
+
+priv fn options(bag: win.Object, quality: u32) -> bool needs { Imaging } {
+    if quality == 0 { return true }
+    if quality > 100 || bag.at == 0 { return false }
+    // IPropertyBag2 takes a PROPBAG2 and a VARIANT of type VT_R4.
+    let name = win.wide("ImageQuality")
+    defer win.keep(name)
+    Wic.property(bag.method(4), bag.at, 1, [0, 0, win.Sys.address(name, 0, 0), 0, 0],
+        [4, std.f32.to_bits(quality.to_f32() / 100.0).to_u64(), 0]) == 0
+}
+
+fn Encoder.frame(e: Encoder, pixels: [u32], width: u32, height: u32, w: u32, h: u32, delay: u16 = 0, quality: u32 = 0, from: Option<Source> = .None, tags: Vec<(str, str)> = []) -> bool needs { Imaging } {
+    let format = if delay == 0 { PBGRA } else { [0x4BFE4E036FDDC324u64, 0x0EC98D76773D85B1] }
+    let original = bitmap(e.factory, pixels, width, height, format) ?? { return false }
+    defer original.release()
+    let source = if w == width && h == height { original } else { scaler(e.factory, original, w, h, 1) ?? { return false } }
+    defer { if source.at != original.at { source.release() } }
+    e.put(source, w, h, [0x4BFE4E036FDDC324, 0x0FC98D76773D85B1], delay, quality, from, tags)
+}
+
+/// The encoder negotiates the closest format it supports and converts to it.
+fn Encoder.put(e: Encoder, source: win.Object, w: u32, h: u32, format: [u64; 2], delay: u16 = 0, quality: u32 = 0, from: Option<Source> = .None, tags: Vec<(str, str)> = []) -> bool needs { Imaging } {
+    let (at, properties) = (0u64, 0u64)
+    if Wic.frame(e.codec.method(10), e.codec.at, mut at, mut properties) != 0 { return false }
+    let bag = win.Object { at: properties }
+    defer { if properties != 0 { bag.release() } }
+    let frame = win.Object { at }
+    defer frame.release()
+    if !options(bag, quality) || frame.call(3, properties) != 0 { return false }
+    let depth = format
+    if frame.call(4, w.to_u64(), h.to_u64()) != 0 || Wic.format(frame.method(6), frame.at, mut depth) != 0 { return false }
+    if delay != 0 || tags.len() != 0 {
+        if frame.get(13, mut at) != 0 { return false }
+        let query = win.Object { at }
+        defer query.release()
+        if delay != 0 && Wic.set(query.method(7), query.at, win.wide("/grctlext/Delay"), [18, delay.to_u64(), 0]) != 0 { return false }
+        for (key, text) in tags {
+            let bytes = std.bytes.of_str("$text\0")
+            defer win.keep(bytes)
+            if Wic.set(query.method(7), query.at, win.wide(key), [30, Wic.bytes(bytes, 0, 0), 0]) != 0 { return false }
+        }
+    }
+    if from is .Some(s) && !inherit(frame, s, w, h) { return false }
+    frame.call(11, source.at) == 0 && frame.call(12) == 0
+}
+
+priv fn encode(stream: win.Object, format: [u64; 2], pic: win.Image, quality: u32 = 0, from: Option<Source> = .None, tags: Vec<(str, str)> = []) -> bool needs { Imaging } {
+    if format == WEBP {
+        let bytes = webp(pic, quality) ?? { return false }
+        let done = 0u32
+        return win.Ordinals.write(stream.method(4), stream.at, bytes, bytes.len().to_u32(), mut done) == 0 && done.to_u64() == bytes.len()
+    }
+    let encoder = Encoder.open(stream, format) ?? { return false }
+    defer encoder.close()
+    let (w, h) = (pic.w.to_u32(), pic.h.to_u32())
+    encoder.frame(pic.pixels, w, h, w, h, 0, if format == JPEG || format == JXR { quality } else { 0 }, from, tags) && encoder.codec.call(11) == 0
+}

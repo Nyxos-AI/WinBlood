@@ -1,0 +1,46 @@
+namespace image
+
+/// Turns the picture of a file clockwise by a quarter, or the first of several where the others can stay as they are. Nothing of the picture is lost.
+pub fn rotate(path: str, current: () -> bool) -> bool needs { Imaging } {
+    if heif_turned(win.file_bytes(path, 1 << 28) ?? []) is .Some(turned) {
+        let file = win.Pending.open(path) ?? { return false }
+        let ok = file.write(turned) && current()
+        return file.finish(ok, true)
+    }
+    let source = Source.open(path) ?? { return false }
+    let format = [0u64; 2]
+    let known = Wic.format(source.decoder.method(5), source.decoder.at, mut format) == 0
+    if known && (format == JPEG || format == TIFF) { source.close(); return rotate_tag(path, current) }
+    if !known || source.frames() != 1 { source.close(); return false }
+    let file = win.Pending.open(path) ?? { source.close(); return false }
+    let ok = source.turned(file.stream, format)
+    source.close()
+    file.finish(ok && current(), true)
+}
+
+/// What the file says about its picture.
+priv fn rotate_tag(path: str, current: () -> bool) -> bool needs { win.Sys, win.Ordinals } {
+    let store = win.property_store(path) ?? { return false }
+    let value = store.property_number(exif(274))
+    store.release()
+    let clockwise = [6u64, 7, 8, 5, 2, 3, 4, 1]
+    set_tag(path, 274, 18, clockwise[std.num.clamp(value, 1, 8) - 1], current)
+}
+
+/// As deep and in the same colors as before.
+priv fn Source.turned(s: Source, stream: win.Object, format: [u64; 2]) -> bool needs { Imaging } {
+    let at = 0u64
+    if s.decoder.ask(13, 0, mut at) != 0 { return false }
+    let frame = win.Object { at }
+    defer frame.release()
+    let upright = turned(s.factory, frame, orientation(frame)) ?? { return false }
+    defer upright.release()
+    let picture = turned(s.factory, upright, 1) ?? { return false }
+    defer picture.release()
+    let (w, h, depth) = (0u32, 0u32, [0u64; 2])
+    if Wic.size(picture.method(3), picture.at, mut w, mut h) != 0 || Wic.format(picture.method(4), picture.at, mut depth) != 0 { return false }
+    if format == WEBP { return encode(stream, format, pixels(picture, w, h) ?? { return false }) }
+    let encoder = Encoder.open(stream, format) ?? { return false }
+    defer encoder.close()
+    encoder.put(picture, w, h, depth, 0, if format == JXR { 100 } else { 0 }, .Some(s.clone())) && encoder.codec.call(11) == 0
+}

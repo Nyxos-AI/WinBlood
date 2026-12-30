@@ -1,0 +1,83 @@
+namespace image
+
+/// CF_DIBV5 on white, as many readers know no transparency, and a PNG that keeps it.
+pub fn copy(hwnd: u64, pic: win.Image, path: str = "") -> bool needs { Imaging } {
+    let n = pic.pixels.len() * 4
+    if pic.w < 1 || pic.h < 1 || n > std.u32.MAX.to_u64() || pic.w.to_u64() * pic.h.to_u64() != pic.pixels.len() { return false }
+    let dib = win.Sys.alloc(2, n + 124)
+    if dib == 0 { return false }
+    let png = 0u64
+    defer {
+        if dib != 0 { let _ = win.Sys.global_free(dib) }
+        if png != 0 { let _ = win.Sys.global_free(png) }
+    }
+    let at = win.Sys.global_lock(dib)
+    if at == 0 { return false }
+    // Top-down, 32 bits per pixel, BI_BITFIELDS, sRGB.
+    let header: [u32; 31] = [0; 31]
+    header[0] = 124
+    header[1] = pic.w.to_u32()
+    header[2] = std.u32.MAX - pic.h.to_u32() + 1
+    header[3] = 1 | (32 << 16)
+    header[4] = 3
+    header[5] = n.to_u32()
+    header[10] = 0xFF0000
+    header[11] = 0xFF00
+    header[12] = 0xFF
+    header[13] = 0xFF000000
+    header[14] = 0x73524742
+    let _ = Wic.write(at, header, 124)
+    if pic.pixels.all({ c => c >> 24 == 255 }) { let _ = Wic.write(at + 124, pic.pixels, n) }
+    else {
+        let _ = Wic.write(at + 124, [0xFF000000 | on_paper(c) for c in pic.pixels], n)
+        png = as_png(pic)
+    }
+    let _ = win.Sys.global_unlock(dib)
+    if !win.open_clipboard(hwnd) { return false }
+    defer { let _ = win.Sys.close_clipboard() }
+    if win.Sys.empty_clipboard() == 0 { return false }
+    let placed = path != "" && win.offer_files([path.clone()])
+    if png != 0 && win.Sys.set_clipboard(win.Sys.clipboard_format(win.wide("PNG")), png) != 0 { png = 0; placed = true }
+    if win.Sys.set_clipboard(17, dib) != 0 { dib = 0; placed = true }
+    placed
+}
+
+priv fn as_png(pic: win.Image) -> u64 needs { Imaging } {
+    let at = 0u64
+    if Wic.memory_stream(0, 0, mut at) != 0 { return 0 }
+    let stream = win.Object { at }
+    let ok = encode(stream, PNG, pic)
+    let result = Wic.memory(stream.at, mut at)
+    stream.release()
+    if result != 0 { return 0 }
+    if ok { return at }
+    let _ = win.Sys.global_free(at)
+    0
+}
+
+/// Reads a picture while it belongs to the clipboard. The returned pixels are independent.
+pub fn paste(hwnd: u64) -> Option<win.Image> needs { Imaging } {
+    let f = factory() ?? { return .None }
+    defer f.release()
+    if !win.open_clipboard(hwnd) { return .None }
+    defer { let _ = win.Sys.close_clipboard() }
+    let png = win.Sys.clipboard(win.Sys.clipboard_format(win.wide("PNG")))
+    if png != 0 { if read_png(f, png) is .Some(pic) { return .Some(pic) } }
+    let handle = win.Sys.clipboard(2)
+    if handle == 0 { return .None }
+    let at = 0u64
+    if Wic.from_bitmap(f.method(21), f.at, handle, 0, 2, mut at) != 0 { return .None }
+    let bitmap = win.Object { at }
+    defer bitmap.release()
+    decode(f, bitmap, 0)
+}
+
+priv fn read_png(f: win.Object, memory: u64) -> Option<win.Image> needs { Imaging } {
+    let n = win.Sys.global_size(memory)
+    if n == 0 || n > std.u32.MAX.to_u64() { return .None }
+    let address = win.Sys.global_lock(memory)
+    if address == 0 { return .None }
+    let at = Wic.input(address, n.to_u32())
+    let _ = win.Sys.global_unlock(memory)
+    from_stream(f, at, 0)
+}

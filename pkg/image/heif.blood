@@ -1,0 +1,114 @@
+namespace image
+
+priv fn big(b: [u8], at: u64, n: u64) -> u64 {
+    let v = 0u64
+    if n <= b.len && at <= b.len - n { for i in at..at + n { v = v << 8 | b[i].to_u64() } }
+    v
+}
+
+priv fn add(mut b: Vec<u8>, at: u64, n: u64, by: u64) {
+    let v = big(b, at, n) + by
+    for i in 0..n { b[at + i] = (v >> (n - 1 - i) * 8 & 255).to_u8() }
+}
+
+/// A box is four bytes of size, four of name, then its content.
+priv fn part(b: [u8], from: u64, to: u64, name: str) -> Option<(u64, u64)> {
+    let at = from
+    while at + 8 <= to {
+        let size = big(b, at, 4)
+        if size == 0 { size = to - at } else if size == 1 { size = big(b, at + 8, 8) }
+        if size < 8 || size > to - at { return .None }
+        if big(b, at + 4, 4) == big(std.bytes.of_str(name), 0, 4) { return .Some((at, at + size)) }
+        at += size
+    }
+    .None
+}
+
+/// A HEIC or AVIF file with its picture turned clockwise. The turn is a property beside the compressed picture, which stays as it is.
+fn heif_turned(move b: Vec<u8>) -> Option<Vec<u8>> {
+    let _ = part(b, 0, 8 + big(b, 0, 4), "ftyp")?
+    let (meta, end) = part(b, 0, b.len(), "meta")?
+    let (properties, _) = part(b, meta + 12, end, "iprp")?
+    let (list, last) = part(b, properties + 8, end, "ipco")?
+    let mirrored = part(b, list + 8, last, "imir").is_some()
+    let (at, turns) = (list + 8, 0u64)
+    while part(b, at, last, "irot") is .Some((_, next)) {
+        // The angle goes against the clock, and the mirror comes after it.
+        b[next - 1] = ((big(b, next - 1, 1) + if mirrored { 1 } else { 3 }) & 3).to_u8()
+        at = next
+        turns += 1
+    }
+    if turns != 0 { return .Some(move b) }
+    if mirrored || part(b, 0, b.len(), "moov").is_some() { return .None }
+
+    let (first, _) = part(b, meta + 12, end, "pitm")?
+    let picture = big(b, first + 12, if big(b, first + 8, 1) == 0 { 2 } else { 4 })
+    let turned: Vec<u64> = [picture]
+    if part(b, meta + 12, end, "iref") is .Some((refs, stop)) {
+        let id = if big(b, refs + 8, 1) == 0 { 2u64 } else { 4 }
+        for name in ["thmb", "auxl"] {
+            at = refs + 12
+            while part(b, at, stop, name) is .Some((from, next)) {
+                if big(b, from + 10 + id, id) == picture { turned.push(big(b, from + 8, id)) }
+                at = next
+            }
+        }
+    }
+
+    let (links, stop) = part(b, last, end, "ipma")?
+    let id = if big(b, links + 8, 1) == 0 { 2u64 } else { 4 }
+    let size = if big(b, links + 11, 1) & 1 == 0 { 1u64 } else { 2 }
+    let number = 1u64
+    at = list + 8
+    while at < last { at += std.num.max(big(b, at, 4), 8); number += 1 }
+    if number >= (64u64 << ((size - 1) * 8).to_u32()) { return .None }
+    let places: Vec<u64> = []
+    at = links + 16
+    for _ in 0..big(b, links + 12, 4) {
+        if at >= stop { return .None }
+        if turned.contains(big(b, at, id)) { places.push(at + id) }
+        at += id + 1 + big(b, at + id, 1) * size
+    }
+    let more = places.len() * size + 9
+    if places.is_empty() || !moved(mut b, meta, end, more) { return .None }
+    add(mut b, links, 4, more - 9)
+    for i in 0..places.len() {
+        let place = places[places.len() - 1 - i]
+        let after = place + 1 + big(b, place, 1) * size
+        add(mut b, place, 1, 1)
+        for k in 0..size { b.insert(after + k, if k + 1 == size { number.to_u8() } else { 0 }) ?? { return .None } }
+        // A reader that doesn't know this property may not show the picture at all.
+        b[after] = b[after] | 128
+    }
+    let added: [u8; 9] = [0, 0, 0, 9, 'i', 'r', 'o', 't', 3]
+    for i in 0..9 { b.insert(last + i, added[i]) ?? { return .None } }
+    add(mut b, list, 4, 9)
+    for box in [properties, meta] { add(mut b, box, 4, more) }
+    .Some(move b)
+}
+
+/// Tells where the pictures lie once the boxes before them have grown.
+priv fn moved(mut b: Vec<u8>, meta: u64, end: u64, by: u64) -> bool {
+    let (places, _) = part(b, meta + 12, end, "iloc") ?? { return false }
+    let version = big(b, places + 8, 1)
+    let sizes = big(b, places + 12, 2)
+    let (offset, length, base) = (sizes >> 12, sizes >> 8 & 15, sizes >> 4 & 15)
+    let index = if version == 0 { 0 } else { sizes & 15 }
+    let id = if version < 2 { 2u64 } else { 4 }
+    let at = places + 14 + id
+    for _ in 0..big(b, places + 14, id) {
+        let inside = version != 0 && big(b, at + id, 2) & 15 != 0
+        at += id + if version == 0 { 2 } else { 4 }
+        let start = big(b, at, base)
+        let shifts = !inside && start + big(b, at + base + 2 + index, offset) >= end
+        if shifts && base != 0 { add(mut b, at, base, by) }
+        let n = big(b, at + base, 2)
+        at += base + 2
+        for _ in 0..n {
+            if at + index + offset + length > end { return false }
+            if shifts && base == 0 { add(mut b, at + index, offset, by) }
+            at += index + offset + length
+        }
+    }
+    true
+}

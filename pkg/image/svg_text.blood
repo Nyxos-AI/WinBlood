@@ -1,0 +1,259 @@
+namespace image
+
+@derive(Copy, Eq)
+enum Side { Start, Middle, End }
+
+/// How text looks, as far as an element passes it on to those inside.
+struct Type { family: str = "", size: f32 = 16.0, weight: i32 = 400, slant: bool = false, apart: f32 = 0.0, side: Side = .Start, kept: bool = false, base: str = "", line: str = "" }
+
+/// Letters that follow each other, whose outlines get the place `slot` in the output.
+struct Piece { slot: u64, kind: u64, text: str, x: f32, y: f32 }
+
+/// The font of a type, so tall that its outlines are exact.
+@derive(Copy)
+struct Cut { kind: u64, font: u64, high: f32, low: f32, small: f32 }
+
+const EM: i32 = 2048
+
+/// Writes texts as outlines, since Direct2D draws none.
+struct Pen {
+    dc: u64
+    across: f32
+    down: f32
+    types: Vec<Type> = [Type {}]
+    cuts: Vec<Cut> = []
+    out: Vec<str> = []
+    x: f32 = 0.0
+    y: f32 = 0.0
+    /// Where the part began that `text-anchor` places, and what is in it.
+    start: f32 = 0.0
+    pieces: Vec<Piece> = []
+    /// Whether another space would be one too many.
+    spaced: bool = true
+    /// The x, y, dx and dy that are stated for the next letters, the last one first.
+    lists: Vec<Vec<f32>> = [[], [], [], []]
+}
+
+fn Pen.new(across: f32, down: f32) -> Pen needs { win.Sys } {
+    let dc = win.Sys.memory_dc(0)
+    // Without the ground behind the letters.
+    let _ = win.Sys.back_mode(dc, 1)
+    Pen { dc, across, down }
+}
+
+/// Starts an element of text.
+fn Pen.begin(mut p: Pen) {
+    p.x = 0.0
+    p.y = 0.0
+    p.start = 0.0
+    p.spaced = true
+    for i in 0..4 { p.lists[i].clear() }
+}
+
+fn Pen.close(p: Pen) needs { win.Sys } {
+    let _ = win.Sys.delete_dc(p.dc)
+    for cut in p.cuts { let _ = win.Sys.delete_object(cut.font) }
+}
+
+/// What a tag says about a property, in its style or else by itself.
+fn told(tag: str, name: str) -> str {
+    let value = win.attribute(tag, name)
+    for part in win.attribute(tag, "style").split(";") {
+        let colon = part.find(":") ?? { continue }
+        if part[0..colon].trim() == name { value = part[colon + 1..part.len()].trim().clone() }
+    }
+    win.unescape(value)
+}
+
+/// The type of an element inside one of type `t`, if it is another one.
+fn Type.inside(t: Type, tag: str, page: f32) -> Option<Type> {
+    if !(tag.contains("font") || tag.contains("text-") || tag.contains("spac") || tag.contains("baseline")) { return .None }
+    let own = t.clone()
+    own.line = ""
+    let short = told(tag, "font").replace("\"", "'")
+    let digit = for i in 0..short.len() { if short.byte(i) >= '0' && short.byte(i) <= '9' && (i == 0 || short.byte(i - 1) <= ' ') { break i } } else { short.len() }
+    let (words, rest) = (short[0..digit].clone(), short[digit..short.len()].clone())
+    // A weight in numbers comes before the size.
+    if rest.len() > 4 && rest.byte(3) == ' ' && rest.byte(4) >= '0' && rest.byte(4) <= '9' { words = "$words${rest[0..3]}"; rest = rest[4..rest.len()].clone() }
+    let gap = rest.find(" ") ?? rest.len()
+    let size = rest[0..rest[0..gap].find("/") ?? gap].clone()
+    if short != "" { own.weight = 400; own.slant = false }
+    for word in "$words ${told(tag, "font-weight")} ${told(tag, "font-style")}".split(" ") {
+        match word {
+            "" => {}
+            "normal" => {}
+            "bold" => own.weight = 700
+            "bolder" => own.weight = if own.weight < 400 { 400 } else if own.weight < 600 { 700 } else { 900 }
+            "lighter" => own.weight = if own.weight < 600 { 100 } else if own.weight < 800 { 400 } else { 700 }
+            "italic" | "oblique" => own.slant = true
+            _ => own.weight = std.num.clamp(std.num.parse_f64(word) ?? own.weight.to_f64(), 1.0, 1000.0).to_i32()
+        }
+    }
+    if told(tag, "font-weight") == "normal" { own.weight = 400 }
+    if told(tag, "font-style") == "normal" { own.slant = false }
+    if gap < rest.len() { own.family = rest[gap + 1..rest.len()].clone() }
+    let family = told(tag, "font-family")
+    if family != "" { own.family = family }
+    let own_size = told(tag, "font-size")
+    if own_size != "" { size = own_size }
+    let named: f32 = match size { "xx-small" => 9.0, "x-small" => 10.0, "small" => 13.0, "medium" => 16.0, "large" => 18.0, "x-large" => 24.0, "xx-large" => 32.0, _ => 0.0 }
+    own.size = if named > 0.0 { named } else { svg_measure(size, t.size, t.size) ?? t.size }
+    let apart = told(tag, "letter-spacing")
+    if apart != "" { own.apart = svg_measure(apart, own.size, page) ?? 0.0 }
+    match told(tag, "text-anchor") { "start" => own.side = .Start, "middle" => own.side = .Middle, "end" => own.side = .End, _ => {} }
+    match win.attribute(tag, "xml:space") { "preserve" => own.kept = true, "default" => own.kept = false, _ => {} }
+    let base = told(tag, "dominant-baseline")
+    if base == "" { base = told(tag, "alignment-baseline") }
+    let shift = told(tag, "baseline-shift")
+    if shift != "" { base = shift }
+    if base != "" { own.base = base }
+    own.line = told(tag, "text-decoration")
+    .Some(own)
+}
+
+/// The places and steps a text or a part of it states.
+fn Pen.step(mut p: Pen, tag: str, size: f32) {
+    for i in 0..4 {
+        let name: str = ["x", "y", "dx", "dy"][i]
+        let list = [svg_measure(part, size, if i % 2 == 0 { p.across } else { p.down }) ?? 0.0 for part in win.attribute(tag, name).replace(",", " ").split(" ") if part != ""]
+        if !list.is_empty() { p.lists[i] = [list[list.len() - 1 - k] for k in 0..list.len()] }
+    }
+}
+
+/// Text of type `kind` that comes next.
+fn Pen.write(mut p: Pen, text: str, kind: u64) needs { Imaging } {
+    let t = p.types[kind].clone()
+    let one = t.apart != 0.0
+    let piece = ""
+    for c in win.unescape(text).chars() {
+        let space = c is 32 | 9 | 10 | 13
+        if space && p.spaced && !t.kept { continue }
+        let moved = p.lists.any({ list => !list.is_empty() })
+        if (moved || one) && piece != "" { p.lay(move piece, kind); piece = "" }
+        if moved {
+            if (try p.lists[0].pop()) is .Ok(x) { p.place(); p.x = x; p.start = x }
+            if (try p.lists[1].pop()) is .Ok(y) { p.y = y }
+            p.x += p.lists[2].pop() ?? 0.0
+            p.y += p.lists[3].pop() ?? 0.0
+        }
+        p.spaced = space
+        std.text.push_scalar(mut piece, if space { 32 } else { c })
+    }
+    if piece != "" { p.lay(move piece, kind) }
+}
+
+priv fn Pen.lay(mut p: Pen, move text: str, kind: u64) needs { Imaging } {
+    let cut = p.cut(kind)
+    let t = p.types[kind].clone()
+    let wide = p.width(text, cut) * t.size / EM.to_f32() + t.apart
+    let y = p.y + t.size / EM.to_f32() * match t.base {
+        "middle" => cut.small / 2.0
+        "central" => (cut.high - cut.low) / 2.0
+        "hanging" => cut.high * 0.8
+        "text-before-edge" | "text-top" => cut.high
+        "text-after-edge" | "text-bottom" => -cut.low
+        "super" => -0.4 * EM.to_f32()
+        "sub" => 0.2 * EM.to_f32()
+        _ => -(svg_measure(t.base, t.size, t.size) ?? 0.0) * EM.to_f32() / t.size
+    }
+    p.pieces.push(Piece { slot: p.out.len(), kind, text, x: p.x, y })
+    p.out.push("")
+    p.x += wide
+}
+
+/// Draws what waits for its place, which depends on how wide all of it is.
+fn Pen.place(mut p: Pen) needs { Imaging } {
+    if p.pieces.is_empty() { return }
+    let end = p.x
+    let last = p.pieces[p.pieces.len() - 1].clone()
+    if p.spaced && !p.types[last.kind].kept { end = last.x + p.width(last.text.trim(), p.cut(last.kind)) * p.types[last.kind].size / EM.to_f32() }
+    let back = match p.types[p.pieces[0].kind].side { .Start => 0.0, .Middle => (end - p.start) / 2.0, .End => end - p.start }
+    for piece in p.pieces { p.out[piece.slot] = p.outline(piece, piece.x - back) }
+    p.pieces.clear()
+}
+
+/// The font of a type, the first of its families that is there.
+priv fn Pen.cut(mut p: Pen, kind: u64) -> Cut needs { Imaging } {
+    for cut in p.cuts { if cut.kind == kind { return cut } }
+    let t = p.types[kind].clone()
+    let font = 0u64
+    for family in "${t.family},Times New Roman".split(",") {
+        let name = family.replace("'", "").replace("\"", "").trim().clone()
+        name = match name.lower() { "sans-serif" | "system-ui" | "helvetica" => "Arial", "serif" => "Times New Roman", "monospace" => "Consolas", "cursive" => "Comic Sans MS", "fantasy" => "Impact", _ => name }
+        let form = win.log_font(name, EM)
+        form[4] = t.weight.to_u32()
+        if t.slant { form[5] += 1 }
+        if font != 0 { let _ = win.Sys.delete_object(font) }
+        font = win.Sys.create_font(form)
+        let _ = win.Sys.select(p.dc, font)
+        let face: [u16; 64] = [0; 64]
+        let _ = Wic.face(p.dc, 64, mut face)
+        if win.narrow(face).lower() == name.lower() { break }
+    }
+    let m: [i32; 20] = [0; 20]
+    let _ = Wic.font_metrics(p.dc, mut m)
+    let small = 0
+    for y in p.points("x").1 { small = std.num.max(small, m[1] - y) }
+    let cut = Cut { kind, font, high: m[1].to_f32(), low: m[2].to_f32(), small: small.to_f32() }
+    p.cuts.push(cut)
+    cut
+}
+
+/// How wide a text is in a font, which stays selected.
+priv fn Pen.width(p: Pen, text: str, cut: Cut) -> f32 needs { Imaging } {
+    let _ = win.Sys.select(p.dc, cut.font)
+    let at = win.NO_RECT
+    let units = win.wide(text)
+    let _ = win.Sys.draw_text(p.dc, units, units.len().to_i32() - 1, mut at, 0xD20)
+    at.right.to_f32()
+}
+
+/// The outlines of a text in the selected font: what each point is, its place across and down.
+priv fn Pen.points(p: Pen, text: str) -> (Vec<u8>, Vec<i32>, Vec<i32>) needs { Imaging } {
+    let units = win.wide(text)
+    let at = win.NO_RECT
+    let _ = Wic.begin_path(p.dc)
+    let _ = win.Sys.draw_text(p.dc, units, units.len().to_i32() - 1, mut at, 0x920)
+    let _ = Wic.end_path(p.dc)
+    let (none, no): (Vec<i32>, Vec<u8>) = ([], [])
+    let n = std.num.max(Wic.path(p.dc, mut none, mut no, 0), 0)
+    let (kinds, spots) = (Vec.filled(n.to_u64(), 0u8), Vec.filled(n.to_u64() * 2, 0i32))
+    if n > 0 { let _ = Wic.path(p.dc, mut spots, mut kinds, n) }
+    (move kinds, [spots[2 * i] for i in 0..n.to_u64()], [spots[2 * i + 1] for i in 0..n.to_u64()])
+}
+
+priv fn Pen.outline(mut p: Pen, piece: Piece, x: f32) -> str needs { Imaging } {
+    let t = p.types[piece.kind].clone()
+    let cut = p.cut(piece.kind)
+    let wide = p.width(piece.text, cut)
+    let (kinds, across, down) = p.points(piece.text)
+    let k = t.size / EM.to_f32()
+    let d = ""
+    for i in 0..kinds.len() {
+        let kind = kinds[i] & 6
+        // Of the three points of a curve only the first says so.
+        let curve = kind == 4 && i > 0 && kinds[i - 1] & 6 == 4 && kinds[i - 1] & 1 == 0
+        d.push(if kind == 6 { "M" } else if kind == 2 { "L" } else if curve { " " } else { "C" })
+        d.push("${x + across[i].to_f32() * k} ${piece.y + (down[i].to_f32() - cut.high) * k}")
+        if kinds[i] & 1 != 0 { d.push("Z") }
+    }
+    for (name, at) in [("underline", 0.1f32), ("line-through", -0.28f32)] {
+        if t.line.contains(name) { d.push("M$x ${piece.y + at * t.size}h${wide * k}v${0.06 * t.size}h${-wide * k}z") }
+    }
+    if d == "" { "" } else { "<path d=\"$d\"/>" }
+}
+
+/// A length in pixels, whose `em` and percentage are those given.
+fn svg_measure(text: str, em: f32, whole: f32) -> Option<f32> {
+    let s = text.trim()
+    let n = for i in 0..s.len() {
+        let c = s.byte(i)
+        let power = (c == 'e' || c == 'E') && i + 1 < s.len() && (s.byte(i + 1) == '-' || s.byte(i + 1) >= '0' && s.byte(i + 1) <= '9')
+        if !(c >= '0' && c <= '9' || c == '.' || c == '-' || c == '+' || power) { break i }
+    } else { s.len() }
+    let unit: f32 = match s[n..s.len()] {
+        "" | "px" => 1.0, "pt" => 4.0 / 3.0, "pc" => 16.0, "mm" => 96.0 / 25.4, "cm" => 96.0 / 2.54, "in" => 96.0
+        "em" | "rem" => em, "ex" => em / 2.0, "%" => whole / 100.0, _ => { return .None }
+    }
+    match try std.num.parse_f64(s[0..n]) { .Ok(v) => .Some(v.to_f32() * unit), .Err(_) => .None }
+}
