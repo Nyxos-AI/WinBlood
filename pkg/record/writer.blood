@@ -1,0 +1,167 @@
+namespace record
+
+/// Media Foundation uses 100-nanosecond units.
+pub const SECOND: u64 = 10000000
+
+@derive(Copy)
+pub struct Video {
+    width: i32
+    height: i32
+    fps: u32 = 30
+    /// Zero chooses a rate from the number of pixels.
+    bitrate: u32 = 0
+    /// Camera samples use NV12. Screen captures and decoded clips use RGB32.
+    nv12: Option<Yuv> = .None
+}
+
+pub struct Writer {
+    priv api: Foundation
+    priv sink: win.Object
+    priv path: str
+    priv pending: str
+    priv bytes: u32
+    priv frame_size: u64 = 0
+    priv video: u64 = 0
+    priv audio: Option<u64> = .None
+    priv rate: u64
+    priv block: u64
+}
+
+priv fn track(sink: win.Object, dest: win.Object, source: win.Object) -> Option<u64> needs { win.Sys, win.Ordinals } {
+    let index = 0u64
+    if sink.ask(3, dest.at, mut index) != 0 || sink.call(4, index, source.at, 0) != 0 { return .None }
+    .Some(index)
+}
+
+priv fn configure(api: Foundation, path: str, temp: str, file: u64, video: Option<Video>, sound: bool, audio: Audio) -> Option<Writer> needs { Recording } {
+    let at = 0u64
+    if Api.attributes(api.attributes, mut at, 1) != 0 { return .None }
+    let options = win.Object { at }
+    defer options.release()
+    let _ = set(options, [0x41B9822BA634A91C, 0xB0123664E44D94A4], 1)
+    if Api.sink(api.writer, win.wide(path), file, options.at, mut at) != 0 { return .None }
+    let sink = win.Object { at }
+    let ready = false
+    defer { if !ready { sink.release() } }
+    let out = Writer { api, sink, path: path.clone(), pending: temp.clone(), bytes: 0, rate: audio.rate.to_u64(), block: audio.bits.to_u64() / 4 }
+    if video is .Some(v) {
+        let dest = api.video(v, false) ?? { return .None }
+        defer dest.release()
+        let source = api.video(v, true) ?? { return .None }
+        defer source.release()
+        out.video = track(sink, dest, source) ?? { return .None }
+        if v.nv12.is_some() { out.frame_size = v.width.to_u64() << 32 | v.height.to_u64() }
+        else { out.bytes = v.width.to_u32() * v.height.to_u32() * 4 }
+    }
+    if sound {
+        let dest = api.audio(false, audio) ?? { return .None }
+        defer dest.release()
+        let source = api.audio(true, audio) ?? { return .None }
+        defer source.release()
+        out.audio = track(sink, dest, source)
+        if out.audio.is_none() { return .None }
+    }
+    ready = sink.call(5) == 0
+    if ready { .Some(move out) } else { .None }
+}
+
+/// On a COM thread. Use .mp4 with video or [[Format.extension]] for just sound.
+/// The output is a new file beside the requested one until [[Writer.finish]].
+pub fn Writer.open(path: str, video: Option<Video>, sound: bool = true, audio: Audio = Audio {}) -> Option<Writer> needs { Recording } {
+    if path == "" || video.is_none() && !sound { return .None }
+    if sound && !audio.valid() { return .None }
+    if video is .Some(v) {
+        if v.width < 2 || v.height < 2 || v.width % 2 != 0 || v.height % 2 != 0 || v.fps == 0 ||
+           v.width.to_u64() * v.height.to_u64() > std.u32.MAX.to_u64() / 4 { return .None }
+    }
+    let api = Foundation.start() ?? { return .None }
+    let pid = win.Sys.pid()
+    for i in 0..8 {
+        let ext = if video.is_none() { audio.format.extension() } else { "mp4" }
+        let temp = "$path.$pid.$i.$ext"
+        let at = 0u64
+        // MF_OPENMODE_FAIL_IF_EXIST. A supplied stream also prevents the writer itself from truncating a file.
+        if Api.file(api.file, 3, 1, 0, win.wide(temp), mut at) != 0 { continue }
+        let stream = win.Object { at }
+        let writer = configure(api, path, temp, at, video, sound, audio)
+        stream.release()
+        if writer.is_some() { return move writer }
+        let _ = win.Sys.delete_file(win.wide(temp))
+        break
+    }
+    api.close()
+    .None
+}
+
+priv fn Writer.write(w: Writer, track: u64, data: u64, length: u32, at: u64, duration: u64) -> bool needs { Recording } {
+    if data == 0 || length == 0 || duration == 0 { return false }
+    let ptr = 0u64
+    if Api.buffer(w.api.buffer, length, mut ptr) != 0 { return false }
+    let buffer = win.Object { at: ptr }
+    defer buffer.release()
+    if Api.lock(buffer.method(3), buffer.at, mut ptr, 0, 0) != 0 { return false }
+    let _ = win.Sys.transfer(ptr, data, length.to_u64())
+    if buffer.call(4) != 0 || buffer.call(6, length.to_u64()) != 0 { return false }
+    if Api.create(w.api.sample, mut ptr) != 0 { return false }
+    let sample = win.Object { at: ptr }
+    defer sample.release()
+    sample.call(42, buffer.at) == 0 && sample.call(36, at) == 0 && sample.call(38, duration) == 0 &&
+        w.sink.call(6, track, sample.at) == 0
+}
+
+/// One tightly packed top-down frame of opaque BGRA pixels. Both times are in ticks of [[SECOND]].
+pub fn Writer.frame(w: Writer, pixels: [u32], at: u64, duration: u64) -> bool needs { Recording } {
+    if w.bytes == 0 || pixels.len != w.bytes.to_u64() / 4 { return false }
+    w.write(w.video, Api.pixels(pixels, 0, 0), w.bytes, at, duration)
+}
+
+/// As [[Writer.frame]], from a DIB with at least width × height pixels. The pointer is borrowed synchronously.
+pub fn Writer.dib(w: Writer, address: u64, at: u64, duration: u64) -> bool needs { Recording, std.Unsafe } {
+    w.write(w.video, address, w.bytes, at, duration)
+}
+
+/// Submit a camera sample directly to the encoder. The capture clock can start long before the recording.
+pub fn Writer.capture(w: Writer, frame: Frame, at: u64, duration: u64) -> bool needs { Recording } {
+    let size = frame.video.width.to_u64() << 32 | frame.video.height.to_u64()
+    if w.frame_size != size || duration == 0 { return false }
+    let sample = frame.sample
+    sample.call(36, at) == 0 && sample.call(38, duration) == 0 && w.sink.call(6, w.video, sample.at) == 0
+}
+
+/// Interleaved 16-bit stereo PCM. Count frames across blocks to avoid accumulating rounding errors.
+pub fn Writer.sound(w: Writer, pcm: [i16], first: u64) -> bool needs { Recording } {
+    w.block == 4 && pcm.len <= std.u32.MAX.to_u64() / 2 && w.samples(Api.pcm(pcm, 0, 0), pcm.len * 2, first)
+}
+
+/// Interleaved little-endian stereo PCM in the requested bit depth, as returned by [[Input.packed]].
+pub fn Writer.packed(w: Writer, pcm: [u8], first: u64) -> bool needs { Recording } {
+    w.samples(Api.packed(pcm, 0, 0), pcm.len, first)
+}
+
+priv fn Writer.samples(w: Writer, data: u64, bytes: u64, first: u64) -> bool needs { Recording } {
+    let audio = w.audio ?? { return false }
+    if bytes == 0 || bytes % w.block != 0 || bytes > std.u32.MAX.to_u64() { return false }
+    let frames = bytes / w.block
+    if first > std.u64.MAX / SECOND - frames { return false }
+    let at = first * SECOND / w.rate
+    let end = (first + frames) * SECOND / w.rate
+    w.write(audio, data, bytes.to_u32(), at, end - at)
+}
+
+/// Returns the actual path. If the destination changed or the rename fails, keep the completed take beside it.
+pub fn Writer.finish(move w: Writer, replace: bool = false) -> Option<str> needs { Recording } {
+    let done = w.sink.call(11) == 0
+    w.sink.release()
+    w.api.close()
+    let temp = win.wide(w.pending)
+    if !done { let _ = win.Sys.delete_file(temp); return .None }
+    if win.Sys.move_file(temp, win.wide(w.path), if replace { 9 } else { 8 }) != 0 { .Some(w.path.clone()) }
+    else { .Some(w.pending.clone()) }
+}
+
+/// Discards only the unpublished take.
+pub fn Writer.discard(move w: Writer) needs { Recording } {
+    w.sink.release()
+    w.api.close()
+    let _ = win.Sys.delete_file(win.wide(w.pending))
+}

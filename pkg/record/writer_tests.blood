@@ -1,0 +1,163 @@
+namespace record
+
+test "invalid recording dimensions and empty streams do not create a file" {
+    provide { std.Unsafe } { provide { Api, win.Sys, win.Ordinals, std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("record")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("no.mp4")?
+        assert Writer.open(path, .None, false).is_none()
+        assert Writer.open(path, .None, true, Audio { rate: 0 }).is_none()
+        assert Writer.open(path, .Some(Video { width: 7, height: 36 })).is_none()
+        assert Writer.open(path, .Some(Video { width: 16, height: 0 })).is_none()
+        assert std.sys.Fs.list(dir.path())?.is_empty()
+    } }
+}
+
+test "75 CD sectors take one second in a lossless recording" {
+    provide { std.Unsafe } { provide { Api, win.Sys, win.Ordinals, std.sys.Host } {
+        let com = win.Apartment.new()
+        defer com.close()
+        let dir = std.r#test.TempDir.with_prefix("record")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("Track01.flac")?
+        let w = Writer.open(path, .None, true, Audio { rate: 44100, format: .Flac }) ?? { assert false; return }
+        let sector: [i16; 1176] = [0; 1176]
+        assert !w.sound(sector[0..1], 0) && !w.sound(sector, std.u64.MAX)
+        for i in 0..75 { assert w.sound(sector, i * 588) }
+        assert w.finish() == .Some(path.clone())
+        let c = Clip.open(path, 0, 2 * SECOND, false) ?? { assert false; return }
+        defer c.close()
+        let frames = 0u64
+        while true {
+            let part = c.read()
+            if part == .Done { break }
+            assert part != .Failed
+            if part == .Sound { frames += c.samples.len() / 2 }
+        }
+        assert frames >= 47998 && frames <= 48002
+    } }
+}
+
+test "packed stereo frames keep their duration in mono WAV and 24-bit FLAC" {
+    provide { std.Unsafe } { provide { Api, win.Sys, win.Ordinals, std.sys.Host } {
+        let com = win.Apartment.new()
+        defer com.close()
+        let dir = std.r#test.TempDir.with_prefix("record")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        for audio in [Audio { format: .Wave, rate: 16000, mono: true }, Audio { format: .Flac, bits: 24 }] {
+            let path = dir.join("Take.${audio.format.extension()}")?
+            let writer = Writer.open(path, .None, true, audio) ?? { assert false; return }
+            let frames = audio.rate.to_u64() / 50
+            let bytes = Vec.filled(frames * audio.bits.to_u64() / 4, 0u8)
+            assert !writer.packed(bytes[0..3], 0)
+            for i in 0..50 { assert writer.packed(bytes, i * frames) }
+            assert writer.finish() == .Some(path.clone())
+            if audio.mono {
+                let wav = std.sys.Fs.read(path)?
+                assert wav.len() >= 32000 && wav.len() < 33000
+                let fmt = 12u64
+                while fmt < 1000 && wav[fmt..fmt + 4] != [102, 109, 116, 32] { fmt += 1 }
+                assert fmt < 1000 && wav[fmt + 10] == 1
+            }
+            let clip = Clip.open(path, 0, 2 * SECOND, false) ?? { assert false; return }
+            defer clip.close()
+            let samples = 0u64
+            while true {
+                let part = clip.read()
+                if part == .Done { break }
+                assert part != .Failed
+                if part == .Sound { samples += clip.samples.len() }
+            }
+            assert samples >= 95996 && samples <= 96004
+        }
+    } }
+}
+
+test "publish one second of synthetic frames with and without a stereo track" {
+    provide { std.Unsafe } { provide { Api, win.Sys, win.Ordinals, std.sys.Host } {
+        let com = win.Apartment.new()
+        defer com.close()
+        let dir = std.r#test.TempDir.with_prefix("record")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        for with_audio in [false, true] {
+            let path = dir.join(if with_audio { "stereo.mp4" } else { "video.mp4" })?
+            // Both sides need padding in a decoder's 16 × 16 macroblocks.
+            let video = Video { width: 254, height: 126 }
+            let w = Writer.open(path, .Some(video), with_audio) ?? { assert false; return }
+            assert !(std.sys.Fs.exists(path)?)
+            let pic: Vec<u32> = [if y < 16002 { 0xFFFF0000u32 } else { 0xFF0000FFu32 } for y in 0..32004]
+            let silence: Vec<i16> = Vec.filled(3200, 0i16)
+            for i in 0..30u64 {
+                let t = i * SECOND / 30
+                assert w.frame(pic, t, (i + 1) * SECOND / 30 - t)
+                if with_audio { assert w.sound(silence, i * 1600) }
+            }
+            assert w.finish() == .Some(path.clone())
+            let bytes = std.sys.Fs.read(path)?
+            assert bytes.len() > 1024
+            assert bytes[4] == 102 && bytes[5] == 116 && bytes[6] == 121 && bytes[7] == 112
+            let clip = Clip.open(path, SECOND / 4, 3 * SECOND / 4) ?? { assert false; return }
+            defer clip.close()
+            let v = clip.video ?? { assert false; return }
+            assert v.width == video.width && v.height == video.height && clip.audio == with_audio
+            let target = dir.join(if with_audio { "cut-stereo.mp4" } else { "cut-video.mp4" })?
+            let cut = Writer.open(target, clip.video, clip.audio) ?? { assert false; return }
+            let (pictures, samples, last) = (0u64, 0u64, 0u64)
+            for _ in 0..256 {
+                match clip.read() {
+                    .Failed => { assert false; return }
+                    .Done => break
+                    .Skip => {}
+                    .Frame => {
+                        assert clip.pixels.len() == pic.len()
+                        let top = clip.pixels[1024]
+                        let bottom = clip.pixels[30000]
+                        assert (top >> 16) & 255 > 210 && bottom & 255 > 210
+                        assert clip.at >= last && clip.at + clip.ticks <= SECOND / 2
+                        assert cut.frame(clip.pixels, clip.at, clip.ticks)
+                        last = clip.at
+                        pictures += 1
+                    }
+                    .Sound => {
+                        assert cut.sound(clip.samples, clip.first)
+                        samples += clip.samples.len() / 2
+                    }
+                }
+            }
+            assert pictures >= 14 && pictures <= 16
+            assert if with_audio { samples >= 23980 && samples <= 24020 } else { samples == 0 }
+            assert clip.progress() == 1.0 && cut.finish() == .Some(target.clone())
+            let replay = Clip.open(target, 0, SECOND) ?? { assert false; return }
+            defer replay.close()
+            let end = 0u64
+            for _ in 0..256 {
+                let part = replay.read()
+                assert part != .Failed
+                if part == .Done { break }
+                if part == .Frame { end = replay.at + replay.ticks }
+            }
+            assert replay.audio == with_audio && end > SECOND * 45 / 100 && end < SECOND * 55 / 100
+            assert std.sys.Fs.read(path)? == bytes
+        }
+    } }
+}
+
+test "a recording never truncates an earlier take when cancelled or when a name is taken" {
+    provide { std.Unsafe } { provide { Api, win.Sys, win.Ordinals, std.sys.Host } {
+        let com = win.Apartment.new()
+        defer com.close()
+        let dir = std.r#test.TempDir.with_prefix("record")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("Sommer.m4a")?
+        std.sys.write_text(path, "old")?
+        let cancelled = Writer.open(path, .None) ?? { assert false; return }
+        cancelled.discard()
+        assert std.sys.Fs.list(dir.path())?.len() == 1
+        let w = Writer.open(path, .None) ?? { assert false; return }
+        let silence: Vec<i16> = Vec.filled(24000, 0i16)
+        assert w.sound(silence, 0)
+        let take = w.finish() ?? { assert false; return }
+        assert take != path && std.sys.Fs.read_text(path)? == "old"
+        assert std.sys.Fs.read(take)?.len() > 100
+    } }
+}

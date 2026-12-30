@@ -1,0 +1,122 @@
+namespace record
+
+/// Monotonic milliseconds. Paused intervals contribute no frames to either stream.
+@derive(Copy)
+pub struct Timing { start: u64 = 0, paused: u64 = 0 }
+
+pub fn Timing.elapsed(t: Timing, time: u64) -> u64 {
+    let end = if t.paused == 0 { time } else { t.paused }
+    end.saturating_sub(t.start)
+}
+
+pub fn Timing.pause(mut t: Timing, time: u64) {
+    if t.paused == 0 { t.paused = time }
+    else { t.start += time - t.paused; t.paused = 0 }
+}
+
+priv struct Track {
+    input: Option<Input> = .None
+    error: i32 = 0
+    samples: Vec<i16> = []
+}
+
+priv fn Track.close(mut t: Track) needs { win.Sys, win.Ordinals } {
+    if t.input.take() is .Some(input) { input.close() }
+    t.samples.clear()
+}
+
+priv fn Track.switch(mut t: Track, loopback: bool, paused: bool) -> bool needs { win.Sys, win.Ordinals, Sound } {
+    if t.input.is_some() { t.close(); return true }
+    let input = match Input.open(loopback) {
+        .Ok(input) => input
+        .Err(hr) => { t.error = hr; return false }
+    }
+    if paused { input.pause() }
+    t.error = 0
+    t.input = .Some(input)
+    true
+}
+
+priv fn Track.pause(mut t: Track, paused: bool) -> bool needs { win.Sys, win.Ordinals } {
+    if t.input is .Some(input) {
+        if paused { input.pause() } else if !input.resume() { t.close(); return false }
+    }
+    true
+}
+
+priv fn Track.read(mut t: Track) -> bool needs { win.Sys, win.Ordinals, Sound } {
+    if t.input is .Some(input) && !input.read(mut t.samples) {
+        t.close()
+        return false
+    }
+    true
+}
+
+priv fn Track.consume(mut t: Track, frames: u64) {
+    if t.samples.len() <= frames * 2 { t.samples.clear() }
+    else { t.samples = t.samples.slice(std.num.max(frames * 2, t.samples.len().saturating_sub(19200)), t.samples.len()) }
+}
+
+/// A video and optional audio from the microphone and system output.
+pub struct Movie {
+    writer: Writer
+    timing: Timing = Timing {}
+    audio: bool
+    unavailable: bool = false
+    priv mic: Track = Track {}
+    priv speakers: Track = Track {}
+    priv written: u64 = 0
+}
+
+pub fn Movie.open(path: str, video: Video, sound: bool = true) -> Option<Movie> needs { Recording } {
+    if sound && Writer.open(path, .Some(video)) is .Some(writer) { return .Some(Movie { writer, audio: true }) }
+    let writer = Writer.open(path, .Some(video), false) ?? { return .None }
+    .Some(Movie { writer, audio: false })
+}
+
+pub fn Movie.hearing(m: Movie, loopback: bool) -> bool {
+    if loopback { m.speakers.input.is_some() } else { m.mic.input.is_some() }
+}
+
+/// HRESULT of the last attempt to open this track, or zero if it did not fail.
+pub fn Movie.input_error(m: Movie, loopback: bool) -> i32 {
+    if loopback { m.speakers.error } else { m.mic.error }
+}
+
+pub fn Movie.switch(mut m: Movie, loopback: bool) -> bool needs { win.Sys, win.Ordinals, Sound } {
+    let paused = m.timing.paused != 0
+    let ok = m.audio && (if loopback { m.speakers.switch(true, paused) } else { m.mic.switch(false, paused) })
+    if !ok { m.unavailable = true }
+    ok
+}
+
+pub fn Movie.pause(mut m: Movie, time: u64) needs { win.Sys, win.Ordinals } {
+    m.timing.pause(time)
+    if !m.mic.pause(m.timing.paused != 0) { m.unavailable = true }
+    if !m.speakers.pause(m.timing.paused != 0) { m.unavailable = true }
+}
+
+/// Hold at most the last 60 ms while waiting for the two devices to deliver their packets.
+pub fn Movie.sound(mut m: Movie, elapsed: u64, flush: bool = false) -> bool needs { Recording, Sound } {
+    if !m.audio { return true }
+    if !m.mic.read() { m.unavailable = true }
+    if !m.speakers.read() { m.unavailable = true }
+    let goal = (if flush { elapsed } else { elapsed.saturating_sub(60) }) * 48
+    while m.written < goal {
+        let n = std.num.min(goal - m.written, 4800)
+        if n < 2400 && !flush { break }
+        let block = mix(m.mic.samples, m.speakers.samples, n)
+        if !m.writer.sound(block, m.written) { return false }
+        m.mic.consume(n)
+        m.speakers.consume(n)
+        m.written += n
+    }
+    true
+}
+
+pub fn Movie.finish(move m: Movie, time: u64, keep: bool = true) -> Option<str> needs { Recording, Sound } {
+    if keep { let _ = m.sound(m.timing.elapsed(time), true) }
+    m.mic.close()
+    m.speakers.close()
+    if keep { m.writer.finish() } else { m.writer.discard(); .None }
+}

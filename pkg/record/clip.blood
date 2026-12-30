@@ -1,0 +1,170 @@
+namespace record
+
+const VIDEO: u64 = 0xFFFFFFFC
+const AUDIO: u64 = 0xFFFFFFFD
+
+@derive(Copy, Eq)
+pub enum Sample { Frame, Sound, Skip, Done, Failed }
+
+/// Reads a time range, decoding only the requested tracks. Times are in ticks of [[SECOND]].
+pub struct Clip {
+    priv api: Foundation
+    priv reader: win.Object
+    priv from: u64
+    priv until: u64
+    priv picture: u64
+    priv sound: u64
+    priv flip: bool = false
+    priv stride: u64 = 0
+    priv rows: u64 = 0
+    video: Option<Video> = .None
+    audio: bool = false
+    /// The latest frame, top-down RGB32. The fourth byte is unused.
+    pixels: Vec<u32> = []
+    at: u64 = 0
+    ticks: u64 = 0
+    /// The latest block of interleaved stereo PCM, and its first sample frame in the clip.
+    samples: Vec<i16> = []
+    first: u64 = 0
+}
+
+/// On the first H.264 sample Windows can report the padded macroblocks in place of the visible frame.
+priv fn Clip.layout(mut c: Clip) -> bool needs { Recording } {
+    let at = 0u64
+    if c.reader.ask(6, VIDEO, mut at) != 0 { return false }
+    let kind = win.Object { at }
+    defer kind.release()
+    let (size, stride, rate) = (0u64, 0u64, 0u64)
+    if Api.get(kind.method(8), at, FRAME, mut size) != 0 { return false }
+    let (width, height) = (size >> 32, size & 0xFFFFFFFF)
+    if width == 0 || height == 0 || width * height > std.u32.MAX.to_u64() / 4 { return false }
+    let have = Api.get(kind.method(7), at, STRIDE, mut stride) == 0 && stride != 0
+    c.flip = !have || stride.to_i32() < 0
+    c.stride = if !have { width * 4 } else if c.flip { 0x100000000 - stride } else { stride }
+    c.rows = height
+    if c.stride < width * 4 || c.stride * height > std.u32.MAX.to_u64() { return false }
+    if c.video is .Some(v) {
+        let (w, h) = (v.width.to_u64(), v.height.to_u64())
+        return width >= w && width <= (w + 15) / 16 * 16 && height >= h && height <= (h + 15) / 16 * 16
+    }
+    let _ = Api.get(kind.method(8), at, RATE, mut rate)
+    let d = rate & 0xFFFFFFFF
+    let f = if d == 0 { 30u64 } else { ((rate >> 32) + d / 2) / d }
+    c.video = .Some(Video { width: width.to_i32(), height: height.to_i32(), fps: std.num.clamp(f, 1, 240).to_u32() })
+    true
+}
+
+/// The start is inclusive and the end exclusive. Requesting audio allows video with no soundtrack.
+pub fn Clip.open(path: str, from: u64, until: u64, video: bool = true, audio: bool = true) -> Option<Clip> needs { Recording } {
+    if path == "" || !video && !audio || from >= until || until > std.i64.MAX.to_u64() / 48000 { return .None }
+    let create = win.function("mfreadwrite.dll", "MFCreateSourceReaderFromURL")
+    if create == 0 { return .None }
+    let api = Foundation.start() ?? { return .None }
+    let ok = false
+    defer { if !ok { api.close() } }
+    let at = 0u64
+    if Api.attributes(api.attributes, mut at, 1) != 0 { return .None }
+    let options = win.Object { at }
+    defer options.release()
+    if video && !set(options, [0x42EECCF1FB394F3D, 0x1D68D545B8F9B3BB], 1) { return .None }
+    if Api.reader(create, win.wide(path), options.at, mut at) != 0 { return .None }
+    let reader = win.Object { at }
+    defer { if !ok { reader.release() } }
+    if reader.call(4, 0xFFFFFFFE, 0) != 0 { return .None }
+    let c = Clip { api, reader, from, until, picture: until, sound: until }
+    if video {
+        let desired = api.format(true, RGB32) ?? { return .None }
+        defer desired.release()
+        if reader.call(4, VIDEO, 1) != 0 || reader.call(7, VIDEO, 0, desired.at) != 0 || !c.layout() { return .None }
+        c.picture = from
+    }
+    if audio && reader.ask(6, AUDIO, mut at) == 0 {
+        win.Object { at }.release()
+        let pcm = api.audio(true) ?? { return .None }
+        defer pcm.release()
+        if reader.call(4, AUDIO, 1) != 0 || reader.call(7, AUDIO, 0, pcm.at) != 0 { return .None }
+        c.audio = true
+        c.sound = from
+    }
+    if !video && !c.audio { return .None }
+    if from != 0 && Api.seek(reader.method(8), reader.at, [0, 0], [20, from, 0]) != 0 { return .None }
+    ok = true
+    .Some(move c)
+}
+
+pub fn Clip.close(c: Clip) needs { Recording } {
+    c.reader.release()
+    c.api.close()
+}
+
+pub fn Clip.progress(c: Clip) -> f32 {
+    let done = std.num.max(c.from, std.num.min(c.picture, c.sound)) - c.from
+    done.to_f32() / (c.until - c.from).to_f32()
+}
+
+priv fn Clip.frame(mut c: Clip, data: u64, bytes: u64, time: i64, duration: u64) -> Sample needs { Api } {
+    let video = c.video ?? { return .Failed }
+    let (w, h) = (video.width.to_u64(), video.height.to_u64())
+    if bytes < c.stride * c.rows { return .Failed }
+    let start = std.num.max(time, c.from.to_i64()).to_u64()
+    let len = if duration == 0 { SECOND / video.fps.to_u64() } else { duration }
+    let end = std.num.min(c.until, std.num.max(0i64, time + std.num.min(c.until, len).to_i64()).to_u64())
+    c.picture = end
+    if start >= end { return .Skip }
+    if c.pixels.is_empty() { c.pixels = Vec.filled(w * h, 0u32) }
+    if c.flip || c.stride != w * 4 {
+        for y in 0..h {
+            let row = if c.flip { c.rows - y - 1 } else { y }
+            let _ = Api.read_pixels(mut c.pixels[y * w..(y + 1) * w], data + row * c.stride, w * 4)
+        }
+    } else { let _ = Api.read_pixels(mut c.pixels, data, w * h * 4) }
+    c.at = start - c.from
+    c.ticks = end - start
+    .Frame
+}
+
+priv fn Clip.pcm(mut c: Clip, data: u64, bytes: u64, time: i64) -> Sample needs { Api } {
+    if bytes % 4 != 0 { return .Failed }
+    let start = (time - c.from.to_i64()) * 48000 / SECOND.to_i64()
+    let count = (c.until - c.from) * 48000 / SECOND
+    let n = bytes / 4
+    let skip = if start < 0 { (-start).to_u64() } else { 0u64 }
+    let first = std.num.max(start, 0i64).to_u64()
+    if first >= count { c.sound = c.until; return .Skip }
+    if skip >= n { return .Skip }
+    let frames = std.num.min(n - skip, count - first)
+    c.first = first
+    c.samples = Vec.filled(frames * 2, 0i16)
+    let _ = Api.read_audio(mut c.samples, data + skip * 4, frames * 4)
+    c.sound = if first + frames == count { c.until } else { c.from + (first + frames) * SECOND / 48000 }
+    .Sound
+}
+
+/// Advance the earlier track by one sample. Skip means a stream tick, preroll or the end of one track.
+pub fn Clip.read(mut c: Clip) -> Sample needs { Recording } {
+    if c.picture >= c.until && c.sound >= c.until { return .Done }
+    let video = c.picture <= c.sound
+    let stream = if video { VIDEO } else { AUDIO }
+    let (flags, time, at) = (0u32, 0i64, 0u64)
+    let reader = c.reader
+    let hr = Api.sample(reader.method(9), reader.at, stream.to_u32(), 0, 0, mut flags, mut time, mut at)
+    let obj = win.Object { at }
+    defer { if obj.at != 0 { obj.release() } }
+    if hr < 0 || flags & 1 != 0 { return .Failed }
+    if flags & 0x20 != 0 && (!video || !c.layout()) { return .Failed }
+    if flags & 2 != 0 || time >= c.until.to_i64() {
+        if video { c.picture = c.until } else { c.sound = c.until }
+        return .Skip
+    }
+    if at == 0 { return .Skip }
+    if time < -SECOND.to_i64() { return .Skip }
+    let duration = 0u64
+    if video { let _ = obj.get(37, mut duration) }
+    if obj.get(41, mut at) != 0 { return .Failed }
+    let buffer = win.Object { at }
+    defer buffer.release()
+    let bytes = 0u64
+    if buffer.get(5, mut bytes) != 0 || Api.lock(buffer.method(3), buffer.at, mut at, 0, 0) != 0 { return .Failed }
+    defer { let _ = buffer.call(4) }
+    if video { c.frame(at, bytes, time, duration) } else { c.pcm(at, bytes, time) }
+}

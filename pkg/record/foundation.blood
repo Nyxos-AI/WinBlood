@@ -1,0 +1,99 @@
+namespace record
+
+pub bundle Recording = { Api, win.Sys, win.Ordinals }
+
+pub shareable extern service Api {
+    @indirect fn types(f: u64, @ptr subtype: [u64], flags: u32, options: u64, mut at: u64) -> i32;
+    fn pixels(@ptr bytes: [u32], source: u64, n: u64) -> u64 = "memmove";
+    fn pcm(@ptr bytes: [i16], source: u64, n: u64) -> u64 = "memmove";
+    fn packed(@ptr bytes: [u8], source: u64, n: u64) -> u64 = "memmove";
+    @indirect fn start(f: u64, version: u32, flags: u32) -> i32;
+    @indirect fn stop(f: u64) -> i32;
+    @indirect fn create(f: u64, mut at: u64) -> i32;
+    @indirect fn attributes(f: u64, mut at: u64, capacity: u32) -> i32;
+    @indirect fn set(f: u64, at: u64, @ptr key: [u64], value: u64) -> i32;
+    @indirect fn guid(f: u64, at: u64, @ptr key: [u64], @ptr value: [u64]) -> i32;
+    @indirect fn file(f: u64, access: u32, mode: u32, flags: u32, @ptr path: [u16], mut at: u64) -> i32;
+    @indirect fn sink(f: u64, @ptr url: [u16], stream: u64, attributes: u64, mut at: u64) -> i32;
+    @indirect fn buffer(f: u64, length: u32, mut at: u64) -> i32;
+    @indirect fn lock(f: u64, buffer: u64, mut at: u64, length: u64, used: u64) -> i32;
+    @indirect fn reader(f: u64, @ptr url: [u16], attributes: u64, mut at: u64) -> i32;
+    @indirect fn get(f: u64, at: u64, @ptr key: [u64], mut value: u64) -> i32;
+    @indirect fn seek(f: u64, at: u64, @ptr format: [u64], @ptr time: [u64]) -> i32;
+    @indirect fn sample(f: u64, at: u64, stream: u32, control: u32, actual: u64, mut flags: u32, mut time: i64, mut sample: u64) -> i32;
+    fn read_pixels(@ptr mut to: [u32], from: u64, bytes: u64) -> u64 = "memmove";
+    fn read_bytes(@ptr mut to: [u8], from: u64, bytes: u64) -> u64 = "memmove";
+    fn write_bytes(to: u64, @ptr from: [u8], bytes: u64) -> u64 = "memmove";
+    fn read_audio(@ptr mut to: [i16], from: u64, bytes: u64) -> u64 = "memmove";
+}
+
+/// Resolve Media Foundation when recording starts. The rest of the app works on systems without it.
+@derive(Copy)
+struct Foundation {
+    stop: u64
+    attributes: u64
+    type_of: u64
+    sample: u64
+    buffer: u64
+    file: u64
+    writer: u64
+}
+
+fn Foundation.start() -> Option<Foundation> needs { win.Sys, Api } {
+    let start = win.function("mfplat.dll", "MFStartup")
+    let api = Foundation {
+        stop: win.function("mfplat.dll", "MFShutdown")
+        attributes: win.function("mfplat.dll", "MFCreateAttributes")
+        type_of: win.function("mfplat.dll", "MFCreateMediaType")
+        sample: win.function("mfplat.dll", "MFCreateSample")
+        buffer: win.function("mfplat.dll", "MFCreateMemoryBuffer")
+        file: win.function("mfplat.dll", "MFCreateFile")
+        writer: win.function("mfreadwrite.dll", "MFCreateSinkWriterFromURL")
+    }
+    if start == 0 || api.stop == 0 || api.attributes == 0 || api.type_of == 0 || api.sample == 0 ||
+        api.buffer == 0 || api.file == 0 || api.writer == 0 || Api.start(start, 0x20070, 0) < 0 { return .None }
+    .Some(api)
+}
+
+fn Foundation.close(api: Foundation) needs { Api } { let _ = Api.stop(api.stop) }
+
+fn set(obj: win.Object, key: [u64; 2], value: u64, wide: bool = false) -> bool needs { win.Sys, Api } {
+    Api.set(obj.method(if wide { 22 } else { 21 }), obj.at, key, value) == 0
+}
+
+const FRAME: [u64; 2] = [0x4012D6B21652C33D, 0x7DA34908037234B8]
+const RATE: [u64; 2] = [0x4E443D2CC459A2E8, 0xB07B6C15E5FE32B1]
+const STRIDE: [u64; 2] = [0x45161E02644B4E48, 0xC69AD4A91CC0EBB0]
+const RGB32: u64 = 22
+const H264: u64 = 0x34363248
+const MATRIX: [u64; 2] = [0x4D252C753E23D450, 0x2723D17016B90EA0]
+const NOMINAL_RANGE: [u64; 2] = [0x4071B956C21B8EE5, 0x11AB5CDF5E32AF8D]
+
+fn Foundation.format(api: Foundation, video: bool, code: u64) -> Option<win.Object> needs { Recording } {
+    let at = 0u64
+    if Api.create(api.type_of, mut at) != 0 { return .None }
+    let obj = win.Object { at }
+    let method = obj.method(24)
+    let major = if video { 0x0010000073646976u64 } else { 0x0010000073647561u64 }
+    if Api.guid(method, at, [0x4687F8C948EBA18E, 0x8F6AF9C9740A11BF], [major, 0x719B3800AA000080]) == 0 &&
+       Api.guid(method, at, [0x471442E8F7E34C9A, 0xE5352CD729CB4BB7], [0x0010000000000000 | code, 0x719B3800AA000080]) == 0 { return .Some(obj) }
+    obj.release()
+    .None
+}
+
+fn Foundation.video(api: Foundation, v: Video, input: bool) -> Option<win.Object> needs { Recording } {
+    let obj = api.format(true, if !input { H264 } else if v.nv12.is_some() { NV12 } else { RGB32 }) ?? { return .None }
+    if v.nv12 is .Some(color) {
+        let _ = set(obj, MATRIX, if color.bt709 { 1 } else { 2 })
+        let _ = set(obj, NOMINAL_RANGE, if color.full { 1 } else { 2 })
+    }
+    let size = v.width.to_u64() << 32 | v.height.to_u64()
+    let rate = if v.bitrate != 0 { v.bitrate.to_u64() } else { std.num.clamp(v.width.to_u64() * v.height.to_u64() * 4, 1000000, 36000000) }
+    if set(obj, FRAME, size, true) && set(obj, RATE, v.fps.to_u64() << 32 | 1, true) &&
+       set(obj, [0x40278D0AC6376A1E, 0xB69BD30A9A6D45BE], 0x100000001, true) &&
+       set(obj, [0x4806E676E2724BB8, 0xCD4CB4EFD6A8B2B4], 2) &&
+       (if input { set(obj, STRIDE, v.width.to_u64() * (if v.nv12.is_some() { 1 } else { 4 })) }
+        else { set(obj, [0x4D9EFB0D20332624, 0x2E106C78F6CB0DBD], rate) }) { return .Some(obj) }
+    obj.release()
+    .None
+}

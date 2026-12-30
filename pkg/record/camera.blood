@@ -1,0 +1,254 @@
+namespace record
+
+pub bundle Capture = { win.Sys, win.Ordinals, Api, Sensor, std.Unsafe }
+
+pub shareable extern service Sensor {
+    @indirect fn devices(f: u64, options: u64, mut items: u64, mut count: u32) -> i32;
+    @indirect fn string(f: u64, at: u64, @ptr key: [u64], mut text: u64, mut length: u32) -> i32;
+    @indirect fn set_string(f: u64, at: u64, @ptr key: [u64], @ptr value: [u16]) -> i32;
+    @indirect fn source(f: u64, options: u64, mut at: u64) -> i32;
+    @indirect fn reader(f: u64, source: u64, options: u64, mut at: u64) -> i32;
+    @indirect fn kind(f: u64, at: u64, stream: u32, index: u32, mut kind: u64) -> i32;
+    @indirect fn subtype(f: u64, at: u64, @ptr key: [u64], @ptr mut out: [u64]) -> i32;
+    @indirect fn native(f: u64, at: u64, stream: u32, kind: u64, mut flags: u32) -> i32;
+    @indirect fn read(f: u64, at: u64, stream: u32, control: u32, actual: u64, flags: u64, time: u64, sample: u64) -> i32;
+    @c_symbol("record_ready") fn ready() -> std.ffi.CFn<fn(u64, i32, u32, u32, i64, u64) -> i32>;
+    @c_symbol("record_flushed") fn flushed() -> std.ffi.CFn<fn(u64, u32) -> i32>;
+    @c_symbol("record_camera_event") fn event() -> std.ffi.CFn<fn(u64, u32, u64) -> i32>;
+    @c_symbol("record_destroy") fn destroy() -> std.ffi.CFn<fn(u64) -> ()>;
+    fn wait(condition: u64, lock: u64, ms: u32, flags: u32) -> i32 = "SleepConditionVariableSRW";
+    fn wake(condition: u64) = "WakeConditionVariable";
+}
+
+const FAILED: i32 = -2147467259
+const LINK: [u64; 2] = [0x4F8A22BF58F0AAD8, 0x2F6E8C97C4D23DBB]
+const NV12: u64 = 0x3231564E
+
+priv fn camera_options(api: Foundation) -> Option<win.Object> needs { Recording } {
+    let at = 0u64
+    if Api.attributes(api.attributes, mut at, 2) != 0 { return .None }
+    let obj = win.Object { at }
+    if Api.guid(obj.method(24), at, [0x478F252AC60AC5FE, 0xD3CAF7A58FBCEFA0], [0x42D84AE78AC3587A, 0x0FF9EE13600AE099]) == 0 { return .Some(obj) }
+    obj.release()
+    .None
+}
+
+priv fn name_of(obj: win.Object, key: [u64; 2]) -> str needs { Capture } {
+    let (ptr, length) = (0u64, 0u32)
+    if Sensor.string(obj.method(13), obj.at, key, mut ptr, mut length) != 0 { return "" }
+    defer win.Sys.task_free(ptr)
+    win.text_at(ptr)
+}
+
+/// Connected video capture devices, without opening their streams.
+pub fn cameras() -> Vec<Device> needs { Capture } {
+    let api = Foundation.start() ?? { return [] }
+    defer api.close()
+    let options = camera_options(api) ?? { return [] }
+    defer options.release()
+    let list = win.function("mf.dll", "MFEnumDeviceSources")
+    let (items, count) = (0u64, 0u32)
+    if list == 0 || Sensor.devices(list, options.at, mut items, mut count) != 0 { return [] }
+    defer win.Sys.task_free(items)
+    let out: Vec<Device> = []
+    for i in 0..count.to_u64() {
+        let obj = win.Object { at: std.ffi.Ptr.from_raw<u64>(items).read_at(i) }
+        defer obj.release()
+        let id = name_of(obj, LINK)
+        if id != "" {
+            let name = name_of(obj, [0x4FA252F860D0E559, 0x01ECA834DBACCEBB])
+            out.push(Device { id, name, preferred: out.len() == 0 })
+        }
+    }
+    out
+}
+
+priv fn activate(api: Foundation, id: str, mut at: u64) -> i32 needs { Capture } {
+    let create = win.function("mf.dll", "MFCreateDeviceSource")
+    let options = camera_options(api) ?? { return FAILED }
+    defer options.release()
+    if create == 0 || Sensor.set_string(options.method(25), options.at, LINK, win.wide(id)) != 0 { return FAILED }
+    Sensor.source(create, options.at, mut at)
+}
+
+pub struct Camera {
+    priv api: Foundation
+    source: win.Object
+    priv reader: win.Object
+    priv callback: win.Object
+    priv pending: bool = false
+    priv video: Option<Video> = .None
+    /// How many lines the frames have. Decoders of JPEG fill up to whole blocks, 1080 to 1088.
+    priv lines: i32 = 0
+}
+
+/// Open on a COM thread and select a mode before reading.
+pub fn Camera.open(id: str) -> Result<Camera, i32> needs { Capture } {
+    let api = Foundation.start() ?? { return .Err(FAILED) }
+    let ok = false
+    defer { if !ok { api.close() } }
+    let create = win.function("mfreadwrite.dll", "MFCreateSourceReaderFromMediaSource")
+    let at = 0u64
+    if create == 0 || Api.attributes(api.attributes, mut at, 2) != 0 { return .Err(FAILED) }
+    let options = win.Object { at }
+    defer options.release()
+    let callback = receiver() ?? { return .Err(FAILED) }
+    defer { if !ok { callback.release() } }
+    if Api.set(options.method(27), at, [0x4C35BB431E3DBEAC, 0x65C9644464CD07B5], callback.at) != 0 { return .Err(FAILED) }
+    let _ = set(options, [0x4672B5370F81DA2C, 0xA30773B181A6B2A8], 1)
+    let status = activate(api, id, mut at)
+    if status < 0 { return .Err(status) }
+    let source = win.Object { at }
+    let opened = Sensor.reader(create, source.at, options.at, mut at)
+    if opened < 0 {
+        let _ = source.call(12)
+        source.release()
+        return .Err(opened)
+    }
+    ok = true
+    let reader = win.Object { at }
+    let _ = reader.call(4, 0xFFFFFFFE, 0)
+    let _ = reader.call(4, VIDEO, 1)
+    .Ok(Camera { api, source, reader, callback })
+}
+
+pub fn Camera.close(c: Camera) needs { Capture } {
+    if c.pending { let _ = c.reader.call(10, VIDEO) }
+    c.reader.release()
+    c.source.release()
+    c.callback.release()
+    c.api.close()
+}
+
+@derive(Copy)
+pub struct Mode { video: Video, index: u32, code: u32 }
+
+/// Digital video normally uses a luma range of 16–235 and a BT.601 or BT.709 matrix.
+@derive(Copy, Eq)
+pub struct Yuv { bt709: bool = false, full: bool = false }
+
+priv fn Camera.kind(c: Camera, index: u32) -> Option<win.Object> needs { Capture } {
+    let at = 0u64
+    if Sensor.kind(c.reader.method(5), c.reader.at, VIDEO.to_u32(), index, mut at) != 0 { return .None }
+    .Some(win.Object { at })
+}
+
+priv fn mode_of(kind: win.Object, index: u32) -> Option<Mode> needs { Capture } {
+    let (size, rate) = (0u64, 0u64)
+    let subtype: [u64; 2] = [0, 0]
+    if Api.get(kind.method(8), kind.at, FRAME, mut size) != 0 ||
+       Sensor.subtype(kind.method(10), kind.at, [0x471442E8F7E34C9A, 0xE5352CD729CB4BB7], mut subtype) != 0 { return .None }
+    let (width, height) = ((size >> 32).to_i32(), size.to_i32())
+    if width < 2 || height < 2 || width % 2 != 0 || height % 2 != 0 || width.to_u64() * height.to_u64() > std.u32.MAX.to_u64() / 4 { return .None }
+    let _ = Api.get(kind.method(8), kind.at, RATE, mut rate)
+    let den = rate & 0xFFFFFFFF
+    let fps = if den > 0 && rate >> 32 > 0 { std.num.max(1u32, (((rate >> 32) + den / 2) / den).to_u32()) } else { 30 }
+    let (matrix, range) = (0u64, 0u64)
+    let _ = Api.get(kind.method(7), kind.at, MATRIX, mut matrix)
+    let _ = Api.get(kind.method(7), kind.at, NOMINAL_RANGE, mut range)
+    let color = Yuv { bt709: matrix == 1 || matrix == 0 && height >= 720, full: range == 1 }
+    .Some(Mode { video: Video { width, height, fps, nv12: .Some(color) }, index, code: subtype[0].to_u32() })
+}
+
+pub fn Camera.modes(c: Camera) -> Vec<Mode> needs { Capture } {
+    let out: Vec<Mode> = []
+    for i in 0..4096 {
+        let kind = c.kind(i.to_u32()) ?? { break }
+        defer kind.release()
+        if mode_of(kind, i.to_u32()) is .Some(m) { out.push(m) }
+    }
+    out
+}
+
+/// Keep the camera's native sample when possible. Otherwise let Media Foundation decode to NV12.
+pub fn Camera.select(mut c: Camera, mode: Mode) -> bool needs { Capture } {
+    if c.pending { return false }
+    let kind = c.kind(mode.index) ?? { return false }
+    defer kind.release()
+    c.video = .None
+    if c.reader.cast([0x4116560E7B981CF0, 0xD7235F8999B07598]) is .Some(ex) {
+        defer ex.release()
+        let flags = 0u32
+        if Sensor.native(ex.method(13), ex.at, VIDEO.to_u32(), kind.at, mut flags) < 0 { return false }
+    } else if c.reader.call(7, VIDEO, 0, kind.at) != 0 { return false }
+    if mode.code.to_u64() == NV12 {
+        if c.reader.call(7, VIDEO, 0, kind.at) != 0 { return false }
+    } else {
+        let dest = c.api.format(true, NV12) ?? { return false }
+        defer dest.release()
+        if c.reader.call(7, VIDEO, 0, dest.at) != 0 { return false }
+    }
+    let at = 0u64
+    if c.reader.ask(6, VIDEO, mut at) != 0 { return false }
+    let actual = win.Object { at }
+    defer actual.release()
+    let m = mode_of(actual, mode.index) ?? { return false }
+    if m.code.to_u64() != NV12 || m.video.width != mode.video.width || m.video.height < mode.video.height { return false }
+    c.lines = m.video.height
+    c.video = .Some(Video { height: mode.video.height, ..m.video })
+    true
+}
+
+pub struct Frame { sample: win.Object, video: Video, time: i64 }
+
+/// The timeout leaves the read in flight. Release each returned frame with [[Frame.close]].
+pub fn Camera.next(mut c: Camera, timeout: u32) -> Result<Option<Frame>, i32> needs { Capture } {
+    let video = c.video ?? { return .Err(FAILED) }
+    if !c.pending {
+        let status = Sensor.read(c.reader.method(9), c.reader.at, VIDEO.to_u32(), 0, 0, 0, 0, 0)
+        if status < 0 { return .Err(status) }
+        c.pending = true
+    }
+    let got = receive(c.callback, timeout)
+    if !got.ready { return .Ok(.None) }
+    c.pending = false
+    let sample = win.Object { at: got.sample }
+    if got.status < 0 {
+        if got.sample != 0 { sample.release() }
+        return .Err(got.status)
+    }
+    if got.sample == 0 { return .Ok(.None) }
+    let frame = Frame { sample, video, time: got.time }
+    if c.lines > video.height { frame.trim(c.lines) }
+    .Ok(.Some(frame))
+}
+
+/// Moves the chroma up below the lines that belong to the picture.
+fn Frame.trim(f: Frame, lines: i32) needs { Recording } {
+    let p = f.lock() ?? { return }
+    let (row, seen) = (p.width.to_u64(), p.height.to_u64())
+    let _ = win.Sys.transfer(p.data + row * seen, p.data + row * lines.to_u64(), row * seen / 2)
+    let _ = p.buffer.call(6, row * seen * 3 / 2)
+    p.unlock()
+}
+
+pub fn Frame.close(f: Frame) needs { win.Sys, win.Ordinals } { f.sample.release() }
+
+pub struct Planes { priv buffer: win.Object, data: u64, width: i32, height: i32, color: Yuv }
+
+/// A picture in memory of the caller.
+pub fn Planes.at(data: u64, width: i32, height: i32, color: Yuv) -> Planes { Planes { buffer: win.Object { at: 0 }, data, width, height, color } }
+
+/// Copies from a row on, as much as fits. The rows of the colours follow those of the light.
+pub fn Planes.read(p: Planes, row: u64, mut to: [u8]) needs { Api } { let _ = Api.read_bytes(mut to, p.data + row * p.width.to_u64(), to.len()) }
+pub fn Planes.write(p: Planes, row: u64, from: [u8]) needs { Api } { let _ = Api.write_bytes(p.data + row * p.width.to_u64(), from, from.len()) }
+
+/// Borrow tightly packed luma followed by interleaved chroma until [[Planes.unlock]].
+pub fn Frame.lock(f: Frame) -> Option<Planes> needs { Recording } {
+    let color = f.video.nv12 ?? { return .None }
+    let (at, length, data) = (0u64, 0u64, 0u64)
+    if f.sample.get(41, mut at) != 0 { return .None }
+    let buffer = win.Object { at }
+    let (width, height) = (f.video.width, f.video.height)
+    if buffer.get(5, mut length) != 0 || length < width.to_u64() * height.to_u64() * 3 / 2 ||
+       Api.lock(buffer.method(3), buffer.at, mut data, 0, 0) != 0 {
+        buffer.release()
+        return .None
+    }
+    .Some(Planes { buffer, data, width, height, color })
+}
+
+pub fn Planes.unlock(p: Planes) needs { win.Sys, win.Ordinals } {
+    let _ = p.buffer.call(4)
+    p.buffer.release()
+}

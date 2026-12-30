@@ -1,0 +1,162 @@
+namespace record
+
+/// A microphone or an output device's loopback stream. Open, drain and close on the same COM thread.
+pub struct Input { priv client: win.Object, priv capture: win.Object, priv block: u64 }
+
+pub shareable extern service Sound {
+    @indirect fn endpoint(f: u64, devices: u64, direction: u32, role: u32, mut at: u64) -> i32;
+    @indirect fn activate(f: u64, device: u64, @ptr iid: [u64], context: u32, parameters: u64, mut at: u64) -> i32;
+    @indirect fn init(f: u64, client: u64, mode: u32, flags: u32, duration: u64, interval: u64, @ptr format: [u16], session: u64) -> i32;
+    @indirect fn packet(f: u64, capture: u64, mut data: u64, mut frames: u32, mut flags: u32, clock: u64, time: u64) -> i32;
+    fn copy(@ptr mut to: [i16], from: u64, bytes: u64) -> u64 = "memmove";
+    fn bytes(@ptr mut to: [u8], from: u64, bytes: u64) -> u64 = "memmove";
+}
+
+fn Audio.pcm(a: Audio) -> [u16; 20] {
+    let block = a.bits / 4
+    let bytes = a.rate * block
+    // WAVEFORMATEXTENSIBLE spells out the stereo speaker mask and the PCM subtype for 24-bit capture.
+    let extended = a.bits > 16
+    [if extended { 0xFFFE } else { 1 }, 2, a.rate.to_u16(), 0, bytes.to_u16(), (bytes >> 16).to_u16(),
+     block.to_u16(), a.bits.to_u16(), if extended { 22 } else { 0 }, a.bits.to_u16(), 3, 0,
+     1, 0, 0, 16, 0x80, 0xAA00, 0x3800, 0x719B]
+}
+
+priv fn enumerator() -> Option<win.Object> needs { win.Sys } {
+    win.Object.new([0x467CE52FBCDE0395, 0x2E69919257C43D8E], [0x4F359614A95664D2, 0xE61736B68DDE46A7])
+}
+
+pub struct Device { id: str, name: str, preferred: bool }
+
+priv fn identifier(device: win.Object) -> str needs { win.Sys, win.Ordinals } {
+    let at = 0u64
+    if device.get(5, mut at) != 0 { return "" }
+    defer win.Sys.task_free(at)
+    win.text_at(at)
+}
+
+/// Enumerate active Core Audio endpoints without starting a capture stream.
+pub fn devices(loopback: bool = false) -> Vec<Device> needs { win.Sys, win.Ordinals, Sound } {
+    let result: Vec<Device> = []
+    let all = enumerator() ?? { return result }
+    defer all.release()
+    let flow = if loopback { 0u32 } else { 1u32 }
+    let at = 0u64
+    let default_id = ""
+    if Sound.endpoint(all.method(4), all.at, flow, 0, mut at) == 0 {
+        let endpoint = win.Object { at }
+        default_id = identifier(endpoint)
+        endpoint.release()
+    }
+    if Sound.endpoint(all.method(3), all.at, flow, 1, mut at) != 0 { return result }
+    let list = win.Object { at }
+    defer list.release()
+    let count = 0u64
+    if list.get(3, mut count) != 0 { return result }
+    for i in 0..count {
+        if list.ask(4, i, mut at) != 0 { continue }
+        let endpoint = win.Object { at }
+        defer endpoint.release()
+        let id = identifier(endpoint)
+        if id == "" || endpoint.ask(4, 0, mut at) != 0 { continue }
+        let props = win.Object { at }
+        defer props.release()
+        let name = props.property_text([0x4EFDDF1CA45C254E, 0xE050A846D1672080, 14])
+        result.push(Device { preferred: id == default_id, id, name })
+    }
+    result
+}
+
+/// The endpoint with this ID, else the default one for that direction.
+priv fn find(devices: win.Object, loopback: bool, device: str) -> Option<win.Object> needs { win.Sys, win.Ordinals, Sound } {
+    let at = 0u64
+    let id = win.wide(device)
+    defer win.keep(id)
+    let hr = if device == "" { Sound.endpoint(devices.method(4), devices.at, if loopback { 0 } else { 1 }, 0, mut at) }
+        else { devices.ask(5, win.Sys.address(id, 0, 0), mut at) }
+    if hr == 0 { .Some(win.Object { at }) } else { .None }
+}
+
+/// If no endpoint ID is specified, use the default device for that direction.
+/// In shared mode Windows mixes channels and resamples to the writer's input format.
+/// The error is 0x80070490 without a device and 0x80070005 if the user keeps apps from the microphone.
+pub fn Input.open(loopback: bool, device: str = "", audio: Audio = Audio {}) -> Result<Input, i32> needs { win.Sys, win.Ordinals, Sound } {
+    if !audio.valid() { return .Err(0x80070057u32.to_i32()) }
+    let missing = 0x80070490u32.to_i32()
+    let devices = enumerator() ?? { return .Err(missing) }
+    defer devices.release()
+    let endpoint = find(devices, loopback, device) ?? { return .Err(missing) }
+    defer endpoint.release()
+    let at = 0u64
+    let hr = Sound.activate(endpoint.method(3), endpoint.at, [0x4C32DBFA1CB9AD4C, 0xB203A768F5C278B1], 0x17, 0, mut at)
+    if hr != 0 { return .Err(hr) }
+    let client = win.Object { at }
+    let flags: u32 = if loopback { 0x88020000 } else { 0x88000000 }
+    hr = Sound.init(client.method(3), at, 0, flags, 2000000, 0, audio.pcm(), 0)
+    if hr == 0 { hr = win.Ordinals.cast(client.method(14), client.at, [0x48A0E71EC8ADBD64, 0x17D35C395C18DEA4], mut at) }
+    if hr != 0 { client.release(); return .Err(hr) }
+    let input = Input { client, capture: win.Object { at }, block: audio.bits.to_u64() / 4 }
+    hr = client.call(10)
+    if hr != 0 { input.close(); return .Err(hr) }
+    .Ok(input)
+}
+
+pub fn Input.pause(s: Input) needs { win.Sys, win.Ordinals } {
+    let _ = s.client.call(11)
+    let _ = s.client.call(12)
+}
+
+pub fn Input.resume(s: Input) -> bool needs { win.Sys, win.Ordinals } { s.client.call(10) >= 0 }
+
+pub fn Input.close(s: Input) needs { win.Sys, win.Ordinals } {
+    let _ = s.client.call(11)
+    s.capture.release()
+    s.client.release()
+}
+
+/// Appends all available 16-bit stereo samples. A quiet loopback device can return no packets.
+/// A false result means that the device has gone away or a call failed.
+pub fn Input.read(s: Input, mut pcm: Vec<i16>) -> bool needs { win.Sys, win.Ordinals, Sound } {
+    if s.block != 4 { return false }
+    s.packets({ data, size =>
+        let samples = Vec.filled(size / 2, 0i16)
+        if data != 0 { let _ = Sound.copy(mut samples, data, size) }
+        pcm.append_copy(samples)
+    })
+}
+
+/// Like [[Input.read]], with the original 16 or 24 bits of each sample.
+pub fn Input.packed(s: Input, mut pcm: Vec<u8>) -> bool needs { win.Sys, win.Ordinals, Sound } {
+    s.packets({ data, size =>
+        let bytes = Vec.filled(size, 0u8)
+        if data != 0 { let _ = Sound.bytes(mut bytes, data, size) }
+        pcm.append_copy(bytes)
+    })
+}
+
+priv fn Input.packets(s: Input, append: (u64, u64) -> ()) -> bool needs { win.Sys, win.Ordinals, Sound } {
+    let stream = s.capture
+    while true {
+        let available = 0u64
+        if stream.get(5, mut available) != 0 { return false }
+        if available == 0 { return true }
+        let (data, frames, flags) = (0u64, 0u32, 0u32)
+        let hr = Sound.packet(stream.method(3), stream.at, mut data, mut frames, mut flags, 0, 0)
+        if hr < 0 { return false }
+        if frames == 0 { return true }
+        append(if flags & 2 == 0 { data } else { 0 }, frames.to_u64() * s.block)
+        if stream.call(4, frames.to_u64()) != 0 { return false }
+    }
+    true
+}
+
+/// Mixes corresponding samples with saturation. Missing packets count as silence.
+pub fn mix(a: [i16], b: [i16], frames: u64) -> Vec<i16> {
+    let out = Vec.filled(frames * 2, 0i16)
+    for i in 0..std.num.min(out.len(), std.num.max(a.len, b.len)) {
+        let left = if i < a.len { a[i].to_i32() } else { 0i32 }
+        let right = if i < b.len { b[i].to_i32() } else { 0i32 }
+        out[i] = std.num.clamp(left + right, -32768, 32767).to_i16()
+    }
+    out
+}

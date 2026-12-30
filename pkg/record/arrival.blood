@@ -1,0 +1,61 @@
+/// One outstanding read lets the capture thread check for commands even if the device stalls.
+namespace record
+
+@repr(C) @derive(Copy)
+struct Delivery {
+    ready: bool = false
+    status: i32 = 0
+    sample: u64 = 0
+    time: i64 = 0
+}
+
+fn receiver() -> Option<win.Object> needs { Capture } {
+    // The lock and condition variable live until the last outstanding callback returns.
+    let block = win.Sys.alloc(0x40, 16 + std.mem.size_of<Delivery>())
+    if block == 0 { return .None }
+    let sink = win.handler([0x4D82FA1DDEEC8D99, 0x67489469892CC284], block,
+        [Sensor.ready().raw(), Sensor.flushed().raw(), Sensor.event().raw()], Sensor.destroy().raw())
+    if sink.is_none() { let _ = win.Sys.global_free(block) }
+    sink
+}
+
+@c_fn("record_ready")
+pub fn ready(at: u64, status: i32, _stream: u32, flags: u32, time: i64, sample: u64) -> i32 {
+    provide { std.Unsafe } { provide { win.Sys, win.Ordinals, Sensor } {
+        let block = win.context(at)
+        if sample != 0 { let _ = win.Object { at: sample }.call(1) }
+        win.Sys.lock(block)
+        let slot = std.ffi.MutPtr.from_raw<Delivery>(block + 16)
+        let result = if status < 0 { status } else if flags & 3 != 0 { FAILED } else { 0 }
+        slot.write(Delivery { ready: true, status: result, sample, time })
+        Sensor.wake(block + 8)
+        win.Sys.unlock(block)
+    } }
+    0
+}
+
+@c_fn("record_flushed")
+pub fn flushed(_at: u64, _stream: u32) -> i32 { 0 }
+
+@c_fn("record_camera_event")
+pub fn camera_event(_at: u64, _stream: u32, _event: u64) -> i32 { 0 }
+
+@c_fn("record_destroy")
+pub fn destroy(block: u64) {
+    provide { std.Unsafe } { provide { win.Sys, win.Ordinals } {
+        let got = std.ffi.Ptr.from_raw<Delivery>(block + 16).read()
+        if got.sample != 0 { win.Object { at: got.sample }.release() }
+        let _ = win.Sys.global_free(block)
+    } }
+}
+
+fn receive(callback: win.Object, timeout: u32) -> Delivery needs { Capture } {
+    let block = win.context(callback.at)
+    let slot = std.ffi.MutPtr.from_raw<Delivery>(block + 16)
+    win.Sys.lock(block)
+    if timeout != 0 && !slot.read().ready { let _ = Sensor.wait(block + 8, block, timeout, 0) }
+    let result = slot.read()
+    if result.ready { slot.write(Delivery {}) }
+    win.Sys.unlock(block)
+    result
+}

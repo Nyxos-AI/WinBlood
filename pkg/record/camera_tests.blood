@@ -1,0 +1,67 @@
+namespace record
+
+test "the reader keeps a sample across a timeout and the encoder accepts its NV12 planes, without the lines that fill up blocks" {
+    provide { std.Unsafe } { provide { Api, Sensor, win.Sys, win.Ordinals, std.sys.Host } {
+        let com = win.Apartment.new()
+        defer com.close()
+        let dir = std.r#test.TempDir.with_prefix("record")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("camera.mp4")?
+        let api = Foundation.start() ?? { assert false; return }
+        defer api.close()
+        let receiver = receiver() ?? { assert false; return }
+        defer receiver.release()
+        let color = Yuv { bt709: true, full: true }
+        let video = Video { width: 160, height: 90, nv12: .Some(color) }
+        let kind = api.video(video, true) ?? { assert false; return }
+        defer kind.release()
+        assert set(kind, RATE, 30000u64 << 32 | 1001, true)
+        let mode = mode_of(kind, 2) ?? { assert false; return }
+        assert mode.video.nv12 == .Some(color)
+        assert mode.video.fps == 30 && mode.video.width == 160 && mode.video.height == 90 && mode.code.to_u64() == NV12
+        let w = Writer.open(path, .Some(video), false) ?? { assert false; return }
+        for i in 0..8 {
+            // Every other one filled up to whole blocks, as from JPEG.
+            let lines = if i % 2 == 0 { 90u64 } else { 96u64 }
+            let bytes = 240 * lines
+            let pixels: Vec<u8> = [if n < 7200 { 235u8 } else if n < 14400 { 16u8 } else if n < 160 * lines { 77u8 } else { 128u8 } for n in 0..bytes]
+            let at = 0u64
+            assert Api.buffer(api.buffer, bytes.to_u32(), mut at) == 0
+            let buffer = win.Object { at }
+            defer buffer.release()
+            assert Api.lock(buffer.method(3), buffer.at, mut at, 0, 0) == 0
+            let _ = win.Sys.transfer(at, Api.packed(pixels, 0, 0), bytes)
+            assert buffer.call(4) == 0 && buffer.call(6, bytes) == 0
+            assert Api.create(api.sample, mut at) == 0
+            let sample = win.Object { at }
+            assert sample.call(42, buffer.at) == 0
+            assert !receive(receiver, 0).ready
+            assert ready(receiver.at, 0, 0, 0, (i + 45).to_i64(), sample.at) == 0
+            sample.release()
+            let got = receive(receiver, 10)
+            assert got.ready && got.status == 0 && got.time == (i + 45).to_i64()
+            let frame = Frame { sample: win.Object { at: got.sample }, video, time: got.time }
+            defer frame.close()
+            if lines > 90 { frame.trim(lines.to_i32()) }
+            let planes = frame.lock() ?? { assert false; return }
+            let data = std.ffi.Ptr.from_raw<u8>(planes.data)
+            assert data.read_at(7200) == 16 && data.read_at(14400) == 128 && data.read_at(21599) == 128
+            planes.unlock()
+            assert w.capture(frame, i * SECOND / 30, SECOND / 30)
+        }
+        assert w.finish() == .Some(path.clone())
+        let replay = Clip.open(path, 0, SECOND) ?? { assert false; return }
+        defer replay.close()
+        let n = 0u64
+        for _ in 0..32 {
+            let part = replay.read()
+            if part == .Done { break }
+            assert part != .Failed
+            if part == .Frame {
+                assert replay.pixels[512] & 255 > 210 && replay.pixels[12900] & 255 < 35
+                n += 1
+            }
+        }
+        assert n == 8
+    } }
+}

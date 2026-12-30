@@ -1,0 +1,61 @@
+namespace record
+
+/// All positions are milliseconds in the original file. The right edge is exclusive.
+@derive(Copy)
+pub struct Trim {
+    left: u64 = 0
+    right: u64 = 0
+    duration: u64 = 0
+    anchor: u64 = 0
+}
+
+pub fn Trim.active(t: Trim) -> bool { t.duration != 0 }
+
+/// Keep at least one frame and return the time to show while dragging.
+pub fn Trim.adjust(mut t: Trim, right: bool, value: i64) -> u64 {
+    let n = std.num.max(value, 0i64).to_u64()
+    let gap = std.num.min(t.duration, 34u64)
+    if right {
+        t.right = std.num.clamp(n, t.left + gap, t.duration)
+        t.right - std.num.min(t.right, 1)
+    } else {
+        t.left = std.num.min(n, t.right.saturating_sub(gap))
+        t.left
+    }
+}
+
+pub fn Trim.clip(t: Trim, path: str) -> Option<Clip> needs { Recording } {
+    if t.left >= t.right || t.right > t.duration || t.right > std.u64.MAX / 10000 { return .None }
+    Clip.open(path, t.left * 10000, t.right * 10000)
+}
+
+/// Pass the result of [[Clip.read]] to the encoder, keeping audio and video on the same timeline.
+pub fn Clip.send(c: Clip, part: Sample, writer: Writer) -> bool needs { Recording } {
+    match part {
+        .Frame => writer.frame(c.pixels, c.at, c.ticks)
+        .Sound => writer.sound(c.samples, c.first)
+        .Skip => true
+        _ => false
+    }
+}
+
+/// Read a still at a time in milliseconds. There is no frame at the very end.
+pub fn frame_at(path: str, ms: u64, duration: u64) -> Option<win.Image> needs { Recording } {
+    let point = std.num.min(ms, duration.saturating_sub(34))
+    if point > (std.u64.MAX - SECOND) / 10000 { return .None }
+    let start = point * 10000
+    let clip = Clip.open(path, start, start + SECOND, true, false) ?? { return .None }
+    defer clip.close()
+    let video = clip.video ?? { return .None }
+    let deadline = std.perf.now_ns() + 80_000_000
+    while std.perf.now_ns() < deadline {
+        let part = clip.read()
+        if part == .Skip { continue }
+        if part != .Frame { return .None }
+        let pixels: Vec<u32> = []
+        std.mem.swap(mut pixels, mut clip.pixels)
+        for color in mut pixels { color |= 0xFF000000 }
+        return .Some(win.Image { w: video.width, h: video.height, pixels })
+    }
+    .None
+}

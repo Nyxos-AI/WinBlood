@@ -1,0 +1,77 @@
+namespace record
+
+@derive(Copy, Eq)
+pub enum Format { Aac, Mp3, Wma, Flac, Alac, Wave }
+
+@derive(Copy)
+pub struct Audio {
+    format: Format = .Aac
+    rate: u32 = 48000
+    /// Packed PCM. FLAC also accepts 24 bits.
+    bits: u32 = 16
+    /// Downmix the stereo input for a mono WAV file.
+    mono: bool = false
+    /// Bits per second. Ignored for lossless formats.
+    bitrate: u32 = 160000
+}
+
+fn Audio.valid(a: Audio) -> bool {
+    (a.rate == 44100 || a.rate == 48000 || (a.rate == 16000 && a.format == .Wave)) &&
+        (a.bits == 16 || (a.bits == 24 && a.format == .Flac)) && (!a.mono || a.format == .Wave)
+}
+
+pub fn Format.extension(f: Format) -> str {
+    match f { .Aac | .Alac => "m4a", .Mp3 => "mp3", .Wma => "wma", .Flac => "flac", .Wave => "wav" }
+}
+
+fn Format.code(f: Format) -> u64 {
+    match f { .Aac => 0x1610, .Mp3 => 0x55, .Wma => 0x161, .Flac => 0xF1AC, .Alac => 0x6C61, .Wave => 1 }
+}
+
+const CHANNELS: [u64; 2] = [0x4C5B645E37E48BF5, 0x6A699BE2A9ADDE89]
+const SAMPLES: [u64; 2] = [0x4C3102905FAEEAE7, 0xBA9D8DF634C58A9E]
+const BITS: [u64; 2] = [0x476440FAF2DEB57F, 0x69F61F2D4FED33AA]
+const BYTES: [u64; 2] = [0x451CCFEF1AAB75C8, 0x31178E4B03AC95AB]
+
+priv fn attribute(o: win.Object, key: [u64; 2]) -> u64 needs { win.Sys, Api } {
+    let value = 0u64
+    let _ = Api.get(o.method(7), o.at, key, mut value)
+    value
+}
+
+/// Keep the encoder's private format data. WMA reports rates a few bits above the nominal rate.
+priv fn profile(a: Audio) -> Option<win.Object> needs { Recording } {
+    let types = win.function("mf.dll", "MFTranscodeGetAudioOutputAvailableTypes")
+    let at = 0u64
+    let subtype: [u64; 2] = [0x0010000000000000 | a.format.code(), 0x719B3800AA000080]
+    if types == 0 || Api.types(types, subtype, 0x3F, 0, mut at) != 0 { return .None }
+    let all = win.Object { at }
+    defer all.release()
+    let n = 0u64
+    if all.get(3, mut n) != 0 { return .None }
+    for i in 0..n {
+        if all.ask(4, i, mut at) != 0 { continue }
+        let t = win.Object { at }
+        if attribute(t, CHANNELS) == 2 && attribute(t, SAMPLES) == a.rate.to_u64() &&
+           (a.format == .Mp3 || attribute(t, BITS) == a.bits.to_u64()) &&
+           (a.format == .Flac || a.format == .Alac || (attribute(t, BYTES) * 8 + 500) / 1000 == a.bitrate.to_u64() / 1000) {
+            return .Some(t)
+        }
+        t.release()
+    }
+    .None
+}
+
+fn Foundation.audio(api: Foundation, input: bool, a: Audio = Audio {}) -> Option<win.Object> needs { Recording } {
+    let pcm = input || a.format == .Wave
+    if !pcm && (a.format != .Aac || a.bitrate > 192000) { return profile(a) }
+    let t = api.format(false, if pcm { 1 } else { a.format.code() }) ?? { return .None }
+    let rate = a.rate.to_u64()
+    let channels = if !input && a.mono { 1u64 } else { 2u64 }
+    let block = channels * a.bits.to_u64() / 8
+    if set(t, CHANNELS, channels) && set(t, SAMPLES, rate) && set(t, BITS, a.bits.to_u64()) &&
+       set(t, BYTES, if pcm { rate * block } else { a.bitrate.to_u64() / 8 }) &&
+       (!pcm || set(t, [0x43BD9EEB322DE230, 0x1D54512241FF7AAB], block)) { return .Some(t) }
+    t.release()
+    .None
+}
