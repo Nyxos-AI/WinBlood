@@ -1,0 +1,153 @@
+/// In-band subtitles arrive as IMFTimedTextNotify events, including when seeking.
+namespace media
+
+pub const CAPTION: u64 = 0x5320
+
+struct Timed { service: win.Object, notify: win.Object }
+
+fn Timed.new(o: win.Object, hwnd: u64) -> Option<Timed> needs { Media } {
+    let get = win.function("mf.dll", "MFGetService")
+    if get == 0 { return .None }
+    let at = 0u64
+    if Api.service(get, o.at, [0x4E5992E0805EA411, 0x4FE615797D5C6E9B], [0x430DA3DF1F2A94C9, 0xAF29DC5DD8AC0F9D], mut at) < 0 { return .None }
+    let service = win.Object { at }
+    // The lock, head of the active cues and window.
+    let data = win.Sys.alloc(0x40, 24)
+    if data == 0 { service.release(); return .None }
+    std.ffi.MutPtr.from_raw<u64>(data + 16).write(hwnd)
+    let track = Api.track().raw()
+    let notify = win.handler([0x45DBCE12DF6B87B6, 0x7DE554E02F43A7AB], data, [
+        track, track, Api.track_choice().raw(), track, Api.track_error().raw(), Api.cue().raw(), Api.reset_text().raw()
+    ], Api.end_text().raw()) ?? { let _ = win.Sys.global_free(data); service.release(); return .None }
+    if service.call(3, notify.at) < 0 || service.call(15, 1) < 0 { notify.release(); service.release(); return .None }
+    .Some(Timed { service, notify })
+}
+
+fn Timed.close(t: Timed) needs { Media } {
+    let _ = t.service.call(3, 0)
+    t.service.release()
+    t.notify.release()
+}
+
+priv fn track_text(track: win.Object, method: u64) -> str needs { Media } {
+    let p = 0u64
+    if track.get(method, mut p) < 0 || p == 0 { return "" }
+    defer win.Sys.task_free(p)
+    if method == 6 { language_name(p) } else { win.text_at(p) }
+}
+
+pub fn Engine.text_tracks(e: Engine) -> Vec<Track> needs { Media } {
+    let tracks: Vec<Track> = []
+    let t = e.timed ?? { return tracks }
+    let at = 0u64
+    if e.remote.is_some() || t.service.get(13, mut at) < 0 { return tracks }
+    let list = win.Object { at }
+    defer list.release()
+    for i in 0..list.call(3) {
+        if list.ask(4, i.to_u64(), mut at) < 0 { continue }
+        let track = win.Object { at }
+        defer track.release()
+        tracks.push(Track { id: track.call(3).to_u64(), title: track_text(track, 4), language: track_text(track, 6), active: track.call(10) != 0 })
+    }
+    tracks
+}
+
+pub fn Engine.select_text(e: Engine, id: Option<u64>) -> i32 needs { Media } {
+    let t = e.timed ?? { return BAD_STREAM }
+    for track in e.text_tracks() {
+        if !track.active { continue }
+        if id == .Some(track.id) { return 0 }
+        let _ = t.service.call(4, track.id, 0)
+    }
+    update(win.context(t.notify.at), 2, 0)
+    if id is .Some(i) { t.service.call(4, i, 1) } else { 0 }
+}
+
+@c_fn("media_track")
+pub fn track(_at: u64, _id: u32) {}
+@c_fn("media_track_choice")
+pub fn track_choice(_at: u64, _id: u32, _enabled: i32) {}
+@c_fn("media_track_error")
+pub fn track_error(_at: u64, _code: u32, _error: i32, _id: u32) {}
+
+/// Keep a reference to each active cue until its matching inactive event or a clear.
+@repr(C) @derive(Copy)
+struct Active { next: u64, object: u64, id: u64 }
+
+priv fn update(data: u64, event: u32, object: u64) needs { Media } {
+    let cue = win.Object { at: object }
+    let id = if object == 0 { 0u64 } else { cue.call(8).to_u64() << 32 | cue.call(3).to_u64() }
+    let link = std.ffi.MutPtr.from_raw<u64>(data + 8)
+    win.Sys.lock(data)
+    defer win.Sys.unlock(data)
+    while link.read() != 0 {
+        let at = link.read()
+        let old = std.ffi.Ptr.from_raw<Active>(at).read()
+        if event == 2 || old.id == id {
+            win.Object { at: old.object }.release()
+            link.write(old.next)
+            let _ = win.Sys.global_free(at)
+        } else { link = std.ffi.MutPtr.from_raw<u64>(at) }
+    }
+    if event == 0 && object != 0 {
+        let at = win.Sys.alloc(0, std.mem.size_of<Active>())
+        if at == 0 { return }
+        let _ = cue.call(1)
+        std.ffi.MutPtr.from_raw<Active>(at).write(Active { next: 0, object, id })
+        link.write(at)
+    }
+}
+
+priv fn changed(at: u64, event: u32, object: u64) needs { Media } {
+    let data = win.context(at)
+    update(data, event, object)
+    win.signal(std.ffi.Ptr.from_raw<u64>(data + 16).read(), CAPTION)
+}
+
+@c_fn("media_cue")
+pub fn cue(at: u64, event: u32, _time: f64, object: u64) {
+    provide { std.Unsafe } { provide { win.Sys, win.Ordinals, Api } { changed(at, event, object) } }
+}
+
+@c_fn("media_reset_text")
+pub fn reset_text(at: u64) {
+    provide { std.Unsafe } { provide { win.Sys, win.Ordinals, Api } { changed(at, 2, 0) } }
+}
+
+@c_fn("media_end_text")
+pub fn end_text(data: u64) {
+    provide { std.Unsafe } { provide { win.Sys, win.Ordinals, Api } {
+        update(data, 2, 0)
+        let _ = win.Sys.global_free(data)
+    } }
+}
+
+/// Call when the window gets a CAPTION signal.
+pub fn Engine.caption(e: Engine) -> str needs { Media } {
+    let t = e.timed ?? { return "" }
+    let data = win.context(t.notify.at)
+    let active: Vec<win.Object> = []
+    win.Sys.lock(data)
+    let ptr = std.ffi.Ptr.from_raw<u64>(data + 8).read()
+    while ptr != 0 {
+        let cur = std.ffi.Ptr.from_raw<Active>(ptr).read()
+        let o = win.Object { at: cur.object }
+        let _ = o.call(1)
+        active.push(o)
+        ptr = cur.next
+    }
+    win.Sys.unlock(data)
+    let text = ""
+    for o in active {
+        defer o.release()
+        for i in 0..o.call(12) {
+            let at = 0u64
+            if o.ask(13, i.to_u64(), mut at) < 0 { continue }
+            let line = win.Object { at }
+            defer line.release()
+            if text != "" { text.push("\n") }
+            text.push(track_text(line, 3))
+        }
+    }
+    text
+}

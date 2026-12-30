@@ -1,0 +1,99 @@
+/// Red Book audio sectors have 588 stereo frames each, 75 sectors per second.
+namespace media
+
+pub const SECTOR: u32 = 2352
+const BATCH: u32 = 24
+
+@derive(Copy, Eq) @repr(C)
+pub struct DiscTrack { drive: u8, number: u8, start: u32, count: u32 }
+
+pub struct Disc { drive: u8, tracks: Vec<DiscTrack> }
+
+pub fn DiscTrack.path(t: DiscTrack) -> str {
+    let n = if t.number < 10 { "0${t.number}" } else { "${t.number}" }
+    "${win.narrow([t.drive.to_u16()])}:\\Track$n.cda"
+}
+
+pub fn DiscTrack.duration(t: DiscTrack) -> u64 { t.count.to_u64() * 1000 / 75 }
+
+priv fn sector(toc: [u8], at: u64) -> Option<u32> {
+    let m = toc[at + 5].to_u32()
+    let s = toc[at + 6].to_u32()
+    let f = toc[at + 7].to_u32()
+    let frames = (m * 60 + s) * 75 + f
+    if s >= 60 || f >= 75 || frames < 150 { return .None }
+    .Some(frames - 150)
+}
+
+/// The final entry is the lead-out. Data tracks delimit the preceding track but cannot play.
+fn table_of_contents(drive: u8, toc: [u8]) -> Option<Disc> {
+    if toc.len < 4 || toc[2] == 0 || toc[3] < toc[2] || toc[3] > 99 { return .None }
+    let n = (toc[3] - toc[2]).to_u64() + 1
+    if 4 + (n + 1) * 8 > toc.len || toc[6 + n * 8] != 0xAA { return .None }
+    let tracks: Vec<DiscTrack> = []
+    let start = sector(toc, 4) ?? { return .None }
+    for i in 0..n {
+        let at = 4 + 8 * i
+        let end = sector(toc, at + 8) ?? { return .None }
+        let number = toc[at + 2]
+        if end <= start || number != toc[2] + i.to_u8() { return .None }
+        if toc[at + 1] & 4 == 0 { tracks.push(DiscTrack { drive, number, start, count: end - start }) }
+        start = end
+    }
+    if tracks.is_empty() { .None } else { .Some(Disc { drive, tracks }) }
+}
+
+priv fn open_drive(drive: u8) -> Option<u64> needs { win.Sys, Api } {
+    if drive < 65 || drive > 90 || win.Sys.drive_type([drive.to_u16(), 58, 92, 0]) != 5 { return .None }
+    let handle = Api.open([92, 92, 46, 92, drive.to_u16(), 58, 0], 0x80000000, 3, 0, 3, 0, 0)
+    if handle == std.u64.MAX { .None } else { .Some(handle) }
+}
+
+pub fn disc(drive: u8) -> Option<Disc> needs { win.Sys, Api } {
+    let file = open_drive(drive) ?? { return .None }
+    defer { let _ = Api.close(file) }
+    let toc: [u8; 804] = [0; 804]
+    let used = 0u32
+    if Api.device(file, 0x24000, [0], 0, mut toc, 804, mut used, 0) == 0 || used > 804 { return .None }
+    table_of_contents(drive, toc[0..used.to_u64()])
+}
+
+pub fn discs() -> Vec<Disc> needs { win.Sys, Api } {
+    let mask = win.Sys.drives()
+    let all: Vec<Disc> = []
+    for i in 0..26 { if mask & (1u32 << i.to_u32()) != 0 && disc(65 + i.to_u8()) is .Some(d) { all.push(move d) } }
+    all
+}
+
+pub fn Disc.eject(d: Disc) -> bool needs { win.Sys, Api } {
+    let file = open_drive(d.drive) ?? { return false }
+    defer { let _ = Api.close(file) }
+    let out: [u8; 1] = [0]
+    let used = 0u32
+    Api.device(file, 0x2D4808, [0], 0, mut out, 0, mut used, 0) != 0
+}
+
+@repr(C) @derive(Copy)
+pub struct DiscReader { priv file: u64, track: DiscTrack }
+
+pub fn DiscTrack.open(t: DiscTrack) -> Option<DiscReader> needs { win.Sys, Api } {
+    if t.count == 0 || t.count > (std.u32.MAX - 36) / SECTOR { return .None }
+    let file = open_drive(t.drive) ?? { return .None }
+    .Some(DiscReader { file, track: t })
+}
+
+pub fn DiscReader.close(r: DiscReader) needs { Api } { let _ = Api.close(r.file) }
+
+/// The offset in RAW_READ_INFO counts 2048-byte blocks, even for audio.
+pub fn DiscReader.read(r: DiscReader, sector: u32, mut bytes: [u8]) -> u32 needs { Api } {
+    if sector >= r.track.count { return 0 }
+    let n = std.num.min(std.num.min(BATCH, r.track.count - sector), (bytes.len / SECTOR.to_u64()).to_u32())
+    let offset = (r.track.start.to_u64() + sector.to_u64()) * 2048
+    while n > 0 {
+        let used = 0u32
+        let raw: [u64; 2] = [offset, n.to_u64() | 2 << 32]
+        if Api.device(r.file, 0x2403E, raw, 16, mut bytes, n * SECTOR, mut used, 0) != 0 && used == n * SECTOR { return n }
+        n /= 2
+    }
+    0
+}

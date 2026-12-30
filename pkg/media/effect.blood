@@ -1,0 +1,302 @@
+/// A synchronous, in-place IMFTransform. The sample keeps its original timestamps and attributes.
+namespace media
+
+const BAD_STREAM: i32 = -1072875853
+const BAD_FORMAT: i32 = -1072875852
+const NO_FORMAT: i32 = -1072861856
+const END_FORMATS: i32 = -1072875847
+const BAD_ARGUMENT: i32 = -2147024809
+
+const MAJOR: [u64; 2] = [0x4687F8C948EBA18E, 0x8F6AF9C9740A11BF]
+const SUBTYPE: [u64; 2] = [0x471442E8F7E34C9A, 0xE5352CD729CB4BB7]
+const CHANNELS: [u64; 2] = [0x4C5B645E37E48BF5, 0x6A699BE2A9ADDE89]
+const RATE: [u64; 2] = [0x4C3102905FAEEAE7, 0xBA9D8DF634C58A9E]
+const BITS: [u64; 2] = [0x476440FAF2DEB57F, 0x69F61F2D4FED33AA]
+const AUDIO_TYPE: [u64; 2] = [0x0010000073647561, 0x719B3800AA000080]
+const FLOAT: [u64; 2] = [0x0010000000000003, 0x719B3800AA000080]
+const PCM: [u64; 2] = [0x0010000000000001, 0x719B3800AA000080]
+
+@repr(C) @derive(Copy)
+struct Effect {
+    create: u64
+    types: [u64; 2] = [0, 0]
+    sample: u64 = 0
+    channels: u32 = 0
+    rate: u32 = 0
+    bits: u32 = 0
+    gains: [f64; 9] = [0.0; 9]
+    eq: Equalizer = Equalizer {}
+}
+
+fn audio_effect(player: win.Object) -> Option<win.Object> needs { Media } {
+    let create = win.function("mfplat.dll", "MFCreateMediaType")
+    if create == 0 { return .None }
+    let data = win.Sys.alloc(0x40, 8 + std.mem.size_of<Effect>())
+    if data == 0 { return .None }
+    std.ffi.MutPtr.from_raw<Effect>(data + 8).write(Effect { create })
+    let no = Api.unsupported().raw()
+    let o = win.handler([0x4E6F5B05BF94C121, 0x4D41618959BA0080], data, [
+        Api.stream_limits().raw(), Api.stream_count().raw(), no, Api.input_info().raw(), Api.output_info().raw()
+        no, no, no, no, no, Api.input_type().raw(), Api.output_type().raw(), Api.set_input().raw(), Api.set_output().raw()
+        Api.get_input().raw(), Api.get_output().raw(), Api.can_accept().raw(), Api.has_output().raw(), no, no
+        Api.message().raw(), Api.input().raw(), Api.output().raw()
+    ], Api.end_effect().raw()) ?? { let _ = win.Sys.global_free(data); return .None }
+    if player.call(61, o.at, 1) < 0 { o.release(); return .None }
+    .Some(o)
+}
+
+priv fn replace_ref(mut slot: u64, next: u64) needs { win.Sys, win.Ordinals } {
+    if next != 0 { let _ = win.Object { at: next }.call(1) }
+    if slot != 0 { win.Object { at: slot }.release() }
+    slot = next
+}
+
+@c_fn("media_end_effect")
+pub fn end_effect(data: u64) {
+    provide { std.Unsafe } { provide { win.Sys, win.Ordinals, Api } {
+        let fx = std.ffi.Ptr.from_raw<Effect>(data + 8).read()
+        replace_ref(mut fx.sample, 0)
+        for i in 0..2 { replace_ref(mut fx.types[i], 0) }
+        let _ = win.Sys.global_free(data)
+    } }
+}
+
+priv fn locked(at: u64, edit: (mut Effect) -> i32) -> i32 needs { std.Unsafe, win.Sys, Api } {
+    let data = win.context(at)
+    let ptr = std.ffi.MutPtr.from_raw<Effect>(data + 8)
+    win.Sys.lock(data)
+    let fx = ptr.read()
+    let result = edit(mut fx)
+    ptr.write(fx)
+    win.Sys.unlock(data)
+    result
+}
+
+/// Gain in dB from 62.5 Hz through 16 kHz, one value per octave.
+pub fn Engine.equalizer(e: Engine, gains: [f64; 9]) needs { std.Unsafe, win.Sys, Api } {
+    if e.effect is .Some(o) {
+        let _ = locked(o.at, { mut fx =>
+            fx.gains = gains
+            fx.eq = Equalizer.new(fx.rate, gains)
+            0
+        })
+    }
+}
+
+@c_fn("media_unsupported")
+pub fn unsupported(_at: u64) -> i32 { -2147467263 }
+
+@c_fn("media_stream_limits")
+pub fn stream_limits(_at: u64, a: u64, b: u64, c: u64, d: u64) -> i32 {
+    provide { std.Unsafe } { for p in [a, b, c, d] { std.ffi.MutPtr.from_raw<u32>(p).write(1) } }
+    0
+}
+
+@c_fn("media_stream_count")
+pub fn stream_count(at: u64, a: u64, b: u64) -> i32 { stream_limits(at, a, a, b, b) }
+
+@c_fn("media_input_info")
+pub fn input_info(_at: u64, stream: u32, info: u64) -> i32 {
+    if stream != 0 { return BAD_STREAM }
+    provide { std.Unsafe } { std.ffi.MutPtr.from_raw<[u32; 6]>(info).write([0, 0, 0x809, 0, 0, 0]) }
+    0
+}
+
+@c_fn("media_output_info")
+pub fn output_info(_at: u64, stream: u32, info: u64) -> i32 {
+    if stream != 0 { return BAD_STREAM }
+    provide { std.Unsafe } { std.ffi.MutPtr.from_raw<[u32; 3]>(info).write([0x101, 0, 0]) }
+    0
+}
+
+priv fn media_type(at: u64, stream: u32, side: u64, index: u32, out: u64, current: bool) -> i32 needs { Media } {
+    if stream != 0 { return BAD_STREAM }
+    let result = std.ffi.MutPtr.from_raw<u64>(out)
+    result.write(0)
+    locked(at, { mut fx =>
+        let chosen = fx.types[side]
+        if chosen != 0 {
+            if index != 0 { return END_FORMATS }
+            let _ = win.Object { at: chosen }.call(1)
+            result.write(chosen)
+            return 0
+        }
+        if current { return NO_FORMAT }
+        if index >= 2 { return END_FORMATS }
+        let base: u64 = 0
+        let hr = Api.create(fx.create, mut base)
+        if hr < 0 { return hr }
+        let o = win.Object { at: base }
+        let subtype = if index == 0 { FLOAT } else { PCM }
+        if Api.guid(o.method(24), base, MAJOR, AUDIO_TYPE) < 0 || Api.guid(o.method(24), base, SUBTYPE, subtype) < 0 {
+            o.release()
+            return BAD_FORMAT
+        }
+        result.write(base)
+        0
+    })
+}
+
+@c_fn("media_input_type")
+pub fn input_type(at: u64, stream: u32, index: u32, out: u64) -> i32 {
+    provide { std.Unsafe } { provide { win.Sys, win.Ordinals, Api } { media_type(at, stream, 1, index, out, false) } }
+}
+
+@c_fn("media_output_type")
+pub fn output_type(at: u64, stream: u32, index: u32, out: u64) -> i32 {
+    provide { std.Unsafe } { provide { win.Sys, win.Ordinals, Api } { media_type(at, stream, 0, index, out, false) } }
+}
+
+@c_fn("media_get_input")
+pub fn get_input(at: u64, stream: u32, out: u64) -> i32 {
+    provide { std.Unsafe } { provide { win.Sys, win.Ordinals, Api } { media_type(at, stream, 0, 0, out, true) } }
+}
+
+@c_fn("media_get_output")
+pub fn get_output(at: u64, stream: u32, out: u64) -> i32 {
+    provide { std.Unsafe } { provide { win.Sys, win.Ordinals, Api } { media_type(at, stream, 1, 0, out, true) } }
+}
+
+fn integer(o: win.Object, key: [u64; 2]) -> u32 needs { win.Sys, Api } {
+    let v: u32 = 0
+    let _ = Api.get_integer(o.method(7), o.at, key, mut v)
+    v
+}
+
+fn guid(o: win.Object, key: [u64; 2]) -> [u64; 2] needs { win.Sys, Api } {
+    let v: [u64; 2] = [0, 0]
+    let _ = Api.get_guid(o.method(10), o.at, key, mut v)
+    v
+}
+
+priv fn set_type(at: u64, stream: u32, side: u64, format: u64, flags: u32) -> i32 needs { Media } {
+    if stream != 0 { return BAD_STREAM }
+    if flags > 1 { return BAD_ARGUMENT }
+    locked(at, { mut fx =>
+        if fx.sample != 0 { return -1072861836 }
+        if format != 0 {
+            let o = win.Object { at: format }
+            let bits = integer(o, BITS)
+            let channels = integer(o, CHANNELS)
+            let rate = integer(o, RATE)
+            if channels < 1 || channels > 8 || rate == 0 || guid(o, MAJOR) != AUDIO_TYPE { return BAD_FORMAT }
+            let subtype = guid(o, SUBTYPE)
+            if !(bits == 32 && subtype == FLOAT || bits == 16 && subtype == PCM) { return BAD_FORMAT }
+            if fx.types[1 - side] != 0 && (channels != fx.channels || rate != fx.rate || bits != fx.bits) { return BAD_FORMAT }
+            if flags == 0 {
+                fx.channels = channels
+                fx.rate = rate
+                fx.bits = bits
+                fx.eq = Equalizer.new(rate, fx.gains)
+            }
+        }
+        if flags == 0 { replace_ref(mut fx.types[side], format) }
+        0
+    })
+}
+
+@c_fn("media_set_input")
+pub fn set_input(at: u64, stream: u32, format: u64, flags: u32) -> i32 {
+    provide { std.Unsafe } { provide { win.Sys, win.Ordinals, Api } { set_type(at, stream, 0, format, flags) } }
+}
+
+@c_fn("media_set_output")
+pub fn set_output(at: u64, stream: u32, format: u64, flags: u32) -> i32 {
+    provide { std.Unsafe } { provide { win.Sys, win.Ordinals, Api } { set_type(at, stream, 1, format, flags) } }
+}
+
+@c_fn("media_can_accept")
+pub fn can_accept(at: u64, stream: u32, out: u64) -> i32 {
+    if stream != 0 { return BAD_STREAM }
+    provide { std.Unsafe } { provide { win.Sys, Api } {
+        locked(at, { mut fx =>
+            std.ffi.MutPtr.from_raw<u32>(out).write(if fx.sample == 0 { 1 } else { 0 })
+            0
+        })
+    } }
+}
+
+@c_fn("media_has_output")
+pub fn has_output(at: u64, out: u64) -> i32 {
+    provide { std.Unsafe } { provide { win.Sys, Api } {
+        locked(at, { mut fx =>
+            std.ffi.MutPtr.from_raw<u32>(out).write(if fx.sample != 0 { 1 } else { 0 })
+            0
+        })
+    } }
+}
+
+@c_fn("media_message")
+pub fn message(at: u64, msg: u32, _param: u64) -> i32 {
+    if msg != 0 && msg != 3 && msg != 0x10000001 && msg != 0x10000003 { return 0 }
+    provide { std.Unsafe } { provide { win.Sys, win.Ordinals, Api } {
+        locked(at, { mut fx =>
+            replace_ref(mut fx.sample, 0)
+            fx.eq = Equalizer.new(fx.rate, fx.gains)
+            0
+        })
+    } }
+}
+
+@c_fn("media_input")
+pub fn input(at: u64, stream: u32, sample: u64, flags: u32) -> i32 {
+    if stream != 0 { return BAD_STREAM }
+    if sample == 0 || flags != 0 { return BAD_ARGUMENT }
+    provide { std.Unsafe } { provide { win.Sys, win.Ordinals, Api } {
+        locked(at, { mut fx =>
+            if fx.types[0] == 0 || fx.types[1] == 0 { return NO_FORMAT }
+            if fx.sample != 0 { return -1072875851 }
+            replace_ref(mut fx.sample, sample)
+            0
+        })
+    } }
+}
+
+priv fn Effect.process(mut fx: Effect) -> i32 needs { Media } {
+    if fx.eq.count == 0 { return 0 }
+    let at: u64 = 0
+    let hr = win.Object { at: fx.sample }.get(41, mut at)
+    if hr < 0 { return hr }
+    let buffer = win.Object { at }
+    defer buffer.release()
+    let (data, size) = (0u64, 0u32)
+    let hr = Api.lock_bytes(buffer.method(3), at, mut data, 0, mut size)
+    if hr < 0 { return hr }
+    defer { let _ = buffer.call(4) }
+    let channels = fx.channels.to_u64()
+    let stride = channels * (fx.bits.to_u64() / 8)
+    let frames = size.to_u64() / stride
+    if fx.bits == 32 {
+        let v = std.ffi.MutPtr.from_raw<f32>(data)
+        for i in 0..frames { for ch in 0..channels {
+            let at = i * channels + ch
+            let y = fx.eq.apply(ch, v.read_at(at).to_f64())
+            v.write_at(at, std.num.clamp(y, -1.0, 1.0).to_f32())
+        } }
+    } else {
+        let v = std.ffi.MutPtr.from_raw<i16>(data)
+        for i in 0..frames { for ch in 0..channels {
+            let at = i * channels + ch
+            let y = fx.eq.apply(ch, v.read_at(at).to_f64())
+            v.write_at(at, std.num.clamp(y, -32768.0, 32767.0).to_i16())
+        } }
+    }
+    0
+}
+
+@c_fn("media_output")
+pub fn output(at: u64, flags: u32, n: u32, data: u64, status: u64) -> i32 {
+    if n != 1 || data == 0 || status == 0 || flags != 0 { return BAD_ARGUMENT }
+    provide { std.Unsafe } { provide { win.Sys, win.Ordinals, Api } {
+        std.ffi.MutPtr.from_raw<u32>(status).write(0)
+        locked(at, { mut fx =>
+            if fx.types[0] == 0 || fx.types[1] == 0 { return NO_FORMAT }
+            if fx.sample == 0 { return -1072861838 }
+            let hr = fx.process()
+            if hr < 0 { replace_ref(mut fx.sample, 0); return hr }
+            std.ffi.MutPtr.from_raw<[u64; 4]>(data).write([0, fx.sample, 0, 0])
+            fx.sample = 0
+            0
+        })
+    } }
+}

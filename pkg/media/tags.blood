@@ -1,0 +1,110 @@
+/// The Windows property handler reads the tags of every format it knows, even outside the search index.
+namespace media
+
+@derive(win.Json)
+pub struct Tags {
+    title: str = ""
+    artist: str = ""
+    album: str = ""
+    album_artist: str = ""
+    genre: str = ""
+    year: u32 = 0
+    track: u32 = 0
+    /// Milliseconds and bits per second.
+    duration: u64 = 0
+    bitrate: u32 = 0
+    width: u32 = 0
+    height: u32 = 0
+}
+
+const MUSIC: u64 = 0x11D2CE9C56A3372E
+const AUDIO: u64 = 0x11D14C8B64440490
+const VIDEO: u64 = 0x11D14C8B64440491
+const TITLE: u64 = 0x10684FF9F29F85E0
+
+priv fn key(group: u64, id: u64) -> [u64; 3] {
+    [group, if group == MUSIC { 0xF686C69760000E9F } else if group == TITLE { 0xD9B3272B000891AB } else { 0x031AB1360008708B }, id]
+}
+
+pub fn tags(path: str) -> Tags needs { win.Sys, win.Ordinals, Api } {
+    if header(path) is .Some(t) { return t }
+    let o = win.property_store(path) ?? { return Tags {} }
+    defer o.release()
+    Tags {
+        title: o.property_text(key(TITLE, 2)), artist: o.property_text(key(MUSIC, 2)), album: o.property_text(key(MUSIC, 4))
+        album_artist: o.property_text(key(MUSIC, 13)), genre: o.property_text(key(MUSIC, 11))
+        year: o.property_number(key(MUSIC, 5)).to_u32(), track: o.property_number(key(MUSIC, 7)).to_u32()
+        duration: o.property_number(key(AUDIO, 3)) / 10000, bitrate: o.property_number(key(AUDIO, 4)).to_u32()
+        width: o.property_number(key(VIDEO, 3)).to_u32(), height: o.property_number(key(VIDEO, 4)).to_u32()
+    }
+}
+
+priv fn set_text(o: win.Object, group: u64, id: u64, s: str) -> bool needs { win.Sys, win.Ordinals, Api } {
+    let v: [u64; 3] = [0; 3]
+    defer { let _ = win.Sys.clear_variant(mut v) }
+    if s != "" {
+        if group == MUSIC && (id == 2 || id == 11) {
+            if Api.vector(win.wide(s), mut v) < 0 { return false }
+        } else {
+            let at = 0u64
+            if Api.duplicate(win.wide(s), mut at) < 0 { return false }
+            v = [31, at, 0]
+        }
+    }
+    win.Ordinals.value(o.method(6), o.at, key(group, id), mut v) >= 0
+}
+
+priv fn set_number(o: win.Object, id: u64, n: u32) -> bool needs { win.Sys, win.Ordinals } {
+    let v: [u64; 3] = [if n == 0 { 0 } else { 19 }, n.to_u64(), 0]
+    win.Ordinals.value(o.method(6), o.at, key(MUSIC, id), mut v) >= 0
+}
+
+/// Read System.Comment only for the open file to keep the media index small.
+pub fn comment(path: str) -> str needs { win.Sys, win.Ordinals } {
+    let o = win.property_store(path) ?? { return "" }
+    defer o.release()
+    o.property_text(key(TITLE, 6))
+}
+
+/// Keep notes that were edited by another app while the file was open.
+pub fn replace_comment(path: str, before: str, after: str) -> bool needs { win.Sys, win.Ordinals, Api } {
+    let o = win.property_store(path, true) ?? { return false }
+    defer o.release()
+    o.property_text(key(TITLE, 6)) == before && set_text(o, TITLE, 6, after) && o.call(7) >= 0
+}
+
+/// Commit only the changed fields. An empty value removes the corresponding tag.
+pub fn update_tags(path: str, before: Tags, after: Tags, artwork: str = "") -> bool needs { win.Sys, win.Ordinals, Api } {
+    let o = win.property_store(path, true) ?? { return false }
+    defer o.release()
+    if before.title != after.title && !set_text(o, TITLE, 2, after.title) { return false }
+    if before.artist != after.artist && !set_text(o, MUSIC, 2, after.artist) { return false }
+    if before.album != after.album && !set_text(o, MUSIC, 4, after.album) { return false }
+    if before.album_artist != after.album_artist && !set_text(o, MUSIC, 13, after.album_artist) { return false }
+    if before.genre != after.genre && !set_text(o, MUSIC, 11, after.genre) { return false }
+    if before.track != after.track && !set_number(o, 7, after.track) { return false }
+    if before.year != after.year && !set_number(o, 5, after.year) { return false }
+    if artwork != "" {
+        let at = 0u64
+        if win.Sys.stream(win.wide(artwork), 64, 0, 0, 0, mut at) != 0 { return false }
+        defer { let stream = win.Object { at }; stream.release() }
+        let image: [u64; 3] = [66, at, 0]
+        if win.Ordinals.value(o.method(6), o.at, key(TITLE, 27), mut image) < 0 { return false }
+        return o.call(7) >= 0
+    }
+    o.call(7) >= 0
+}
+
+pub struct VideoDetails {
+    subtitle: str = ""
+    channels: u32 = 0
+    /// Frames per thousand seconds.
+    frame_rate: u32 = 0
+}
+
+/// Read these only for the open file, keeping the library index small.
+pub fn video_details(path: str) -> VideoDetails needs { win.Sys, win.Ordinals } {
+    let o = win.property_store(path) ?? { return VideoDetails {} }
+    defer o.release()
+    VideoDetails { subtitle: o.property_text(key(MUSIC, 38)), channels: o.property_number(key(AUDIO, 7)).to_u32(), frame_rate: o.property_number(key(VIDEO, 6)).to_u32() }
+}

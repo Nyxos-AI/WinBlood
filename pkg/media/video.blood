@@ -1,0 +1,87 @@
+namespace media
+
+/// Media Foundation presents to the visual. Window movement, rotation and
+/// colour changes never need a video frame in application memory.
+pub struct Surface {
+    device: win.Object
+    target: win.Object
+    visual: win.Object
+}
+
+fn Surface.new(hwnd: u64) -> Option<Surface> needs { Media } {
+    let make = win.function("dcomp.dll", "DCompositionCreateDevice3")
+    let at = 0u64
+    // The creation function takes the desktop interface. Query that for IDCompositionDevice3.
+    if make == 0 || win.Ordinals.cast(make, 0, [0x4CB81E085F4633FE, 0x02563F3324CE758C], mut at) < 0 { return .None }
+    let desktop = win.Object { at }
+    defer desktop.release()
+    if Api.target(desktop.method(24), desktop.at, hwnd, 1, mut at) < 0 { return .None }
+    let target = win.Object { at }
+    if desktop.get(6, mut at) < 0 { target.release(); return .None }
+    let visual = win.Object { at }
+    if target.call(3, visual.at) >= 0 && desktop.call(3) >= 0 {
+        if desktop.cast([0x48BFF9160987CB06, 0xD91B784176CE358D]) is .Some(device) {
+            return .Some(Surface { device, target, visual })
+        }
+    }
+    visual.release()
+    target.release()
+    .None
+}
+
+fn Surface.close(s: Surface) needs { Media } {
+    s.visual.release()
+    s.target.release()
+    s.device.release()
+}
+
+pub fn Engine.adjust(e: Engine, colors: Option<Adjustments>) -> bool needs { Media } {
+    let surface = e.surface ?? { return false }
+    if colors is .Some(a) {
+        let at = 0u64
+        if surface.device.get(26, mut at) < 0 { return false }
+        let effect = win.Object { at }
+        defer effect.release()
+        if Api.matrix(effect.method(4), at, a.matrix()) < 0 || surface.visual.call(10, at) < 0 { return false }
+    } else if surface.visual.call(10, 0) < 0 { return false }
+    surface.device.call(3) >= 0
+}
+
+/// Brightness, contrast and saturation as factors. Hue is an angle in degrees.
+pub struct Adjustments {
+    brightness: f32 = 1.0
+    contrast: f32 = 1.0
+    saturation: f32 = 1.0
+    hue: f32 = 0.0
+}
+
+/// The video controls scale luma and rotate the two chroma components.
+/// DirectComposition multiplies RGBA on the left of the 5 × 4 matrix.
+fn Adjustments.matrix(a: Adjustments) -> [f32; 20] {
+    let angle = a.hue * 0.017453293
+    let c = a.saturation * std.f32.cos(angle)
+    let s = a.saturation * std.f32.sin(angle)
+    let y = [0.299f32, 0.587, 0.114]
+    let m = [0.0f32; 20]
+    for i in 0..3 {
+        let cb = ((if i == 2 { 1.0f32 } else { 0.0 }) - y[i]) / 1.772
+        let cr = ((if i == 0 { 1.0f32 } else { 0.0 }) - y[i]) / 1.402
+        let light = (a.contrast * a.brightness - c) * y[i]
+        m[4 * i] = light + s * 1.402 * cb
+        m[4 * i + 1] = light + s * (0.114 * 1.772 * cr - 0.299 * 1.402 * cb) / 0.587
+        m[4 * i + 2] = light - s * 1.772 * cr
+        m[5 * i] += c
+        m[16 + i] = 0.5 * (1.0 - a.contrast)
+    }
+    m[15] = 1.0
+    m
+}
+
+fn rotation(turns: u32, w: f32, h: f32) -> [f32; 6] {
+    match turns % 4 {
+        1 => [0.0, 1.0, -1.0, 0.0, w, 0.0]
+        2 => [-1.0, 0.0, 0.0, -1.0, w, h]
+        3 => [0.0, -1.0, 1.0, 0.0, 0.0, h]
+        _ => [1.0, 0.0, 0.0, 1.0, 0.0, 0.0]
+    }
+}

@@ -1,0 +1,111 @@
+/// A single short read covers common PCM files and tagged MP3s. Leave other layouts to the shell.
+namespace media
+
+fn header(path: str) -> Option<Tags> needs { win.Sys, Api } {
+    if path.len() < 4 { return .None }
+    let ext = path[path.floor_char_boundary(path.len() - 4)..path.len()].lower()
+    if ext != ".wav" && ext != ".mp3" { return .None }
+    let name = win.wide(path)
+    if win.in_cloud(win.Sys.attributes(name)) { return .None }
+    let file = Api.open(name, 0x80000000, 7, 0, 3, 0, 0)
+    if file == std.u64.MAX { return .None }
+    defer { let _ = Api.close(file) }
+    let buf: [u8; 16384] = [0; 16384]
+    let used: u32 = 0
+    if Api.read(file, mut buf, 16384, mut used, 0) == 0 { return .None }
+    let bytes = buf[0..used.to_u64()]
+    if ext == ".wav" { wave(bytes) } else { mp3(bytes) }
+}
+
+fn wave(b: [u8]) -> Option<Tags> {
+    if b.len < 12 || std.bytes.load_u32_le(b, 0) != 0x46464952 || std.bytes.load_u32_le(b, 8) != 0x45564157 { return .None }
+    let (i, rate) = (12u64, 0u64)
+    while i + 8 <= b.len {
+        let id = std.bytes.load_u32_le(b, i)
+        let size = std.bytes.load_u32_le(b, i + 4).to_u64()
+        i += 8
+        if id == 0x20746D66 && size >= 16 && i + 16 <= b.len {
+            let code = std.bytes.load_u16_le(b, i)
+            if code != 1 && code != 3 { return .None }
+            rate = std.bytes.load_u32_le(b, i + 8).to_u64()
+        }
+        if id == 0x61746164 && rate > 0 && rate < 0x20000000 && size != 0xFFFFFFFF {
+            return .Some(Tags { duration: size * 1000 / rate, bitrate: (rate * 8).to_u32() })
+        }
+        i += size + (size & 1)
+    }
+    .None
+}
+
+/// ID3v2 uses only seven bits of each size byte so that it cannot look like the start of an audio frame.
+priv fn length(b: [u8], i: u64, sync: bool) -> u64 {
+    let n = std.bytes.load_u32_be(b, i).to_u64()
+    if !sync { return n }
+    if n & 0x80808080 != 0 { return 0 }
+    (n >> 24) << 21 | (n >> 16 & 127) << 14 | (n >> 8 & 127) << 7 | (n & 127)
+}
+
+fn id3(b: [u8]) -> Option<str> {
+    if b.len < 2 { return .Some("") }
+    if b[0] == 0 || b[0] == 3 {
+        let end = std.bytes.find_byte(b, 1, b.len, 0)
+        if end + 1 < b.len { return .None }
+        // The Windows handler also writes UTF-8 into frames marked as Latin-1.
+        let value = std.text.from_utf8_slice(b[1..end]) ?? {
+            if b[0] == 3 { return .None }
+            win.narrow([b[i].to_u16() for i in 1..end])
+        }
+        return .Some(value)
+    }
+    if b[0] > 2 || b.len < 3 { return .None }
+    let start = if b[0] == 1 { 3u64 } else { 1u64 }
+    .Some(win.utf16(b[start..], b[0] != 1 || b[1] != 255))
+}
+
+fn mp3(b: [u8]) -> Option<Tags> {
+    if b.len < 10 || !std.bytes.starts_with(b, [73, 68, 51]) || (b[3] != 3 && b[3] != 4) || b[5] != 0 { return .None }
+    let audio = length(b, 6, true) + 10
+    if audio + 16 > b.len { return .None }
+    let tags = Tags {}
+    let i: u64 = 10
+    while i + 10 <= audio && b[i] != 0 {
+        let id = std.bytes.load_u32_be(b, i)
+        let n = length(b, i + 4, b[3] == 4)
+        if b[i + 9] != 0 || n == 0 || i + 10 + n > audio { return .None }
+        i += 10
+        if id >> 24 == 84 {
+            let value = id3(b[i..i + n]) ?? { return .None }
+            match id {
+                0x54495432u32 => tags.title = value.clone()
+                0x54504531u32 => tags.artist = value.clone()
+                0x54504532u32 => tags.album_artist = value.clone()
+                0x54414C42u32 => tags.album = value.clone()
+                0x54434F4Eu32 => tags.genre = value.clone()
+                0x5452434Bu32 => tags.track = std.num.min(std.num.parse_u64(value.split("/")[0]) ?? 0, 65535).to_u32()
+                0x54594552u32 | 0x54445243u32 => tags.year = std.num.min(std.num.parse_u64(value.split("-")[0]) ?? 0, 9999).to_u32()
+                _ => {}
+            }
+        }
+        i += n
+    }
+    // Let the shell resolve ID3 genre numbers and distinguish artist separators.
+    if tags.genre.starts_with("(") || tags.artist.contains("/") { return .None }
+    // Layer III. The first frame holds a Xing or Info header after the side information.
+    let h = std.bytes.load_u32_be(b, audio)
+    let version = h >> 19 & 3
+    let sample = h >> 10 & 3
+    if h & 0xFFE70000 != 0xFFE30000 || version == 1 || sample == 3 { return .None }
+    let mono = h >> 6 & 3 == 3
+    let x = audio + 4 + if version == 3 { if mono { 17 } else { 32 } } else if mono { 9 } else { 17 }
+    if x + 16 > b.len { return .None }
+    let id = std.bytes.load_u32_be(b, x)
+    if (id != 0x58696E67 && id != 0x496E666F) || b[x + 7] & 3 != 3 { return .None }
+    let hz = [44100u64, 48000u64, 32000u64][sample.to_u64()] / if version == 3 { 1 } else if version == 2 { 2 } else { 4 }
+    let frames = std.bytes.load_u32_be(b, x + 8).to_u64()
+    let bytes = std.bytes.load_u32_be(b, x + 12).to_u64()
+    tags.duration = (frames + 1) * (if version == 3 { 1152000 } else { 576000 }) / hz
+    let bitrate = bytes * 8000 / tags.duration
+    if frames == 0 || bitrate > 640000 { return .None }
+    tags.bitrate = bitrate.to_u32()
+    .Some(tags)
+}

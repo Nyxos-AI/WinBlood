@@ -1,0 +1,235 @@
+/// CastingDevicePicker for a desktop window. The receiver has its own MediaPlayer.
+/// Local playback continues until the connection is ready.
+namespace media
+
+const SELECTED: u64 = 0x5310
+const STATE: u64 = 0x5311
+const ENDED: u64 = 0x5312
+const FAILED: u64 = 0x5313
+const CONNECTION_EVENT: [u64; 2] = [0x5A9B9B08F1576170, 0x8166BC47ACC1D287]
+const PLAYER_EVENT: [u64; 2] = [0x5C40D078F1A6A51E, 0x875CBA7088343FBA]
+const PLAYER_ERROR: [u64; 2] = [0x5E273A0A362C45A7, 0xE170B7D1F6CFCE99]
+const CONNECTION_ERROR: [u64; 2] = [0x5F0E981178AFBBD0, 0x29D9CDE8C3476695]
+
+@derive(Copy)
+pub struct Cast {
+    hwnd: u64
+    picker: win.Object
+    selected: win.Object
+    token: u64
+    video: bool
+    link: Option<Link> = .None
+}
+
+@derive(Copy)
+struct Link {
+    player: win.Object
+    connection: win.Object
+    events: [u64; 5] = [0; 5]
+}
+
+pub fn Cast.new(hwnd: u64, video: bool) -> Option<Cast> needs { Media, winrt.Runtime } {
+    if winrt.Runtime.start(0) < 0 { return .None }
+    let result = picker(hwnd, video)
+    if result.is_none() { winrt.Runtime.stop() }
+    result
+}
+
+priv fn picker(hwnd: u64, video: bool) -> Option<Cast> needs { Media, winrt.Runtime } {
+    let base = winrt.activate("Windows.Media.Casting.CastingDevicePicker", [0x49BE0591DCD39924, 0x956A75EE824BCBAA]) ?? { return .None }
+    defer base.release()
+    let init = base.cast([0x4D1071353E68D4BD, 0xA13FF3D9B69F1880]) ?? { return .None }
+    defer init.release()
+    if init.call(3, hwnd) < 0 { return .None }
+    let at = 0u64
+    if base.get(6, mut at) < 0 { return .None }
+    let filter = win.Object { at }
+    defer filter.release()
+    if filter.call(if video { 9 } else { 7 }, 1) < 0 { return .None }
+    // A lock, the chosen device, and the window to wake.
+    let data = win.Sys.alloc(0x40, 24)
+    if data == 0 { return .None }
+    std.ffi.MutPtr.from_raw<u64>(data + 16).write(hwnd)
+    let selected = win.handler([0x5F4CC4ADB3655B33, 0x6BA170C7E4B287A1], data, [Api.selected().raw()], Api.end_selection().raw()) ?? {
+        let _ = win.Sys.global_free(data)
+        return .None
+    }
+    let token = 0u64
+    if base.ask(8, selected.at, mut token) < 0 { selected.release(); return .None }
+    let _ = base.call(1)
+    .Some(Cast { hwnd, picker: base, selected, token, video })
+}
+
+pub fn Cast.show(c: Cast, width: f32, height: f32) -> i32 needs { Media } {
+    if c.link is .Some(link) { return link.disconnect() }
+    Api.show_picker(c.picker.method(12), c.picker.at, [width - 56.0, height - 60.0, 48.0, 36.0])
+}
+
+pub fn Cast.close(c: Cast) needs { Media, winrt.Runtime } {
+    let _ = c.picker.call(14)
+    let _ = c.picker.call(9, c.token)
+    c.selected.release()
+    if c.link is .Some(link) { link.close() }
+    c.picker.release()
+    winrt.Runtime.stop()
+}
+
+priv fn device(data: u64, next: u64) -> u64 needs { std.Unsafe, win.Sys } {
+    let slot = std.ffi.MutPtr.from_raw<u64>(data + 8)
+    win.Sys.lock(data)
+    let before = slot.read()
+    slot.write(next)
+    win.Sys.unlock(data)
+    before
+}
+
+@c_fn("media_end_selection")
+pub fn end_selection(data: u64) {
+    provide { std.Unsafe } { provide { win.Sys, win.Ordinals } {
+        let old = device(data, 0)
+        if old != 0 { win.Object { at: old }.release() }
+        let _ = win.Sys.global_free(data)
+    } }
+}
+
+@c_fn("media_selected")
+pub fn selected(at: u64, _sender: u64, args: u64) -> i32 {
+    provide { std.Unsafe } { provide { win.Sys, win.Ordinals } {
+        let value = 0u64
+        let hr = win.Object { at: args }.get(6, mut value)
+        if hr < 0 { return hr }
+        let data = win.context(at)
+        let old = device(data, value)
+        if old != 0 { win.Object { at: old }.release() }
+        win.signal(std.ffi.Ptr.from_raw<u64>(data + 16).read(), SELECTED)
+        0
+    } }
+}
+
+@c_fn("media_cast_event")
+pub fn cast_event(at: u64, _sender: u64, _args: u64) -> i32 {
+    provide { std.Unsafe } { provide { win.Sys } {
+        let interface = win.handler_id(at)
+        if interface == PLAYER_EVENT { win.wake(win.context(at)) }
+        else { win.signal(win.context(at), if interface == CONNECTION_EVENT { STATE } else { FAILED }) }
+    } }
+    0
+}
+
+@c_fn("media_cast_ended")
+pub fn cast_ended(at: u64, _sender: u64, _args: u64) -> i32 {
+    provide { std.Unsafe } { provide { win.Sys } { win.signal(win.context(at), ENDED) } }
+    0
+}
+
+const ADD_EVENT: [u64; 5] = [10, 12, 27, 29, 31]
+
+priv fn Link.new(hwnd: u64, device: win.Object) -> Option<Link> needs { Media, winrt.Runtime } {
+    let player = winrt.activate("Windows.Media.Playback.MediaPlayer", [0x499B6FFF381A83CB, 0x9E24C1DF8528648D]) ?? { return .None }
+    defer player.release()
+    let more = player.cast([0x4FEB031BEE0660DA, 0x99D2A8A0E0929BBD]) ?? { return .None }
+    defer more.release()
+    let at = 0u64
+    if more.get(17, mut at) == 0 {
+        let manager = win.Object { at }
+        let _ = manager.call(7, 0)
+        manager.release()
+    }
+    if more.get(27, mut at) < 0 { return .None }
+    let source = win.Object { at }
+    defer source.release()
+    if device.get(10, mut at) < 0 { return .None }
+    let connection = win.Object { at }
+    let _ = player.call(1)
+    let link = Link { player, connection }
+    let ids = [CONNECTION_EVENT, CONNECTION_ERROR, PLAYER_EVENT, PLAYER_ERROR, PLAYER_EVENT]
+    for i in 0..ids.len {
+        let o = if i < 2 { connection } else { player }
+        let callback = if i == 2 { Api.cast_ended().raw() } else { Api.cast_event().raw() }
+        let receiver = win.handler(ids[i], hwnd, [callback]) ?? { link.close(); return .None }
+        defer receiver.release()
+        if o.ask(ADD_EVENT[i], receiver.at, mut link.events[i]) < 0 { link.close(); return .None }
+    }
+    if connection.ask(14, source.at, mut at) < 0 { link.close(); return .None }
+    win.Object { at }.release()
+    .Some(link)
+}
+
+priv fn Link.disconnect(link: Link) -> i32 needs { Media } {
+    let at = 0u64
+    let hr = link.connection.get(15, mut at)
+    if hr == 0 { win.Object { at }.release() }
+    hr
+}
+
+priv fn Link.close(link: Link) needs { Media } {
+    for i in 0..ADD_EVENT.len {
+        let o = if i < 2 { link.connection } else { link.player }
+        let _ = o.call(ADD_EVENT[i] + 1, link.events[i])
+    }
+    let _ = link.player.call(46)
+    let _ = link.disconnect()
+    link.connection.release()
+    link.player.release()
+}
+
+@derive(Copy, Eq)
+pub enum Output { Same, Changed, Ended, Failed }
+
+/// Change outputs on the window thread only.
+pub fn Cast.route(mut c: Cast, mut e: Engine, signal: u64) -> Output needs { Media, winrt.Runtime } {
+    if signal == SELECTED {
+        let at = device(win.context(c.selected.at), 0)
+        if at == 0 { return .Same }
+        let chosen = win.Object { at }
+        defer chosen.release()
+        if c.link.is_some() { return .Same }
+        c.link = Link.new(c.hwnd, chosen)
+        if c.link.is_none() { return .Failed }
+        return .Same
+    }
+    let link = c.link ?? { return .Same }
+    if signal == ENDED { return .Ended }
+    if signal == STATE {
+        let state = 0u64
+        if link.connection.get(6, mut state) < 0 { return .Same }
+        if state == 1 || state == 2 {
+            if e.remote is .Some(old) && old.at == link.player.at { return .Same }
+            e.pause()
+            if e.remote is .Some(old) { old.release() }
+            let _ = link.player.call(1)
+            e.remote = .Some(link.player)
+            return .Changed
+        }
+        if state != 0 { return .Same }
+    } else if signal != FAILED { return .Same }
+    c.link = .None
+    link.close()
+    if e.remote is .Some(old) {
+        old.release()
+        e.remote = .None
+        return .Changed
+    }
+    if signal == FAILED { .Failed } else { .Same }
+}
+
+fn open_receiver(player: win.Object, url: [u16]) -> i32 needs { Media, winrt.Runtime } {
+    let factory = winrt.factory("Windows.Foundation.Uri", [0x4FDF723E44A9796F, 0x84C0B0753E0318A2]) ?? { return -2147467259 }
+    defer factory.release()
+    let text = winrt.string(win.narrow(url))
+    defer { let _ = winrt.Runtime.free(text) }
+    let at = 0u64
+    let hr = factory.ask(6, text, mut at)
+    if hr < 0 { return hr }
+    let uri = win.Object { at }
+    defer uri.release()
+    player.call(47, at)
+}
+
+fn receiver_position(o: win.Object) -> Position needs { Media } {
+    let (ticks, duration, state) = (0u64, 0u64, 0u64)
+    let _ = o.get(9, mut ticks)
+    let _ = o.get(8, mut duration)
+    let _ = o.get(12, mut state)
+    Position { elapsed: ticks / 10000, duration: duration / 10000, ready: state >= 3, paused: state != 3 }
+}

@@ -1,0 +1,125 @@
+/// Media Foundation reads a CD track as a seekable PCM wave file, without a temporary copy.
+namespace media
+
+const HEADER: u64 = 44
+
+fn wave_header(sectors: u32) -> Vec<u8> {
+    let n = sectors * SECTOR
+    let bytes = std.bytes.of_str("RIFF")
+    bytes.push_u32_le(n + 36)
+    bytes.append_copy(std.bytes.of_str("WAVEfmt "))
+    for word in [16u32, 0x00020001, 44100, 176400, 0x00100004, 0x61746164, n] { bytes.push_u32_le(word) }
+    bytes
+}
+
+@repr(C) @derive(Copy)
+struct AudioStream {
+    reader: DiscReader
+    position: u64 = 0
+}
+
+fn AudioStream.size(s: AudioStream) -> u64 { HEADER + s.reader.track.count.to_u64() * SECTOR.to_u64() }
+
+fn AudioStream.seek(mut s: AudioStream, delta: i64, base: u32) -> bool {
+    let start = match base { 0 => 0u64, 1 => s.position, 2 => s.size(), _ => return false }
+    if delta < -start.to_i64() || delta > std.i64.MAX - start.to_i64() { return false }
+    s.position = (start.to_i64() + delta).to_u64()
+    true
+}
+
+priv fn AudioStream.read(mut s: AudioStream, to: u64, n: u64) -> bool needs { Api } {
+    let end = s.position + std.num.min(s.size().saturating_sub(s.position), n)
+    let start = s.position
+    if start < HEADER && end > start {
+        let header = wave_header(s.reader.track.count)
+        s.position = std.num.min(end, HEADER)
+        let _ = Api.deliver(to, header[start..s.position], s.position - start)
+    }
+    let bytes: [u8; 56448] = [0; 56448]
+    while s.position < end {
+        let offset = s.position - HEADER
+        let first = (offset / SECTOR.to_u64()).to_u32()
+        let skip = offset % SECTOR.to_u64()
+        let want = end - s.position
+        let count = std.num.min(BATCH.to_u64(), (skip + want + SECTOR.to_u64() - 1) / SECTOR.to_u64())
+        let got = s.reader.read(first, mut bytes[0..count * SECTOR.to_u64()])
+        if got == 0 { return false }
+        let take = std.num.min(want, got.to_u64() * SECTOR.to_u64() - skip)
+        let _ = Api.deliver(to + s.position - start, bytes[skip..skip + take], take)
+        s.position += take
+    }
+    true
+}
+
+priv fn with_stream(at: u64, use: (mut AudioStream) -> i32) -> i32 needs { std.Unsafe, win.Sys } {
+    let data = win.context(at)
+    let ptr = std.ffi.MutPtr.from_raw<AudioStream>(data + 8)
+    win.Sys.lock(data)
+    let state = ptr.read()
+    let hr = use(mut state)
+    ptr.write(state)
+    win.Sys.unlock(data)
+    hr
+}
+
+@c_fn("media_cd_read")
+pub fn cd_read(at: u64, to: u64, size: u32, done: u64) -> i32 {
+    if to == 0 && size != 0 { return BAD_ARGUMENT }
+    provide { std.Unsafe } { provide { win.Sys, Api } {
+        with_stream(at, { mut s =>
+            let start = s.position
+            let ok = s.read(to, size.to_u64())
+            let count = (s.position - start).to_u32()
+            if done != 0 { std.ffi.MutPtr.from_raw<u32>(done).write(count) }
+            if !ok { -2147287010i32 } else if count == size { 0i32 } else { 1i32 }
+        })
+    } }
+}
+
+@c_fn("media_cd_seek")
+pub fn cd_seek(at: u64, delta: i64, base: u32, done: u64) -> i32 {
+    provide { std.Unsafe } { provide { win.Sys } {
+        with_stream(at, { mut s =>
+            if !s.seek(delta, base) { return -2147287039i32 }
+            if done != 0 { std.ffi.MutPtr.from_raw<u64>(done).write(s.position) }
+            0i32
+        })
+    } }
+}
+
+@c_fn("media_cd_stat")
+pub fn cd_stat(at: u64, out: u64, _flags: u32) -> i32 {
+    if out == 0 { return BAD_ARGUMENT }
+    provide { std.Unsafe } { provide { win.Sys } {
+        with_stream(at, { mut s =>
+            std.ffi.MutPtr.from_raw<[u64; 10]>(out).write([0, 2, s.size(), 0, 0, 0, 0, 0, 0, 0])
+            0i32
+        })
+    } }
+}
+
+@c_fn("media_cd_close")
+pub fn cd_close(data: u64) {
+    provide { std.Unsafe } { provide { win.Sys, Api } {
+        let stream = std.ffi.Ptr.from_raw<AudioStream>(data + 8).read()
+        stream.reader.close()
+        let _ = win.Sys.global_free(data)
+    } }
+}
+
+fn audio_stream(reader: DiscReader) -> Option<win.Object> needs { Media } {
+    let data = win.Sys.alloc(0x40, 8 + std.mem.size_of<AudioStream>())
+    if data == 0 { reader.close(); return .None }
+    std.ffi.MutPtr.from_raw<AudioStream>(data + 8).write(AudioStream { reader })
+    let no = Api.unsupported().raw()
+    let stream = win.handler([12, 0x46000000000000C0], data, [
+        Api.cd_read().raw(), no, Api.cd_seek().raw(), no, no, no, no, no, no, Api.cd_stat().raw(), no
+    ], Api.cd_close().raw())
+    if stream.is_none() { reader.close(); let _ = win.Sys.global_free(data) }
+    stream
+}
+
+pub fn Engine.open_track(e: Engine, track: DiscTrack) -> i32 needs { Media } {
+    let reader = track.open() ?? { return -2147024875 }
+    e.open_stream(audio_stream(reader) ?? { return -2147024882 }, "Track.wav")
+}

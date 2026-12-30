@@ -1,0 +1,233 @@
+/// IMFMediaEngine in rendering mode. Video goes directly to a child window.
+namespace media
+
+pub struct Engine {
+    player: win.Object
+    apartment: win.Apartment
+    video: u64
+    shutdown: u64
+    surface: Option<Surface> = .None
+    effect: Option<win.Object> = .None
+    remote: Option<win.Object> = .None
+    timed: Option<Timed> = .None
+}
+
+pub struct Position {
+    /// Milliseconds. A live stream may have no known duration.
+    elapsed: u64 = 0
+    duration: u64 = 0
+    paused: bool = true
+    /// Whether `elapsed` may still be from before a seek.
+    seeking: bool = false
+    ended: bool = false
+    video: bool = false
+    ready: bool = false
+    error: i32 = 0
+}
+
+/// Place the picture again. The swap chain may arrive after the movie reports its size.
+pub const FRAME: u64 = 0x5321
+/// One stream has no decoder but the other can still play.
+pub const NO_AUDIO: u64 = 0x5322
+pub const NO_VIDEO: u64 = 0x5323
+/// The renderer failed before the audio decoder was tried.
+pub const NO_OUTPUT: u64 = 0x5324
+
+@c_fn("media_notify")
+pub fn notify(at: u64, event: u32, one: u64, two: u32) -> i32 {
+    provide { std.Unsafe } { provide { win.Sys } {
+        if event == 1000 || event == 1009 { win.signal(win.context(at), FRAME) }
+        else if event == 1014 && two == 1 && one & 0xFFFFFFFF == 0xC00D4E84 {
+            win.signal(win.context(at), NO_OUTPUT)
+        } else if event == 1014 && one & 0xFFFFFFFF == 0xC00D5212 && (two == 1 || two == 2) {
+            win.signal(win.context(at), if two == 1 { NO_AUDIO } else { NO_VIDEO })
+        } else if event != 18 { win.wake(win.context(at)) }
+    } }
+    0
+}
+
+@derive(Copy)
+pub struct EngineOptions { video: bool = false, equalizer: bool = false, partial: bool = false }
+
+/// Load Media Foundation only when a file is opened, including on editions of Windows without it.
+pub fn Engine.new(hwnd: u64, options: EngineOptions = EngineOptions {}) -> Option<Engine> needs { Media } {
+    let EngineOptions { video, equalizer, partial } = options
+    let start = win.function("mfplat.dll", "MFStartup")
+    let shutdown = win.function("mfplat.dll", "MFShutdown")
+    let attrs = win.function("mfplat.dll", "MFCreateAttributes")
+    if start == 0 || shutdown == 0 || attrs == 0 || Api.start(start, 0x20070, 0) < 0 { return .None }
+    let apartment = win.Apartment.new()
+    let child = if video { win.Sys.create_window(0, win.wide("Static"), 0, 0x48000004, 0, 0, 1, 1, hwnd, 0, 0, 0) } else { 0 }
+    if !video || child != 0 {
+        let surface: Option<Surface> = if video { Surface.new(child) } else { .None }
+        let made = create(hwnd, child, attrs, surface, partial)
+        if made.is_none() && surface is .Some(s) {
+            s.close()
+            surface = .None
+            made = create(hwnd, child, attrs, surface, partial)
+        }
+        if made is .Some(player) {
+            let effect: Option<win.Object> = if equalizer { audio_effect(player) } else { .None }
+            let timed: Option<Timed> = if video { Timed.new(player, hwnd) } else { .None }
+            return .Some(Engine { player, apartment, video: child, shutdown, surface, effect, timed })
+        }
+    }
+    if child != 0 { let _ = win.Sys.destroy_window(child) }
+    let _ = Api.stop(shutdown)
+    apartment.close()
+    .None
+}
+
+priv fn create(hwnd: u64, video: u64, attrs: u64, surface: Option<Surface>, partial: bool) -> Option<win.Object> needs { Media } {
+    let notify = win.handler([0x42B5E776FEE7C112, 0xD52B4E524800BF9B], hwnd, [Api.notify().raw()]) ?? { return .None }
+    defer notify.release()
+    let at: u64 = 0
+    if Api.attributes(attrs, mut at, 2) < 0 { return .None }
+    let options = win.Object { at }
+    defer options.release()
+    // MF_MEDIA_ENGINE_CONTINUE_ON_CODEC_ERROR
+    if partial { let _ = Api.flag(options.method(21), at, [0x429548E4DBCDB7F9, 0x38EB4E2318D50DB7], 1) }
+    if Api.attribute(options.method(27), at, [0x41F883A4C60381B8, 0xA949680705DED0A3], notify.at) < 0 { return .None }
+    if surface is .Some(s) {
+        if Api.attribute(options.method(27), at, [0x4D7E6AB96DEBD26F, 0x15ADFF731AC6EEB0], s.visual.at) < 0 { return .None }
+    } else if video != 0 && Api.attribute(options.method(22), at, [0x4D9267C9D988879B, 0x9D0346D4AD6EA7BA], video) < 0 { return .None }
+    let factory = win.Object.new([0x446B499BB44392DA, 0xD5E6D0EA5F00CBA4], [0x468826AA4D645ACE, 0x930B991635DFE19B]) ?? { return .None }
+    defer factory.release()
+    let result: u64 = 0
+    if Api.engine(factory.method(3), factory.at, if video == 0 { 1 } else { 0 }, at, mut result) < 0 { return .None }
+    let base = win.Object { at: result }
+    defer base.release()
+    base.cast([0x40D0B1E683015EAD, 0xD11AFE5F14378AA9])
+}
+
+pub fn Engine.close(e: Engine) needs { Media } {
+    if e.timed is .Some(t) { t.close() }
+    if e.remote is .Some(o) { let _ = o.call(46); o.release() }
+    let _ = e.player.call(42)
+    e.player.release()
+    if e.effect is .Some(effect) { effect.release() }
+    if e.surface is .Some(s) { s.close() }
+    if e.video != 0 { let _ = win.Sys.destroy_window(e.video) }
+    let _ = Api.stop(e.shutdown)
+    e.apartment.close()
+}
+
+pub fn Engine.open(e: Engine, path: str) -> i32 needs { Media, winrt.Runtime } {
+    let url = win.wide(path)
+    if !path.contains("://") {
+        let n = (url.len() * 9 + 16).to_u32()
+        let text: Vec<u16> = Vec.filled(n.to_u64(), 0)
+        if Api.url(url, mut text, mut n, 0) == 0 { url = move text }
+    }
+    if e.remote is .Some(o) { return open_receiver(o, url) }
+    let name = Api.string(url)
+    if name == 0 { return -2147024882 }
+    defer Api.free_string(name)
+    let result = e.player.call(6, name)
+    if result < 0 { return result }
+    e.player.call(12)
+}
+
+/// Opens a file that others can write to meanwhile, as they can't with [[Engine.open]].
+pub fn Engine.open_shared(e: Engine, path: str) -> i32 needs { Media } {
+    let at = 0u64
+    let hr = win.Sys.stream(win.wide(path), 0x40, 0, 0, 0, mut at)
+    if hr < 0 { hr } else { e.open_stream(win.Object { at }, path) }
+}
+
+/// Takes ownership of the IStream, even on failure. The extension of `name` tells what it holds.
+pub fn Engine.open_stream(e: Engine, stream: win.Object, name: str) -> i32 needs { Media } {
+    defer stream.release()
+    let wrap = win.function("mfplat.dll", "MFCreateMFByteStreamOnStream")
+    if wrap == 0 || e.remote.is_some() { return -2147467263 }
+    let at = 0u64
+    let hr = Api.byte_stream(wrap, stream.at, mut at)
+    if hr < 0 { return hr }
+    let bytes = win.Object { at }
+    defer bytes.release()
+    let text = Api.string(win.wide(name))
+    if text == 0 { return -2147024882 }
+    defer Api.free_string(text)
+    // Load would open what has this name in place of the bytes.
+    e.player.call(45, bytes.at, text)
+}
+
+pub fn Engine.play(e: Engine) -> i32 needs { Media } {
+    if e.remote is .Some(o) { o.call(45) } else { e.player.call(32) }
+}
+
+pub fn Engine.pause(e: Engine) needs { Media } {
+    if e.remote is .Some(o) { let _ = o.call(46) } else { let _ = e.player.call(33) }
+}
+
+pub fn Engine.seek(e: Engine, ms: u64) needs { Media } {
+    if e.remote is .Some(o) { let _ = o.call(10, ms * 10000) }
+    else { let _ = Api.set_number(e.player.method(17), e.player.at, ms.to_f64() / 1000.0) }
+}
+
+/// Play restores the default rate, including on resuming after a seek.
+pub fn Engine.speed(e: Engine, rate: f64) needs { Media } {
+    if e.remote is .Some(o) { let _ = Api.set_number(o.method(21), o.at, rate); return }
+    let _ = Api.set_number(e.player.method(22), e.player.at, rate)
+    let _ = Api.set_number(e.player.method(24), e.player.at, rate)
+}
+
+pub fn Engine.volume(e: Engine, percent: u32, mute: bool) needs { Media } {
+    if e.remote is .Some(o) {
+        let _ = Api.set_number(o.method(23), o.at, percent.to_f64() / 100.0)
+        let _ = o.call(19, if mute { 1 } else { 0 })
+        return
+    }
+    let _ = Api.set_number(e.player.method(37), e.player.at, percent.to_f64() / 100.0)
+    let _ = e.player.call(35, if mute { 1 } else { 0 })
+}
+
+priv fn ms(seconds: f64) -> u64 {
+    if seconds > 0.0 && seconds < 1.0e15 { (seconds * 1000.0 + 0.5).to_u64() } else { 0 }
+}
+
+pub fn Engine.position(e: Engine) -> Position needs { Media } {
+    if e.remote is .Some(o) { return receiver_position(o) }
+    let o = e.player
+    let at: u64 = 0
+    if o.get(3, mut at) == 0 && at != 0 {
+        let error = win.Object { at }
+        defer error.release()
+        let code = error.call(4)
+        return Position { error: if code != 0 { code } else { error.call(3) } }
+    }
+    let elapsed = ms(Api.number(o.method(16), o.at))
+    let duration = ms(Api.number(o.method(19), o.at))
+    Position {
+        elapsed: if duration == 0 { elapsed } else { std.num.min(elapsed, duration) }, duration
+        paused: o.call(20) != 0, seeking: o.call(15) != 0, ended: o.call(27) != 0, video: o.call(38) != 0, ready: o.call(14) >= 1
+    }
+}
+
+pub fn Engine.aspect(e: Engine) -> (u32, u32) needs { Media } {
+    let (w, h) = (0u32, 0u32)
+    let _ = Api.size(e.player.method(41), e.player.at, mut w, mut h)
+    (w, h)
+}
+
+/// The video rectangle in client pixels. An empty rectangle hides the picture without stopping playback.
+/// A source rectangle specifies left, top, right and bottom as fractions of the unrotated frame.
+pub fn Engine.place(e: Engine, r: win.Rect, turns: u32 = 0, source: Option<[f32; 4]> = .None) needs { Media } {
+    if e.video == 0 { return }
+    let (w, h) = (r.right - r.left, r.bottom - r.top)
+    if w <= 0 || h <= 0 || e.remote.is_some() {
+        win.hide(e.video)
+        // It still converts every picture, but a small one costs a machine without a graphics card half as much.
+        let _ = Api.update(e.player.method(47), e.player.at, 0, win.Rect { left: 0, top: 0, right: 16, bottom: 9 }, 0)
+        return
+    }
+    let _ = win.Sys.place_window(e.video, 0, r.left, r.top, w, h, 0x50)
+    if e.surface is .Some(s) {
+        let _ = Api.matrix(s.visual.method(8), s.visual.at, rotation(turns, w.to_f32(), h.to_f32()))
+        if turns % 2 == 1 { std.mem.swap(mut w, mut h) }
+    }
+    let target = win.Rect { left: 0, top: 0, right: w, bottom: h }
+    if source is .Some(part) { let _ = Api.update_part(e.player.method(47), e.player.at, part, target, 0) }
+    else { let _ = Api.update(e.player.method(47), e.player.at, 0, target, 0) }
+    if e.surface is .Some(s) { let _ = s.device.call(3) }
+}

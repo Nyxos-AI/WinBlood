@@ -1,0 +1,58 @@
+namespace media
+
+fn codec_name(code: u32) -> str {
+    match code {
+        0x1610 => "AAC"
+        0x55 => "MP3"
+        0x2001 | 0xE06D8033 => "DTS"
+        0xA2E58EB7 => "DTS-HD"
+        0xE06D8026 => "MPEG-2"
+        _ => {
+            // QuickTime ProRes stores its FourCC in the opposite byte order to Windows.
+            let id = if code >> 16 == 0x6170 { code.swap_bytes() } else { code }
+            let name: [u8; 4] = [0; 4]
+            for i in 0..4u64 {
+                let ch = ((id >> (8 * i).to_u32()) & 255).to_u8()
+                if ch < 32 || ch > 126 { return "" }
+                name[i] = ch
+            }
+            std.text.from_utf8_slice(name) ?? ""
+        }
+    }
+}
+
+priv fn codec(reader: win.Object, stream: u32) -> str needs { Media } {
+    let at = 0u64
+    if Api.native_type(reader.method(5), reader.at, stream, 0, mut at) < 0 || at == 0 { return "" }
+    let kind = win.Object { at }
+    defer kind.release()
+    codec_name((guid(kind, SUBTYPE)[0] & 0xFFFFFFFF).to_u32())
+}
+
+/// On a machine without speakers, ask for PCM without opening an output device.
+priv fn missing_audio(reader: win.Object) -> bool needs { Media } {
+    let create = win.function("mfplat.dll", "MFCreateMediaType")
+    let at = 0u64
+    if create == 0 || Api.create(create, mut at) < 0 || at == 0 { return false }
+    let pcm = win.Object { at }
+    defer pcm.release()
+    if Api.guid(pcm.method(24), at, MAJOR, AUDIO_TYPE) < 0 || Api.guid(pcm.method(24), at, SUBTYPE, PCM) < 0 { return false }
+    reader.call(7, 0xFFFFFFFD, 0, at).to_u32() is 0xC00D36B4 | 0xC00D5212
+}
+
+/// Video and audio subtypes of a file that failed to play. The engine can no longer enumerate
+/// streams after a codec error, but a source reader still knows their original types.
+/// With `check_audio`, only report a format when the audio decoder itself fails.
+pub fn codecs(path: str, check_audio: bool = false) -> (str, str) needs { Media } {
+    let start = win.function("mfplat.dll", "MFStartup")
+    let shutdown = win.function("mfplat.dll", "MFShutdown")
+    let open = win.function("mfreadwrite.dll", "MFCreateSourceReaderFromURL")
+    if start == 0 || shutdown == 0 || open == 0 || Api.start(start, 0x20070, 0) < 0 { return ("", "") }
+    defer { let _ = Api.stop(shutdown) }
+    let at = 0u64
+    if Api.reader(open, win.wide(path), 0, mut at) < 0 || at == 0 { return ("", "") }
+    let reader = win.Object { at }
+    defer reader.release()
+    if check_audio && !missing_audio(reader) { return ("", "") }
+    (codec(reader, 0xFFFFFFFC), codec(reader, 0xFFFFFFFD))
+}

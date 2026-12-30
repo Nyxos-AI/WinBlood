@@ -1,0 +1,98 @@
+namespace media
+
+/// Times in milliseconds. Cues can overlap, so a search needs the last end time seen so far.
+pub struct Cue { start: u64, end: u64, through: u64 = 0, text: str }
+
+priv fn stamp(time: str) -> Option<u64> {
+    let parts = time.replace(",", ".").split(".")
+    if parts.len() != 2 || parts[1].len() != 3 { return .None }
+    let ms = std.num.parse_u64(parts[1]) ?? { return .None }
+    let clock = parts[0].split(":")
+    let n = clock.len()
+    if n != 2 && n != 3 { return .None }
+    let h = if n == 3 { std.num.parse_u64(clock[0]) ?? { return .None } } else { 0 }
+    let m = std.num.parse_u64(clock[n - 2]) ?? { return .None }
+    let s = std.num.parse_u64(clock[n - 1]) ?? { return .None }
+    if h > 99999 || m >= 60 || s >= 60 || ms >= 1000 { return .None }
+    .Some(((h * 60 + m) * 60 + s) * 1000 + ms)
+}
+
+priv fn plain(line: str) -> str {
+    let text = ""
+    let i: u64 = 0
+    while i < line.len() {
+        let open = line.find_from("<", i) ?? { break }
+        let close = line.find_from(">", open) ?? { break }
+        text.push(line[i..open])
+        i = close + 1
+    }
+    text.push(line[i..line.len()])
+    win.unescape(text)
+}
+
+/// SubRip and WebVTT, including cue identifiers and position data after the end time.
+pub fn subtitles(text: str) -> Vec<Cue> {
+    let cues: Vec<Cue> = []
+    let lines = text.lines()
+    let i: u64 = 0
+    while i < lines.len() {
+        let times = lines[i].split("-->")
+        i += 1
+        if times.len() != 2 { continue }
+        let start = stamp(times[0].trim()) ?? { continue }
+        let tail = times[1].trim()
+        let end = stamp(tail[0..tail.find(" ") ?? tail.len()]) ?? { continue }
+        let caption = ""
+        while i < lines.len() && lines[i].trim() != "" {
+            if caption != "" { caption.push("\n") }
+            caption.push(plain(lines[i].trim()))
+            i += 1
+        }
+        if end > start && caption != "" { cues.push(Cue { start, end, text: move caption }) }
+    }
+    let last: u64 = 0
+    let out: Vec<Cue> = []
+    for i in win.sorted(cues.len(), { a, b => cues[a].start.cmp(cues[b].start) }) {
+        let cue = cues[i].clone()
+        last = std.num.max(last, cue.end)
+        cue.through = last
+        out.push(move cue)
+    }
+    out
+}
+
+priv fn first_cue(cues: Vec<Cue>, ms: u64) -> u64 {
+    let (a, b) = (0u64, cues.len())
+    while a < b {
+        let i = (a + b) / 2
+        if cues[i].through <= ms { a = i + 1 } else { b = i }
+    }
+    a
+}
+
+/// Delay to the next visible change, without a timer for every frame.
+pub fn next_change(cues: Vec<Cue>, ms: u64) -> u64 {
+    let a = first_cue(cues, ms)
+    if a == cues.len() { return 0 }
+    let next = std.u64.MAX
+    while a < cues.len() {
+        let c = cues[a]
+        if c.start > ms { next = std.num.min(next, c.start); break }
+        if c.end > ms { next = std.num.min(next, c.end) }
+        a += 1
+    }
+    next - ms
+}
+
+pub fn subtitle(cues: Vec<Cue>, ms: u64) -> str {
+    let a = first_cue(cues, ms)
+    let text = ""
+    while a < cues.len() && cues[a].start <= ms {
+        if cues[a].end > ms {
+            if text != "" { text.push("\n") }
+            text.push(cues[a].text)
+        }
+        a += 1
+    }
+    text
+}

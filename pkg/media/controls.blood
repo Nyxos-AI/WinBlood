@@ -1,0 +1,185 @@
+/// SystemMediaTransportControls for a desktop window.
+namespace media
+
+const EVENTS: [[u64; 2]; 5] = [
+    [0x5BAE7B230557E996, 0xA44311670DEA81AA]
+    [0x50A7BDC044E34F15, 0xF153B71FE939E4AC]
+    [0x5B9F636615EB0182, 0xD97C9DFAB48A8CBD]
+    [0x5DAE27E417ECEA80, 0x07531CAD58C8B4AB]
+    [0x55B302D5A6214BDE, 0xA10DE71B03C60DAB]
+]
+const ADD: [u64; 5] = [32, 13, 15, 17, 19]
+const REQUEST: u64 = 0x530
+
+/// One signal holds the request and its argument. Even the longest TimeSpan fits in milliseconds.
+fn request_value(event: u64, raw: u64) -> u64 {
+    let value = match event {
+        1u64 => raw / 10000
+        2u64 => std.f32.to_bits(std.f64.from_bits(raw).to_f32()).to_u64()
+        _ => raw & 0xFFFFFFFF
+    }
+    (REQUEST + event) << 52 | value
+}
+
+@derive(Copy, Eq)
+pub enum Command { Play, Pause, Next, Previous, Forward, Rewind, Seek(u64), Speed(f64), Shuffle(bool), Repeat(u32) }
+
+/// The button, position, rate, shuffle and repeat events all have one property.
+@c_fn("media_request")
+pub fn request(at: u64, _sender: u64, args: u64) -> i32 {
+    provide { std.Unsafe } { provide { win.Sys, win.Ordinals } {
+        let id = win.handler_id(at)
+        let event = win.Object { at: args }
+        let value = 0u64
+        if event.get(6, mut value) == 0 {
+            for i in 0..EVENTS.len {
+                if EVENTS[i] == id { win.signal(win.context(at), request_value(i, value)); break }
+            }
+        }
+    } }
+    0
+}
+
+/// Converts an Event.Signal to a request on the window's thread.
+pub fn command(signal: u64) -> Option<Command> {
+    let id = signal >> 52
+    let value = signal & 0xFFFFFFFFFFFFF
+    if id < REQUEST { return .None }
+    .Some(match (id - REQUEST).to_u32() {
+        0u32 => match value {
+            0u64 => .Play, 1u64 => .Pause, 4u64 => .Forward, 5u64 => .Rewind
+            6u64 => .Next, 7u64 => .Previous
+            _ => return .None
+        }
+        1u32 => .Seek(value)
+        2u32 => .Speed(std.f32.from_bits(value.to_u32()).to_f64())
+        3u32 => .Shuffle(value != 0)
+        4u32 => .Repeat(value.to_u32())
+        _ => return .None
+    })
+}
+
+@derive(Copy, Eq)
+pub struct Status {
+    paused: bool
+    next: bool
+    previous: bool
+    repeat: u32
+    shuffle: bool
+    rate: f64
+}
+
+@derive(Copy)
+pub struct Controls {
+    buttons: win.Object
+    playback: win.Object
+    timeline: win.Object
+    tokens: [u64; 5] = [0; 5]
+    last: Option<Status> = .None
+    duration: u64 = 0
+}
+
+pub fn Controls.new(hwnd: u64) -> Option<Controls> needs { Media, winrt.Runtime } {
+    if winrt.Runtime.start(0) < 0 { return .None }
+    let result = connect(hwnd)
+    if result.is_none() { winrt.Runtime.stop() }
+    result
+}
+
+priv fn connect(hwnd: u64) -> Option<Controls> needs { Media, winrt.Runtime } {
+    let interop = winrt.factory("Windows.Media.SystemMediaTransportControls", [0x4A1FC911DDB0472D, 0x5A5FA9713DDCD986]) ?? { return .None }
+    defer interop.release()
+    let at = 0u64
+    if Api.controls(interop.method(6), interop.at, hwnd, [0x42A6174299FA3FF4, 0xEC65F9417D082E90], mut at) < 0 { return .None }
+    let buttons = win.Object { at }
+    let playback = buttons.cast([0x4AF27F3CEA98D2F6, 0xB1EF0898887286A5]) ?? { buttons.release(); return .None }
+    let timeline = winrt.activate("Windows.Media.SystemMediaTransportControlsTimelineProperties", [0x475BC3A25125316A, 0x158FC84D53930785]) ?? { playback.release(); buttons.release(); return .None }
+    let controls = Controls { buttons, playback, timeline }
+    for i in 0..EVENTS.len {
+        let receiver = win.handler(EVENTS[i], hwnd, [Api.request().raw()]) ?? { continue }
+        let o = if i == 0 { buttons } else { playback }
+        let _ = o.ask(ADD[i], receiver.at, mut controls.tokens[i])
+        receiver.release()
+    }
+    for i in [13u64, 17] { let _ = buttons.call(i, 1) }
+    .Some(move controls)
+}
+
+pub fn Controls.close(c: Controls) needs { Media, winrt.Runtime } {
+    let _ = c.buttons.call(11, 0)
+    for i in 0..EVENTS.len {
+        let o = if i == 0 { c.buttons } else { c.playback }
+        let _ = o.call(ADD[i] + 1, c.tokens[i])
+    }
+    c.timeline.release()
+    c.playback.release()
+    c.buttons.release()
+    winrt.Runtime.stop()
+}
+
+pub fn Controls.track(c: Controls, title: str, tags: Tags, video: bool) needs { Media, winrt.Runtime } {
+    let at = 0u64
+    if c.buttons.get(8, mut at) < 0 { return }
+    let display = win.Object { at }
+    defer display.release()
+    let _ = display.call(16)
+    let _ = display.call(7, if video { 2 } else { 1 })
+    if display.get(if video { 13 } else { 12 }, mut at) < 0 { return }
+    let info = win.Object { at }
+    defer info.release()
+    let _ = winrt.put_string(info, 7, title)
+    if !video {
+        let _ = winrt.put_string(info, 9, tags.album_artist)
+        let _ = winrt.put_string(info, 11, tags.artist)
+        if info.cast([0x44B997D300368462, 0x18AFEFFC8A000FB0]) is .Some(music) {
+            let _ = winrt.put_string(music, 7, tags.album)
+            let _ = music.call(9, tags.track.to_u64())
+            music.release()
+        }
+    }
+    let _ = display.call(17)
+}
+
+/// The shell gets a reference to the cover, which may arrive after the title.
+pub fn Controls.artwork(c: Controls, stream: win.Object) needs { Media, winrt.Runtime } {
+    let at = 0u64
+    let art = winrt.stream_reference(stream) ?? { return }
+    defer art.release()
+    if c.buttons.get(8, mut at) < 0 { return }
+    let display = win.Object { at }
+    defer display.release()
+    if display.call(11, art.at) == 0 { let _ = display.call(17) }
+}
+
+pub fn Controls.update(mut c: Controls, status: Option<Status>, position: Position, seek: bool) needs { Media } {
+    if status.is_some() && (seek || status != c.last || position.duration != c.duration) {
+        c.position(position.elapsed, position.duration)
+    }
+    if status == c.last { return }
+    let fresh = c.last.is_none()
+    c.last = status
+    let s = status ?? {
+        let _ = c.buttons.call(7, 0)
+        let _ = c.buttons.call(11, 0)
+        return
+    }
+    let _ = c.buttons.call(25, if s.previous { 1 } else { 0 })
+    let _ = c.buttons.call(27, if s.next { 1 } else { 0 })
+    let _ = c.buttons.call(7, if s.paused { 4 } else { 3 })
+    let _ = c.playback.call(7, s.repeat.to_u64())
+    let _ = c.playback.call(9, if s.shuffle { 1 } else { 0 })
+    let _ = Api.set_number(c.playback.method(11), c.playback.at, s.rate)
+    if fresh { let _ = c.buttons.call(11, 1) }
+}
+
+/// Windows advances the clock between seeks and changes in playback state.
+priv fn Controls.position(mut c: Controls, elapsed: u64, duration: u64) needs { Media } {
+    if duration != c.duration {
+        c.duration = duration
+        let _ = c.timeline.call(9, duration * 10000)
+        let _ = c.timeline.call(13, duration * 10000)
+        for i in [21u64, 23] { let _ = c.buttons.call(i, if duration > 0 { 1 } else { 0 }) }
+    }
+    let _ = c.timeline.call(15, elapsed * 10000)
+    let _ = c.playback.call(12, c.timeline.at)
+}
