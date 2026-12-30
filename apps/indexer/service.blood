@@ -1,0 +1,175 @@
+namespace indexer
+
+shareable extern service Service {
+    @c_symbol("winblood_index_run") fn run() -> std.ffi.CFn<fn(u32, u64) -> ()>;
+    @c_symbol("winblood_index_control") fn control() -> std.ffi.CFn<fn(u32, u32, u64, u64) -> u32>;
+    @c_symbol("winblood_index_device") fn device() -> std.ffi.CFn<fn(u64, u64, u32, u64, u32) -> u32>;
+    fn dispatch(@ptr table: [u64]) -> i32 = "StartServiceCtrlDispatcherW";
+    fn register(@ptr name: [u16], handler: u64, context: u64) -> u64 = "RegisterServiceCtrlHandlerExW";
+    fn status(handle: u64, @ptr status: [u32]) -> i32 = "SetServiceStatus";
+    fn devices(@ptr filter: [u64], context: u64, callback: u64, mut subscription: u64) -> u32 = "CM_Register_Notification";
+    fn unsubscribe(subscription: u64) -> u32 = "CM_Unregister_Notification";
+    fn wait(count: u32, @ptr handles: [u64], all: i32, ms: u32) -> u32 = "WaitForMultipleObjects";
+    fn priority(process: u64, mode: u32) -> i32 = "SetPriorityClass";
+}
+
+pub fn main() -> u8 {
+    provide { Service, Server, Setup, index.Disk, index.Ipc, win.Sys, std.sys.Host } {
+        let args = std.os.args()
+        if !args.is_empty() {
+            let done = match args[0] {
+                "--install" => install()
+                "--remove" => remove()
+                "--documents" => provide { std.Unsafe } { provide { index.Sql, index.Shell, win.Ordinals } { documents() } }
+                _ => { return 2 }
+            }
+            return if done { 0 } else { 1 }
+        }
+        let name = win.wide(suite.INDEX)
+        defer win.keep(name)
+        if Service.dispatch([win.Sys.address(name, 0, 0), Service.run().raw(), 0, 0]) != 0 { 0 } else { 1 }
+    }
+}
+
+@c_fn("winblood_index_control")
+pub fn control(code: u32, _type: u32, _data: u64, stop: u64) -> u32 {
+    provide { win.Sys } {
+        match code {
+            1 | 5 => { let _ = win.Sys.signal(stop); 0 }
+            4 => 0,
+            _ => 120
+        }
+    }
+}
+
+@c_fn("winblood_index_device")
+pub fn device(_handle: u64, changed: u64, _action: u32, _data: u64, _bytes: u32) -> u32 {
+    provide { win.Sys } { let _ = win.Sys.signal(changed); 0 }
+}
+
+@c_fn("winblood_index_run")
+pub fn run(_argc: u32, _argv: u64) {
+    provide { std.Unsafe } { provide { Service, Server, Setup, index.Disk, index.Ipc, index.Shell, win.Sys } {
+        let stop = win.Sys.event(0, 1, 0, 0)
+        if stop == 0 { return }
+        let handle = Service.register(win.wide(suite.INDEX), Service.control().raw(), stop)
+        if handle == 0 { let _ = win.Sys.close_handle(stop); return }
+        let _ = Service.status(handle, [16, 2, 0, 0, 0, 1, 10000])
+        let error = serve(handle, stop)
+        let _ = win.Sys.close_handle(stop)
+        let _ = Service.status(handle, [16, 1, 0, error, 0, 0, 0])
+    } }
+}
+
+priv fn serve(handle: u64, stop: u64) -> u32 needs { Service, Server, Setup, index.Disk, index.Ipc, index.Shell, win.Sys } {
+    let servers: Vec<Listener> = []
+    defer { for s in move servers { s.close() } }
+    for i in 0..CONNECTIONS {
+        let .Some(s) = Listener.open(i == 0) else { return 5 }
+        servers.push(move s)
+    }
+    let changed = win.Sys.event(0, 0, 0, 0)
+    if changed == 0 { return 6 }
+    defer { let _ = win.Sys.close_handle(changed) }
+    // CM_NOTIFY_FILTER for GUID_DEVINTERFACE_VOLUME.
+    let filter: [u64; 52] = [0; 52]
+    filter[0] = 416
+    filter[2] = 0x11D0B6BF53F5630D
+    filter[3] = 0x8BFB1EC9A000F294
+    let subscription: u64 = 0
+    if Service.devices(filter, changed, Service.device().raw(), mut subscription) != 0 { return 31 }
+    defer { let _ = Service.unsubscribe(subscription) }
+    let kinds = index.file_kinds()
+    let drives: Vec<index.Drive> = []
+    defer { for d in move drives { d.close() } }
+    let .Some(cache) = cache_dir() else { return 5 }
+    let letters = discover(mut drives, cache)
+    if Service.status(handle, [16, 4, 5, 0, 0, 0, 0]) == 0 { return 31 }
+    let retry: u64 = 0
+    let turn: u64 = 0
+    let waits: Vec<u64> = [stop, changed]
+    for s in servers { waits.push(s.pipe.event) }
+    let first_drive = waits.len()
+    loop () {
+        if retry != 0 && std.perf.now_ns() >= retry {
+            retry = 0
+            letters = discover(mut drives, cache)
+        }
+        // Limit the time before taking a request even when many drives load at once.
+        let deadline = retry
+        let busy = for offset in 0..drives.len() {
+            let at = (turn + offset) % drives.len()
+            if !drives[at].busy() { continue }
+            let due = drives[at].resume_at()
+            if due != 0 && std.perf.now_ns() < due {
+                if deadline == 0 || due < deadline { deadline = due }
+                continue
+            }
+            turn = at + 1
+            if !drives[at].step() {
+                drop_drive(mut drives, at)
+                if retry == 0 { retry = std.perf.now_ns() + 1_000_000_000 }
+            }
+            break true
+        } else { false }
+        waits.truncate(first_drive)
+        let start = std.perf.now_ns()
+        for d in drives {
+            if start >= d.calm { waits.push(d.event) } else if deadline == 0 || d.calm < deadline { deadline = d.calm }
+        }
+        for s in servers {
+            if s.deadline != 0 && (deadline == 0 || s.deadline < deadline) { deadline = s.deadline }
+        }
+        let ms = if busy { 0u32 } else if deadline == 0 { std.u32.MAX }
+            else { ((deadline.saturating_sub(std.perf.now_ns()) + 999999) / 1000000).to_u32() }
+        let wake = Service.wait(waits.len().to_u32(), waits, 0, ms)
+        if wake == 0 { break }
+        let now = std.perf.now_ns()
+        if wake == 258 && (deadline == 0 || now < deadline) { continue() }
+        if wake != 258 && wake.to_u64() >= waits.len() { return 6 }
+        // A device can arrive before it gets a letter. Let mounting finish
+        // before opening the volume, which can otherwise hold up other drives.
+        if wake == 1 && retry == 0 { retry = now + 1_000_000_000 }
+        let mask = win.Sys.drives()
+        if mask != letters {
+            letters = mask
+            retry = now + 83_000_000
+        }
+        // A stream of clients must not starve lower-priority drive events.
+        let ready = if wake == 258 { 0u64 } else { waits[wake.to_u64()] }
+        let i: u64 = 0
+        while i < drives.len() {
+            let event = drives[i].event
+            if now >= drives[i].calm && (event == ready || Service.wait(1, [event], 0, 0) == 0) && !drives[i].changed() {
+                drop_drive(mut drives, i)
+                if retry == 0 { retry = now + 1_000_000_000 }
+            } else { i += 1 }
+        }
+        for k in 0..servers.len() {
+            let due = servers[k].deadline
+            if (due != 0 && std.perf.now_ns() >= due) || Service.wait(1, [servers[k].pipe.event], 0, 0) == 0 {
+                if !servers[k].serve(drives, kinds) { return 31 }
+            }
+        }
+        continue()
+    }
+    let _ = Service.status(handle, [16, 3, 0, 0, 0, 1, 10000])
+    0
+}
+
+priv fn drop_drive(mut drives: Vec<index.Drive>, at: u64) needs { index.Disk, index.Ipc, win.Sys } {
+    if drives.try_remove(at) is .Some(d) { d.close() }
+}
+
+priv fn discover(mut drives: Vec<index.Drive>, cache: str) -> u32 needs { index.Disk, index.Ipc, win.Sys } {
+    let mask = win.Sys.drives()
+    let mounted = win.Drives.load()
+    let i: u64 = 0
+    while i < drives.len() {
+        if mounted.letters.contains(drives[i].volume.root) { i += 1 } else { drop_drive(mut drives, i) }
+    }
+    for root in mounted.letters {
+        if !drives.any({ d => d.volume.root == root }) && index.Drive.open(root, "$cache\\${root[0..1]}.wbi") is .Some(d) { drives.push(move d) }
+    }
+    mask
+}

@@ -1,0 +1,106 @@
+/// Setup puts the program where only administrators can write, and runs it once
+/// with --install or --remove. The names of all files are kept beside it.
+namespace indexer
+
+shareable extern service Setup {
+    fn program_files(owner: u64, folder: i32, token: u64, flags: u32, @ptr mut out: [u16]) -> i32 = "SHGetFolderPathW";
+    fn volume(@ptr root: [u16], name: u64, len: u32, serial: u64, max: u64, mut flags: u32, system: u64, size: u32) -> i32 = "GetVolumeInformationW";
+    fn mkdir(@ptr path: [u16], @ptr security: [u64]) -> i32 = "CreateDirectoryW";
+    fn control(service: u64, code: u32, @ptr mut status: [u32]) -> i32 = "ControlService";
+    fn create(manager: u64, @ptr name: [u16], @ptr display: [u16], access: u32, kind: u32, start: u32, error: u32, @ptr image: [u16], group: u64, tag: u64, deps: u64, account: u64, password: u64) -> u64 = "CreateServiceW";
+    fn config(service: u64, kind: u32, @ptr data: [u64]) -> i32 = "ChangeServiceConfig2W";
+    fn protect(service: u64, what: u32, descriptor: u64) -> i32 = "SetServiceObjectSecurity";
+    fn delete(service: u64) -> i32 = "DeleteService";
+}
+
+/// The folder of the program, if it is setup's on a disk with permissions.
+priv fn home() -> Option<str> needs { Setup, win.Sys } {
+    let path: [u16; 260] = [0; 260]
+    if Setup.program_files(0, 38, 0, 0, mut path) != 0 { return .None }
+    let dir = "${win.narrow(path)}\\WinBlood"
+    if win.folder_of(win.program()).lower() != "${dir.lower()}\\" { return .None }
+    let root = win.wide(dir[0..3])
+    let flags: u32 = 0
+    if win.Sys.drive_type(root) != 3 || Setup.volume(root, 0, 0, 0, 0, mut flags, 0, 0) == 0 || flags & 8 == 0 { return .None }
+    .Some(dir)
+}
+
+fn cache_dir() -> Option<str> needs { Setup, win.Sys } {
+    let dir = home()?
+    let data = "$dir\\Index"
+    for path in [dir, data.clone()] {
+        if win.Sys.attributes(win.wide(path)) & 0x410 != 16 { return .None }
+    }
+    .Some(data)
+}
+
+fn install() -> bool needs { Setup, Server, index.Ipc, index.Disk, win.Sys } {
+    let .Some(dir) = home() else { return false }
+    let data = "$dir\\Index"
+    let permissions: u64 = 0
+    if Server.descriptor(win.wide("D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)"), 1, mut permissions, 0) == 0 { return false }
+    defer { let _ = win.Sys.local_free(permissions) }
+    if Setup.mkdir(win.wide(data), [24, permissions, 0]) == 0 && cache_dir().is_none() { return false }
+    let manager = index.Ipc.services(0, 0, 3)
+    if manager == 0 { return false }
+    defer { let _ = index.Ipc.close_service(manager) }
+    let name = win.wide(suite.INDEX)
+    let service = Setup.create(manager, name, win.wide("WinBlood Index"), 0x50012, 16, 3, 1, win.wide("\"${win.program()}\""), 0, 0, 0, 0, 0)
+    // An update finds it there, with what it knows.
+    let created = service != 0
+    if !created { service = index.Ipc.service(manager, name, 0x50012) }
+    if service == 0 { return false }
+    defer { let _ = index.Ipc.close_service(service) }
+    let rights = win.wide("SeChangeNotifyPrivilege\0SeImpersonatePrivilege\0")
+    defer win.keep(rights)
+    // The usual rights, and whoever is logged on may start it (RP).
+    let users: u64 = 0
+    if Server.descriptor(win.wide("D:(A;;CCLCSWRPWPDTLOCRRC;;;SY)(A;;CCDCLCSWRPWPDTLOCRSDRCWDWO;;;BA)(A;;CCLCSWRPLOCRRC;;;IU)(A;;CCLCSWLOCRRC;;;SU)"), 1, mut users, 0) == 0 { return false }
+    defer { let _ = win.Sys.local_free(users) }
+    let ready = Setup.config(service, 6, [win.Sys.address(rights, 0, 0)]) != 0 && Setup.protect(service, 4, users) != 0
+    if !ready && created { let _ = Setup.delete(service) }
+    ready
+}
+
+/// Ends the service and deletes what it knows.
+fn remove() -> bool needs { Setup, index.Ipc, index.Disk, win.Sys, std.sys.Clock } {
+    let manager = index.Ipc.services(0, 0, 1)
+    if manager == 0 { return false }
+    defer { let _ = index.Ipc.close_service(manager) }
+    let service = index.Ipc.service(manager, win.wide(suite.INDEX), 0x10024)
+    if service != 0 {
+        defer { let _ = index.Ipc.close_service(service) }
+        let state: [u32; 9] = [0; 9]
+        let _ = Setup.control(service, 1, mut state)
+        for _ in 0..500 {
+            let used = 0u32
+            if index.Ipc.status(service, 0, mut state, 36, mut used) == 0 || state[1] == 1 { break }
+            std.time.sleep(std.time.millis(20))
+        }
+        if state[1] != 1 || Setup.delete(service) == 0 { return false }
+    } else if win.Sys.last_error() != 1060 { return false }
+    let .Some(data) = cache_dir() else { return true }
+    clear_cache(data)
+}
+
+/// A drive has one checkpoint and possibly an unfinished replacement.
+priv fn clear_cache(data: str) -> bool needs { win.Sys } {
+    let letters = "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+    for i in 0..letters.len() {
+        for suffix in [".wbi", ".wbi.new"] {
+            if win.Sys.delete_file(win.wide("$data\\${letters[i..i + 1]}$suffix")) == 0 && !(win.Sys.last_error() is 2 | 3) { return false }
+        }
+    }
+    win.Sys.remove_folder(win.wide(data)) != 0 || win.Sys.last_error() == 145
+}
+
+test "removing the drive index leaves unrelated files in place" {
+    provide { win.Sys, std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("index")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        for name in ["C.wbi", "Z.wbi.new", "notes.wbi"] { std.sys.write_text(dir.join(name)?, "data")? }
+        assert clear_cache(dir.path())
+        assert win.Entry.at(dir.join("C.wbi")?).is_none() && win.Entry.at(dir.join("Z.wbi.new")?).is_none()
+        assert win.file_text(dir.join("notes.wbi")?, 4) == .Some("data")
+    }
+}

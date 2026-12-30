@@ -1,0 +1,140 @@
+namespace indexer
+
+shareable extern service Server {
+    fn descriptor(@ptr text: [u16], revision: u32, mut sd: u64, length: u64) -> i32 = "ConvertStringSecurityDescriptorToSecurityDescriptorW";
+    fn pipe(@ptr name: [u16], mode: u32, flags: u32, instances: u32, output: u32, input: u32, timeout: u32, @ptr security: [u64]) -> u64 = "CreateNamedPipeW";
+    fn connect(handle: u64, operation: u64) -> i32 = "ConnectNamedPipe";
+    fn disconnect(handle: u64) -> i32 = "DisconnectNamedPipe";
+    fn impersonate(handle: u64) -> i32 = "ImpersonateNamedPipeClient";
+    fn thread_token(thread: u64, access: u32, as_self: i32, mut token: u64) -> i32 = "OpenThreadToken";
+    fn revert() -> i32 = "RevertToSelf";
+    fn exit(code: u32) = "ExitProcess";
+}
+
+const CONNECTIONS: u32 = 4
+
+priv enum Step { Connect, Read, Write, Drain }
+
+struct Listener {
+    pipe: index.AsyncFile, deadline: u64 = 0,
+    priv step: Step = .Connect, priv pending: bool = false, priv buffer: Vec<u8> = []
+}
+
+fn Listener.open(first: bool) -> Option<Listener> needs { Server, index.Disk, index.Ipc, win.Sys } {
+    // Local interactive users get data and attribute reads and data writes.
+    // GENERIC_WRITE would also grant FILE_CREATE_PIPE_INSTANCE.
+    let sd: u64 = 0
+    if Server.descriptor(win.wide("D:P(A;;GA;;;SY)(A;;0x100083;;;IU)"), 1, mut sd, 0) == 0 { return .None }
+    defer { let _ = win.Sys.local_free(sd) }
+    // Overlapped duplex, message mode, local clients only.
+    let mode = if first { 0x40080003u32 } else { 0x40000003u32 }
+    let h = Server.pipe(win.wide(index.pipe_name(suite.INDEX)), mode, 14, CONNECTIONS, index.REPLY_BYTES, index.REQUEST_BYTES, 100, [24, sd, 0])
+    let s = Listener { pipe: index.AsyncFile.attach(h)? }
+    if !s.listen() { s.close(); return .None }
+    .Some(move s)
+}
+
+fn Listener.close(move s: Listener) needs { index.Ipc, win.Sys } {
+    defer win.keep(s.buffer)
+    if s.pending { s.pipe.cancel() }
+    s.pipe.close()
+}
+
+priv fn Listener.listen(mut s: Listener) -> bool needs { Server, index.Disk, win.Sys } {
+    let h = s.pipe.handle
+    s.step = .Connect
+    s.deadline = 0
+    s.buffer = []
+    if Server.connect(h, s.pipe.begin()) == 0 {
+        let err = win.Sys.last_error()
+        if err == 997 { s.pending = true; return true }
+        // A client can connect and even close before ConnectNamedPipe runs.
+        if err != 535 && err != 232 { return false }
+    }
+    win.Sys.signal(s.pipe.event) != 0
+}
+
+fn Listener.serve(mut s: Listener, drives: [index.Drive], kinds: win.Words) -> bool needs { Server, index.Disk, index.Ipc, win.Sys } {
+    if s.exchange(drives, kinds) { return true }
+    let _ = Server.disconnect(s.pipe.handle)
+    s.listen()
+}
+
+// One outstanding operation per instance. Both the buffer and OVERLAPPED
+// live until completion, including cancellation on timeout or shutdown.
+priv fn Listener.exchange(mut s: Listener, drives: [index.Drive], kinds: win.Words) -> bool needs { Server, index.Disk, index.Ipc, win.Sys } {
+    let h = s.pipe.handle
+    let used: u32 = 0
+    if s.pending {
+        s.pending = false
+        used = s.pipe.finish(0) ?? { return false }
+    }
+    loop () {
+        match s.step {
+            .Connect => {
+                s.buffer = Vec.filled(index.REQUEST_BYTES.to_u64(), 0u8)
+                s.step = .Read
+            }
+            .Read => {
+                if used == 0 || used.to_u64() > s.buffer.len() { return false }
+                let .Some(req) = index.Request.decode(s.buffer[0..used.to_u64()]) else { return false }
+                if Server.impersonate(h) == 0 { return false }
+                let reply = answer(req, drives, kinds)
+                if Server.revert() == 0 { Server.exit(5); return false }
+                let .Some(result) = move reply else { return false }
+                s.buffer = result.bytes().into_vec()
+                s.step = .Write
+            }
+            .Write => {
+                if used.to_u64() != s.buffer.len() { return false }
+                // Disconnect discards unread bytes. Wait for the client to
+                // close without blocking other searches in FlushFileBuffers.
+                s.step = .Drain
+            }
+            .Drain => return false
+        }
+        let op = s.pipe.begin()
+        let n = if s.step is .Drain { 1u32 } else { s.buffer.len().to_u32() }
+        let done = if s.step is .Write { index.Disk.write(h, s.buffer, n, mut used, op) }
+            else { win.Sys.read_file(h, mut s.buffer, n, mut used, op) }
+        if done == 0 {
+            if win.Sys.last_error() != 997 { return false }
+            s.deadline = std.perf.now_ns() + 100_000_000
+            s.pending = true
+            return true
+        }
+        used = s.pipe.finish(0) ?? { return false }
+        continue()
+    }
+}
+
+// ImpersonateNamedPipeClient may succeed even with an identification token.
+// Nothing privileged runs until the thread has reverted.
+priv fn answer(req: index.Request, drives: [index.Drive], kinds: win.Words) -> Option<index.Reply> needs { Server, index.Disk, win.Sys } {
+    let token: u64 = 0
+    if Server.thread_token(std.u64.MAX - 1, 8, 1, mut token) == 0 { return .None }
+    defer { let _ = win.Sys.close_handle(token) }
+    let level = [0u64]
+    let needed: u32 = 0
+    if win.Sys.token_info(token, 9, mut level, 4, mut needed) == 0 || level[0] < 2 { return .None }
+    let root = if req.scope.is_empty() { "" } else { req.scope[0..2].upper() }
+    if req.cursor.is_some() {
+        for d in drives {
+            if root == d.volume.root { return .Some(d.search(req, kinds, std.perf.now_ns() + 32_000_000)) }
+        }
+        return .None
+    }
+    let until = std.perf.now_ns() + 200_000_000
+    let hits: Vec<index.Hit> = []
+    let complete = true
+    for d in drives {
+        if !root.is_empty() && root != d.volume.root { continue }
+        let found = d.search(req, kinds, until)
+        if !found.complete { complete = false }
+        for hit in move found.hits { hits.push(move hit) }
+        hits.sort()
+        if hits.len() > req.limit { hits.truncate(req.limit) }
+        if std.perf.now_ns() >= until { complete = false; break }
+    }
+    .Some(index.Reply { hits, complete })
+}

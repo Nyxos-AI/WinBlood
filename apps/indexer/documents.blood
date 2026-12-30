@@ -1,0 +1,49 @@
+/// A normal user process, separate from the service even while the drive
+/// index is warming up. Closing the last client releases the folder watches.
+namespace indexer
+
+bundle Documents = { Service, index.Disk, index.Ipc, index.Sql, index.Shell, win.Sys, win.Ordinals, std.sys.Clock }
+
+fn documents() -> bool needs { Documents } {
+    if !suite.ordinary_user() || !suite.documents_wanted() { return false }
+    let dir = suite.document_home()
+    if dir == "" || !win.ensure_plain_folder(dir) { return false }
+    // Exclusive across logon sessions. Windows removes the lock on exit.
+    let lock = win.Sys.open_file(win.wide("$dir\\writer"), 0x10000, 0, 0, 4, 0x04200100, 0)
+    if lock == std.u64.MAX { return win.Sys.last_error() == 32 }
+    defer { let _ = win.Sys.close_handle(lock) }
+    if win.Sys.start_com(0, 2) < 0 { return false }
+    defer win.Sys.end_com()
+    let _ = Service.priority(std.u64.MAX, 0x100000) // PROCESS_MODE_BACKGROUND_BEGIN
+    while suite.documents_wanted() {
+        let locations = index.Locations.user()
+        let w = index.DocumentIndex.open("$dir\\documents.db", locations.clone()) ?? { return false }
+        // A large initial walk can outlast a change in indexing preferences.
+        let check = win.now() + 60000
+        monitor(mut w, { =>
+            if !suite.documents_wanted() { return false }
+            if win.now() < check { return true }
+            check = win.now() + 60000
+            locations == index.Locations.user()
+        })
+        w.close()
+        if !suite.documents_wanted() { return true }
+        std.time.sleep(std.time.millis(250))
+    }
+    true
+}
+
+priv fn monitor(mut w: index.DocumentIndex, keep: () -> bool) needs { Documents } {
+    if !w.walk(keep) { return }
+    while keep() {
+        let count = w.events.len()
+        if count == 0 { std.time.sleep(std.time.millis(1000)); continue }
+        // WaitForMultipleObjects accepts up to 64 handles. Check all of
+        // them after a wake, including any remaining roots on large setups.
+        let n = std.num.min(64u64, count)
+        if Service.wait(n.to_u32(), w.events[0..n], 0, 1000) == std.u32.MAX { return }
+        for i in 0..count {
+            if win.Sys.wait(w.events[i], 0) == 0 && !w.update(i, keep) { return }
+        }
+    }
+}
