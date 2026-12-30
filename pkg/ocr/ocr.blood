@@ -1,0 +1,95 @@
+/// Windows.Media.Ocr works locally. The UI can let a read finish in the background or cancel it.
+namespace ocr
+
+pub shareable extern service Api {
+    fn copy(to: u64, @ptr pixels: [u32], bytes: u64) -> u64 = "memmove";
+    @indirect fn bitmap(f: u64, factory: u64, buffer: u64, format: i32, w: i32, h: i32, mut out: u64) -> i32;
+    @indirect fn bounds(f: u64, word: u64, @ptr mut out: [f32]) -> i32;
+}
+
+pub bundle Reading = { Api, winrt.Runtime, win.Sys, win.Ordinals }
+
+pub struct Word { text: str, line: u64, at: pane.Box }
+
+/// Give small type more pixels to work with and fit panoramas to the installed engine's limit.
+fn sample_size(w: i32, h: i32, limit: i32) -> (i32, i32) {
+    let side = std.num.max(w, h)
+    let target = std.num.min(side, limit)
+    if side < 1024 {
+        let more = std.num.max(640, (11 * side + 5) / 10)
+        target = std.num.min(std.num.min(limit, 1024), std.num.min(more, 5 * side / 2))
+    }
+    let scale = target.to_f32() / side.to_f32()
+    (std.num.max(1, std.f32.round(w.to_f32() * scale).to_i32()), std.num.max(1, std.f32.round(h.to_f32() * scale).to_i32()))
+}
+
+fn recognize(pic: win.Image, mut scale: [f32; 2]) -> Option<winrt.Operation> needs { Reading, image.Wic } {
+    let engines = winrt.factory("Windows.Media.Ocr.OcrEngine", [0x354033845BFFA85A, 0xA828D42091694099]) ?? { return .None }
+    defer engines.release()
+    let at = 0u64
+    if engines.get(6, mut at) != 0 || pic.w < 1 || pic.h < 1 || at == 0 { return .None }
+    let (w, h) = sample_size(pic.w, pic.h, at.to_i32())
+    if engines.get(10, mut at) != 0 || at == 0 { return .None }
+    let engine = win.Object { at }
+    defer engine.release()
+    let input = if w == pic.w && h == pic.h { software_bitmap(pic) } else {
+        let sample = image.resize(pic, w, h) ?? { return .None }
+        scale = [pic.w.to_f32() / w.to_f32(), pic.h.to_f32() / h.to_f32()]
+        software_bitmap(sample)
+    }
+    let source = input ?? { return .None }
+    defer source.release()
+    if engine.ask(6, source.at, mut at) != 0 { return .None }
+    winrt.Operation.take(at)
+}
+
+priv fn software_bitmap(pic: win.Image) -> Option<win.Object> needs { Reading } {
+    let n = pic.pixels.len() * 4
+    if n > std.u32.MAX.to_u64() || pic.w.to_u64() * pic.h.to_u64() != pic.pixels.len() { return .None }
+    let at = 0u64
+    let buffer = winrt.buffer(n, mut at) ?? { return .None }
+    defer buffer.release()
+    let _ = Api.copy(at, pic.pixels, n)
+    let bitmaps = winrt.factory("Windows.Graphics.Imaging.SoftwareBitmap", [0x4A9D672FDF0385DB, 0x863E342F44C26E80]) ?? { return .None }
+    defer bitmaps.release()
+    if Api.bitmap(bitmaps.method(9), bitmaps.at, buffer.at, 87, pic.w, pic.h, mut at) != 0 { return .None }
+    .Some(win.Object { at })
+}
+
+fn word_bounds(b: [f32; 4], scale: [f32; 2]) -> pane.Box {
+    let (x, y) = (scale[0], scale[1])
+    pane.Box { l: (b[0] * x).to_i32(), t: (b[1] * y).to_i32(),
+        r: std.f32.ceil((b[0] + b[2]) * x).to_i32(), b: std.f32.ceil((b[1] + b[3]) * y).to_i32() }
+}
+
+fn read_words(s: winrt.Operation, scale: [f32; 2]) -> Option<Vec<Word>> needs { Reading } {
+    let at = 0u64
+    let result = s.result() ?? { return .None }
+    defer result.release()
+    if result.get(6, mut at) != 0 { return .None }
+    let lines = win.Object { at }
+    defer lines.release()
+    let out: Vec<Word> = []
+    for i in 0..count(lines) {
+        if lines.ask(6, i, mut at) != 0 { continue }
+        let line = win.Object { at }
+        defer line.release()
+        if line.get(6, mut at) != 0 { continue }
+        let words = win.Object { at }
+        defer words.release()
+        for j in 0..count(words) {
+            if words.ask(6, j, mut at) != 0 { continue }
+            let word = win.Object { at }
+            defer word.release()
+            let b: [f32; 4] = [0.0; 4]
+            if Api.bounds(word.method(6), word.at, mut b) != 0 || word.get(7, mut at) != 0 { continue }
+            out.push(Word { text: winrt.text(at), line: i, at: word_bounds(b, scale) })
+        }
+    }
+    .Some(out)
+}
+
+priv fn count(list: win.Object) -> u64 needs { win.Sys, win.Ordinals } {
+    let n = 0u64
+    if list.get(7, mut n) == 0 { n } else { 0 }
+}

@@ -1,0 +1,148 @@
+namespace ocr
+
+struct Grid {
+    rows: Vec<(Vec<u64>, bool)>
+    cuts: Vec<i32>
+}
+
+/// Windows can read a table one column at a time. Recover its rows by height, then look
+/// for strips of whitespace across the rows, leaving out headings that span the table.
+fn grid(words: [Word]) -> Option<Grid> {
+    if words.len < 4 { return .None }
+    let indices = win.sorted(words.len, { a, b =>
+        let (x, y) = (words[a].at, words[b].at)
+        (x.t + x.b).cmp(y.t + y.b)
+    })
+    let rows: Vec<(Vec<u64>, bool)> = []
+    let spans: Vec<pane.Box> = []
+    let (begin, aligned) = (0u64, 0u64)
+    let tall = win.sorted(words.len, { a, b => words[a].at.h().cmp(words[b].at.h()) })
+    let height = std.num.max(1, words[tall[(words.len - 1) / 2]].at.h())
+    while begin < words.len {
+        let end = begin + 1
+        let band = words[indices[begin]].at
+        while end < words.len {
+            let at = words[indices[end]].at
+            if (band.b - at.t) * 2 < std.num.min(band.h(), at.h()) { break }
+            band.b = std.num.max(band.b, at.b)
+            end += 1
+        }
+        let row = indices[begin..end].to_vec()
+        row.sort_by({ (a: u64, b: u64) -> std.Ordering => words[a].at.l.cmp(words[b].at.l) })
+        let gap = for i in 1..row.len() { if words[row[i]].at.l - words[row[i - 1]].at.r >= height { break true } } else { false }
+        if gap && band.h() <= 2 * height {
+            for i in row { spans.push(words[i].at) }
+            aligned += 1
+        }
+        rows.push((move row, gap))
+        begin = end
+    }
+    if aligned < 2 { return .None }
+    let across = win.sorted(spans.len(), { a, b => spans[a].l.cmp(spans[b].l) })
+    let cuts: Vec<i32> = []
+    let right = spans[across[0]].r
+    for i in across {
+        let at = spans[i]
+        if at.l - right >= height { cuts.push((at.l + right) / 2) }
+        right = std.num.max(right, at.r)
+    }
+    if cuts.is_empty() || (cuts.len() + 1) * rows.len() > words.len * 3 { return .None }
+    let shared: Vec<i32> = []
+    for x in cuts {
+        let count = 0u64
+        for (row, gap) in rows {
+            if gap && words[row[0]].at.l < x && words[row[row.len() - 1]].at.r > x { count += 1 }
+            if count == 2 { shared.push(x); break }
+        }
+    }
+    if shared.is_empty() { return .None }
+    .Some(Grid { rows: move rows, cuts: move shared })
+}
+
+/// The OCR engine can report a narrow leading digit as a word. Keep real spaces between numbers.
+fn decimal_part(a: Word, b: Word) -> bool {
+    if a.line != b.line || 2 * (b.at.l - a.at.r) >= std.num.min(a.at.h(), b.at.h()) { return false }
+    for c in a.text.chars() { if c < 48 || c > 57 { return false } }
+    let n = 0u64
+    for c in b.text.chars() {
+        if n == 1 { if c != 44 && c != 46 { return false } }
+        else if c < 48 || c > 57 { return false }
+        n += 1
+    }
+    n >= 3
+}
+
+fn Grid.text(g: Grid, words: [Word], hidden: [pane.Box], marker: str) -> str {
+    let out = ""
+    let any = false
+    for i in 0..g.rows.len() {
+        if i > 0 { out.push("\r\n") }
+        let column = 0u64
+        let prev: Option<u64> = .None
+        let masked = false
+        for j in g.rows[i].0 {
+            let word = words[j]
+            let covered = word.covered(hidden)
+            if covered && marker == "" { continue }
+            while column < g.cuts.len() && word.at.l >= g.cuts[column] && (g.rows[i].1 || prev.is_none()) {
+                out.push("\t")
+                column += 1
+                prev = .None
+            }
+            if prev is .Some(k) {
+                if masked && covered { continue }
+                if masked || covered || !decimal_part(words[k], word) { out.push(" ") }
+            }
+            if covered { out.push(marker) } else { out.push(word.text) }
+            masked = covered
+            prev = .Some(j)
+            any = true
+        }
+        for _ in column..g.cuts.len() { out.push("\t") }
+    }
+    if any { out } else { "" }
+}
+
+test "columns from OCR become rows and only the covered cell loses its contents" {
+    let words: Vec<Word> = []
+    for (x, y, w, text) in [
+        (10i32, 4i32, 97i32, "This"), (112, 5, 80, "week")
+        (10, 37, 29, "City"), (10, 62, 42, "Berlin"), (10, 87, 45, "Zürich")
+        (105, 38, 48, "First"), (158, 37, 38, "fare"), (105, 61, 43, "18,00")
+        (246, 36, 60, "Savings"), (246, 64, 34, "1,00"), (246, 87, 37, "0,00")
+    ] {
+        words.push(Word { text: text.clone(), line: words.len(), at: pane.Box.new(x, y, w, 15) })
+    }
+    assert grid(words).is_some()
+    let title = "This week\t\t\r\nCity\tFirst fare\tSavings\r\n"
+    assert text(words, .Table, []) == "${title}Berlin\t18,00\t1,00\r\nZürich\t\t0,00"
+    assert text(words, .Table, [words[7].at]) == "${title}Berlin\t\t1,00\r\nZürich\t\t0,00"
+    assert text(words, .Table, [pane.Box.new(0, 0, 500, 300)]) == ""
+    assert text(words, .Table, [words[5].at, words[6].at, words[8].at], "[x]").contains("City\t[x]\t[x]")
+}
+
+test "a leading digit split off a price is closer than two separate numbers" {
+    let words: Vec<Word> = []
+    for (row, gap, value) in [(0u64, 5i32, "9,99"), (1, 10, "9,99"), (2, 5, "1.20"), (3, 5, "000")] {
+        let y = row.to_i32() * 32
+        words.push(Word { text: "Item", line: row, at: pane.Box.new(10, y, 35, 15) })
+        words.push(Word { text: "1", line: row, at: pane.Box.new(110, y, 5, 15) })
+        words.push(Word { text: value.clone(), line: row, at: pane.Box.new(115 + gap, y, 35, 17) })
+    }
+    assert text(words, .Table, []) == "Item\t19,99\r\nItem\t1 9,99\r\nItem\t11.20\r\nItem\t1 000"
+    assert text(words, .Table, [words[1].at]).starts_with("Item\t9,99\r\n")
+    assert text(words, .Lines, []) == "Item 19,99\r\nItem 1 9,99\r\nItem 11.20\r\nItem 1 000"
+    assert text(words, .Single, [words[1].at, words[8].at], "[x]") == "Item [x] 9,99 Item 1 9,99 Item 1 [x] Item 1 000"
+}
+
+test "one wide gap in a paragraph is not a table" {
+    let words: Vec<Word> = []
+    for (x, y) in [(0i32, 0i32), (35, 0), (0, 30), (100, 30), (0, 60), (38, 60)] {
+        words.push(Word { text: "word", line: y.to_u64(), at: pane.Box.new(x, y, 30, 16) })
+    }
+    assert grid(words).is_none()
+    words.push(Word { text: "end", line: 60, at: pane.Box.new(100, 60, 30, 16) })
+    assert grid(words).is_some()
+    for i in 4..words.len() { words[i].at = words[i].at.moved(300, 0) }
+    assert grid(words).is_none()
+}

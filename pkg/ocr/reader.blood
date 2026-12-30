@@ -1,0 +1,104 @@
+namespace ocr
+
+pub struct Reader {
+    job: Option<winrt.Operation> = .None
+    scale: [f32; 2] = [1.0; 2]
+    unavailable: bool = false
+    area: pane.Box = pane.Box { l: 0, t: 0, r: 0, b: 0 }
+    words: Vec<Word> = []
+    tabular: bool = false
+    /// The word where a drag began.
+    from: Option<u64> = .None
+    first: Option<u64> = .None
+    last: u64 = 0
+}
+
+pub fn Reader.clear(mut r: Reader) needs { Reading } {
+    if r.job is .Some(job) { job.close() }
+    r = Reader {}
+}
+
+pub fn Reader.start(mut r: Reader, pic: win.Image, area: pane.Box) needs { Reading, image.Wic } {
+    r.clear()
+    r.area = area
+    r.job = recognize(pic, mut r.scale)
+    r.unavailable = r.job.is_none()
+}
+
+pub fn Reader.advance(mut r: Reader) -> bool needs { Reading } {
+    let job = r.job ?? { return false }
+    if job.busy() { return false }
+    let area = r.area
+    let words = read_words(job, r.scale) ?? { r.unavailable = true; [] }
+    for word in mut words { word.at = word.at.moved(area.l, area.t).meet(area) }
+    job.close()
+    r.job = .None
+    r.tabular = grid(words).is_some()
+    r.words = move words
+    true
+}
+
+pub fn Reader.range(r: Reader) -> (u64, u64) {
+    let a = r.first ?? { return (0, 0) }
+    (std.num.min(a, r.last), std.num.max(a, r.last) + 1)
+}
+
+fn Reader.at(r: Reader, x: i32, y: i32) -> Option<u64> {
+    let d = 1.0e20f32
+    let closest: Option<u64> = .None
+    for i in 0..r.words.len() {
+        let b = r.words[i].at
+        let dx = (x - std.num.clamp(x, b.l, b.r)).to_f32()
+        let dy = (y - std.num.clamp(y, b.t, b.b)).to_f32()
+        let distance = dx * dx + dy * dy
+        if distance < d { closest = .Some(i); d = distance }
+    }
+    closest
+}
+
+/// The word closest to a point, and whether that is on it.
+pub fn Reader.word(r: Reader, v: pane.View, mx: f32, my: f32) -> Option<(u64, bool)> {
+    let (x, y) = v.pixel(mx, my)
+    let i = r.at(x.to_i32(), y.to_i32())?
+    .Some((i, !r.words[i].at.grown(8).meet(pane.Box.new(x.to_i32(), y.to_i32(), 1, 1)).is_empty()))
+}
+
+/// A drag selects from word to word, a double click one of them.
+pub fn Reader.select(mut r: Reader, v: pane.View, mx: f32, my: f32, kind: pane.TouchKind) -> bool {
+    let (i, on) = r.word(v, mx, my) ?? { return false }
+    match kind {
+        .Press => { r.from = if on { .Some(i) } else { .None }; r.first = .None }
+        .Twice => { r.from = .None; r.first = if on { .Some(i) } else { .None }; r.last = i }
+        .Drag { .. } | .Drop => if r.from.is_some() { r.first = r.from; r.last = i }
+        _ => {}
+    }
+    on || r.from.is_some() || r.first.is_some()
+}
+
+/// Marks the selected words, and shades all but the words and `others`.
+pub fn Reader.highlight<S: std.Copy + std.Eq + std.Storable>(r: Reader, mut p: pane.Pane<S>, v: pane.View, selected: u32, shade: u32 = 0, padding: i32 = 8, others: Vec<pane.Box> = [], radius: f32 = 4.0) {
+    if r.words.is_empty() && others.is_empty() { return }
+    if shade != 0 {
+        let area = v.rect(r.area)
+        let path: Vec<(f32, f32)> = []
+        let (x, y) = (area.x, area.y)
+        path.push((x, y)); path.push((x, y + area.h)); path.push((x + area.w, y + area.h)); path.push((x + area.w, y)); path.push((x, y))
+        let clear = [b.grown(padding) for b in lines(r.words)]
+        for b in others { clear.push(b) }
+        for b in clear {
+            let f = v.rect(b.meet(r.area))
+            let (l, t, right, bottom) = (f.x, f.y, f.x + f.w, f.y + f.h)
+            let radius = std.num.min(radius, std.num.min(f.w, f.h) / 2.0)
+            let inset = radius * 0.292893
+            for q in [
+                (l + radius, t), (right - radius, t), (right - inset, t + inset), (right, t + radius)
+                (right, bottom - radius), (right - inset, bottom - inset), (right - radius, bottom)
+                (l + radius, bottom), (l + inset, bottom - inset), (l, bottom - radius)
+                (l, t + radius), (l + inset, t + inset), (l + radius, t), (x, y)
+            ] { path.push(q) }
+        }
+        p.shape(path, shade, .Positive)
+    }
+    let (first, end) = r.range()
+    for b in lines(r.words[first..end]) { p.fill(v.rect(b.meet(r.area)), selected) }
+}
