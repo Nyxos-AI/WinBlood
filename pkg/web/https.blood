@@ -1,0 +1,87 @@
+namespace web
+
+pub shareable extern service Client {
+    @indirect fn open(f: u64, @ptr agent: [u16], access: u32, proxy: u64, bypass: u64, flags: u32) -> u64;
+    @indirect fn timeouts(f: u64, session: u64, resolve: i32, connect: i32, send: i32, receive: i32) -> i32;
+    @indirect fn connect(f: u64, session: u64, @ptr host: [u16], port: u16, reserved: u32) -> u64;
+    @indirect fn begin(f: u64, site: u64, @ptr verb: [u16], @ptr path: [u16], version: u64, referrer: u64, types: u64, flags: u32) -> u64;
+    @indirect fn option(f: u64, request: u64, option: u32, @ptr value: [u32], size: u32) -> i32;
+    @indirect fn send(f: u64, request: u64, @ptr headers: [u16], count: u32, @ptr body: [u8], length: u32, bytes: u32, context: u64) -> i32;
+    @indirect fn receive(f: u64, request: u64, reserved: u64) -> i32;
+    @indirect fn header(f: u64, request: u64, field: u32, name: u64, mut value: u32, mut size: u32, index: u64) -> i32;
+    @indirect fn text(f: u64, request: u64, field: u32, name: u64, @ptr mut value: [u16], mut size: u32, index: u64) -> i32;
+    @indirect fn read(f: u64, request: u64, @ptr mut out: [u8], size: u32, mut bytes: u32) -> i32;
+    @indirect fn close(f: u64, handle: u64) -> i32;
+}
+
+pub struct Request {
+    host: str
+    path: str
+    max_bytes: u64
+    agent: str = ""
+    timeout_ms: i32 = 450
+    read_ms: i32 = 500
+    budget_ms: u32 = 1500
+    /// What to post and its Content-Type. Without it the request reads.
+    body: Vec<u8> = []
+    content: str = ""
+}
+
+/// Callers supply the host and URL-encode each variable part of the path.
+/// Discard incomplete replies, redirects and replies larger than max_bytes.
+pub fn Request.get(r: Request) -> Vec<u8> needs { Client, win.Sys, std.Unsafe } {
+    let ignored = ""
+    r.fetch(mut ignored)
+}
+
+/// Returns the Location of a redirect for the caller to validate. Never follows it.
+pub fn Request.fetch(r: Request, mut location: str) -> Vec<u8> needs { Client, win.Sys, std.Unsafe } {
+    location.clear()
+    if r.host == "" || !r.path.starts_with("/") || r.timeout_ms <= 0 || r.read_ms <= 0 || r.budget_ms == 0 { return [] }
+    let deadline = std.perf.now_ns() + r.budget_ms.to_u64() * 1_000_000
+    let dll = win.Sys.load_library(win.wide("winhttp.dll"), 0, 0x800)
+    if dll == 0 { return [] }
+    defer { let _ = win.Sys.unload(dll) }
+    let f: Vec<u64> = []
+    for name in ["Open", "SetTimeouts", "Connect", "OpenRequest", "SetOption", "SendRequest", "ReceiveResponse", "QueryHeaders", "ReadData", "CloseHandle"] {
+        let address = win.symbol(dll, "WinHttp$name")
+        if address == 0 { return [] }
+        f.push(address)
+    }
+    let session = Client.open(f[0], win.wide(r.agent), 4, 0, 0, 0)
+    if session == 0 { return [] }
+    defer { let _ = Client.close(f[9], session) }
+    if Client.timeouts(f[1], session, r.timeout_ms, r.timeout_ms, r.timeout_ms, r.read_ms) == 0 { return [] }
+    let site = Client.connect(f[2], session, win.wide(r.host), 443, 0)
+    if site == 0 { return [] }
+    defer { let _ = Client.close(f[9], site) }
+    let request = Client.begin(f[3], site, win.wide(if r.body.is_empty() { "GET" } else { "POST" }), win.wide(r.path), 0, 0, 0, 0x00800080)
+    if request == 0 { return [] }
+    defer { let _ = Client.close(f[9], request) }
+    // No cookies, redirects or automatic authentication.
+    if Client.option(f[4], request, 63, [7], 4) == 0 || Client.option(f[4], request, 4, [1], 4) == 0 { return [] }
+    let kind = if r.content == "" { "" } else { "Content-Type: ${r.content}\r\n" }
+    let size = r.body.len().to_u32()
+    if Client.send(f[5], request, win.wide(kind), kind.len().to_u32(), r.body, size, size, 0) == 0 || Client.receive(f[6], request, 0) == 0 { return [] }
+    let (code, size) = (0u32, 4u32)
+    if Client.header(f[7], request, 0x20000013, 0, mut code, mut size, 0) == 0 { return [] }
+    if code != 200 {
+        if code == 301 || code == 302 || code == 303 || code == 307 || code == 308 {
+            let url: [u16; 2048] = [0; 2048]
+            size = 4096
+            if Client.text(f[7], request, 33, 0, mut url, mut size, 0) != 0 { location = win.narrow(url) }
+        }
+        return []
+    }
+
+    let data: Vec<u8> = []
+    let chunk: [u8; 4096] = [0; 4096]
+    while std.perf.now_ns() < deadline {
+        let n = 0u32
+        if Client.read(f[8], request, mut chunk, 4096, mut n) == 0 { return [] }
+        if n == 0 { return data }
+        if data.len() + n.to_u64() > r.max_bytes { return [] }
+        for i in 0..n.to_u64() { data.push(chunk[i]) }
+    }
+    []
+}
