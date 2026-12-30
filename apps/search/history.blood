@@ -1,0 +1,246 @@
+/// The shell maintains document history. Search keeps only launch ids and
+/// timestamps, and checks each id against installed targets before use.
+namespace search
+
+const SEARCH: str = "Software\\WinBlood\\Search"
+priv const ADVANCED: str = "Explorer\\Advanced"
+
+priv fn enabled(name: str, folder: str = ADVANCED) -> bool needs { win.Sys } {
+    let key = "Software\\Microsoft\\Windows\\CurrentVersion\\$folder"
+    if win.registry_flag(key, name) is .Some(v) { v ?? true } else { false }
+}
+
+priv fn tracking(documents: bool) -> bool needs { win.Sys, Desktop } {
+    if Desktop.restricted(0x40000002) != 0 || Desktop.restricted(0x40000007) != 0 || !enabled("IsDeviceSearchHistoryEnabled", "SearchSettings") { return false }
+    if documents { Desktop.restricted(0x40000003) == 0 && enabled("Start_TrackDocs") }
+    else { Desktop.restricted(0x40000069) == 0 && enabled("Start_TrackProgs") }
+}
+
+// At most 16 launches and 256 hidden document shortcuts, 16 bytes each.
+priv fn limit(name: str) -> u32 { if name == "Removed" { 4096 } else { 256 } }
+
+priv fn entries(name: str, allowed: bool) -> Vec<(u64, u64)> needs { win.Sys } {
+    let buf: [u8; 4096] = [0; 4096]
+    let bytes = limit(name)
+    if win.Sys.reg_value(win.USER, win.wide(SEARCH), win.wide(name), 8, 0, mut buf, mut bytes) != 0 { return [] }
+    if !allowed {
+        win.delete_registry_value(SEARCH, name)
+        return []
+    }
+    if bytes % 16 != 0 { return [] }
+    let out: Vec<(u64, u64)> = []
+    let r = std.bytes.Reader.new(buf[0..bytes.to_u64()])
+    while r.remaining() >= 16 { out.push((r.u64_le() ?? 0, r.u64_le() ?? 0)) }
+    out
+}
+
+// Different Settings controls can open the same URI.
+fn recent_id(path: str, title: str = "") -> u64 { std.hash.xxh64(path.lower(), std.hash.xxh64(title, 0)) }
+
+fn record(row: Row, remove: bool) needs { win.Sys, Desktop } {
+    let document = row.kind is .File | .Folder
+    let name = if document { "Removed" } else { "Launches" }
+    let allowed = tracking(document)
+    let old = entries(name, allowed)
+    if !allowed { return }
+    let key = recent_id(row.path, if row.kind == .Setting { row.title } else { "" })
+    let data = std.bytes.Bytes.new()
+    if document || !remove {
+        let used = row.used
+        if !document { Desktop.time(mut used) }
+        data.push_u64_le(key)
+        data.push_u64_le(used)
+    }
+    let repeats = 0u64
+    for (other, time) in old {
+        if data.len() == limit(name).to_u64() { break }
+        // Keep enough launches to distinguish a habit from a single use.
+        // Removing a result forgets every launch of it.
+        if other == key {
+            if document || remove || repeats == 2 { continue }
+            repeats += 1
+        }
+        data.push_u64_le(other)
+        data.push_u64_le(time)
+    }
+    if data.is_empty() { win.delete_registry_value(SEARCH, name) }
+    else { let _ = win.write_registry_bytes(SEARCH, name, data) }
+}
+
+fn Target.history(t: Target) -> u64 { recent_id(t.path, if t.kind == .Setting { t.name } else { "" }) }
+
+fn Target.bonus(t: Target, launches: [(u64, u64)]) -> i32 {
+    if launches.len == 0 { return 0 }
+    let key = t.history()
+    let count = 0i32
+    for (id, used) in launches { if key == id && used != 0 { count += 1 } }
+    std.num.max(0, std.num.min(count, 3) - 1) * 8
+}
+
+// File times can tie. Visit launches newest first.
+fn recent_targets(targets: [Target], launches: [(u64, u64)]) -> Vec<(u64, u64)> {
+    let by_id = Map.with_capacity<u64, u64>(targets.len)
+    for i in 0..targets.len { by_id.insert(targets[i].history(), i) }
+    let found: Vec<(u64, u64)> = []
+    for (key, used) in launches {
+        if used != 0 && by_id.remove(key) is .Some(i) { found.push((i, used)) }
+    }
+    found
+}
+
+fn highlights() -> bool needs { win.Sys } {
+    let allowed = win.registry_flag("Software\\Policies\\Microsoft\\Windows\\Windows Search", "EnableDynamicContentInWSB", win.MACHINE) ?? { return false }
+    (allowed ?? true) && enabled("IsDynamicSearchBoxEnabled", "SearchSettings")
+}
+
+// The commands the start page suggests, each with its bit among the removed ones.
+priv fn Kind.suggestion(k: Kind) -> u64 {
+    match k {
+        .Tool(.Lock) => 1
+        .Action(.Audio(sound)) if sound.change is .Mute(true) => 2
+        .Tool(.Arrange) => 4
+        .Tool(.Screenshot) => 8
+        _ => 0
+    }
+}
+
+@derive(Copy, Eq)
+enum Dismissal { Once, Week, Forever }
+
+fn hidden_notice(key: str) -> bool needs { win.Sys, Desktop } {
+    let until = win.registry_number(SEARCH, "Hide$key", win.USER)
+    if until == 0 { return false }
+    let now = 0u64
+    Desktop.time(mut now)
+    now < until
+}
+
+fn Panel.dismiss(mut s: Panel, how: Dismissal) needs { win.Sys, Desktop } {
+    let notice = s.notice.take() ?? { return }
+    if how != .Once {
+        let until = std.u64.MAX
+        if how == .Week {
+            Desktop.time(mut until)
+            until += 7 * 86_400 * 10_000_000
+        }
+        let data: Vec<u8> = []
+        data.push_u64_le(until)
+        let _ = win.write_registry_bytes(SEARCH, "Hide${notice.key}", data)
+    }
+    s.dismissed.push(notice.key)
+}
+
+// A fresh profile has these after the three commands. Use the actual
+// installed entries for their names, icons and launch targets.
+const SNIPPING_TOOL: str = "shell:AppsFolder\\Microsoft.ScreenSketch_8wekyb3d8bbwe!App"
+const STARTERS: [str; 4] = [
+    "shell:AppsFolder\\MicrosoftWindows.Client.CBS_cw5n1h2txyewy!WebExperienceHost",
+    "shell:AppsFolder\\MSEdge", "ms-settings:emailandaccounts", SNIPPING_TOOL
+]
+
+fn starter_bit(path: str) -> u64 {
+    for i in 0..STARTERS.len() { if path == STARTERS[i] { return 16u64 << i } }
+    0
+}
+
+fn fill_home(mut rows: Vec<Row>, targets: [Target], allowed: SettingPages, removed: u64, app: str, setting: str) {
+    for path in STARTERS {
+        if rows.len() == RESULTS { break }
+        if removed & starter_bit(path) != 0 || rows.any({ row => row.path == path }) { continue }
+        for t in targets {
+            if t.path != path || t.child || t.kind == .Setting && !allowed.includes(path) { continue }
+            rows.push(t.row(app, setting))
+            break
+        }
+    }
+}
+
+fn suggest(move rows: Vec<Row>, mut audio: [Endpoint; 2], actions: [Target], request: Request, mut targets: Vec<Target>, app: str, setting: str) -> Vec<Row> needs { win.Sys, win.Ordinals, Desktop, Display, index.Shell, winrt.Runtime } {
+    if !highlights() { return rows }
+    let removed = win.registry_number(SEARCH, "RemovedSuggestions", win.USER)
+    let order: Vec<(u32, u64)> = []
+    for i in 0..actions.len {
+        let bit = actions[i].kind.suggestion()
+        if bit != 0 && removed & bit == 0 { order.push(((std.hash.xxh64(actions[i].path, request.round) >> 32).to_u32(), i)) }
+    }
+    let list: Vec<Row> = []
+    for i in win.sorted(order.len(), { a, b => order[a].0.cmp(order[b].0) }) {
+        if list.len() == 3 { break }
+        let row = actions[order[i].1].row("", "")
+        if row.kind is .Action(change) { row.kind = .Action(change.offered(mut audio, "", request.previous) ?? { continue }) }
+        if row.kind is .Tool(tool) && !tool.allowed() { continue }
+        list.push(move row)
+    }
+    rows.truncate(RESULTS - list.len())
+    rows.append_move(list)
+    if rows.len() < RESULTS && tracking(false) {
+        if targets.is_empty() { targets = installed() }
+        fill_home(mut rows, targets, SettingPages.read(), removed, app, setting)
+    }
+    rows
+}
+
+/// Whether the list is that of the start page.
+fn Panel.starting(s: Panel) -> bool { s.sent.is_empty() && s.page.is_none() && !s.settled }
+
+fn Panel.remove(mut s: Panel) needs { win.Sys, Desktop } {
+    let i = s.selected
+    if !s.ready || i >= s.rows.len() || !s.starting() { return }
+    if s.rows[i].used != 0 { record(s.rows[i], true) }
+    let bit = s.rows[i].kind.suggestion() | starter_bit(s.rows[i].path)
+    if bit != 0 {
+        let removed = win.registry_number(SEARCH, "RemovedSuggestions", win.USER)
+        let _ = win.write_registry_number(SEARCH, "RemovedSuggestions", (removed | bit).to_u32())
+    }
+    let _ = s.rows.remove(i) ?? { return }
+    s.selected = std.num.min(i, s.rows.len().saturating_sub(1))
+    s.preview = .None
+    s.refresh = true
+}
+
+fn Panel.home(mut s: Panel) needs { win.Sys, Desktop } {
+    s.sources()
+    if !query_text(s.field.text).is_empty() || s.page.is_some() || s.settled { return }
+    s.refresh = true
+    if s.rows.is_empty() { return }
+    // A prepared window can outlive a change to the user's history settings.
+    let docs = tracking(true)
+    let apps = tracking(false)
+    if s.rows.any({ r => match r.kind {
+        .File | .Folder => !docs
+        .Tool(_) | .Action(_) | .Switch(_) => !highlights()
+        .Setting => !apps || !SettingPages.read().includes(r.path)
+        _ => !apps
+    } }) {
+        s.menu.close()
+        s.reload()
+    }
+}
+
+fn recent_documents(mut words: win.Words, text: str = "") -> Vec<Row> needs { win.Sys, win.Ordinals, Desktop } {
+    let now: u64 = 0
+    Desktop.time(mut now)
+    let docs = tracking(true)
+    let removed = entries("Removed", docs)
+    if docs { documents(now, removed, mut words, text) } else { [] }
+}
+
+fn launches() -> Vec<(u64, u64)> needs { win.Sys, Desktop } { entries("Launches", tracking(false)) }
+
+fn recent(mut targets: Vec<Target>, mut words: win.Words, app: str, setting: str) -> Vec<Row> needs { win.Sys, win.Ordinals, Desktop } {
+    let rows = recent_documents(mut words)
+    let launches = launches()
+    if launches.is_empty() { return rows }
+    if targets.is_empty() { targets = installed() }
+    let allowed = SettingPages.read()
+    let now = 0u64
+    Desktop.time(mut now)
+    for (i, used) in recent_targets(targets, launches) {
+        if targets[i].kind == .Setting && !allowed.includes(targets[i].path) { continue }
+        let row = targets[i].row(app, setting)
+        row.used = used
+        row.prefix = elapsed(now.saturating_sub(used) / 10_000_000, mut words)
+        rows.insert_top_k(move row, RESULTS, { a, b => a.used > b.used })
+    }
+    rows
+}

@@ -1,0 +1,196 @@
+/// The menu at a result or the selection in the field.
+namespace search
+
+@derive(Copy)
+enum Command { Open, RunAs, App(Verb), Remove, Reveal, Copy, CopyPath, Share, Properties, Filter(u64), Edit(u32), Dismiss(Dismissal) }
+
+const APPS_FOLDER: str = "shell:AppsFolder\\"
+
+@derive(Copy, Eq)
+enum Verb { RunAs, Location, Unpin, Settings, Uninstall }
+
+struct AppMenu { at: fluent.Anchor, keyboard: bool, keys: Vec<u32> = [] }
+
+// AppsFolder supplies both the localized labels and which commands are
+// available for this particular shortcut or package.
+priv fn app_verb(name: str, path: str) -> Option<(Verb, u32)> needs { win.Sys, Desktop } {
+    match name.lower() {
+        "runas" => {
+            if Desktop.restricted(1) != 0 || console(path) is .Some(c) && !c.allowed() { return .None }
+            .Some((.RunAs, 0xE7EF))
+        }
+        "openfilelocation" => .Some((.Location, 0xED25))
+        "taskbarunpin" => .Some((.Unpin, 0xE77A))
+        "uninstall" => .Some((.Uninstall, 0xE74D))
+        _ => .None
+    }
+}
+
+fn app_commands(path: str) -> Vec<fluent.Item<Command>> needs { win.Sys, win.Ordinals, Desktop } {
+    let app = win.shell_item(path) ?? { return [] }
+    defer app.release()
+    let verbs: Vec<(Verb, u32, str)> = []
+    for (name, text) in app.verbs() {
+        let (verb, icon) = app_verb(name, path) ?? { continue }
+        verbs.push((verb, icon, text.replace("&", "")))
+    }
+    // Only packaged apps have such a page.
+    if path.contains("!") { verbs.push((.Settings, 0xE713, win.system_text("StartTileData.dll", 1012))) }
+    let choices: Vec<fluent.Item<Command>> = []
+    for wanted in [Verb.RunAs, .Location, .Unpin, .Settings, .Uninstall] {
+        for (verb, icon, text) in verbs { if verb == wanted && !text.is_empty() { choices.push(item(.App(verb), icon, text.clone())) } }
+    }
+    choices
+}
+
+// Opens Settings the way the original does, which reaches places without an ms-settings address.
+fn open_settings(place: str) -> bool needs { win.Sys, win.Ordinals, Desktop } {
+    let manager = win.Object.new([0x46EA10A845BA127D, 0x3C947890EA56B78A], [0x47567F972E941141, 0x3D4A89DEEC9D1DBA]) ?? { return false }
+    defer manager.release()
+    let process = 0u32
+    Desktop.start(manager.method(3), manager.at, win.wide("windows.immersivecontrolpanel_cw5n1h2txyewy!microsoft.windows.immersivecontrolpanel"), win.wide("page=$place"), 0, mut process) >= 0
+}
+
+// Recheck the command on the current shell item, including for Ctrl+Shift+Enter.
+fn invoke(path: str, verb: Verb) needs { std.sys.Clock, win.Sys, win.Ordinals, winrt.Runtime, Desktop } {
+    if !path.starts_with(APPS_FOLDER) { return }
+    if verb is .Settings | .Uninstall {
+        let id = path[APPS_FOLDER.len()..path.len()]
+        if win.Package.find(id[0..id.find("!") ?? 0]) is .Some(package) {
+            if verb == .Uninstall { let _ = winrt.unregister(package.name); return }
+            if open_settings("SettingsPageInstalledApps&target=SystemSettings_StorageSense_HiddenAppAdvancedPageLink&invoke=true&parameter=$id") { return }
+        }
+        win.launch("ms-settings:appsfeatures")
+        return
+    }
+    let app = win.shell_item(path) ?? { return }
+    defer app.release()
+    for (name, _) in app.verbs() {
+        let (offered, _) = app_verb(name, path) ?? { continue }
+        if offered != verb { continue }
+        if app.id() is .Some(id) { let _ = id.open(name) }
+        return
+    }
+}
+
+fn Panel.app_menu(mut s: Panel, w: win.Window, path: str, move choices: Vec<fluent.Item<Command>>) needs { Desktop, winrt.Sharing } {
+    if !s.ready || s.selected >= s.rows.len() || s.rows[s.selected].path != path { return }
+    let pending = s.waiting.take() ?? { return }
+    if choices.is_empty() { choices.push(s.main_item(s.selected)) }
+    s.menu.show(move choices, pending.at, 160.0, 0.0, pending.keyboard)
+    // Keep fast key sequences in order as the shell prepares its menu.
+    for key in pending.keys {
+        if s.menu.key(key) is .Some(command) { s.pick(w, command); break }
+        if !s.menu.is_open() { break }
+    }
+}
+
+fn Panel.button(s: Panel, i: u64) -> (u32, str) {
+    let kind = if i < s.rows.len() { s.rows[i].kind } else { Kind.Web }
+    let t = s.texts
+    match kind {
+        .Answer => (0xE8C8u32, t.copy_value.clone())
+        .Connect(_) => (0xE751u32, s.rows[i].subtitle.clone())
+        .Tool(tool) | .Told { tool, .. } if tool.acts() => (0xE751u32, t.apply.clone())
+        .Layout(.Together(_)) => (0xE8A7u32, t.open.clone())
+        .Action(_) | .Layout(_) => (0xE751u32, t.apply.clone())
+        .Switch(change) => (0xE751u32, if change.turns_on() { t.turn_on.clone() } else { t.turn_off.clone() })
+        .Applied { before, after } if before != after => (0xE7A7u32, t.undo.clone())
+        .Applied { .. } => (0xE751u32, t.apply.clone())
+        _ => (0xE8A7u32, t.open.clone())
+    }
+}
+
+priv fn item(command: Command, icon: u32, move text: str) -> fluent.Item<Command> {
+    fluent.Item { choice: .Some(command), icon, text }
+}
+
+/// Whether the open menu is that of a row.
+fn Panel.row_menu(s: Panel) -> bool { s.menu.is_open() && !(s.menu.items[0].choice is .Some(.Filter(_)) | .Some(.Dismiss(_)) | .Some(.Edit(_))) }
+
+priv fn Panel.main_item(s: Panel, i: u64) -> fluent.Item<Command> {
+    let (glyph, text) = s.button(i)
+    item(.Open, glyph, move text)
+}
+
+fn Panel.actions(mut s: Panel, p: pane.Pane<Spot>, i: u64, keyboard: bool) needs { win.Sys, Desktop } {
+    if !s.ready || i >= s.rows.len() { return }
+    s.select(i)
+    let (x, y) = p.mouse()
+    let top = s.list_top() + s.top(i) - s.scroll.to + 4.0
+    let at = if keyboard { fluent.Anchor { x: p.w - 8.0, below: top, above: top + 48.0 } } else { fluent.Anchor { x, below: y, above: y } }
+    let kind = s.rows[i].kind
+    if kind == .App && s.rows[i].path.starts_with(APPS_FOLDER) {
+        s.waiting = .Some(AppMenu { at, keyboard })
+        s.launch = .Some(.Menu(s.rows[i].path.clone()))
+        return
+    }
+    let choices: Vec<fluent.Item<Command>> = []
+    if kind is .File | .Folder {
+        choices.push(s.main_item(i))
+        if kind == .File { choices.push(item(.Share, 0xE72D, s.texts.shell.text(33011))) }
+        choices.push(item(.Copy, 0xE8C8, s.texts.shell.text(33561)))
+        choices.push(item(.CopyPath, 0xE8C8, s.texts.shell.text(30328).replace("&", "")))
+        choices.push(item(.Properties, 0xE679, s.texts.shell.text(33555)))
+        choices.push(item(.Reveal, 0xED25, s.texts.reveal.clone()))
+        choices[1].apart = true
+    }
+    if s.starting() { choices.push(item(.Remove, 0xE733, label("ZeroState_RemoveFromList"))) }
+    if choices.is_empty() { choices.push(s.main_item(i)) }
+    s.menu.show(move choices, at, 160.0, 0.0, keyboard)
+}
+
+fn Panel.dismissals(mut s: Panel, p: pane.Pane<Spot>, keyboard: bool) needs { win.Sys } {
+    let box = p.place(.Dismiss) ?? { return }
+    let at = fluent.Anchor { x: box.x + box.w, above: box.y, below: box.y + box.h, side: .Right, rises: true }
+    let choices: Vec<fluent.Item<Command>> = [
+        item(.Dismiss(.Once), 0, label("StatusMessage_DismissOnce")),
+        item(.Dismiss(.Week), 0, label("StatusMessage_DismissForAWeek")),
+        item(.Dismiss(.Forever), 0, label("StatusMessage_DismissForever"))
+    ]
+    s.menu.show(move choices, at, 220.0, 40.0, keyboard, fluent.MenuOptions { style: .List })
+}
+
+fn Panel.toggle_preview(mut s: Panel) {
+    s.previews = !s.previews
+    s.preview = .None
+    s.visible_rows = .None
+    if s.selected < s.rows.len() { s.show_selection() }
+}
+
+fn Panel.pick(mut s: Panel, w: win.Window, command: Command) needs { Desktop, winrt.Sharing } {
+    if command is .Dismiss(how) { s.dismiss(how); return }
+    if command is .Filter(i) { s.narrow(i); return }
+    if command is .Edit(key) {
+        let _ = s.field.press(key, win.Keys { ctrl: true, ..win.NO_KEYS }, w.hwnd)
+        return
+    }
+    if !s.ready || s.selected >= s.rows.len() { return }
+    let path = s.rows[s.selected].path.clone()
+    match command {
+        .Open | .RunAs => s.open(w, command)
+        .App(verb) => {
+            let stays = verb == .Uninstall && path.contains("!")
+            s.launch = .Some(.Verb(path, verb))
+            if !stays { s.hide(w) }
+        }
+        .Remove => s.remove()
+        .Reveal => { s.launch = .Some(.Reveal(path)); s.hide(w) }
+        .Copy => { let _ = win.copy_files(w.hwnd, [path]) }
+        .CopyPath => win.copy(w.hwnd, "\"$path\"")
+        .Share => {
+            if s.share.open(w.hwnd, path, win.file_name(path), label("ContextMenu_ShareDescription")) { s.sharing = move path }
+            else { s.sharing = ""; s.refresh = true }
+        }
+        .Properties => { s.launch = .Some(.Properties(path)); s.hide(w) }
+        .Edit(_) | .Filter(_) | .Dismiss(_) => {}
+    }
+}
+
+// The selection can change while Windows is opening the file.
+fn Panel.offer(mut s: Panel, w: win.Window) needs { winrt.Sharing } {
+    if !s.ready || s.sent != query_text(s.field.text) || s.selected >= s.rows.len() || s.rows[s.selected].path != s.sharing || !active(w) {
+        s.share.cancel()
+        s.sharing = ""
+    } else if !s.share.offer(w.hwnd) { s.sharing = ""; s.refresh = true }
+}

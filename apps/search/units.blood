@@ -1,0 +1,198 @@
+/// Measures that can replace one another in an answer. Each factor is in
+/// the same unit as the rest of its family, such as metres or seconds.
+namespace search
+
+priv const MEASURES: [(str, str, f64); 59] = [
+    ("length-millimeter", "mm millimeter millimeters millimetre millimetres", 0.001)
+    ("length-centimeter", "cm centimeter centimeters centimetre centimetres", 0.01)
+    ("length-meter", "m meter meters metre metres", 1.0)
+    ("length-kilometer", "km kilometer kilometers kilometre kilometres", 1000.0)
+    ("length-inch", "in inch inches ″", 0.0254)
+    ("length-foot", "ft foot feet ′", 0.3048)
+    ("length-yard", "yd yard yards", 0.9144)
+    ("length-mile", "mi mile miles", 1609.344)
+    ("length-nautical-mile", "nmi", 1852.0)
+
+    ("mass-milligram", "mg milligram milligrams", 0.000001)
+    ("mass-gram", "g gram grams", 0.001)
+    ("mass-kilogram", "kg kilo kilos kilogram kilograms", 1.0)
+    ("mass-tonne", "t tonne tonnes", 1000.0)
+    ("mass-ounce", "oz ounce ounces", 0.028349523125)
+    ("mass-pound", "lb lbs pound pounds", 0.45359237)
+    ("mass-stone", "st stone stones", 6.35029318)
+
+    ("temperature-celsius", "c °c celsius", 1.0)
+    ("temperature-fahrenheit", "f °f fahrenheit", 0.5555555555555556)
+    ("temperature-kelvin", "k kelvin", 1.0)
+
+    ("duration-millisecond", "ms millisecond milliseconds", 0.001)
+    ("duration-second", "s sec secs second seconds", 1.0)
+    ("duration-minute", "min mins minute minutes", 60.0)
+    ("duration-hour", "h hr hrs hour hours", 3600.0)
+    ("duration-day", "d day days", 86400.0)
+    ("duration-week", "wk week weeks", 604800.0)
+
+    ("speed-meter-per-second", "m/s", 3.6)
+    ("speed-kilometer-per-hour", "km/h kph kmh", 1.0)
+    ("speed-mile-per-hour", "mph mi/h", 1.609344)
+    ("speed-knot", "kn kt knot knots", 1.852)
+
+    ("volume-milliliter", "ml milliliter milliliters millilitre millilitres", 0.001)
+    ("volume-liter", "l liter liters litre litres", 1.0)
+    ("volume-cubic-meter", "m³ m3", 1000.0)
+    ("volume-teaspoon", "tsp teaspoon teaspoons", 0.00492892159375)
+    ("volume-tablespoon", "tbsp tablespoon tablespoons", 0.01478676478125)
+    ("volume-fluid-ounce", "floz", 0.0295735295625)
+    ("volume-cup", "cup cups", 0.2365882365)
+    ("volume-pint", "pt pint pints", 0.473176473)
+    ("volume-quart", "qt quart quarts", 0.946352946)
+    ("volume-gallon", "gal gallon gallons", 3.785411784)
+
+    ("area-square-centimeter", "cm² cm2", 0.0001)
+    ("area-square-meter", "m² m2 sqm", 1.0)
+    ("area-hectare", "ha hectare hectares", 10000.0)
+    ("area-square-kilometer", "km² km2", 1000000.0)
+    ("area-square-inch", "in² in2", 0.00064516)
+    ("area-square-foot", "ft² ft2 sqft", 0.09290304)
+    ("area-square-yard", "yd² yd2", 0.83612736)
+    ("area-acre", "acre acres", 4046.8564224)
+    ("area-square-mile", "mi² mi2", 2589988.110336)
+
+    ("digital-bit", "bit bits", 0.125)
+    ("digital-byte", "b byte bytes", 1.0)
+    ("digital-kilobyte", "kb kilobyte kilobytes", 1000.0)
+    ("digital-megabyte", "mb megabyte megabytes", 1000000.0)
+    ("digital-gigabyte", "gb gigabyte gigabytes", 1000000000.0)
+    ("digital-terabyte", "tb terabyte terabytes", 1000000000000.0)
+
+    ("energy-joule", "j joule joules", 1.0)
+    ("energy-kilojoule", "kj kilojoule kilojoules", 1000.0)
+    ("energy-calorie", "cal calorie calories", 4.184)
+    ("energy-kilocalorie", "kcal kilocalorie kilocalories", 4184.0)
+    ("energy-kilowatt-hour", "kwh", 3600000.0)
+]
+
+// ICU on Windows names a measure in context. Ask for the singular and
+// plural separately and omit the sample quantity from the label.
+priv fn labels(key: str, locale: str) -> Option<(str, str)> needs { Desktop } {
+    let status: i32 = 0
+    let format = Desktop.unit(win.wide("latin measure-unit/$key unit-width-full-name"), -1, "$locale\0", mut status)
+    if format == 0 { return .None }
+    defer Desktop.end_unit(format)
+    if status > 0 { return .None }
+    let result = Desktop.result(mut status)
+    if result == 0 { return .None }
+    defer Desktop.end_result(result)
+    let names = ["", ""]
+    for i in 0..2u64 {
+        Desktop.measure(format, (i + 1).to_i64(), result, mut status)
+        let text: [u16; 128] = [0; 128]
+        let n = Desktop.to_text(result, mut text, 128, mut status)
+        if status > 0 || n <= 0 || n >= 128 { return .None }
+        let name = win.narrow(text).replace("${i + 1}", "").replace("\u{A0}", " ").trim()
+        if name.is_empty() { return .None }
+        names[i] = name
+    }
+    .Some((names[0].clone(), names[1].clone()))
+}
+
+struct Units { language: str = "", names: Vec<str> = [], terms: win.Names }
+
+priv fn Units.load(mut units: Units, language: str) needs { Desktop } {
+    if units.language == language && !units.names.is_empty() { return }
+    units.language = language.clone()
+    units.names.clear()
+    units.terms = win.Names.new()
+    for i in 0..MEASURES.len {
+        let (key, aliases, _) = MEASURES[i]
+        let (name, plural) = labels(key, language) ?? (aliases.split(" ")[0].clone(), "")
+        for alias in aliases.split(" ") { units.terms.insert(alias.clone(), i) }
+        units.terms.insert(name.lower(), i)
+        if !plural.is_empty() { units.terms.insert(plural.lower(), i) }
+        if std.text.is_ascii_lower(name.byte(0)) { name = "${name[0..1].upper()}${name[1..name.len()]}" }
+        units.names.push(move name)
+    }
+}
+
+struct Conversion {
+    amount: f64
+    decimal: str
+    first: u64
+    names: Vec<str>
+    sides: [u64; 2]
+}
+
+priv fn zero(unit: u64) -> f64 {
+    match MEASURES[unit].0 {
+        "temperature-kelvin" => 273.15
+        "temperature-fahrenheit" => 32.0
+        _ => 0.0
+    }
+}
+
+priv fn Conversion.result(c: Conversion) -> str {
+    let (a, b) = (c.first + c.sides[0], c.first + c.sides[1])
+    let value = (c.amount - zero(a)) * MEASURES[a].2 / MEASURES[b].2 + zero(b)
+    // Subtracting a temperature offset can leave a fraction of the last place.
+    if std.f64.abs(value) <= zero(b) * 1.0e-15 { return "0" }
+    let places = 5 - std.f64.floor(std.f64.log10(std.f64.abs(value))).to_i32()
+    let answer = ""
+    if places > 18 || places < -9 { std.text.push_f64_sci(mut answer, value, 5) }
+    else { std.text.push_f64_trimmed(mut answer, value, std.num.max(0, places).to_u8()) }
+    answer.replace(".", c.decimal)
+}
+
+fn Units.convert(mut units: Units, text: str, language: str, decimal: str) -> Option<Row> needs { Desktop } {
+    if text.len() > 128 || decimal.is_empty() { return .None }
+    let raw = text.lower().replace("−", "-").replace(decimal, ".").replace("→", " to ").replace("->", " to ")
+    let start: u64 = if raw.starts_with("-") || raw.starts_with("+") { 1 } else { 0 }
+    let i = start
+    while i < raw.len() && (std.text.is_ascii_digit(raw.byte(i)) || raw.byte(i) == '.') { i += 1 }
+    if i == start || i - start > 20 || raw.byte(i - 1) == '.' { return .None }
+    let number = raw[0..i].clone()
+    let value = std.num.parse_f64(number) ?? { return .None }
+    let rest = raw[i..raw.len()].trim()
+    for word in [" to ", " in ", " zu ", " nach ", " auf ", " en ", " a ", " à ", " em "] {
+        let at = rest.find(word) ?? { continue }
+        units.load(language)
+        let a = units.terms.get(rest[0..at].trim()) ?? { continue }
+        let b = units.terms.get(rest[at + word.len()..rest.len()].trim()) ?? { continue }
+        let key = MEASURES[a].0
+        let family = key[0..(key.find("-") ?? { return .None }) + 1]
+        if !MEASURES[b].0.starts_with(family) { return .None }
+        let first = a
+        while first > 0 && MEASURES[first - 1].0.starts_with(family) { first -= 1 }
+        let last = a + 1
+        while last < MEASURES.len && MEASURES[last].0.starts_with(family) { last += 1 }
+        let names = [units.names[n].clone() for n in first..last]
+        let conversion = Conversion { amount: value, decimal: decimal.clone(), first, names, sides: [a - first, b - first] }
+        let path = conversion.result()
+        return .Some(Row { kind: .Answer, title: text.clone(), subtitle: number.replace(".", decimal), path, units: .Some(move conversion) })
+    }
+    .None
+}
+
+fn Panel.show_units(mut s: Panel, mut p: pane.Pane<Spot>, side: u64) needs { pane.Ink } {
+    if !s.ready || !s.answer() { return }
+    let units = s.rows[s.selected].units ?? { return }
+    let box = p.place(.Unit(side)) ?? { return }
+    let width: f32 = 144.0
+    for name in units.names { width = std.num.max(width, std.f32.ceil(p.width(name, fluent.BODY)) + 36.0) }
+    width = std.num.min(width, p.room.w)
+    box.x = std.num.min(box.x, p.room.x + p.room.w - width)
+    p.focus = .Some(.Unit(side))
+    s.picker.show(units.names.clone(), .Some(units.sides[side]), box, width, true)
+}
+
+fn Panel.take_unit(mut s: Panel, p: pane.Pane<Spot>, chosen: Option<u64>) {
+    s.picker.close()
+    if !s.answer() { return }
+    let side = match p.focus { .Some(.Unit(i)) => i, _ => return }
+    let i = chosen ?? { return }
+    let units = s.rows[s.selected].units.take() ?? { return }
+    if i < units.names.len() {
+        units.sides[side] = i
+        s.rows[s.selected].path = units.result()
+    }
+    s.rows[s.selected].units = .Some(move units)
+}

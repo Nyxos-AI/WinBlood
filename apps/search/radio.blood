@@ -1,0 +1,158 @@
+/// Enumeration needs no permission. Only Apply can ask Windows for radio access.
+namespace search
+
+@derive(Copy, Eq)
+enum Band { Bluetooth, Wifi }
+
+@derive(Copy, Eq)
+struct Radio { band: Band, on: bool = true, device: u64 = 0 }
+
+fn Band.target(b: Band, name: str) -> Target {
+    let (path, glyph) = match b {
+        .Bluetooth => ("ms-settings:bluetooth", "\u{E702}")
+        .Wifi => ("ms-settings:network-wifi", "\u{E701}")
+    }
+    Target { kind: .Action(.Radio(Radio { band: b })), name: name.clone(), hints: "", path, glyph }
+}
+
+fn Band.requested(b: Band, text: str) -> bool {
+    let device = if b == .Bluetooth { "bluetooth" } else { "wifi" }
+    let query = if b == .Wifi { text.replace("wi-fi", "wifi").replace("wlan", "wifi") } else { text.clone() }
+    query == "turn on $device" || query == "turn $device on" || query == "enable $device" ||
+        query == "$device aktivieren" || query == "$device einschalten"
+}
+
+priv fn radio_api() -> Option<win.Object> needs { winrt.Runtime } {
+    winrt.factory("Windows.Devices.Radios.Radio", [0x46AE67CB5FB6A12E, 0xF4EF869F9165E9AA])
+}
+
+priv fn resolve(api: win.Object, method: u64, text: u64, until: u64) -> Option<win.Object> needs { win.Sys, win.Ordinals } {
+    let at = 0u64
+    if api.ask(method, text, mut at) != 0 { return .None }
+    let op = winrt.Operation.take(at)?
+    defer op.close()
+    if op.wait(until.saturating_sub(std.perf.now_ns()) / 1000000) { op.result() } else { .None }
+}
+
+@derive(Copy)
+struct Adapter { item: win.Object, device: u64 }
+
+priv fn Band.find(b: Band) -> Option<Adapter> needs { win.Sys, win.Ordinals, winrt.Runtime } {
+    // Use DeviceInformation.Id, since several adapters can have the same display name.
+    let api = radio_api()?
+    defer api.release()
+    let devices = winrt.factory("Windows.Devices.Enumeration.DeviceInformation", [0x4A783A46C17F100E, 0x9073B9C99D761380])?
+    defer devices.release()
+    let filter = 0u64
+    if api.get(7, mut filter) != 0 || filter == 0 { return .None }
+    defer { let _ = winrt.Runtime.free(filter) }
+    let until = std.perf.now_ns() + 400_000_000
+    let list = resolve(devices, 10, filter, until)?
+    defer list.release()
+    let n = 0u64
+    if list.get(7, mut n) != 0 { return .None }
+    let found: Option<Adapter> = .None
+    defer { if found is .Some(adapter) { adapter.item.release() } }
+    for i in 0..n {
+        let info = win.Object { at: 0 }
+        if list.ask(6, i, mut info.at) != 0 { return .None }
+        defer info.release()
+        let id = 0u64
+        if info.get(6, mut id) != 0 || id == 0 { return .None }
+        let radio = resolve(api, 8, id, until)
+        let key = winrt.text(id)
+        let item = radio?
+        let kind = 0u64
+        if key.is_empty() || item.get(11, mut kind) != 0 { item.release(); return .None }
+        if kind != (if b == .Bluetooth { 3u64 } else { 1u64 }) { item.release(); continue }
+        if found.is_some() { item.release(); return .None }
+        found = .Some(Adapter { item, device: std.hash.xxh64(key, 0) })
+    }
+    found.take()
+}
+
+priv fn Band.read(b: Band, adapter: Adapter) -> Option<Radio> needs { win.Sys, win.Ordinals } {
+    let state = 0u64
+    if adapter.item.get(9, mut state) != 0 || state != 1 && state != 2 { return .None }
+    .Some(Radio { band: b, on: state == 1, device: adapter.device })
+}
+
+fn Radio.offered(target: Radio) -> Option<Change> needs { win.Sys, win.Ordinals, winrt.Runtime, Desktop } {
+    if Desktop.restricted(0x40000027) != 0 || winrt.Runtime.start(0) < 0 { return .None }
+    defer winrt.Runtime.stop()
+    let adapter = target.band.find()?
+    defer adapter.item.release()
+    let state = target.band.read(adapter)?
+    if state.on == target.on { return .None }
+    .Some(.Radio(Radio { device: state.device, ..target }))
+}
+
+fn Radio.apply(target: Radio) -> Option<(Change, Change)> needs { win.Sys, win.Ordinals, winrt.Runtime, Desktop } {
+    if Desktop.restricted(0x40000027) != 0 || winrt.Runtime.start(0) < 0 { return .None }
+    defer winrt.Runtime.stop()
+    let adapter = target.band.find()?
+    defer adapter.item.release()
+    let before = target.band.read(adapter)?
+    if before.device != target.device || before.on == target.on { return .None }
+    let at = 0u64
+    if adapter.item.ask(6, if target.on { 1 } else { 2 }, mut at) != 0 { return .None }
+    let op = winrt.Operation.take(at)?
+    defer op.close()
+    // Allowed does not imply a hardware switch let the radio change state.
+    if !op.wait(2000) || op.number()? != 1 || target.band.read(adapter)? != target { return .None }
+    .Some((.Radio(before), .Radio(target)))
+}
+
+@derive(Copy)
+struct RadioChange { number: u64, row: u64, target: Radio }
+
+struct RadioAccess {
+    started: bool = false
+    allowed: Option<bool> = .None
+    pending: Option<(winrt.Operation, RadioChange)> = .None
+}
+
+fn RadioAccess.close(mut a: RadioAccess) needs { win.Sys, win.Ordinals, winrt.Runtime } {
+    if a.pending.take() is .Some((op, _)) { op.close() }
+    if a.started { winrt.Runtime.stop() }
+}
+
+priv fn RadioAccess.request(mut a: RadioAccess, hwnd: u64) -> Option<winrt.Operation> needs { win.Sys, win.Ordinals, winrt.Runtime, std.Unsafe } {
+    if !a.started {
+        if winrt.Runtime.start(0) < 0 { return .None }
+        a.started = true
+    }
+    let api = radio_api()?
+    defer api.release()
+    let at = 0u64
+    if api.get(9, mut at) != 0 { return .None }
+    let op = winrt.Operation.take(at)?
+    if op.wake(hwnd, [0x574CF05FBD248E73, 0x2A28BFC4959B3DAE]) { .Some(op) }
+    else { op.close(); .None }
+}
+
+// A consent dialog can outlive the query that opened it.
+fn RadioAccess.check(mut a: RadioAccess, mut s: Panel, w: win.Window) needs { win.Sys, win.Ordinals, winrt.Runtime, std.Unsafe, Desktop } {
+    if a.pending.take() is .Some((op, job)) {
+        if !s.visible || job.number != s.number || query_text(s.field.text) != s.sent { op.close() }
+        else if op.busy() { a.pending = .Some((op, job)) }
+        else {
+            a.allowed = .Some(op.succeeded() && op.number() == .Some(1u32))
+            op.close()
+            s.launch = .Some(.Radio(job))
+        }
+    }
+    if s.launch is .Some(.Radio(job)) {
+        if !s.visible || job.number != s.number { s.launch = .None; return }
+        if active(w) && Desktop.restricted(0x40000027) == 0 {
+            if a.allowed == .Some(true) { return }
+            if a.allowed.is_none() && a.request(w.hwnd) is .Some(op) {
+                a.pending = .Some((op, job))
+                s.launch = .None
+                return
+            }
+        }
+        s.launch = .None
+        s.finish(w, job.row, .None)
+    }
+}

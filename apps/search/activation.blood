@@ -1,0 +1,209 @@
+/// Explorer owns Win+S and Win+Q. Disabling its shortcuts would also
+/// disable Win+Shift+S, even when Search isn't running.
+namespace search
+
+// INPUT is 40 bytes on Win64, including the space for a mouse event.
+@repr(C) @derive(Copy)
+struct KeyInput { kind: u64 = 1, key: u16, scan: u16 = 0, flags: u32 = 0, rest: [u64; 3] = [0; 3] }
+
+priv fn KeyInput.up(k: KeyInput) -> KeyInput { KeyInput { flags: k.flags | 2, ..k } }
+
+// Send a shell shortcut only after the user and the search panel have let go.
+fn press(hwnd: u64, keys: [u16]) -> bool needs { win.Sys, Desktop } {
+    if hwnd != 0 && win.Sys.is_visible(hwnd) != 0 { return false }
+    for key in [16i32, 17, 18, 91, 92, keys[keys.len - 1].to_i32()] { if Desktop.down(key) < 0 { return false } }
+    let chord = [KeyInput { key, flags: if key is 17 | 0x44 | 0x73 { 0 } else { 1 } } for key in keys]
+    for i in 0..keys.len { chord.push(chord[keys.len - 1 - i].up()) }
+    Desktop.input(chord.len().to_u32(), chord, 40) == chord.len().to_u32()
+}
+
+// Sign-in and setup start a new resident. During an update the old
+// executable may still be running under its previous name.
+fn end_resident(hwnd: u64) -> bool needs { win.Sys } {
+    let pid: u32 = 0
+    if win.Sys.window_pid(hwnd, mut pid) == 0 { return true }
+    let process = win.Sys.open_process(0x100000, 0, pid)
+    if process == 0 { return false }
+    defer { let _ = win.Sys.close_handle(process) }
+    win.close(hwnd)
+    win.Sys.wait(process, 5000) == 0
+}
+
+// Windows calls back on the installing thread. Post to its queue and
+// leave immediately, even when Search is busy drawing or opening a file.
+@c_fn("winblood_search_shortcut")
+pub fn shortcut(code: i32, event: u64, data: u64) -> i64 {
+    provide { std.Unsafe } { provide { win.Sys, Desktop } {
+        if code == 0 {
+            // The extended flag does not identify who sent the shortcut.
+            let key = std.ffi.Ptr.from_raw<u32>(data).read()
+            if key is 0x51 | 0x53 && chording() {
+                if event is 0x100 | 0x104 && Desktop.down(16) >= 0 && Desktop.down(17) >= 0 && Desktop.down(18) >= 0 {
+                    if win.Sys.post(0, 0x0312, 1, 0) != 0 { return 1 }
+                } else if event is 0x101 | 0x105 { let _ = win.Sys.post(0, 0x0312, 0, 0) }
+            } else if key is 91 | 92 && event is 0x101 | 0x105 { let _ = win.Sys.post(0, 0x0312, 0, 1) }
+        }
+        Desktop.pass(0, code, event, data)
+    } }
+}
+
+@c_fn("winblood_search_foreground")
+pub fn foreground(_watch: u64, _event: u32, hwnd: u64, _object: i32, _child: i32, _thread: u32, _time: u32) {
+    provide { win.Sys } { let _ = win.Sys.post(0, 0x0400, hwnd, 0) }
+}
+
+priv fn owner(hwnd: u64) -> str needs { win.Sys, Desktop } {
+    let pid: u32 = 0
+    let _ = win.Sys.window_pid(hwnd, mut pid)
+    process_image(pid)
+}
+
+// Whether this is a search of Windows, the newer or the older one. The older is also behind Start.
+priv fn native(hwnd: u64) -> bool needs { win.Sys, Desktop } {
+    let class = [0u16; 64]
+    let _ = win.Sys.class_name(hwnd, mut class, 64)
+    let image = owner(hwnd)
+    image.ends_with("\\searchhost.exe") || image.ends_with("\\shellhost.exe") && win.narrow(class) == "ShellUXFrameWindowClass"
+}
+
+priv fn seen(hwnd: u64) -> bool needs { win.Sys } {
+    let cloak = win.Rect { left: 0, top: 0, right: 0, bottom: 0 }
+    win.Sys.dwm_rect(hwnd, 14, mut cloak, 4) == 0 && cloak.left == 0
+}
+
+priv fn start_seen() -> bool needs { win.Sys, Desktop } {
+    let hwnd = 0u64
+    while true {
+        hwnd = win.Sys.next_window(0, hwnd, win.wide("Windows.UI.Core.CoreWindow"), 0)
+        if hwnd == 0 || owner(hwnd).ends_with("\\startmenuexperiencehost.exe") { break }
+    }
+    seen(hwnd)
+}
+
+// Its keys don't come here.
+priv fn elevated(hwnd: u64) -> bool needs { win.Sys } {
+    let pid: u32 = 0
+    let _ = win.Sys.window_pid(hwnd, mut pid)
+    let process = win.Sys.open_process(0x400, 0, pid)
+    process == 0 || win.Sys.close_handle(process) == 0
+}
+
+// Whether the Windows key is down. Escape would then end the Magnifier.
+priv fn chording() -> bool needs { Desktop } { Desktop.down(91) < 0 || Desktop.down(92) < 0 }
+
+priv fn escape() needs { Desktop } {
+    let key = KeyInput { key: 27 }
+    let _ = Desktop.input(2, [key, key.up()], 40)
+}
+
+// Start, quick settings, Task View and the like don't let other programs take the focus, but Escape closes them. A notification stays.
+priv fn guarded(hwnd: u64) -> bool needs { win.Sys, Desktop } {
+    let image = owner(hwnd)
+    image.contains("\\systemapps\\") && !image.ends_with("\\shellexperiencehost.exe") || image.ends_with("\\shellhost.exe") || image.ends_with("\\explorer.exe")
+}
+
+// A shortcut toggles the panel. Focus retries only open it. Window handles use the low 32 bits.
+const AGAIN: u64 = 0x1_0000_0000
+
+// Take the focus on the thread of the shortcut while that is the last input.
+// The first activation loads text services on the UI thread.
+priv fn take(hwnd: u64, previous: u64) -> bool needs { win.Sys, Desktop } {
+    // An unassigned key down and up tells the shell that the
+    // Windows key was part of a chord, so it won't open Start.
+    let neutral = KeyInput { key: 0xE8 }
+    let _ = Desktop.input(2, [neutral, neutral.up()], 40)
+    if win.Sys.is_visible(hwnd) == 0 && win.Sys.focus(hwnd) == 0 { return false }
+    win.signal(hwnd, previous)
+    // Windows can say yes and leave the focus with its search.
+    !native(win.Sys.active())
+}
+
+/// Wait for shortcut messages outside the task pool.
+@c_fn("winblood_search_keys")
+pub fn keys(hwnd: u64) -> u32 {
+    provide { std.Unsafe } { provide { win.Sys, Desktop } { handle_shortcuts(hwnd) } }
+    0
+}
+
+// Polls until a search of Windows that is still starting shows itself, and until it listens to Escape.
+priv const LATE: u32 = 96
+
+priv fn handle_shortcuts(hwnd: u64) needs { win.Sys, Desktop } {
+    let key: u64 = 0
+    if win.Sys.reg_open(win.USER, win.wide(suite.CHOSEN), 0, 16, mut key) != 0 { win.close(hwnd); return }
+    defer { let _ = win.Sys.reg_close(key) }
+    // Start signalled to subscribe before the first check. Watch the
+    // parent so the installer can remove the app's key while we run.
+    let changed = win.Sys.event(0, 0, 1, 0)
+    if changed == 0 { return }
+    defer { let _ = win.Sys.close_handle(changed) }
+    let hook = Desktop.hook(13, Desktop.shortcut().raw(), 0, 0)
+    defer { if hook != 0 { let _ = Desktop.unhook(hook) } }
+    let watch = Desktop.watch(3, 3, 0, Desktop.foreground().raw(), 0, 0, 0)
+    defer { let _ = Desktop.unwatch(watch) }
+    let front: u64 = 0
+    let held = false
+    // A shell panel may keep focus until the Windows key is released.
+    let refused = false
+    let tries = 0u32
+    // The elevated app may receive the entire shortcut before our first event.
+    let late = 0u64
+    // A single Windows Search activation can trigger several foreground events.
+    let passed = 0u32
+    let m: [u64; 6] = [0; 6]
+    while true {
+        match Desktop.wait(1, [changed], if tries > 0 { 60 } else { 0xFFFF_FFFF }, 0x48, 4) {
+            0 => {
+                if Desktop.notify(key, 0, 1, changed, 1) != 0 || !suite.prefers("search") {
+                    win.close(hwnd)
+                    return
+                }
+            }
+            1 => {
+                if win.Sys.peek_message(mut m, 0, 0, 0, 1) == 0 { continue }
+                let kind = m[1].to_u32()
+                if m[0] != 0 || !(kind is 0x0312 | 0x0400) { let _ = win.Sys.dispatch(m); continue }
+                if kind == 0x0400 {
+                    let search = native(m[2])
+                    let asked = chording() || passed != 0 && m[4].to_u32().saturating_sub(passed) < 3000
+                    if search && !asked && elevated(front) { late = m[2]; tries = LATE; continue }
+                    if !search && late != 0 { late = 0; tries = 0 }
+                    if m[2] == hwnd { continue }
+                    if !search || !asked { front = m[2]; continue }
+                    // The keys of an elevated window don't come here. Windows may also have dropped the hook.
+                    let _ = Desktop.unhook(hook)
+                    hook = Desktop.hook(13, Desktop.shortcut().raw(), 0, 0)
+                    refused = !take(hwnd, front | AGAIN)
+                    passed = m[4].to_u32()
+                    tries = LATE + 1
+                } else if m[2] == 0 {
+                    held = false
+                    if !refused || m[3] == 0 { continue }
+                    refused = false
+                    let closes = guarded(win.Sys.active())
+                    tries = std.num.max(tries, if closes { 16 } else { 12 })
+                    if closes { escape() }
+                } else if !held {
+                    held = true
+                    tries = 0
+                    passed = 0
+                    refused = !take(hwnd, win.Sys.active())
+                }
+            }
+            // Start gives the focus to the taskbar before it returns it, so wait until nothing changes any more.
+            0x102 => {
+                tries -= 1
+                let active = win.Sys.active()
+                if late == 0 {
+                    // Windows can also take the focus back before the panel shows.
+                    if active == hwnd && win.Sys.is_visible(hwnd) != 0 { tries = 0; passed = 0 }
+                    else if tries % 8 == 0 && tries > 0 && native(active) && !chording() { escape() }
+                    // A later retry could reopen the panel after the user pressed Escape.
+                    else if take(hwnd, (if active == hwnd { front } else { active }) | AGAIN) { tries = 0; passed = 0 }
+                } else if tries == 0 || start_seen() { tries = 0; front = late; late = 0 }
+                else if seen(late) { let _ = take(hwnd, front | AGAIN); tries = LATE + 1; late = 0 }
+            }
+            _ => return
+        }
+    }
+}

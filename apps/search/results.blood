@@ -1,0 +1,768 @@
+/// Shell objects stay on the worker that opened them.
+namespace search
+
+@derive(Copy, Eq)
+enum Kind { App, Store, Verb(Verb), Tool(Tool), Told { tool: Tool, done: bool }, Layout(Layout), Connect([u32; 4]), Setting, File, Folder, Web, Answer, Run, Action(Change), Switch(Change), Applied { before: Change, after: Change } }
+
+struct Row {
+    kind: Kind, title: str, subtitle: str, path: str, place: str = "", partner: str = ""
+    id: Option<win.ItemId> = .None, glyph: str = "", picture: Option<(u32, i32, i32)> = .None
+    lines: Vec<str> = [], used: u64 = 0, prefix: str = "", modified: str = "", location: str = "", units: Option<Conversion> = .None
+}
+struct Target {
+    kind: Kind, name: str, hints: str, path: str, place: str = ""
+    priority: i32 = 0
+    id: Option<win.ItemId> = .None, glyph: str = "", label: str = "", asks: str = "", child: bool = false, spare: bool = false, setting: Setting = .Other
+}
+
+@derive(Copy, Eq)
+enum Follow { Done, Page, Retry, Catalog, Inline }
+
+struct Request { number: u64, text: str, section: Section, filter: FileFilter, previous: Previous = Previous {}, follow: Follow = .Done, without: Vec<str> = [], suggest: bool = false, radios: bool = true, round: u64 = 0, apps: Option<Vec<Target>> = .None }
+struct Caption { title: str = "", subtitle: str = "", modified: str = "" }
+
+struct Preview {
+    place: str
+    fields: Vec<(str, str)>
+    size: Option<(i32, i32)> = .None
+}
+
+struct Notice { key: str, message: str, close: str }
+
+enum Response {
+    Apps(Vec<Target>)
+    Commands { path: str, choices: Vec<fluent.Item<Command>> }
+    Opened(Row)
+    Adjusted { number: u64, row: u64, result: Option<(Change, Change)> }
+    Ran { number: u64, row: u64, tool: Tool, done: bool }
+    List { number: u64, rows: Vec<Row>, sources: Vec<Section>, waiting: bool }
+    Suggestions { number: u64, words: Vec<str> }
+    Indexed { number: u64, hits: Vec<index.Hit>, notice: Option<Notice>, reason: str }
+    Icon(Row, win.Image)
+    Detail { number: u64, row: u64, preview: Preview, image: Option<win.Image> }
+}
+
+fn lookup(hwnd: u64, requests: win.Line<Request>, catalog: win.Line<Request>, results: win.Line<Response>) needs { Desktop, Display, win.Sys, win.Ordinals, index.Shell, index.Disk, index.Ipc, winrt.Runtime } {
+    index.wake(suite.INDEX)
+    let apartment = win.Apartment.new()
+    defer apartment.close()
+    let parser = index.Parser.new()
+    defer parser.close()
+    let targets: Vec<Target> = []
+    let audio = [Endpoint {}, Endpoint {}]
+    defer { audio[0].close(); audio[1].close() }
+    let actions = commands()
+    let vpns: Option<Vec<Row>> = .None
+    let units = Units { terms: win.Names.new() }
+    let app = label("Label_App")
+    let setting = label("Label_SystemSettings")
+    let title = label("MoreResultsCategory_Web")
+    let run = label("CommandLine_RunCommand")
+    let web = ""
+    let system = system_folders()
+    let words = win.Words.new()
+    while true {
+        let request = requests.next() ?? { break }
+        while requests.take() is .Some(newer) {
+            if newer.apps.is_none() { newer.apps = request.apps.take() }
+            request = move newer
+        }
+        // Keep Settings and Control Panel while replacing the apps.
+        if request.apps.take() is .Some(fresh) && !targets.is_empty() {
+            for target in move targets { if target.kind != .App { fresh.push(move target) } }
+            targets = move fresh
+        }
+        let text = request.text
+        let home = text.is_empty() && request.section == .All
+        if home { vpns = .None }
+        if request.section == .All && !text.is_empty() && !local_query(text) { request.without = system.clone() }
+        if targets.is_empty() && !text.is_empty() { targets = installed() }
+        if !home && web.is_empty() { web = together(title, handler("https", 0x1000)) }
+        let sources: Vec<Section> = []
+        let (rows, follow) = if text.is_empty() {
+            (if request.section == .All { recent(mut targets, mut words, app, setting) } else { [] }, Follow.Done)
+        } else { matches(mut parser, mut audio, mut units, mut vpns, mut words, targets, actions, request, app, setting, run, web, mut sources) }
+        if home { rows = suggest(move rows, mut audio, actions, request, mut targets, app, setting) }
+        let contents = text.len() >= 3 && (request.section is .All | .Files)
+        // Enter should not start a web search just before a local document arrives.
+        let waiting = (contents || follow is .Retry | .Catalog) && (rows.is_empty() || rows.len() == 1 && rows[0].kind == .Web)
+        request.follow = follow
+        results.tell(hwnd, .List { number: request.number, rows, sources, waiting })
+        // Even a clear or a category change cancels a pending second page.
+        let _ = catalog.try_send(move request)
+        if targets.is_empty() { targets = installed() }
+        if home { web = together(title, handler("https", 0x1000)) }
+    }
+}
+
+fn installed() -> Vec<Target> needs { win.Sys, win.Ordinals, Desktop } {
+    let targets = applications()
+    if Desktop.restricted(0x40000027) == 0 { targets.append_move(settings()) }
+    targets
+}
+
+priv fn begins(q: index.Query, text: str) -> bool { q.name_score(text) is .Some(score) && score < 0x40_0000 }
+
+// Apps that have the start of a word in their name, or in another name, score less.
+priv const NAMED: u32 = 900 << 8
+
+// Prefer a name or an explicit alias. Use the installed catalogue's prior
+// and the user's launches to order competing choices. Lower scores win.
+fn ranked(targets: [Target], text: str, last: bool = true, history: [(u64, u64)] = []) -> Vec<(u32, u64)> {
+    let order: Vec<(u32, u64)> = []
+    let lower = if text.lower().ends_with(".exe") { win.stem(text) } else { text.clone() }.lower()
+    let q = index.Query.names(lower) ?? { return [] }
+    // Settings need the words side by side, at the start of one.
+    let phrase = index.Query.names("\"${lower[0..lower.find(" -") ?? lower.len()]}") ?? { return [] }
+    let alias = console_name(lower)
+    let pointer = pointer_command(lower)
+    let long = lower.len() > 2
+    let prefix = ";$lower"
+    let exact = "$prefix;"
+    let first_word = "$prefix "
+    let words = lower.split(" ")
+    let multiple = words.len() > 1
+    // Settings that are only a last resort.
+    let rest: Vec<(u32, u64)> = []
+    let settings = false
+    for i in 0..targets.len {
+        let t = targets[i]
+        if lower == "snap" && t.path == SNIPPING_TOOL { order.push((0, i)); continue }
+        if alias.is_some() && t.kind == .App && console(t.path) == alias { order.push((0, i)); continue }
+        if pointer && t.setting == .PointerSize { order.push((0, i)); settings = true; continue }
+        let named = q.name_score(t.name)
+        let alias_start = long && t.asks.contains(prefix)
+        let asked = (alias_start || lower.len() == 2) && t.asks.contains(exact)
+        let partial = alias_start && t.asks.contains(first_word)
+        let inside = named is .Some(score) && score >= 0x40_0000 && !multiple && !asked
+        let points = 0i32
+        if named.is_some() {
+            let name = t.name.lower()
+            points = (100 * lower.len() / t.name.len()).to_i32()
+            // The last part of a compound name can identify the program on its own.
+            if inside { points -= if lower.len() >= 4 && name.ends_with(lower) { 70 } else { 170 } }
+            // Settings titles can list several controls, separated by commas.
+            let title = " ${name.replace(",", " ")} "
+            let listed = t.kind == .Setting && long && (!t.child || t.hints.contains(exact))
+            let whole = (multiple || listed) && words.all({ word => title.contains(" $word ") })
+            if whole { points += if multiple { 50 } else { 40 } }
+            else if phrase.name_score(t.name) is .Some(score) && score < 0x30_0000 { points += 40 }
+        }
+        let spare = false
+        if t.kind == .Setting {
+            let known = long && !alias_start && q.name_score(t.hints).is_some()
+            let keyword = alias_start || known && begins(phrase, t.hints)
+            if named.is_none() && !asked && !keyword && (!known || multiple) { continue }
+            spare = !asked && (t.spare || !keyword && (named.is_none() || inside && !long))
+            // A direct match on a commonly used control can outrank its
+            // enclosing page. A loose keyword alone carries less weight.
+            if !inside {
+                if named.is_some() || alias_start || t.hints.contains(prefix) { points += t.priority }
+                if named.is_some() || alias_start && multiple { points += t.priority }
+            }
+            if asked || named.is_none() && partial { points += 20 }
+            if t.id.is_some() { points += 15 }
+            if !t.child { points += 30 }
+            if !spare && !inside { settings = true }
+        } else {
+            if asked { points += 60 }
+            else if named.is_none() && (!alias_start || partial) {
+                if !partial && (!long || q.name_score(t.hints).is_none()) { continue }
+                points -= 70
+            }
+            if named.is_some() && !inside { points += t.priority / 2 }
+            points += 135
+        }
+        if named == .Some(0) { points += 100 }
+        if named.is_some() && !inside { points += t.bonus(history) }
+        let score = std.num.max(0, 1000 - points).to_u32() << 8 | std.num.min(t.name.len(), 255).to_u32()
+        if spare { rest.push((score + (1000 << 8), i)) } else { order.push((score, i)) }
+    }
+    if last && !settings { order.append_move(move rest) }
+    for kind in [Kind.App, .Setting] {
+        if !last || !order.is_empty() || lower.len() < if kind == .App { 4 } else { 7 } { break }
+        for i in 0..targets.len {
+            let t = targets[i]
+            if t.kind != kind || t.spare { continue }
+            let name = t.name.lower()
+            if slip(name, lower) || !lower.contains(" ") && name.split(" ").any({ word => slip(word, lower) }) {
+                order.push((t.name.len().to_u32(), i))
+            }
+        }
+    }
+    [order[i] for i in win.sorted(order.len(), { a, b => if order[a].0 == order[b].0 { order[a].1.cmp(order[b].1) } else { order[a].0.cmp(order[b].0) } })]
+}
+
+// Whether the name starts with the text but for one letter, or for two that changed places.
+fn slip(a: [u8], b: [u8]) -> bool {
+    // A different version number must not select another program.
+    for c in b { if std.text.is_ascii_digit(c) { return false } }
+    let at = std.bytes.common_prefix_len(a, b)
+    let swapped = at + 1 < std.num.min(a.len, b.len) && a[at] == b[at + 1] && a[at + 1] == b[at]
+    for (i, j) in [(at + 1, at + 1), (at, at + 1), (at + 1, at), if swapped { (at + 2, at + 2) } else { (at, at) }] {
+        if i <= a.len && j <= b.len && std.bytes.common_prefix_len(a[i..], b[j..]) == b.len - j { return true }
+    }
+    false
+}
+
+// The app whose name fits best.
+fn leading_app(targets: [Target], text: str) -> Option<u64> {
+    let q = index.Query.names(text)?
+    let best: Option<(u32, u64)> = .None
+    for i in 0..targets.len {
+        if targets[i].kind != .App { continue }
+        let score = q.name_score(targets[i].name) ?? { continue }
+        if best is .Some((least, _)) && score >= least { continue }
+        best = .Some((score, i))
+    }
+    .Some(best?.1)
+}
+
+fn Target.row(t: Target, app: str, setting: str) -> Row {
+    let subtitle = if !t.label.is_empty() { t.label.clone() } else if t.kind == .App { app.clone() } else { setting.clone() }
+    Row { kind: t.kind, title: t.name.clone(), subtitle, path: t.path.clone(), place: t.place.clone(), id: t.id.clone(), glyph: t.glyph.clone() }
+}
+
+fn Row.web(text: str, subtitle: str) -> Row {
+    Row { kind: .Web, title: text.clone(), subtitle: subtitle.clone(), path: text.clone() }
+}
+
+// The commands these words ask for, those that come after the first of the other results, and the Settings pages that go with them.
+priv fn deeds(mut audio: [Endpoint; 2], mut vpns: Option<Vec<Row>>, mut backlight: Option<bool>, mut shown: win.Names, targets: [Target], actions: [Target], request: Request, app: str, page: bool) -> (Vec<Row>, Vec<Row>, Vec<str>) needs { Desktop, Display, win.Sys, win.Ordinals, index.Shell, winrt.Runtime } {
+    let text = request.text
+    let (rows, later): (Vec<Row>, Vec<Row>) = ([], [])
+    let pages: Vec<str> = []
+    consoles(mut rows, targets, text)
+    if vpn_query(text, page) is .Some(filter) {
+        vpn_rows(mut rows, mut vpns, filter)
+        pages.push(VPN_PAGE.clone())
+    }
+    for item in actions {
+        if !(item.kind is .App | .Verb(_) | .Layout(_)) { continue }
+        let wanted = named(item.asks, text.lower()) ?? { continue }
+        if item.kind is .Layout(.Act { act, .. }) {
+            let (window, title) = act.window(targets, wanted) ?? { continue }
+            rows.push(Row { kind: .Layout(.Act { window, act }), title: item.name.replace("{1}", title), subtitle: "", path: "", glyph: item.glyph.clone() })
+            continue
+        }
+        let found = targets[leading_app(targets, wanted) ?? { continue }]
+        // The bin is among the folders to open.
+        if item.kind == .App && found.path == "shell:RecycleBinFolder" { continue }
+        rows.push(Row { kind: item.kind, title: item.name.replace("{1}", found.name), subtitle: app.clone(), ..found.row("", "") })
+    }
+    let amount = percent(text)
+    let lower = text.lower()
+    let wanted = way(lower.split(" "))
+    // A direction can be part of an app's name, as in "on screen keyboard".
+    if wanted.is_some() && !page {
+        let alias = ";$lower;"
+        if targets.any({ t => t.kind == .App && t.asks.contains(alias) }) { wanted = .None }
+    }
+    for i in suggested(actions, text, page) {
+        let item = actions[i]
+        if item.kind is .Tool(tool) {
+            if !tool.allowed() { continue }
+            // A folder needs its whole name, and comes behind the first page without more than that.
+            let words = text.lower().split(" ")
+            let ways = item.asks.split(";")
+            if tool == .Folder && !page && !ways.any({ way => way.split(" ").all({ part => part.split("|").any({ word => words.contains(word) }) }) }) { continue }
+            if tool == .Folder && !page && targets.any({ t => t.kind == .App && t.path == item.path && t.name.lower() == text.lower() }) { continue }
+            if !shown.add(if page && item.path == VPN_PAGE { item.name.clone() } else { item.path.clone() }) { continue }
+            if tool == .Folder && ways.contains(text.lower()) { later.push(item.row("", "")) } else { rows.push(item.row("", "")) }
+            continue
+        }
+        if item.kind is .Switch(change) {
+            let ready = change.other(mut audio) ?? { continue }
+            // It would undo what the request already has.
+            if wanted == .Some(!ready.turns_on()) || !shown.add(item.path.clone()) { continue }
+            let row = item.row("", "")
+            row.kind = .Switch(ready)
+            if change is .Flip(_) && wanted.is_none() && !page { later.push(move row) } else { rows.push(move row) }
+            continue
+        }
+        let .Action(change) = item.kind else { continue }
+        let offered: Option<Change> = if change is .Radio(_) && !request.radios { .None } else { change.offered(mut audio, text, request.previous) }
+        if change is .Brightness(_) { backlight = .Some(offered.is_some()) }
+        if offered is .Some(ready) {
+            let row = item.row("", "")
+            row.kind = .Action(ready)
+            if change is .Flip(_) {
+                if !shown.contains(item.path) { if wanted.is_some() || page { rows.push(move row) } else { later.push(move row) } }
+                continue
+            }
+            if amount is .Some((_, n)) {
+                let title = valued(change, n)
+                if !title.is_empty() { rows.push(Row { title, subtitle: "", ..row }); continue }
+            }
+            rows.push(move row)
+            if item.kind.level().is_none() { continue }
+        } else if change is .Snap(_) | .Brightness(_) | .Flip(_) { continue }
+        pages.push(item.path.clone())
+    }
+    for item in actions {
+        if page || !item.kind.near(text.lower()) || item.kind is .Tool(tool) && !tool.allowed() { continue }
+        let row = item.row("", "")
+        if item.kind is .Action(change) { row.kind = .Action(change.offered(mut audio, text, request.previous) ?? { continue }) }
+        later.push(move row)
+    }
+    (move rows, move later, move pages)
+}
+
+priv fn matches(mut parser: index.Parser, mut audio: [Endpoint; 2], mut units: Units, mut vpns: Option<Vec<Row>>, mut words: win.Words, targets: [Target], actions: [Target], request: Request, app: str, setting: str, run: str, web: str, mut sources: Vec<Section>) -> (Vec<Row>, Follow) needs { Desktop, Display, win.Sys, win.Ordinals, index.Shell, index.Disk, index.Ipc, winrt.Runtime } {
+    let text = request.text
+    let section = request.section
+    let follow = Follow.Done
+    let rows: Vec<Row> = []
+    let shown = win.Names.new()
+    let backlight: Option<bool> = .None
+    let hardware: Option<u32> = .None
+    let command: Option<Row> = .None
+    let later: Vec<Row> = []
+    if section == .Files {
+        let typed = path_rows(text, PAGE_FILES, request.filter.keys)
+        if !typed.is_empty() { return (move typed, .Inline) }
+    } else if section == .All {
+        let (typed, other) = typed_rows(text, targets, run)
+        if !typed.is_empty() { sources.push(.Files); return (move typed, .Inline) }
+        command = move other
+    }
+    let allowed = if section is .All | .Settings { SettingPages.read() } else { SettingPages {} }
+    if section is .All | .Actions {
+        let answer = units.answer(text)
+        if answer.is_none() { answer = layout_action(text, targets) }
+        if answer is .Some(row) {
+            rows.push(move row)
+            if section == .All && web_results() { rows.push(Row.web(text, web)); sources.push(.Web) }
+            return (move rows, Follow.Inline)
+        }
+        let (found, next, pages) = deeds(mut audio, mut vpns, mut backlight, mut shown, targets, actions, request, app, section == .Actions)
+        rows = move found
+        later = move next
+        if section == .All {
+            if !rows.is_empty() || !later.is_empty() { sources.push(.Actions) }
+            if rows.any({ row => row.kind is .App | .Verb(_) }) { sources.push(.Apps) }
+        }
+        // Keep the full Settings page beside a slider, or in place of a switch that's already set.
+        if section == .All {
+            for path in pages {
+                if !allowed.includes(path) { continue }
+                for target in targets {
+                    if target.kind == .Setting && !target.child && target.path == path && shown.add(path.clone()) {
+                        rows.push(target.row(app, setting))
+                        break
+                    }
+                }
+            }
+            if rows.any({ row => row.kind is .Setting | .Action(_) | .Switch(_) }) || !later.is_empty() { sources.push(.Settings) }
+            if !rows.is_empty() && rows[0].kind is .Connect(_) {
+                for item in actions { if item.kind == .Tool(.Roaming) && Tool.Roaming.allowed() { rows.push(item.row("", "")) } }
+                if web_results() { rows.push(Row.web(text, web)); sources.push(.Web) }
+                return (move rows, Follow.Inline)
+            }
+        }
+    }
+    if section == .Settings {
+        let (found, next, _) = deeds(mut audio, mut vpns, mut backlight, mut shown, targets, actions, request, app, false)
+        found.retain({ row => row.kind is .Action(_) | .Switch(_) })
+        next.retain({ row => row.kind is .Action(_) | .Switch(_) })
+        rows = move found
+        later = move next
+    }
+    if section is .All | .Apps | .Settings {
+        // A registered app or Control Panel command can also be run by name.
+        // An explicit path or executable keeps its own meaning.
+        let first = command.is_some() && (placed(text) || program_extension(win.extension(text)))
+        let alias = ";${text.lower()};"
+        // A request to turn or open something finds its page by the other words.
+        let rest = subject(text)
+        let asked = rows.is_empty() && rest != text && !rest.is_empty()
+        let history = launches()
+        let order = ranked(targets, text, rows.is_empty() && !asked, history)
+        if asked && !order.any({ hit => targets[hit.1].kind == .Setting }) { order.append_move([hit for hit in ranked(targets, rest, true, history) if targets[hit.1].kind == .Setting]) }
+        if asked && order.is_empty() { order = ranked(targets, text, true, history) }
+        let at = rows.len()
+        for (score, i) in order {
+            let t = targets[i]
+            if command.is_some() {
+                let named = t.kind == .App && score <= NAMED || t.kind == .Setting && t.id.is_some() && t.asks.contains(alias)
+                if (first || !named) && command.take() is .Some(row) { rows.push(move row) }
+            }
+            let source = if t.kind == .Setting { Section.Settings } else { Section.Apps }
+            let full = section == .All && rows.len() + later.len() >= RESULTS
+            if full && sources.contains(source) { continue }
+            if section != .All && source != section { continue }
+            if t.kind == .Setting && !(allowed.includes(t.path) && t.reachable(mut hardware)) { continue }
+            // Settings lists brightness controls even on desktops without a built-in panel.
+            if t.setting == .Brightness && !shown.contains(t.path) {
+                if backlight.is_none() { backlight = .Some(Brightness.current().is_some()) }
+                if backlight == .Some(false) { continue }
+            }
+            if !shown.add(if t.child { t.name.clone() } else { t.path.clone() }) { continue }
+            if !sources.contains(source) { sources.push(source) }
+            if full { continue }
+            rows.push(t.row(app, setting))
+        }
+        for row in move later { at = std.num.min(at + 1, rows.len()); rows.insert(at, row) ?? {} }
+        if command.take() is .Some(row) { rows.push(move row) }
+    }
+    if section == .Apps && !local_query(text) && store_path() is .Some(path) {
+        for t in targets {
+            if t.kind == .App && t.path == path {
+                rows.push(Row { kind: .Store, title: text.clone(), subtitle: t.name.clone(), path })
+                break
+            }
+        }
+    }
+    let web_row = (section == .Web || section == .All && !local_query(text)) && web_results()
+    if section is .All | .Files {
+        let files: Vec<Row> = []
+        if request.filter.keys.is_empty() && !local_query(text) && !text.starts_with("-") && !text.contains("?") {
+            files = recent_documents(mut words, text)
+        }
+        let start = std.perf.now_ns()
+        if parser.files(suite.INDEX, text, if section == .Files { FIRST_FILES } else { 8 }, "", request.filter.query, request.without) is .Some(reply) {
+            if section == .Files && reply.hits.len() == FIRST_FILES { follow = .Page }
+            else if loading(reply, start) { follow = .Retry }
+            file_matches(mut files, move reply.hits, text)
+        } else { follow = .Catalog }
+        if section == .All && request.filter.keys.is_empty() && text.len() >= 3 {
+            let prefix = text.lower()
+            for folder in actions {
+                if folder.kind != .Folder || !folder.name.lower().starts_with(prefix) { continue }
+                let path = folder.path.lower()
+                if files.any({ f => f.path.lower() == path }) || request.without.any({ root => path.starts_with(root) }) { continue }
+                if win.plain_folder(folder.path) == .Some(true) { files.push(folder.row("", parent(folder.path))) }
+            }
+        }
+        if section == .All && !files.is_empty() {
+            sources.push(.Files)
+            place_files(mut rows, move files, RESULTS - if web_row { 1 } else { 0 }, text, win.expanded("%USERPROFILE%"))
+        } else { rows.append_move(files) }
+    }
+    if web_row {
+        rows.truncate(RESULTS - 1)
+        rows.push(Row.web(text, web))
+        sources.push(.Web)
+    }
+    (move rows, follow)
+}
+
+// A single letter inside a word or in the extension shouldn't promote a file.
+fn recent_match(q: index.Query, text: str, path: str) -> bool {
+    let name = if text.contains(".") { win.file_name(path) } else { win.stem(path) }
+    if text.contains(" ") || text.starts_with(".") { q.name_score(name).is_some() } else { begins(q, name) }
+}
+
+// Keep recent files first only among matches of the same kind. The index
+// already orders the other files by modification time within each kind.
+fn file_matches(mut files: Vec<Row>, move hits: Vec<index.Hit>, text: str) {
+    let recent = !files.is_empty()
+    supplement(mut files, move hits)
+    if !recent || files.len() < 2 { return }
+    let q = index.Query.names(text) ?? { return }
+    let classes = [(q.name_score(win.file_name(file.path)) ?? std.u32.MAX) >> 20 for file in files]
+    let order = win.sorted(files.len(), { a, b => if classes[a] == classes[b] { a.cmp(b) } else { classes[a].cmp(classes[b]) } })
+    files = [files[i].clone() for i in order]
+}
+
+// A user's own document or top-level folder with the requested name
+// precedes a setting that merely mentions it.
+fn place_files(mut rows: Vec<Row>, move files: Vec<Row>, room: u64, text: str = "", home: str = "") {
+    if text.len() >= 3 && !home.is_empty() && !rows.is_empty() && (rows[0].kind is .Setting | .Tool(.Folder)) &&
+        rows[0].title.lower() != text.lower() {
+        let parent = "$home\\".lower()
+        let name = text.lower()
+        for i in 0..files.len() {
+            let path = files[i].path.lower()
+            if !path.starts_with(parent) { continue }
+            if files[i].kind == .Folder {
+                if win.folder_of(path) != parent || !files[i].title.lower().starts_with(name) { continue }
+            } else if win.file_name(path) != name && win.stem(path) != name { continue }
+            rows.insert(0, files.remove(i) ?? { break }) ?? {}
+            break
+        }
+    }
+    // Keep room for the web row and the leading match.
+    files.truncate(std.num.max(3, room.saturating_sub(rows.len())))
+    rows.truncate(room - files.len())
+    let at = std.num.min(1u64, rows.len())
+    let leading = true
+    for file in move files {
+        if leading && file.used != 0 { rows.insert(at, move file) ?? {}; at += 1 }
+        else { leading = false; rows.push(move file) }
+    }
+}
+
+// A drive can still be loading at sign-in. Don't repeat costly timed-out searches.
+priv fn loading(reply: index.Reply, start: u64) -> bool {
+    !reply.complete && reply.hits.is_empty() && std.perf.now_ns() - start < 50_000_000
+}
+
+// A path or AQS expression has no automatic fallback to the web.
+fn local_query(text: str) -> bool {
+    for word in text.split(" ") {
+        if word.contains("\\") || word.contains("*") || word.contains(":") && !word.contains("://") { return true }
+    }
+    false
+}
+
+// How many results the first list has.
+const RESULTS: u64 = 7
+// The 492-point viewport fits eight rows and part of the ninth.
+priv const FIRST_FILES: u64 = 9
+priv const PAGE_FILES: u64 = 128
+
+priv fn Row.file(move hit: index.Hit) -> Row {
+    let kind = if hit.folder { Kind.Folder } else { Kind.File }
+    Row { kind, title: win.file_name(hit.path), subtitle: parent(hit.path), path: hit.path }
+}
+
+// A failed catalogue query alone tells us nothing about the service's state.
+priv fn index_notice(request: Request, updating: bool, unavailable: bool) -> Option<Notice> needs { win.Sys, Desktop } {
+    if request.section != .Files || !request.filter.keys.is_empty() { return .None }
+    let key = if updating { "StillIndexing" }
+        else if unavailable && win.registry_number("SYSTEM\\CurrentControlSet\\Services\\WSearch", "Start") == 4 { "IndexingOff" }
+        else { return .None }
+    if hidden_notice(key) { return .None }
+    let message = label("StatusMessage_Message_$key")
+    if message.is_empty() { return .None }
+    .Some(Notice { key, message, close: label("ComposerStatusDismissButton_Tooltip/Content") })
+}
+
+fn lookup_contents(hwnd: u64, requests: win.Line<Request>, results: win.Line<Response>) needs { Desktop, web.Client, std.Unsafe, win.Sys, win.Ordinals, index.Shell, index.Disk, index.Ipc, index.Sql } {
+    let client = suite.document_client()
+    defer { if client != 0 { let _ = win.Sys.close_handle(client) } }
+    let parser = index.Parser.new()
+    defer parser.close()
+    let pending: Option<Request> = .None
+    while true {
+        let request = pending.take() ?? requests.next() ?? { break }
+        while requests.take() is .Some(newer) { request = move newer }
+        let text = request.text
+        if request.section == .Web && request.suggest && can_suggest(text) {
+            if requests.next_within(175_000_000) is .Some(newer) { pending = .Some(move newer); continue }
+            let words = suggestions(text)
+            if !words.is_empty() {
+                results.tell(hwnd, .Suggestions { number: request.number, words })
+            }
+        }
+        if request.follow == .Inline || !(request.section is .All | .Files) { continue }
+        let limit: u64 = if request.section == .Files { PAGE_FILES } else { 8 }
+        let updating = false
+        if request.follow is .Page | .Retry {
+            let hits: Vec<index.Hit> = []
+            for delay in [83u64, 167, 333, 500] {
+                if requests.next_within(delay * 1000000) is .Some(newer) { pending = .Some(move newer); break }
+                let start = std.perf.now_ns()
+                let .Some(page) = parser.files(suite.INDEX, text, limit, "", request.filter.query, request.without) else { updating = false; break }
+                updating = request.follow == .Retry && loading(page, start)
+                if !updating { hits = move page.hits; break }
+            }
+            if pending.is_some() { continue }
+            if requests.take() is .Some(newer) { pending = .Some(move newer); continue }
+            if !hits.is_empty() || text.len() < 3 {
+                let notice = index_notice(request, updating, false)
+                results.tell(hwnd, .Indexed { number: request.number, hits, notice, reason: "" })
+            }
+        }
+        if text.len() < 3 && request.follow != .Catalog { continue }
+        let hits: Vec<index.Hit> = []
+        let database = if client != 0 { suite.documents() } else { "" }
+        let local = false
+        if database != "" && parser.words(text, request.filter.query, request.without) is .Some(q) {
+            local = q.scan(database, "", true, limit) { move page =>
+                for hit in move page { hits.push(move hit) }
+                requests.is_empty()
+            }
+        }
+        if !requests.is_empty() { continue }
+        let available = local
+        // A working document index cannot answer for missing folders or
+        // file names on other drives. A property-only query needs no drive.
+        if !local || updating || request.follow == .Catalog && parser.parse(text).is_some() {
+            let query = if request.filter.query.is_empty() { text.clone() } else { "($text) AND (${request.filter.query})" }
+            if parser.indexed(query, limit) is .Some(page) {
+                available = true
+                for hit in move page {
+                    if hits.len() >= limit { break }
+                    if !request.without.any({ folder => hit.path.lower().starts_with(folder) }) { hits.push(move hit) }
+                }
+            }
+        }
+        let notice = index_notice(request, updating, !available)
+        let reason = if !hits.is_empty() && parser.content_term(text) is .Some(term) {
+            label("FileSubtitle_ContainsQuery").replace("{0}", term)
+        } else { "" }
+        results.tell(hwnd, .Indexed { number: request.number, hits, notice, reason })
+    }
+}
+
+fn supplement(mut rows: Vec<Row>, move hits: Vec<index.Hit>, reason: str = "", all: bool = false) {
+    if hits.is_empty() { return }
+    let web: Option<Row> = if !rows.is_empty() && rows[rows.len() - 1].kind == .Web { .Some(rows.pop() ?? { return }) } else { .None }
+    let seen = win.Names.new()
+    for row in rows { if row.kind is .File | .Folder { seen.insert(row.path.lower()) } }
+    for hit in move hits {
+        if all && rows.len() + if web.is_some() { 1 } else { 0 } >= RESULTS { break }
+        if !seen.add(hit.path.lower()) { continue }
+        let row = Row.file(move hit)
+        if row.kind == .File { row.prefix = reason.clone() }
+        rows.push(move row)
+    }
+    if web is .Some(row) { rows.push(move row) }
+}
+
+// With the components sorted leaf first, a name shares its longest suffix
+// with one of its two neighbours. Show one more component than they share.
+fn distinguish(mut rows: Vec<Row>) {
+    let order: Vec<(str, u64)> = []
+    for i in 0..rows.len() {
+        if !(rows[i].kind is .File | .Folder) { continue }
+        let parts = rows[i].path.lower().split("\\")
+        parts.reverse()
+        order.insert_top_k((std.text.join(parts, "\\"), i), rows.len(), { a, b => a < b })
+    }
+    let previous: u64 = 0
+    for i in 0..order.len() {
+        let (key, at) = order[i]
+        let next = if i + 1 == order.len() { 0u64 } else { std.bytes.common_prefix_len(key, order[i + 1].0) }
+        let shared = std.num.max(previous, next)
+        previous = next
+        let folder = parent(rows[at].path)
+        let from = folder.len()
+        for j in 0..shared {
+            if key.byte(j) == '\\' {
+                from = if from <= 3 { 0u64 } else { std.bytes.rfind_byte(folder[0..from], '\\') ?? 0 }
+            }
+        }
+        if from == folder.len() {
+            if rows[at].kind != .Folder || rows[at].used != 0 || from <= 3 { continue }
+            from = std.bytes.rfind_byte(folder, '\\') ?? 0
+        }
+        if from > 0 { from += 1 }
+        rows[at].location = folder[from..folder.len()].clone()
+    }
+}
+
+// Thumbnail handlers can take their time. They never hold up the next query.
+@derive(Copy, Eq)
+struct Visible { number: u64, first: u64, end: u64, size: i32, selected: Option<u64> }
+struct Pictures { view: Visible, rows: Vec<Row>, preview: str }
+
+/// Whether it is shown with the path as it was typed.
+fn Row.typed(row: Row) -> bool { row.title.contains("\\") }
+
+// A recent item, a name match and a content match use different captions.
+fn Row.reuse(mut row: Row, old: Row, text: str = "") {
+    if row.kind != old.kind || row.path != old.path { return }
+    if (row.used == 0) != (old.used == 0) || row.prefix.is_empty() != old.prefix.is_empty() || row.typed() != old.typed() { return }
+    row.picture = old.picture
+    if row.kind is .File | .Folder {
+        if !row.typed() {
+            let explicit = row.kind == .File && text.contains(".") && text.lower() == win.file_name(row.path).lower()
+            if explicit { row.title = win.file_name(row.path); row.lines.clear() }
+            else { row.title = old.title.clone(); row.lines = old.lines.clone() }
+        }
+        row.subtitle = old.subtitle.clone()
+        row.modified = old.modified.clone()
+    }
+}
+
+// Gives rows what has been loaded for them.
+fn Panel.recognize(mut s: Panel) {
+    for row in mut s.rows { if row.picture.is_none() { for old in s.known { row.reuse(old, s.sent) } } }
+}
+
+// Lets go of what may be different the next time. The pictures of apps and settings stay until those change or the colors do.
+fn Panel.forget(mut s: Panel, mut p: pane.Pane<Spot>, all: bool = false) {
+    s.known.retain({ old =>
+        let stays = !all && old.kind is .App | .Setting || s.rows.any({ row => row.picture == old.picture })
+        if !stays && old.picture is .Some((id, _, _)) { let _ = p.take(id) }
+        stays
+    })
+}
+
+fn Panel.request_pictures(mut s: Panel, requests: win.Line<Pictures>, scale: f32) {
+    let (start, limit) = s.range(s.scroll.place(s.now))
+    let (first, end) = (std.num.min(start, s.rows.len()), std.num.min(limit, s.rows.len()))
+    let selected: Option<u64> = if s.previews && s.preview.is_none() && s.selected >= first && s.selected < end && s.rows[s.selected].kind == .File { .Some(s.selected) } else { .None }
+    let view = Visible { number: s.number, first, end, size: win.px(24.0, scale), selected }
+    if s.visible_rows == .Some(view) { return }
+    s.visible_rows = .Some(view)
+    let rows = [s.rows[i].clone() for i in first..end if s.rows[i].picture.is_none() && (s.rows[i].kind is .App | .Store | .Verb(_) | .File | .Folder | .Run || s.rows[i].id.is_some())]
+    let preview = if selected is .Some(i) { s.rows[i].path.clone() } else { "" }
+    let _ = requests.try_send(Pictures { view, rows, preview })
+}
+
+// A desktop program's identifier in AppsFolder can be the path of its
+// executable. Extracting the shell icon would then read that file.
+fn picture_path(row: Row) -> view str {
+    if row.kind is .File | .Folder | .Run { return row.path }
+    if row.path.starts_with(APPS_FOLDER) {
+        let id: view str = row.path[APPS_FOLDER.len()..row.path.len()]
+        if id.starts_with("\\\\") || id.len() > 2 && id.byte(1) == ':' && id.byte(2) == '\\' { return id }
+    }
+    ""
+}
+
+priv fn picture(row: Row, size: i32, mut words: win.Words) -> (Caption, Option<win.Image>) needs { Desktop, win.Sys, win.Ordinals, winrt.Runtime } {
+    let file = row.kind is .File | .Folder
+    let path = picture_path(row).to_owned()
+    if path.starts_with("\\\\") { return (Caption {}, win.item_icon("shell:MyComputerFolder", size)) }
+    if !path.is_empty() {
+        if !file && row.kind != .Run && !local(path) { return (Caption {}, win.type_icon(path)) }
+        let flags = win.Sys.attributes(win.wide(path))
+        if flags == 0xFFFF_FFFF { return (Caption {}, .None) }
+        if !available(flags) {
+            let (caption, icon) = file_type(path, row.kind, true)
+            return (if file { caption } else { Caption {} }, icon)
+        }
+        if win.cloud_target(path, flags) is .Some(target) {
+            return (if file { file_type(path, row.kind).0 } else { Caption {} }, win.type_icon(target))
+        }
+    }
+    let photo = row.kind is .File | .Run && win.registry_text(win.extension(row.path), "PerceivedType", win.CLASSES) == "image"
+    let image: Option<win.Image> = if row.id is .Some(id) { id.icon(size) }
+        else if photo {
+            if win.picture(row.path, size, true) is .Some(tile) {
+                tile.round_corners(size.to_f32() / 6.0)
+                .Some(move tile)
+            } else { win.item_icon(row.path, size) }
+        }
+        else { win.picture(row.path, size) }
+    // Recent pictures keep their full names and file types in place of
+    // the viewer's name shown on a search result.
+    let caption = if !file || image.is_none() { Caption {} }
+        else if photo && row.used != 0 { Caption { title: win.file_name(row.path) } }
+        else { file_caption(row, mut words) }
+    (caption, image)
+}
+
+fn load_pictures(hwnd: u64, requests: win.Line<Pictures>, results: win.Line<Response>) needs { Desktop, win.Sys, win.Ordinals, winrt.Runtime } {
+    let apartment = win.Apartment.new()
+    defer apartment.close()
+    let pending: Option<Pictures> = .None
+    while true {
+        let batch = pending.take() ?? requests.next() ?? { break }
+        while requests.take() is .Some(newer) { batch = move newer }
+        let words = win.Words.new()
+        for row in move batch.rows {
+            if requests.take() is .Some(newer) { pending = .Some(move newer); break }
+            let (Caption { title, subtitle, modified }, icon) = picture(row, batch.view.size, mut words)
+            let image = icon ?? { continue }
+            if !title.is_empty() && !row.typed() {
+                row.title = move title
+                row.lines.clear()
+            }
+            if !subtitle.is_empty() { row.subtitle = move subtitle }
+            row.modified = move modified
+            results.tell(hwnd, .Icon(row, image))
+        }
+        if pending.is_some() { continue }
+        if batch.view.selected is .Some(row) {
+            if requests.take() is .Some(newer) { pending = .Some(move newer); continue }
+            let (preview, image) = details(batch.preview, batch.view.size * 18)
+            results.tell(hwnd, .Detail { number: batch.view.number, row, preview, image })
+        }
+    }
+}

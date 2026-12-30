@@ -1,0 +1,73 @@
+/// The tips above the field name something to type. The first openings show them.
+namespace search
+
+priv const TIPS: [str; 12] = [
+    "MuteMicrophone", "TakeScreenshot", "LockPC", "TurnOnDarkMode", "ArrangeWindows", "StartScreenRecording"
+    "MuteSystemAudio", "SnapWindowLeft", "TurnOnDoNotDisturb", "ShowStorageUsage", "SwitchToLightMode", "TurnOnNightLight"
+]
+priv const OPENINGS: u64 = 4
+
+@derive(Copy, Eq)
+enum TipPart { More, Around, Previous, Next, Close }
+
+/// `mark` is how much of the text stands out at its start.
+struct Tip { i: u64, text: str, mark: u64, more: str, open: bool = false }
+
+priv fn Tip.load(i: u64) -> Option<Tip> needs { win.Sys } {
+    let mark = label("ComposerTipLabel")
+    let text = label("ComposerTipTemplate_TypeCommand").replace("{0}", label("ComposerTipPrompt_${TIPS[i]}"))
+    if mark.is_empty() || text.is_empty() { return .None }
+    .Some(Tip { i, text: "$mark $text", mark: mark.len(), more: label("ComposerTipMoreButton_Tooltip/Content") })
+}
+
+fn Panel.advise(mut s: Panel) needs { win.Sys } {
+    let seen = win.registry_number(SEARCH, "Tips", win.USER)
+    if seen >= OPENINGS || !highlights() { return }
+    s.advice = Tip.load(0)
+    let _ = win.write_registry_number(SEARCH, "Tips", seen.to_u32() + 1)
+}
+
+fn Panel.choosing_tip(s: Panel) -> bool { s.advice is .Some(tip) && tip.open }
+
+fn Panel.close_tip(mut s: Panel, mut p: pane.Pane<Spot>) {
+    if s.advice.take() is .Some(tip) { s.advice = .Some(Tip { open: false, ..tip }) }
+    p.focus = .Some(.Tip(.More))
+}
+
+fn Panel.tip_touch(mut s: Panel, mut p: pane.Pane<Spot>, part: TipPart, kind: pane.TouchKind) needs { win.Sys } {
+    if part == .Around { if kind is .Press | .Right | .Twice { s.close_tip(mut p) }; return }
+    if kind != .Click { return }
+    let tip = s.advice.take() ?? { return }
+    match part {
+        .More => { tip.open = true; p.focus = .Some(.Tip(.Previous)) }
+        .Close => { let _ = win.write_registry_number(SEARCH, "Tips", OPENINGS.to_u32()); p.focus = .Some(.Input); return }
+        _ => {
+            let next = Tip.load((tip.i + if part == .Next { 1 } else { TIPS.len() - 1 }) % TIPS.len()) ?? { return }
+            tip = Tip { open: true, ..next }
+        }
+    }
+    s.advice = .Some(move tip)
+}
+
+fn Panel.draw_tip_buttons(s: Panel, mut p: pane.Pane<Spot>, middle: f32) needs { win.Sys, pane.Ink } {
+    let c = s.theme
+    p.cover()
+    let _ = p.spot(pane.rect(0.0, 0.0, p.w, p.h), .Tip(.Around), false)
+    let box = pane.rect(p.w - 136.0, middle - 60.0, 120.0, 40.0)
+    p.float(box, { mut p =>
+        c.lifted(mut p, box)
+        for (i, part, name, glyph) in [(0.0f32, TipPart.Previous, "Previous", "\u{E76B}"), (1.0, .Next, "Next", "\u{E76C}"), (2.0, .Close, "Dismiss", "\u{E711}")] {
+            let at = pane.rect(box.x + i * 40.0 + 4.0, box.y + 4.0, 32.0, 32.0)
+            let id = Spot.Tip(part)
+            let lit = p.spot(at, id)
+            c.subtle_button(mut p, at, lit)
+            p.text(glyph, fluent.glyphs(16.0), c.text_of(lit), at.within(8.0), .Middle)
+            c.stop(mut p, at, id)
+            if p.explains(id) is .Some(seen) {
+                let text = label("ComposerTip${name}Button_Tooltip/Content")
+                if p.reading { p.identify(id, "${name}Button", text) }
+                c.tip(mut p, id, seen, .Above, text)
+            }
+        }
+    })
+}

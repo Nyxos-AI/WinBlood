@@ -1,0 +1,666 @@
+namespace search
+
+const CLASS: str = "WinBloodSearch"
+// Home chooses nothing until a key or the pointer does.
+const NONE: u64 = std.u64.MAX
+
+@derive(Copy, Eq)
+enum Spot { Input, Action, Feedback, Tip(TipPart), Back, Filter, Strip, Dismiss, Level, Track, Thumb, Unit(u64), Choice(fluent.ChoicePart), Waiting, Scroller(fluent.BarPart), Writing(fluent.BarPart), Row(u64), Place(u64), Preview(u64), Open(u64), Menu(u64), Popup(u64, fluent.MenuPart) }
+
+struct Locations { folder: str, modified: str, relevance: str }
+
+struct Texts {
+    shell: win.Resources
+    title: str, feedback: str
+    hint: str, open: str, actions: str, preview: str, conceal: str, reveal: str
+    loading: str, back: str, browse: str, locations: Locations, pages: Vec<Page>
+    all: str, several: str, no_match: str, filter: str, explorer: str
+    action: str, apply: str, undo: str, copy_value: str, on: str, off: str, turn_on: str, turn_off: str
+    // Spoken after a row with a switch.
+    switched: (str, str)
+}
+
+priv fn Texts.load() -> Texts needs { win.Sys, Desktop } {
+    let feedback = label("FeedbackCommandButton/AutomationProperties/Name")
+    Texts {
+        feedback: if feedback == "" { "Feedback (GitHub)" } else { "$feedback (GitHub)" },
+        shell: win.Resources.open("shell32.dll"), title: label("UniversalComposer_Window_Title"),
+        copy_value: win.system_text("Windows.UI.Xaml.dll", 5035),
+        on: catalogue("value_schemas/Value/Boolean/trueLabel"), off: catalogue("value_schemas/Value/Boolean/falseLabel"),
+        turn_on: catalogue("Resources/ActionButtonTooltip_TurnOn"), turn_off: catalogue("Resources/ActionButtonTooltip_TurnOff"),
+        action: win.system_text("aclui.dll", 1197), apply: label("ActionButtonTooltip_Apply"), undo: label("ActionButtonTooltip_Undo"),
+        all: label("NavigationFilter_All"), several: label("NavigationFilter_MultipleSelected"),
+        no_match: label("NavigationFilter_NoResults"), filter: label("MoreResultsFilter_Label"), explorer: label("MoreResults_SearchInFileExplorer"),
+        hint: label("NoAssistantPlaceholderText"),
+        locations: Locations {
+            folder: label("FolderSubtitle_InLocation"), modified: label("FileSubtitle_ModifiedInFolder"),
+            relevance: label("FileSubtitle_RelevanceInFolder")
+        },
+        back: label("NavigationBackButton_Tooltip/Content"), browse: label("MoreResultsTextBlock"), pages: pages(web_results()),
+        loading: label("DelayedUILoadingAnnouncement"),
+        open: label("ActionButtonTooltip_Open"), actions: label("MoreActionsButton_Tooltip/Content"),
+        preview: label("PreviewButtonTooltip_Show"), conceal: label("PreviewButtonTooltip_Hide"),
+        reveal: label("ContextMenu_OpenFileLocation"),
+        switched: (label("ToggleSwitchOff"), label("ToggleSwitchOn"))
+    }
+}
+
+// Comes since then, or goes from this height of the screen.
+@derive(Copy)
+struct Glide { since: u64, from: Option<i32> = .None }
+
+struct Panel {
+    texts: Texts
+    theme: fluent.Theme
+    field: pane.Field
+    // How high the box with it is.
+    high: f32 = FIELD
+    slider: fluent.Slider = fluent.Slider {}
+    work: win.Rect
+    visible: bool = false
+    glide: Option<Glide> = .None
+    // How far below its place it is.
+    sunk: i32 = 0
+    active: bool = false
+    previous: Previous = Previous {}
+    rows: Vec<Row> = []
+    // Those whose pictures are loaded, for the next lists that have them. Pictures are numbered as they come.
+    known: Vec<Row> = []
+    loaded: u32 = 0
+    selected: u64 = NONE
+    scroll: fluent.Scroll = fluent.Scroll {}
+    // How far the typed text is scrolled, and how high it is with the space around it.
+    writing: fluent.Scroll = fluent.Scroll {}
+    written: f32 = 0.0
+    now: u64 = 0
+    expanded: bool = false
+    settled: bool = false
+    // The order of the suggestions changes with it.
+    round: u64 = std.perf.now_ns()
+    page: Option<u64> = .None
+    // The pages with results for the words in the field.
+    offers: Vec<u64> = []
+    kinds: win.Words
+    types: Vec<FileType> = []
+    return_to: Option<u64> = .None
+    sent: str = ""
+    number: u64 = 0
+    refresh: bool = true
+    space: f32 = 548.0
+    ready: bool = false
+    notice: Option<Notice> = .None
+    advice: Option<Tip> = .None
+    // The lines in the strip above the field.
+    hint: Vec<str> = []
+    dismissed: Vec<str> = []
+    enter: Option<Command> = .None
+    visible_rows: Option<Visible> = .None
+    previews: bool = false
+    preview: Option<Preview> = .None
+    menu: fluent.Menus<Command>
+    waiting: Option<AppMenu> = .None
+    picker: fluent.Choices
+    launch: Option<Launch> = .None
+    share: winrt.FileShare = winrt.FileShare.new()
+    sharing: str = ""
+    glass: Option<winrt.Backdrop> = .None
+    saving: bool = false
+}
+
+fn Panel.popup(s: Panel) -> bool { s.menu.is_open() || s.picker.is_open() || s.waiting.is_some() || s.choosing_tip() }
+
+pub fn main() {
+    provide { std.Unsafe } { provide { win.Sys, win.Ordinals, pane.Gdi, pane.Write, Desktop, Display, web.Client, winrt.Runtime, winrt.Glass, winrt.Transfer, index.Shell, index.Disk, index.Ipc, index.Sql, std.sys.Host, std.tasks.PoolTasks } {
+        let title = label("UniversalComposer_Window_Title")
+        let args = std.os.args()
+        let startup = args.contains("--startup")
+        let previous = win.Sys.find_window(win.wide(CLASS), win.wide(title))
+        if previous != 0 {
+            if !startup {
+                // The resident paints and shows the panel once it has focus.
+                // Showing the hidden window here can expose an inactive frame.
+                let front = win.Sys.active()
+                if win.Sys.focus(previous) != 0 { win.signal(previous, front | AGAIN) }
+                return
+            }
+            if !end_resident(previous) { return }
+        }
+        let alternate = args.contains("--ctrl-alt-s")
+        let installed = !alternate && suite.prefers("search")
+        let registered = !installed && win.Sys.register_key(0, 1, if alternate { 0x4003 } else { 0x4008 }, 0x53) != 0
+        let s = Panel { menu: fluent.Menus.new<Command>(), picker: fluent.Choices.new(), texts: Texts.load(), kinds: win.Words.new(), theme: fluent.Theme.shell(), field: pane.Field.new(), work: workspace() }
+        let w = win.Window.open(win.Start { class: CLASS, title, w: WIDTH, h: FIELD + 16.0, dark: s.theme.dark, panel: true })
+        let hwnd = w.hwnd
+        let _ = win.Sys.set_style(hwnd, -20, win.Sys.style(hwnd, -20) | 0x80000)
+        let runtime = winrt.Runtime.start(0)
+        defer { if runtime >= 0 { winrt.Runtime.stop() } }
+        s.glass = winrt.Backdrop.new(hwnd)
+        s.dress(w)
+        let p: pane.Pane<Spot> = pane.Pane.new(fluent.faces())
+        let access = RadioAccess {}
+        defer access.close()
+        let actions = win.Line.new<Launch>()
+        let requests = win.Line.new<Request>()
+        let catalog = win.Line.new<Request>()
+        let pictures = win.Line.new<Pictures>()
+        let results = win.Line.new<Response>()
+        defer {
+            actions.release()
+            requests.release()
+            catalog.release()
+            pictures.release()
+            results.release()
+        }
+        scope {
+            if installed { let _ = win.Sys.close_handle(Desktop.thread(0, 0, Desktop.keys(), hwnd, 0, 0)) }
+            let launcher = fork { run(hwnd, actions, results) }
+            let worker = fork { lookup(hwnd, requests, catalog, results) }
+            let contents = fork {
+                let apartment = win.Apartment.new()
+                defer apartment.close()
+                let cookie = win.watch_folder(hwnd, "shell:AppsFolder")
+                defer { if cookie != 0 { let _ = win.Sys.stop_listening(cookie) } }
+                lookup_contents(hwnd, catalog, results)
+            }
+            let loader = fork { load_pictures(hwnd, pictures, results) }
+            win.rest()
+            if !startup { s.reveal(mut p, w, win.Sys.active()) }
+            let opening: Option<u64> = .None
+            let space = false
+            let apps: Option<Vec<Target>> = .None
+            let changed_apps = false
+            let reading_apps = false
+            while true {
+                let text = query_text(s.field.text)
+                let changed = s.sent != text
+                let typing = changed && (w.replacing() || more_text(w))
+                if !typing && (s.refresh || changed) {
+                    s.refresh = false
+                    s.number += 1
+                    s.sent = text.to_owned()
+                    if changed { s.ready = false; s.return_to = .None; p.focus = .Some(.Input) }
+                    s.enter = .None
+                    let _ = requests.try_send(Request { number: s.number, text: s.sent.clone(), section: s.section(), filter: filter_for(s.types), previous: s.previous, suggest: changed, radios: access.allowed != .Some(false), round: s.round, apps: apps.take() })
+                }
+                while results.take() is .Some(response) {
+                    match move response {
+                        .Apps(fresh) => { reading_apps = false; apps = .Some(move fresh); s.forget(mut p, true) }
+                        .Commands { path, choices } => { s.app_menu(w, path, move choices); p.stale = true }
+                        .Adjusted { number, row, result } if number == s.number && row < s.rows.len() && s.visible && !typing => {
+                            if s.rows[row].kind is .Switch(_) { p.focus = .Some(.Action) }
+                            s.finish(w, row, result)
+                            p.stale = true
+                        }
+                        .Ran { number, row, tool, done } if number == s.number && row < s.rows.len() && s.visible && !typing => {
+                            s.ran(row, tool, done)
+                            p.stale = true
+                        }
+                        .Opened(row) => {
+                            record(row, false)
+                            if s.sent.is_empty() && !s.settled { s.refresh = true }
+                        }
+                        .List { number, rows, sources, waiting } if number == s.number => {
+                            let same = if s.selected == NONE { s.page.is_some() || s.sent.is_empty() } else { s.selected < rows.len() && s.selected < s.rows.len() && s.rows[s.selected].path == rows[s.selected].path }
+                            if !s.ready || !same {
+                                if s.menu.is_open() && !(s.menu.items[0].choice is .Some(.Edit(_)) | .Some(.Filter(_))) { s.menu.close() }
+                                s.reset()
+                            }
+                            s.rows = move rows
+                            s.settled = false
+                            s.offers = [i for i in 0..s.texts.pages.len() if sources.contains(s.texts.pages[i].section)]
+                            if s.return_to.take() is .Some(page) {
+                                for i in 0..s.links() { if s.offers[i] == page { s.select(s.rows.len() + i) } }
+                            }
+                            s.gather()
+                            if !s.visible { s.forget(mut p) }
+                            s.visible_rows = .None
+                            s.ready = !waiting
+                            p.stale = true
+                        }
+                        .Suggestions { number, words } if number == s.number && s.section() == .Web && !s.rows.is_empty() => {
+                            if !suggestions_allowed() { continue }
+                            let source = s.rows[0].subtitle.clone()
+                            for word in words { s.rows.push(Row.web(word, source)) }
+                            p.stale = true
+                        }
+                        .Indexed { number, hits, notice, reason } if number == s.number => {
+                            if s.rows.is_empty() && hits.is_empty() && notice is .Some(entry) && !s.dismissed.contains(entry.key) {
+                                s.notice = .Some(move entry)
+                                p.stale = true
+                            }
+                            let before = s.rows.len()
+                            let link = s.selected >= before && s.selected < s.count()
+                            let web = s.selected > 0 && s.selected < s.rows.len() && s.rows[s.selected].kind == .Web
+                            // Files are the first of the pages.
+                            let offer = s.section() == .All && !hits.is_empty() && !s.offers.contains(0)
+                            if offer { s.offers.insert(0, 0) ?? {} }
+                            supplement(mut s.rows, move hits, reason, s.section() == .All)
+                            if s.ready && s.rows.len() == before && !offer { continue }
+                            if link && (offer || s.rows.len() > before) {
+                                if s.section() == .Files { s.selected = s.rows.len(); s.show_selection() }
+                                else { s.select(s.rows.len() + s.selected - before + if offer { 1 } else { 0 }) }
+                            }
+                            else if web { s.selected = s.rows.len() - 1; s.choose(0) }
+                            s.gather()
+                            s.visible_rows = .None
+                            s.ready = true
+                            p.stale = true
+                        }
+                        .Icon(row, image) => {
+                            s.loaded += 1
+                            row.picture = .Some((s.loaded, image.w, image.h))
+                            p.keep(s.loaded, move image)
+                            s.known.push(move row)
+                            s.recognize()
+                        }
+                        .Detail { number, row, preview, image } if number == s.number && row == s.selected && s.previews && s.ready => {
+                            if image is .Some(bitmap) {
+                                preview.size = .Some((bitmap.w, bitmap.h))
+                                p.keep(THUMBNAIL, move bitmap)
+                            }
+                            s.preview = .Some(move preview)
+                            s.show_selection()
+                            p.stale = true
+                        }
+                        _ => {}
+                    }
+                }
+                if s.enter is .Some(command) && s.ready && !typing { s.open(w, command) }
+                if access.pending.is_some() || s.launch is .Some(.Radio(_)) { access.check(mut s, w) }
+                if s.launch.take() is .Some(action) { let _ = actions.try_send(move action) }
+                if changed_apps && !reading_apps && !w.has_next() {
+                    reading_apps = actions.try_send(.Apps)
+                    changed_apps = false
+                }
+                if apps.is_some() && !s.settled && !s.popup() && s.enter.is_none() && s.section() is .All | .Apps | .Actions { s.refresh = true }
+                if !s.sharing.is_empty() { s.offer(w) }
+                if s.refresh && !typing { continue }
+                let gliding = s.glide.is_some()
+                s.move_on(w)
+                if gliding && s.glide.is_none() { p.stale = true }
+                // Prepare the hidden window once. The icons arriving afterwards
+                // appear together on the next reveal.
+                if p.stale && (s.visible || s.ready && s.visible_rows.is_none() && s.glide.is_none()) && !typing && !w.has_next() {
+                    s.show(mut p, w)
+                    if s.ready { s.request_pictures(pictures, w.scale()) }
+                }
+                if s.glide.is_some() { w.animate(true) } else if !s.visible { w.animate(false) }
+                w.wake_in(if s.visible { p.blink(w) } else { 0 })
+                let e = w.next()
+                if e is .Signal(previous) {
+                    if s.visible {
+                        if previous < AGAIN { s.hide(w) }
+                        continue
+                    }
+                    opening = .Some(previous % AGAIN)
+                }
+                // During a cross-thread handoff the foreground can be
+                // empty until WM_ACTIVATE. Keep the opening request until
+                // Windows commits to a window, before handling any text.
+                if opening.is_some() {
+                    let foreground = win.Sys.active()
+                    if foreground != 0 {
+                        let previous = opening.take() ?? 0
+                        if foreground == hwnd { s.reveal(mut p, w, previous) }
+                    }
+                }
+                // Menus and lists keep focus on the control that opened them,
+                // including which side of a conversion is being changed.
+                let origin = p.focus
+                let touch = p.on(e)
+                let borrowed = s.popup() && !s.choosing_tip()
+                if e is .Access && borrowed { p.focus = origin }
+                let button = e is .Key && touch.is_some() && !borrowed && p.focus != .Some(.Input) && p.focus != .Some(.Track)
+                match e {
+                    .Close => break
+                    .Hotkey(1) if registered => {
+                        // Take focus while the shortcut is still the last input.
+                        // A letter typed during layout would go to the previous app.
+                        if s.visible { s.hide(w) }
+                        else {
+                            let previous = win.Sys.active()
+                            if win.Sys.focus(w.hwnd) != 0 { s.reveal(mut p, w, previous) }
+                        }
+                    }
+                    .Look => {
+                        s.home()
+                        s.forget(mut p, true)
+                        s.dress(w)
+                        s.work = workspace()
+                        p.stale = true
+                    }
+                    .Changed => {
+                        if active(w) && (s.visible || s.glide.is_none()) {
+                            if !s.visible { s.reveal(mut p, w) }
+                            s.active = true
+                        } else if s.active { s.hide(w) }
+                    }
+                    .Access { action, .. } if s.visible && (action is .Select | .Add | .Remove | .Expand(_)) => {
+                        if touch is .Some(t) && t.id is .Row(i) {
+                            touch = .None
+                            if !s.ready || i >= s.count() { continue }
+                            if action is .Expand(on) {
+                                if i >= s.rows.len() || s.rows[i].kind != .File { continue }
+                                if on { s.select(i) }
+                                if i == s.selected && s.previews != on { s.toggle_preview() }
+                            } else if !(action is .Remove) { s.select(i) }
+                        }
+                    }
+                    .Contents => changed_apps = true
+                    .Wake if s.glide.is_none() => p.stale = true
+                    .Key { code, keys } if s.visible => {
+                        // Automation can focus a result without selecting it.
+                        // A key acts on that result, even if a different one was highlighted.
+                        if !s.popup() && s.ready && p.focus is .Some(.Row(i)) && i != s.selected && i < s.count() { s.select(i) }
+                        space = code == 32 && (s.popup() || p.focus != .Some(.Input))
+                        if code == 13 && keys.ctrl && keys.shift && !keys.alt && !s.popup() { touch = .None; s.open(w, .RunAs) }
+                        else if !button { s.key(mut p, w, code, keys) }
+                        p.stale = true
+                    }
+                    .Char(unit) if s.visible && !s.popup() && !(unit == 32 && space) => if s.field.type(unit) { p.focus = .Some(.Input); p.stale = true }
+                    _ => {}
+                }
+                if touch is .Some(t) && s.visible && (!(e is .Key) || button) { s.touch(mut p, w, t, button); p.stale = true }
+            }
+            actions.close()
+            requests.close()
+            pictures.close()
+            std.tasks.Task.join_ok(move worker)
+            catalog.close()
+            std.tasks.Task.join_ok(move contents)
+            std.tasks.Task.join_ok(move loader)
+            std.tasks.Task.join_ok(move launcher)
+        }
+        s.share.close()
+        if registered { let _ = win.Sys.unregister_key(0, 1) }
+        w.close()
+    } }
+}
+
+fn query_text(text: str) -> view str {
+    for (i, c) in text.char_indices() {
+        if std.text.is_whitespace(c) { continue }
+        let end = text.len()
+        while end > i {
+            let at = std.text.char_start_before(text, end)
+            if !std.text.is_whitespace(std.text.decode_char(text, at).c) { break }
+            end = at
+        }
+        return text[i..end]
+    }
+    ""
+}
+
+// Windows can post several UTF-16 units together. Finish that run before
+// looking anything up, without adding a timer to an ordinary keystroke.
+priv fn more_text(w: win.Window) -> bool needs { win.Sys } {
+    let m: [u64; 6] = [0; 6]
+    win.Sys.peek_message(mut m, w.hwnd, 0, 0, 0) != 0 && m[1].to_u32() == 0x0102
+}
+
+// A resize can change the caption without taking focus. A hidden panel
+// can also stay active while it prepares the next home page.
+fn active(w: win.Window) -> bool needs { win.Sys } {
+    if win.Sys.is_visible(w.hwnd) == 0 { return false }
+    let foreground = win.Sys.active()
+    if foreground != 0 { foreground == w.hwnd } else { win.Sys.thread_active() == w.hwnd }
+}
+
+priv fn Panel.reveal(mut s: Panel, mut p: pane.Pane<Spot>, w: win.Window, previous: u64 = 0) needs { win.Sys, winrt.Composing, pane.Ink, std.Unsafe, Desktop } {
+    s.previous = Previous.read(previous)
+    s.visible = true
+    s.active = true
+    p.held = .None
+    p.focus = .Some(.Input)
+    let _ = p.on(.Leave)
+    s.work = workspace()
+    s.field.set("")
+    if s.saving != saving_power() { s.dress(w) }
+    s.home()
+    s.advise()
+    s.glide = if s.theme.animated { .Some(Glide { since: std.perf.now_ns() }) } else { .None }
+    s.sunk = 0
+    fade(w, 1.0)
+    s.move_on(w)
+    s.fit(w)
+    let _ = p.on(.Paint)
+    w.reveal({ => s.show(mut p, w) })
+    // It comes up from behind the taskbar.
+    let _ = win.Sys.place_window(w.hwnd, win.Sys.find_window(win.wide("Shell_TrayWnd"), win.wide("")), 0, 0, 0, 0, 0x13)
+    s.active = active(w)
+}
+
+fn Panel.hide(mut s: Panel, w: win.Window) needs { win.Sys } {
+    // It leaves the keyboard to the window before at once, and doesn't fade over what presses keys or places windows.
+    s.glide = if s.theme.animated && !(s.launch is .Some(.Tool { .. } | .Layout { .. })) && (!active(w) || s.previous.take_over()) { .Some(Glide { since: std.perf.now_ns(), from: .Some(w.place().top) }) } else { .None }
+    s.previous = Previous {}
+    s.dismissed.clear()
+    s.advice = .None
+    s.visible = false
+    s.active = false
+    s.visible_rows = .None
+    s.menu.close()
+    s.enter = .None
+    s.field.set("")
+    s.round = std.perf.now_ns()
+    s.refresh = true
+    if !s.starting() { s.reload() }
+    s.types.clear()
+    s.page = .None
+    s.return_to = .None
+    s.reset()
+    if s.glide.is_none() { win.hide(w.hwnd) }
+}
+
+fn Panel.open(mut s: Panel, w: win.Window, command: Command = .Open) needs { win.Sys, win.Ordinals, Desktop } {
+    if !s.ready {
+        if !s.sent.is_empty() { s.enter = .Some(command) }
+        return
+    }
+    s.enter = .None
+    if s.selected >= s.rows.len() {
+        if command is .Open && s.selected < s.count() {
+            if s.section() == .Files {
+                s.launch = .Some(.Explore { text: s.sent.clone(), filter: filter_for(s.types).query })
+                s.hide(w)
+            } else { s.go(.Some(s.offers[s.selected - s.rows.len()])) }
+        }
+        return
+    }
+    let kind = s.rows[s.selected].kind
+    if kind == .Verb(.Uninstall) && command is .Open {
+        s.launch = .Some(.Tool { number: 0, row: 0, tool: .Folder, path: "ms-settings:appsfeatures" })
+    } else if command is .RunAs || kind == .Verb(.RunAs) {
+        if !(kind is .App | .Verb(_)) { return }
+        let path = s.rows[s.selected].path
+        if console(path) is .Some(program) {
+            if !program.allowed() { return }
+            s.launch = .Some(.RunAs(program))
+        } else if path.starts_with(APPS_FOLDER) { s.launch = .Some(.Verb(path.clone(), .RunAs)) }
+        else { return }
+    } else if kind is .Layout(task) {
+        let row = s.rows[s.selected]
+        s.launch = .Some(.Layout { paths: [row.path.clone(), row.partner.clone()], screen: w.screen(), task })
+    } else if kind is .Action(change) | .Switch(change) { s.apply(w, change); return }
+    else if kind.tool() is .Some(tool) { s.start(w, tool); return }
+    else if s.applied() { s.undo(w); return }
+    else if s.answer() { win.copy(w.hwnd, s.rows[s.selected].path) }
+    else {
+        s.launch = .Some(.Open(s.rows[s.selected].clone()))
+    }
+    s.hide(w)
+}
+
+fn Panel.choose(mut s: Panel, by: i32) {
+    if s.count() == 0 { return }
+    let last = s.count() - 1
+    let next = if s.selected == NONE || s.selected == 0 && by == -1 || s.selected == last && by == 1 { if by > 0 { 0 } else { last } }
+        else { std.num.clamp(s.selected.to_i32() + by, 0, last.to_i32()).to_u64() }
+    s.select(next)
+}
+
+fn Panel.select(mut s: Panel, next: u64) {
+    if s.selected != next { s.preview = .None; s.selected = next }
+    if next >= s.rows.len() { s.expanded = true }
+    s.show_selection()
+}
+
+fn Panel.show_selection(mut s: Panel) {
+    if s.selected == NONE { return }
+    s.scroll.show(s.top(s.selected), ROW + s.extra(), s.view(), s.all())
+}
+
+priv fn Panel.key(mut s: Panel, mut p: pane.Pane<Spot>, w: win.Window, code: u32, keys: win.Keys) needs { pane.Ink, Desktop, winrt.Sharing } {
+    if s.choosing_tip() {
+        if code == 9 { p.step(keys.shift) }
+        if code == 0x1B { s.close_tip(mut p) }
+        return
+    }
+    // The row regains keyboard focus even if Escape arrives while the
+    // shell is still preparing its commands.
+    if code == 0x1B && (s.waiting.is_some() || s.row_menu()) && s.selected < s.rows.len() {
+        p.focus = .Some(.Row(s.selected))
+    }
+    if s.waiting.take() is .Some(pending) {
+        if code != 9 && code != 0x1B {
+            if pending.keys.len() < 32 { pending.keys.push(code) }
+            s.waiting = .Some(move pending)
+        }
+        return
+    }
+    if s.picker.is_open() {
+        match code {
+            0x1Bu32 | 9u32 => s.picker.close()
+            13u32 | 32u32 | 0x73u32 => s.take_unit(p, s.picker.chosen)
+            _ => s.picker.step(code)
+        }
+        return
+    }
+    if s.menu.is_open() {
+        if keys.ctrl && !keys.alt && s.menu.items.any({ i => i.choice is .Some(.Edit(k)) && k == code }) {
+            s.menu.close()
+            s.pick(w, .Edit(code))
+        } else if code == 9 { s.menu.close() }
+        else if s.menu.key(code) is .Some(command) { s.pick(w, command) }
+        return
+    }
+    if code == 9 {
+        if !keys.shift && p.focus == .Some(.Input) && s.count() != 0 {
+            if s.selected == NONE { s.select(0) }
+            s.show_selection()
+            p.focus = .Some(.Row(s.selected))
+        } else { p.step(keys.shift) }
+        return
+    }
+    if p.focus is .Some(.Unit(side)) && s.answer() {
+        match code {
+            0x28u32 | 0x26u32 | 0x73u32 => { s.show_units(mut p, side); return }
+            0x25u32 | 0x27u32 => { p.focus = .Some(.Unit(if code == 0x25 { 0 } else { 1 })); return }
+            0x1Bu32 => { p.focus = .Some(.Input); return }
+            _ => {}
+        }
+    }
+    if p.focus == .Some(.Track) && s.ready && !keys.ctrl && !keys.alt && s.level() is .Some(level) {
+        match code {
+            0x25u32 | 0x28u32 => { s.adjust(level - 0.01); return }
+            0x26u32 | 0x27u32 => { s.adjust(level + 0.01); return }
+            0x21u32 => { s.adjust(level + 0.1); return }
+            0x22u32 => { s.adjust(level - 0.1); return }
+            0x24u32 => { s.adjust(0.0); return }
+            0x23u32 => { s.adjust(1.0); return }
+            0x1Bu32 => { p.focus = .Some(.Input); return }
+            _ => {}
+        }
+    }
+    let selected = s.selected
+    let on_row = p.focus == .Some(.Row(selected))
+    match code {
+        0x1Bu32 if s.page.is_some() => s.go(.None)
+        0x1Bu32 => s.hide(w)
+        0x25u32 if keys.alt && s.page.is_some() => s.go(.None)
+        0x43u32 if keys.ctrl && !keys.alt && s.ready && s.answer() && s.field.caret == s.field.anchor => win.copy(w.hwnd, s.rows[selected].path)
+        0x50u32 if keys.alt => s.toggle_preview()
+        0x5Au32 if keys.ctrl && s.applied() => s.undo(w)
+        0x0Du32 if keys.shift && p.focus == .Some(.Input) => s.field.replace("\n")
+        0x0Du32 => s.open(w)
+        0x2Eu32 if keys.shift && s.sent.is_empty() => s.remove()
+        0x26u32 => s.choose(-1)
+        0x28u32 if keys.alt && s.section() == .Files => s.show_types(p.w, true)
+        0x28u32 => s.choose(1)
+        0x21u32 if selected != NONE => s.choose(-std.num.max(1, (s.view() / ROW).to_i32()))
+        0x22u32 if selected != NONE => s.choose(std.num.max(1, (s.view() / ROW).to_i32()))
+        0x5Du32 | 0x79u32 if code == 0x5D || keys.shift => {
+            if p.focus == .Some(.Dismiss) { s.dismissals(p, true) }
+            else { s.actions(p, s.selected, true) }
+        }
+        _ => if s.field.press(code, keys, w.hwnd) { p.focus = .Some(.Input) }
+    }
+    if selected != s.selected || s.refresh { p.focus = .Some(if on_row { Spot.Row(s.selected) } else { .Input }) }
+}
+
+priv fn Panel.touch(mut s: Panel, mut p: pane.Pane<Spot>, w: win.Window, t: pane.Touch<Spot>, keyboard: bool) needs { pane.Ink, Desktop, winrt.Sharing } {
+    if t.id == .Feedback {
+        if t.kind == .Click {
+            s.enter = .None
+            s.waiting = .None
+            s.launch = .Some(.Feedback)
+            s.hide(w)
+        }
+        return
+    }
+    if t.id is .Tip(part) { s.tip_touch(mut p, part, t.kind); return }
+    if t.kind is .Press | .Twice | .Right | .Wheel { s.waiting = .None }
+    if t.kind is .Press | .Twice && !(t.id is .Choice(_)) { p.focus = .Some(if t.id is .Track | .Thumb { Spot.Track } else { .Input }) }
+    match t.id {
+        .Track | .Thumb if s.ready => {
+            let level = s.level() ?? { return }
+            let value = if t.kind is .Wheel { dy, .. } { level - dy / 100.0 } else { s.slider.touch(t, .Thumb, p.w - 96.0, level) }
+            if value != level { s.adjust(value) }
+        }
+        .Input => {
+            if t.kind == .Menu {
+                s.menu.show_field(mut p, .Input, s.field, { key => Command.Edit(key) }, false, 21.0, .Acrylic)
+                return
+            }
+            fluent.touch_text(mut s.field, mut p, t, win.Keys.now().shift, 21.0, fluent.TYPED, 21.0 - s.writing.place(s.now))
+        }
+        .Action if t.kind == .Click => { p.focus = .Some(.Input); s.open(w) }
+        .Unit(side) if t.kind == .Click => s.show_units(mut p, side)
+        .Choice(.Around) if t.kind is .Press | .Twice | .Right => s.picker.close()
+        .Choice(part) => if s.picker.touch(part, t.kind, s.now) is .Some(i) { s.take_unit(p, .Some(i)) }
+        .Filter if t.kind == .Click => s.show_types(p.w, keyboard)
+        .Dismiss if t.kind == .Click => s.dismiss(.Once)
+        .Dismiss if t.kind == .Menu => s.dismissals(p, false)
+        .Back if t.kind == .Click => { s.go(.None); p.focus = .Some(.Input) }
+        .Scroller(part) if !s.menu.is_open() => {
+            if t.kind is .Wheel { dy, .. } && dy > 0.0 { s.expanded = true }
+            s.scroll.touch(part, t.kind, s.view(), s.all(), win.now())
+            if !s.theme.animated { s.scroll.from = s.scroll.to }
+        }
+        .Writing(part) if !s.menu.is_open() => {
+            if t.kind is .Wheel { dy, finger: false, .. } { s.writing.glide(s.writing.to + 48.0 * dy, TEXT, s.written, win.now()) }
+            else { s.writing.touch(part, t.kind, TEXT, s.written, win.now()) }
+            s.writing.at = win.now()
+            if !s.theme.animated { s.writing.from = s.writing.to }
+        }
+        .Popup(depth, part) => if s.menu.touch(depth, part, t.kind, s.now) is .Some(command) { s.pick(w, command) }
+        .Row(i) | .Open(i) | .Menu(i) | .Place(i) | .Preview(i) => {
+            if i >= s.count() || keyboard && i != s.selected { return }
+            if t.kind == .Menu { s.actions(p, i, false) }
+            else if t.kind == .Click && t.id == .Menu(i) { s.actions(p, i, keyboard) }
+            else if t.kind == .Click && t.id == .Preview(i) {
+                if i != s.selected { s.select(i); s.previews = false }
+                s.toggle_preview()
+            } else if t.kind == .Click && t.id == .Place(i) { s.pick(w, .Reveal) }
+            else if t.kind == .Click && t.id == .Row(i) && i < s.rows.len() && s.rows[i].level().is_some() {
+                s.select(i)
+                p.focus = .Some(.Track)
+            } else if t.kind == .Click && s.ready {
+                p.focus = .Some(.Input)
+                s.selected = i
+                s.open(w)
+            }
+        }
+        _ => {}
+    }
+}

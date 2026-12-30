@@ -1,0 +1,120 @@
+/// Connect through the Windows dialog. Search never asks for credentials.
+namespace search
+
+const VPN_PAGE: str = "ms-settings:network-vpn"
+
+struct Vpn { name: str, book: str, id: [u32; 4] }
+
+// RASENTRYNAMEW and RASCONNW, in UTF-16 units. Both APIs take their size
+// in the first DWORD and report the required space in bytes.
+priv const ENTRY: u64 = 524
+priv const CONNECTION: u64 = 694
+
+priv fn records(ras: u64, active: bool) -> Option<Vec<u16>> needs { win.Sys, Desktop } {
+    let list = win.symbol(ras, if active { "RasEnumConnectionsW" } else { "RasEnumEntriesW" })
+    if list == 0 { return .None }
+    let stride = if active { CONNECTION } else { ENTRY }
+    let size = stride * 2
+    let bytes = (8 * size).to_u32()
+    for _ in 0..2 {
+        let data = Vec.filled(bytes.to_u64() / 2, 0u16)
+        data[0] = size.to_u16()
+        let count: u32 = 0
+        let status = if active { Desktop.connected(list, mut data, mut bytes, mut count) }
+            else { Desktop.phonebooks(list, 0, 0, mut data, mut bytes, mut count) }
+        if status == 603 && bytes > data.len().to_u32() * 2 && bytes <= 1024 * 1024 && bytes % 2 == 0 { continue }
+        let length = count.to_u64() * stride
+        if status != 0 || length > data.len() { return .None }
+        data.truncate(length)
+        return .Some(move data)
+    }
+    .None
+}
+
+priv fn profiles(only: str = "") -> Vec<Vpn> needs { win.Sys, Desktop } {
+    let ras = win.Sys.load_library(win.wide("rasapi32.dll"), 0, 0x800)
+    if ras == 0 { return [] }
+    defer { let _ = win.Sys.unload(ras) }
+    let read = win.symbol(ras, "RasGetEntryPropertiesW")
+    if read == 0 { return [] }
+    let entries = records(ras, false) ?? { return [] }
+    if entries.is_empty() { return [] }
+    let active = records(ras, true) ?? { return [] }
+    let busy = win.Names.new()
+    for i in 0..active.len() / CONNECTION {
+        let at = i * CONNECTION
+        busy.insert(win.narrow(active[at + 6..at + 263]).lower())
+    }
+    let profiles: Vec<Vpn> = []
+    let entry = Vec.filled(1681, 0u32)
+    for i in 0..entries.len() / ENTRY {
+        let at = i * ENTRY
+        let name = win.narrow(entries[at + 2..at + 259])
+        let book = win.narrow(entries[at + 262..at + 523])
+        if name.is_empty() || book.is_empty() || !only.is_empty() && only != name || busy.contains(name.lower()) { continue }
+        // RASENTRYW. Only RASET_Vpn, never a modem or other dial-up entry.
+        entry[0] = 6724
+        let bytes = entry.len().to_u32() * 4
+        let status = Desktop.profile(read, win.wide(book), win.wide(name), mut entry, mut bytes, 0, 0)
+        // The list of alternate numbers can follow the struct.
+        if status == 603 && bytes > entry.len().to_u32() * 4 && bytes <= 1024 * 1024 {
+            entry = Vec.filled((bytes.to_u64() + 3) / 4, 0u32)
+            entry[0] = 6724
+            status = Desktop.profile(read, win.wide(book), win.wide(name), mut entry, mut bytes, 0, 0)
+        }
+        if status != 0 || bytes < 6724 || entry[874] != 2 { continue }
+        let id = [entry[877], entry[878], entry[879], entry[880]]
+        if id != [0; 4] { profiles.push(Vpn { name, book, id }) }
+    }
+    profiles
+}
+
+fn connect(name: str, id: [u32; 4]) needs { win.Sys, Desktop } {
+    // A profile may have been replaced or connected since the result appeared.
+    for vpn in profiles(name) {
+        if vpn.id != id { continue }
+        let lib = win.Sys.load_library(win.wide("rasdlg.dll"), 0, 0x800)
+        if lib == 0 { return }
+        defer { let _ = win.Sys.unload(lib) }
+        let dial = win.symbol(lib, "RasDialDlgW")
+        if dial == 0 { return }
+        let dialog: [u32; 12] = [0; 12]
+        dialog[0] = 48
+        let _ = Desktop.dial(dial, win.wide(vpn.book), win.wide(vpn.name), 0, mut dialog)
+        return
+    }
+}
+
+// On the main page "VPN" on its own should open Settings.
+fn vpn_query(text: str, page: bool) -> Option<str> {
+    if text.len() < 3 || text.len() > 256 { return .None }
+    let words = text.lower().split(" ")
+    if !words.contains("vpn") { return .None }
+    if !page && !words.contains("connect") && !words.contains("verbinden") { return .None }
+    let other = ["", "connect", "to", "my", "mit", "vpn", "verbinden"]
+    .Some(std.text.join([w.clone() for w in words if !other.any({ part => part == w })], " "))
+}
+
+priv fn connections() -> Vec<Row> needs { win.Sys, Desktop } {
+    let entries = profiles()
+    if entries.is_empty() { return [] }
+    let verb = win.system_text("netshell.dll", 2001)
+    if verb.is_empty() { return [] }
+    let title = if win.language() & 1023 == 9 { "$verb %ws" } else { win.system_text("rastls.dll", 1206) }
+    let rows: Vec<Row> = []
+    for vpn in move entries {
+        let text = if title.contains("%ws") { title.replace("%ws", vpn.name) } else { together(verb, vpn.name) }
+        rows.push(Row { kind: .Connect(vpn.id), title: text, subtitle: verb.clone(), path: vpn.name, glyph: "\u{E705}" })
+    }
+    rows
+}
+
+// Keep just the actions while refining a query. Dialling reopens the phone book.
+fn vpn_rows(mut rows: Vec<Row>, mut choices: Option<Vec<Row>>, filter: str) needs { win.Sys, Desktop } {
+    if choices.is_none() { choices = .Some(connections()) }
+    if choices is .Some(list) {
+        for row in list {
+            if filter.is_empty() || row.path.lower().contains(filter) { rows.push(row.clone()) }
+        }
+    }
+}

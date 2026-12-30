@@ -1,0 +1,893 @@
+namespace search
+
+@derive(std.Json)
+priv struct SearchHit { title: str }
+@derive(std.Json)
+priv struct SearchReference { query: str, result: SearchHit }
+
+@tag("launch")
+test "the recorded Start query selects the same installed app" {
+    provide { std.sys.Host } {
+        let expected = std.json.decode<SearchReference>(std.sys.Fs.read_text("tests/references/search.json")?)?
+        let choices = [
+            Target { kind: .App, name: "Graphing Calculator", hints: "", path: "graph" },
+            Target { kind: .App, name: "Notepad", hints: "", path: "notepad" },
+            Target { kind: .App, name: "Calculator", hints: "", path: "calculator" }
+        ]
+        let order = ranked(choices, expected.query)
+        assert !order.is_empty()
+        let first = choices[order[0].1]
+        assert first.name == expected.result.title && first.path == "calculator"
+    }
+}
+
+test "a short app prefix beats a more popular match in the middle of a name" {
+    let choices = [
+        Target { kind: .App, name: "Shared Notes", hints: "", priority: 55, path: "shared" },
+        Target { kind: .App, name: "Notices", hints: "", asks: ";bulletin;", path: "local" },
+        Target { kind: .App, name: "Bulletin Manager", hints: "", path: "manager" }
+    ]
+    assert ranked(choices, "no")[0].1 == 1
+    assert ranked(choices, "bulletin")[0].1 == 2
+    assert ranked(choices, "shared notes")[0].1 == 0
+}
+
+test "a frequently used control can outrank its page but an exact title still wins" {
+    let choices = [
+        Target { kind: .Setting, name: "Network preferences", hints: ";network;", path: "page" },
+        Target { kind: .Setting, name: "Join a network", hints: ";network;", path: "join", child: true, priority: 60 }
+    ]
+    assert ranked(choices, "network")[0].1 == 1
+    assert ranked(choices, "network preferences")[0].1 == 0
+}
+
+test "a settings page wins over a control named like it and an unrelated keyword" {
+    let choices = [
+        Target { kind: .Setting, name: "Radio switch", hints: "", path: "switch", child: true },
+        Target { kind: .App, name: "Player", hints: "Player radio", path: "app" },
+        Target { kind: .Setting, name: "Radio settings", hints: "Radio settings", path: "page" }
+    ]
+    let order = ranked(choices, "radio")
+    assert order.len() == 3 && order[0].1 == 2 && order[1].1 == 0
+    assert ranked(choices, "radio -player").len() == 2
+}
+
+test "short titles lead the settings, and a word of the title outweighs a keyword" {
+    let far = "${"sound ".repeat(400)}microphone"
+    let named = [
+        ("Show which apps used the microphone last week", ""), ("Volume slider for input", far), ("Captions", "speech;microphone"),
+        ("Microphone for all apps", ""), ("Audio", "megamicrophone")
+    ]
+    let order = ranked([Target { kind: .Setting, name: x.0.clone(), hints: x.1.clone(), path: "", child: true } for x in named], "microphone")
+    assert order.len() == 4 && order[0].1 == 3 && order[1].1 == 0 && order[2].1 == 2 && order[3].1 == 1
+}
+
+test "a part of a word and a task that Windows does not list are a last resort" {
+    let choices = [
+        Target { kind: .Setting, name: "Mouse", hints: "", path: "", child: true, spare: true },
+        Target { kind: .Setting, name: "Mouse pointer", hints: "", path: "", child: true },
+        Target { kind: .Setting, name: "Power options", hints: "", path: "", child: true, spare: true }
+    ]
+    let mice = ranked(choices, "mouse")
+    assert mice.len() == 1 && mice[0].1 == 1
+    assert ranked(choices, "power").len() == 1 && ranked(choices, "ointer").len() == 1
+}
+
+test "words of different keywords do not make a setting" {
+    let choices = [Target { kind: .Setting, name: "Recovery", hints: ";reset this pc;start fresh;", path: "" }]
+    assert ranked(choices, "start fresh").len() == 1 && ranked(choices, "fresh").len() == 1
+    assert ranked(choices, "fresh pc").is_empty()
+}
+
+test "a registered alias also finds its prefix and belongs to the primary task" {
+    let choices = [
+        Target { kind: .Setting, name: "Manage disks", hints: "", path: "page" },
+        Target { kind: .Setting, name: "Manage disks", hints: "", path: "fallback", spare: true }
+    ]
+    apply_synonyms(mut choices, "*|Manage disks\t*|volumes.msc\t17\n*|Manage disks\t*|storage configuration tool\t18\n")
+    for text in ["volumes", "volumes.msc", "storage config"] {
+        let hits = ranked(choices, text)
+        assert hits.len() == 1 && hits[0].1 == 0
+    }
+}
+
+test "a compound app name and a listed setting outrank loose keywords" {
+    let choices = [
+        Target { kind: .App, name: "Bildbetrachter", hints: "", path: "viewer" },
+        Target { kind: .Setting, name: "Other", hints: ";betrachter;idle;", asks: ";idle;", path: "other", priority: 50, child: true },
+        Target { kind: .Setting, name: "Activity, idle, and lock", hints: "", path: "activity" }
+    ]
+    assert ranked(choices, "betrachter")[0].1 == 0
+    assert ranked(choices, "idle")[0].1 == 2
+}
+
+test "a personal folder is found by its shell name in a different language" {
+    let rows: Vec<Row> = [Row { kind: .Setting, title: "Bildschirm", path: "display", subtitle: "" }]
+    let files: Vec<Row> = [Row { kind: .Folder, title: "Bilder", path: "C:\\Users\\Test\\Pictures", subtitle: "" }]
+    place_files(mut rows, move files, RESULTS, "bild", "C:\\Users\\Test")
+    assert rows[0].kind == .Folder && rows[0].title == "Bilder"
+}
+
+test "a name with all the words whole comes before a shorter one that only starts with them" {
+    let choices = [Target { kind: .Setting, name: x.clone(), hints: "", path: x.clone(), child: true } for x in ["Hide the taskbar clock", "Hide the taskbar automatically when unused"]]
+    assert ranked(choices, "hide taskbar")[0].1 == 0 && ranked(choices, "hide taskba")[0].1 == 0
+    choices[0].name = "Hide the taskbarclock"
+    assert ranked(choices, "hide taskbar")[0].1 == 1 && ranked(choices, "hide taskba")[0].1 == 0
+}
+
+test "another name of an app counts like its own, and one wrong letter is forgiven where nothing else fits" {
+    let choices = [
+        Target { kind: .Setting, name: "Browser tabs", hints: ";browser tabs;", path: "" },
+        Target { kind: .App, name: "Edge", hints: "Edge MSEdge", asks: ";browser;", path: "" },
+        Target { kind: .App, name: "Rechner", hints: "Rechner Sample.Calculator", asks: ";calculator;", path: "" }
+    ]
+    let cases: [(str, Vec<u64>); 13] = [
+        ("browser", [1, 0]), ("brow", [1, 0]), ("calculator", [2]), ("sample", [2]), ("rechnr", [2]),
+        ("rehcner", [2]), ("Rechnerr", [2]), ("Rechen", [2]), ("Browsre", [0]), ("Browre", []), ("edgy", [1]), ("rchnr", []), ("ede", [])
+    ]
+    for (text, places) in cases { assert [hit.1 for hit in ranked(choices, text)] == places }
+}
+
+test "of two wordings only the one that Windows shows is read" {
+    for (feature, read) in [("", true), (" IncludeWithFeature=\"Unknown\"", false), (" ExcludeWithFeature=\"Unknown\"", true), (" IncludeWithFeature=\"NarratorScripting2\"", true), (" ExcludeWithFeature=\"NarratorScripting2\"", false)] {
+        assert worded("$feature><Filename>Sample</Filename>") == read
+    }
+}
+
+test "a command for the size of the pointer finds the control, not the color or the text cursor" {
+    let choices = [
+        Target { kind: .Setting, name: "Mausgeste", path: "gestures", hints: "", child: true },
+        Target { kind: .Setting, name: "Zeigergröße", path: "pointer", hints: "", child: true, setting: .PointerSize }
+    ]
+    for text in ["Mauszeiger kleiner machen", "Mauszeigergröße ändern", "Increase mouse cursor size"] { assert ranked(choices, text)[0].1 == 1 }
+    for text in ["mouse pointer", "mouse pointer color", "decrease text cursor size"] { assert !pointer_command(text) }
+}
+
+test "open only settings pages, including subpages with a more specific address" {
+    assert destination("SettingsPageAudio", "", "apps-volume;sound") == "ms-settings:sound"
+    assert destination("SettingsPagePCSystemDisplay", "SettingsGroupDisplayNightLightSettings", "display;nightlight") == "ms-settings:nightlight"
+    assert destination("SettingsPageNetworkWiFi", "", "network-wifi;wifi-provisioning") == "ms-settings:network-wifi"
+    assert destination("Other", "", "") == ""
+    assert destination("Other", "", "https://example.test") == ""
+}
+
+test "settings for hardware that the PC lacks stay out" {
+    provide { std.Unsafe } { provide { win.Sys, win.Ordinals, Desktop } {
+        let page = Target { kind: .Setting, name: "", hints: "", path: "ms-settings:devices-touchpad", place: "SettingsPageDevicesTouchpad" }
+        let lid = Target { place: "SettingsPagePowerAndBattery&target=SystemSettings_PowerActions_Lid_AC", path: "ms-settings:powersleep", ..page.clone() }
+        let power = Target { place: "SettingsPagePowerAndBattery", ..lid.clone() }
+        let has: Option<u32> = .Some(TOUCH)
+        assert !page.reachable(mut has) && !lid.reachable(mut has) && power.reachable(mut has)
+        has = .Some(TOUCHPAD | BATTERY)
+        assert page.reachable(mut has) && lid.reachable(mut has)
+    } }
+}
+
+test "user and machine settings restrictions apply to entire page names and leave Control Panel alone" {
+    let rules = SettingPages {}
+    rules.restrict("ShowOnly:display;Display-HDR;nightlight")
+    rules.restrict("hide: display ;nightlight")
+    assert rules.includes("ms-settings:display-hdr")
+    assert !rules.includes("ms-settings:display")
+    assert !rules.includes("ms-settings:nightlight")
+    assert !rules.includes("ms-settings:sound")
+    assert rules.includes("shell:ControlPanelFolder")
+    assert !(SettingPages { blocked: true }).includes("shell:ControlPanelFolder")
+}
+
+test "landscape and portrait thumbnails fit without changing shape" {
+    let slot = pane.rect(12.0, 24.0, 24.0, 24.0)
+    assert contain(slot, 128, 64) == pane.rect(12.0, 30.0, 24.0, 12.0)
+    assert contain(slot, 12, 48) == pane.rect(21.0, 24.0, 6.0, 24.0)
+}
+
+test "offline and recall attributes preclude a thumbnail or a property read" {
+    assert available(0x20) && available(0x400) && available(0x80000)
+    for attribute in [0x1000u32, 0x40000, 0x400000, 0xFFFF_FFFF] {
+        assert !available(attribute | 0x20)
+    }
+}
+
+test "only our registered folder handler opens the results directly" {
+    let search = "C:\\Program Files\\WinBlood\\search.exe"
+    let path = "C:\\Program Files\\WinBlood\\explorer.exe"
+    assert explorer_path(search, "\"$path\" \"%1\"") == .Some(path.clone())
+    assert explorer_path(search, "\"${path.lower()}\" \"%1\"") == .Some(path.clone())
+    for open in ["", "\"C:\\Windows\\explorer.exe\" \"%1\"", "\"$path\" /x \"%1\""] {
+        assert explorer_path(search, open).is_none()
+    }
+}
+
+test "the location of a file at the top of a drive is the root" {
+    assert parent("D:\\a.png") == "D:\\"
+    assert parent("D:\\Über\\a.png") == "D:\\Über"
+}
+
+test "contents add distinct files after name matches and before web search" {
+    let rows: Vec<Row> = [
+        Row { kind: .File, path: "D:\\A.txt", title: "A", subtitle: "" },
+        Row { kind: .Web, path: "words", title: "words", subtitle: "" }
+    ]
+    supplement(mut rows, [
+        index.Hit { path: "d:\\a.txt", score: 0, folder: false },
+        index.Hit { path: "D:\\B.txt", score: 1, folder: false },
+        index.Hit { path: "D:\\B.txt", score: 2, folder: false }
+    ], "Contains Orchid")
+    assert rows.len() == 3 && rows[0].title == "A" && rows[1].title == "B.txt" && rows[2].kind == .Web
+    assert rows[0].prefix.is_empty() && rows[1].prefix == "Contains Orchid" && rows[2].prefix.is_empty()
+}
+
+test "a file search with no results stays local" {
+    assert local_query("kind:picture")
+    assert local_query("wort inhalt:Wald")
+    assert local_query("D:\\Dokumente")
+    assert local_query("*.pdf")
+    assert !local_query("what time is it?")
+    assert !local_query("https://example.test")
+}
+
+test "home keeps recent results ahead of installed suggestions and respects removals" {
+    let rows: Vec<Row> = [Row { kind: .App, title: "Used", path: STARTERS[1].clone(), subtitle: "", used: 1 }]
+    let apps = [Target { kind: if i == 2 { Kind.Setting } else { Kind.App }, path: STARTERS[i].clone(), name: "System $i", hints: "" } for i in 0..4]
+    fill_home(mut rows, apps, SettingPages { blocked: true }, starter_bit(STARTERS[0]), "App", "Setting")
+    assert rows.len() == 2 && rows[0].title == "Used" && rows[1].path == SNIPPING_TOOL
+    fill_home(mut rows, apps, SettingPages {}, 0, "App", "Setting")
+    assert rows.len() == 4 && rows[2].title == "System 0" && rows[3].subtitle == "Setting"
+}
+
+test "snap finds the installed Snipping Tool but leaves window commands alone" {
+    let targets = [
+        Target { kind: .Setting, name: "Snap windows", path: "ms-settings:multitasking", hints: ";snap windows;" },
+        Target { kind: .App, name: "Snipping Tool", path: SNIPPING_TOOL.clone(), hints: "" }
+    ]
+    assert ranked(targets, "snap")[0].1 == 1
+    assert ranked(targets, "snap windows")[0].1 == 0
+}
+
+test "a spelling correction does not change the requested program number" {
+    let choices = [Target { kind: .App, name: "Studio 160", hints: "", path: "" }]
+    assert ranked(choices, "stduio").len() == 1
+    assert ranked(choices, "studio 16").len() == 1
+    for text in ["studio 161", "studio 16x", "studio 100", "stduio 160"] {
+        assert ranked(choices, text).is_empty()
+    }
+}
+
+test "desktop app icons check the target file even through AppsFolder" {
+    let exe = "D:\\OneDrive\\Tool.exe"
+    for kind in [Kind.App, .Verb(.RunAs)] {
+        let row = Row { kind, title: "", subtitle: "", path: "$APPS_FOLDER$exe" }
+        assert picture_path(row) == exe
+    }
+    for id in ["Contoso.App!App", "{1AC14E77-02E7-4E5D-B744-2EB1AE5198B7}\\cmd.exe"] {
+        let row = Row { kind: .App, title: "", subtitle: "", path: "$APPS_FOLDER$id" }
+        assert picture_path(row).is_empty()
+    }
+}
+
+test "recent documents need the start of a word in the visible name" {
+    let a = index.Query.names("a") ?? { assert false; return }
+    assert recent_match(a, "a", "C:\\Final Agenda.txt")
+    assert !recent_match(a, "a", "C:\\Update.txt")
+    assert !recent_match(a, "a", "C:\\Music.aac")
+    let ext = index.Query.names(".aac") ?? { assert false; return }
+    assert recent_match(ext, ".aac", "C:\\Music.aac")
+}
+
+test "a recent prefix stays behind an exact file name but ahead of other prefixes" {
+    let files: Vec<Row> = [Row { kind: .File, path: "C:\\Notes old.txt", title: "Notes old", subtitle: "", used: 1 }]
+    file_matches(mut files, [
+        index.Hit { path: "C:\\Notes.txt", score: 0, folder: false },
+        index.Hit { path: "C:\\Notes new.txt", score: 1, folder: false },
+        index.Hit { path: "c:\\notes old.TXT", score: 2, folder: false }
+    ], "notes")
+    assert files.len() == 3 && files[0].title == "Notes.txt" && files[1].used == 1
+    let rows = [Row { kind: .App, path: "$i", title: "App $i", subtitle: "" } for i in 0..2]
+    place_files(mut rows, move files, RESULTS)
+    assert rows[2].title == "Notes.txt" && rows[3].used == 1 && rows[4].title == "Notes new.txt"
+}
+
+test "a recent document follows the first app and occupies only one file slot" {
+    let rows = [Row { kind: .App, path: "$i", title: "App $i", subtitle: "" } for i in 0..RESULTS]
+    let files: Vec<Row> = [Row { kind: .File, path: "C:\\Notes.txt", title: "Notes", subtitle: "", used: 1 }]
+    supplement(mut files, [
+        index.Hit { path: "c:\\NOTES.txt", score: 0, folder: false },
+        index.Hit { path: "C:\\Notes", score: 1, folder: true }
+    ])
+    place_files(mut rows, move files, RESULTS - 1)
+    assert rows.len() == RESULTS - 1 && rows[0].title == "App 0" && rows[1].used == 1
+    assert rows[2].title == "App 1" && rows[rows.len() - 1].kind == .Folder
+}
+
+test "repeated launches favour a close name without overriding an exact name" {
+    let targets = [
+        Target { kind: .App, path: "a", name: "Notes Pad", hints: "" },
+        Target { kind: .App, path: "b", name: "Notes Page", hints: "" }
+    ]
+    let key = recent_id("b")
+    let history = [(key, 3u64), (key, 2), (key, 1)]
+    assert ranked(targets, "notes")[0].1 == 0
+    assert ranked(targets, "notes", true, history[0..1])[0].1 == 0
+    assert ranked(targets, "notes", true, history)[0].1 == 1
+    assert ranked(targets, "notes pad", true, history)[0].1 == 0
+    assert recent_targets(targets, history) == [(1u64, 3u64)]
+}
+
+test "the file menu separates special formats from the shell's document kind" {
+    let kinds = win.Words.new()
+    kinds.insert("pdf", "document")
+    kinds.insert("docx", "document")
+    kinds.insert("m3u", "music;playlist")
+    assert type_key("Notes.V1.PDF", kinds) == "pdf"
+    assert type_key("Notes.docx", kinds) == "document"
+    assert type_key("List.m3u", kinds) == "music"
+    assert type_key("Readme", kinds) == "other"
+    let types: Vec<FileType> = [FileType { key: "document", title: "" }, FileType { key: "pdf", title: "" }]
+    assert filter_for(types).query.is_empty()
+    types[0].selected = true
+    let documents = filter_for(types).query
+    assert documents.contains("AND NOT (System.FileExtension:=.pdf")
+    types[1].selected = true
+    let both = filter_for(types).query
+    assert both.starts_with("System.FileExtension:=.pdf OR") && both.contains("kind:document")
+}
+
+test "recent controls on the same Settings page keep launch order when timestamps tie" {
+    let page = "ms-settings:sound"
+    let targets = [
+        Target { kind: .Setting, path: page.clone(), name: "Input", hints: "" },
+        Target { kind: .Setting, path: page.clone(), name: "Sound", hints: "" }
+    ]
+    let input = recent_id(page, "Input")
+    let audio = recent_id(page, "Sound")
+    let saved = [(audio, 9u64), (recent_id("missing"), 9), (input, 9), (audio, 1)]
+    let found = recent_targets(targets, saved)
+    assert found.len() == 2 && found[0] == (1, 9) && found[1] == (0, 9)
+    assert recent_id("C:\\File.TXT") == recent_id("c:\\file.txt")
+}
+
+test "the same name in two locations stays distinguishable after a catalog reply" {
+    let rows: Vec<Row> = [
+        Row { kind: .App, path: "app", title: "Test", subtitle: "" },
+        Row { kind: .Folder, path: "D:\\Test", title: "Test", subtitle: "" }
+    ]
+    distinguish(mut rows)
+    assert rows[1].location.is_empty()
+    supplement(mut rows, [index.Hit { path: "D:\\B\\test", score: 0, folder: true }])
+    distinguish(mut rows)
+    assert rows[0].location.is_empty() && rows[1].location == "D:\\" && rows[2].location == "B"
+}
+
+test "relative file captions count whole periods in the panel language" {
+    provide { std.Unsafe } { provide { Desktop } {
+        assert relative_time(2, 6, "en-US") == "2 minutes ago"
+        assert relative_time(2, 5, "de-DE") == "Vor 2 Stunden"
+        assert relative_time(1, 3, "en-US") == "1 week ago"
+        assert relative_time(3, 3, "en-US") == "3 weeks ago"
+        assert relative_time(1, 3, "de-DE") == "Vor 1 Woche"
+        assert relative_time(3, 3, "de-DE") == "Vor 3 Wochen"
+    } }
+}
+
+test "distinguishing folders keep the modification date or the reason for a match" {
+    let labels = Locations { folder: "in {0}", modified: "{0} in {1}", relevance: "{1} / {0}" }
+    let file = Row { kind: .File, title: "a", subtitle: "Editor", modified: "2 hours ago", path: "C:\\a.txt" }
+    assert file.description(labels) == "2 hours ago • Editor"
+    file.location = "B{0}"
+    assert file.description(labels) == "2 hours ago in B{0}"
+    file.prefix = "Contains {1}"
+    assert file.description(labels) == "B{0} / Contains {1}"
+    let folder = Row { kind: .Folder, title: "A", subtitle: "Folder", location: "B", path: "C:\\B\\A" }
+    assert folder.description(labels) == "in B"
+}
+
+test "reuse a file caption only when it still describes the same match" {
+    let hit = Row { kind: .File, title: "a", subtitle: "Editor", modified: "2 hours ago", path: "C:\\a.txt", picture: .Some((1, 24, 24)) }
+    let recent = Row { used: 1, prefix: "Just now", subtitle: "Text", picture: .None, ..hit.clone() }
+    recent.reuse(hit)
+    assert recent.picture.is_none() && recent.subtitle == "Text"
+    let typed = Row { title: "a.txt", modified: "", subtitle: "C:\\", picture: .None, ..hit.clone() }
+    typed.reuse(hit)
+    assert typed.picture == hit.picture && typed.title == hit.title && typed.subtitle == hit.subtitle && typed.modified == hit.modified
+    let content = Row { prefix: "Contains Orchid", subtitle: "Editor", ..hit.clone() }
+    typed.picture = .None
+    typed.reuse(content)
+    assert typed.picture.is_none()
+    recent.reuse(content)
+    assert recent.picture.is_none() && recent.subtitle == "Text"
+    recent.picture = hit.picture
+    typed.reuse(recent)
+    assert typed.picture.is_none() && typed.subtitle == hit.subtitle
+}
+
+test "locations use just enough whole folders, even at drive roots" {
+    let rows = [Row { kind: .File, path: path.clone(), title: win.file_name(path), subtitle: "" } for path in [
+        "D:\\A\\Notes\\Plan.txt", "D:\\B\\Notes\\plan.txt", "C:\\Plan.txt", "D:\\Übung\\Plan.txt", "D:\\Plan.txt.bak"
+    ]]
+    distinguish(mut rows)
+    assert rows[0].location == "A\\Notes" && rows[1].location == "B\\Notes"
+    assert rows[2].location == "C:\\" && rows[3].location == "Übung"
+    assert rows[4].location.is_empty()
+}
+
+test "only unambiguous positive phrases offer a color change" {
+    let actions = [colors(false, ""), colors(true, "")]
+    assert suggested(actions, "change to dark theme", false) == [0u64]
+    assert suggested(actions, "hellen Modus aktivieren", false) == [1u64]
+    for query in ["theme", "mode", "change", "turn off dark mode", "-light", "dark*", "night light"] {
+        assert suggested(actions, query, false).is_empty()
+    }
+    assert suggested(actions, "theme", true).len() == 2
+}
+
+test "mute and unmute are opposite requests and the device name alone is ambiguous" {
+    let actions = [sound(true, ""), sound(false, ""), sound(true, "", true), sound(false, "", true)]
+    assert suggested(actions, "mute speakers", false) == [0u64]
+    assert suggested(actions, "Unmute", false) == [1u64]
+    assert suggested(actions, "Systemaudio stummschalten", false) == [0u64]
+    assert suggested(actions, "sound", false).is_empty()
+    assert suggested(actions, "ton aus", false) == [0u64]
+    assert suggested(actions, "turn on sound", false) == [1u64]
+    assert suggested(actions, "mute microphone", false) == [2u64]
+    assert suggested(actions, "Mein Mikrofon stummschalten", false) == [2u64]
+    assert suggested(actions, "Unmute my mic", false) == [3u64]
+    assert suggested(actions, "Mikrofons aufheben", false) == [3u64]
+    for text in ["do not mute", "ausschalten", "Einschalten", "microphone", "mic", "mute mic speakers", "unmu mic", "mikrofon stummschaltung"] {
+        assert suggested(actions, text, false).is_empty()
+    }
+}
+
+priv fn target(tool: Tool, name: str) -> Target {
+    for deed in TOOLS { if deed.tool == tool { return deed.target(name) } }
+    colors(false, name)
+}
+
+test "tool commands need an explicit target outside the Actions page" {
+    let tools = [target(.Storage, "Speichernutzung anzeigen"), target(.Screenshot, "Screenshot erstellen"), target(.Recording, "Eine Bildschirmaufzeichnung starten")]
+    for query in ["show storage usage", "disk space", "Speichernutzung anzeigen"] {
+        assert suggested(tools, query, false) == [0u64]
+    }
+    for query in ["take a screenshot", "Screenshot erstellen", "Bildschirmfoto"] {
+        assert suggested(tools, query, false) == [1u64]
+    }
+    for query in ["record my screen", "start a screen recording", "Eine Bildschirmaufzeichnung starten", "Bildschirm aufnehmen"] {
+        assert suggested(tools, query, false) == [2u64]
+    }
+    for query in ["show", "storage", "screen", "record", "start recording", "bildschirm", "stop recording", "screenshot 50%"] {
+        assert suggested(tools, query, false).is_empty()
+    }
+    assert suggested(tools, "screen", true) == [1u64, 2]
+    let short = [target(.Recording, "Bildschirm • Aufnahme starten")]
+    assert suggested(short, "Eine Bildschirmaufzeichnung starten", false) == [0u64]
+    assert suggested(short, "Aufnahme starten", false).is_empty()
+}
+
+test "a request may lack its last letters, and words both commands of a pair have offer both" {
+    let tools = [target(.EmptyBin, "Papierkorb leeren"), target(.Screenshot, "Screenshot erstellen"), target(.Extensions(true), "Dateierweiterungen anzeigen"), target(.Extensions(false), "Dateierweiterungen ausblenden"), target(.Restart, "Neu starten")]
+    for (query, first) in [("papierkorb lee", 0u64), ("Empty the Recycle Bin", 0), ("screensh", 1), ("hide file extensions", 3), ("pc neu starten", 4)] { assert suggested(tools, query, false) == [first] }
+    assert suggested(tools, "dateierweiterungen", false) == [2u64, 3]
+    for query in ["papierkorb", "papier", "screen", "erweiterungen", "explorer neu starten", "empty"] { assert suggested(tools, query, false).is_empty() }
+}
+
+test "capture and visibility actions need their object and keep the requested direction" {
+    let tools = [target(.FullScreenshot, "Capture full-screen screenshot"), target(.Hidden(true), "Show hidden files"), target(.Hidden(false), "Hide hidden files")]
+    assert suggested(tools, "capture screen", false) == [0u64]
+    assert suggested(tools, "show hidden", false) == [1u64]
+    assert suggested(tools, "versteckte ausblenden", false) == [2u64]
+    for text in ["capture", "show", "hidden"] { assert suggested(tools, text, false).is_empty() }
+}
+
+test "an app takes the place of {1} once the word beside it has begun" {
+    for (text, name) in [("edge öffnen", "edge"), ("rechner öff", "rechner"), ("open microsoft edge", "microsoft edge")] { assert named("{1} öffnen;open {1}", text) == .Some(name.clone()) }
+    for text in ["edge", "edge ö", "öffnen", "open ", "edge schließen"] { assert named("{1} öffnen;open {1}", text).is_none() }
+}
+
+test "phone setup needs a linking request outside the Actions page" {
+    let tools = [target(.Phone, "Ihr Telefon verbinden")]
+    for text in ["Connect mobile device", "Pair my phone", "Connect my Android phone", "Link a mobile device to this PC",
+        "Handy mit meinem PC verbinden", "Ein Mobiltelefon verknüpfen", "Mobiles Gerät koppeln", "Ihr Telefon verbinden"] {
+        assert suggested(tools, text, false) == [0u64]
+    }
+    for text in ["Phone Link", "my phone", "mobile device", "Telefon", "call phone", "text mobile device", "connect this PC", "connect to VPN",
+        "disconnect phone", "pair phone with headphones", "connect to mobile hotspot", "Pair my iPhone"] {
+        assert suggested(tools, text, false).is_empty()
+    }
+}
+
+test "VPN options need an explicit request and connecting stays with the profiles" {
+    let tools = [target(.Roaming, "VPN beim Roaming zulassen"), target(.Metered, "VPN über getaktete Netzwerke zulassen")]
+    for text in ["VPN beim Roaming zulassen", "allow VPN while roaming", "vpn roaming"] { assert suggested(tools, text, false) == [0u64] }
+    for text in ["VPN über getaktete Netzwerke zulassen", "allow VPN over metered networks", "vpn getaktet"] { assert suggested(tools, text, false) == [1u64] }
+    for text in ["connect vpn", "vpn", "roaming", "block vpn roaming", "metered networks", "block vpn on metered networks"] { assert suggested(tools, text, false).is_empty() }
+    for item in tools { assert item.path == VPN_PAGE }
+}
+
+test "desktop changes need a specific request, even on the Actions page for Lock" {
+    let tools = [target(.Desktop, "Desktop anzeigen"), target(.Arrange, "Meine geöffneten Fenster anordnen"), target(.Lock, "Meinen PC sperren"), target(.NewDesktop, "Neuer Desktop")]
+    for query in ["show desktop", "Minimize all my windows", "Alle Fenster minimieren", "Desktop anzeigen"] {
+        assert suggested(tools, query, false) == [0u64]
+    }
+    for query in ["arrange my windows", "Arrange windows on screen", "Meine geöffneten Fenster anordnen"] {
+        assert suggested(tools, query, false) == [1u64]
+    }
+    for query in ["lock this device", "Lock my PC", "Computer sperren", "Meinen PC sperren"] {
+        assert suggested(tools, query, false) == [2u64]
+    }
+    for query in ["Open a new desktop", "New virtual desktop", "Einen neuen Desktop öffnen", "Neuer Desktop"] {
+        assert suggested(tools, query, false) == [3u64]
+    }
+    for query in ["new", "open desktop", "desktop", "windows", "minimize all but Excel", "PC", "lock screen", "stop pc lock", "unlock my computer"] {
+        assert suggested(tools, query, false).is_empty()
+        assert !suggested(tools, query, true).contains(2)
+    }
+}
+
+test "a pair needs two distinct installed apps, and only Open may launch them" {
+    let apps: Vec<Target> = []
+    for (name, id) in [("Microsoft Edge", "MSEdge"), ("Word", "Word"), ("Rechner", "Microsoft.WindowsCalculator_8wekyb3d8bbwe!App")] {
+        apps.push(Target { kind: .App, name: name.clone(), path: "$APPS_FOLDER$id", hints: "" })
+    }
+    assert pair("Edge and Word", apps) == .Some((0u64, 1u64, true))
+    assert pair("Snap Microsoft Edge and Calculator", apps) == .Some((0u64, 2u64, false))
+    assert pair("Open Word and Edge snapped", apps) == .Some((1u64, 0u64, true))
+    assert pair("Öffne Rechner und Word nebeneinander", apps) == .Some((2u64, 1u64, true))
+    assert pair("Word und Rechner andocken", apps) == .Some((1u64, 2u64, false))
+    for text in ["Word and", "Edge and Microsoft Edge", "Edge and Wor", "Word and Edge /test", "Edge und Word und Rechner", "Word and C:\\test.exe"] {
+        assert pair(text, apps).is_none()
+    }
+    apps.push(Target { kind: .App, name: "Word", path: "shell:AppsFolder\\Other", hints: "" })
+    assert pair("Edge and Word", apps).is_none()
+}
+
+test "minimize all but an app needs its full unambiguous name and keeps the command's spelling" {
+    let apps: Vec<Target> = []
+    for (name, id) in [("Microsoft Excel", "Excel"), ("Lime Hall", "Lime"), ("Editor", "Microsoft.WindowsNotepad_8wekyb3d8bbwe!App")] {
+        apps.push(Target { kind: .App, name: name.clone(), path: "$APPS_FOLDER$id", hints: "" })
+    }
+    assert keep_app("Minimize all but Excel", apps) == .Some((0u64, "Minimize all but Microsoft Excel"))
+    assert keep_app("Minimize all windows except lime hall", apps) == .Some((1u64, "Minimize all windows except Lime Hall"))
+    assert keep_app("Alle Fenster außer notepad minimieren", apps) == .Some((2u64, "Alle Fenster außer Editor minimieren"))
+    assert keep_app("Alle außer lime hall minimieren", apps) == .Some((1u64, "Alle außer Lime Hall minimieren"))
+    for query in ["Minimize all", "all but Excel", "Minimize all except Exc", "Alle außer Editor", "Minimize all but Lime Hall and Excel"] {
+        assert keep_app(query, apps).is_none()
+    }
+    apps.push(Target { kind: .App, name: "Excel", path: "shell:AppsFolder\\Other", hints: "" })
+    assert keep_app("Minimize all but Excel", apps).is_none()
+}
+
+test "moving an app requires a display number and a unique installed app name" {
+    let apps = [Target { kind: .App, name: "Microsoft Teams", path: "shell:AppsFolder\\Teams", hints: "" }]
+    assert move_app("Move Teams to second monitor", apps) == .Some((0u64, "Move Microsoft Teams to second monitor", 2u32))
+    assert move_app("move Teams to the first screen", apps) == .Some((0u64, "move Microsoft Teams to the first screen", 1u32))
+    assert move_app("Move Microsoft Teams to monitor 12", apps) == .Some((0u64, "Move Microsoft Teams to monitor 12", 12u32))
+    assert move_app("Teams auf den zweiten Bildschirm verschieben", apps) == .Some((0u64, "Microsoft Teams auf den zweiten Bildschirm verschieben", 2u32))
+    assert move_app("Teams auf Monitor 3 verschieben", apps) == .Some((0u64, "Microsoft Teams auf Monitor 3 verschieben", 3u32))
+    for text in ["Move Teams to second", "Move Teams to Monitor 0", "Teams auf Monitor 2", "Move Team to monitor 1", "move to the second screen", "Move Teams to monitor 2 please"] {
+        assert move_app(text, apps).is_none()
+    }
+}
+
+test "moving between displays preserves the relative position, including negative origins and taskbar insets" {
+    let source = win.Rect { left: 0, top: 0, right: 1920, bottom: 960 }
+    let to = win.Rect { left: -1520, top: -220, right: 0, bottom: 580 }
+    let centered = win.Rect { left: 560, top: 240, right: 1360, bottom: 720 }
+    let corner = win.Rect { left: 1120, top: 480, right: 1920, bottom: 960 }
+    assert transferred(centered, source, to) == win.Rect { left: -1160, top: -60, right: -360, bottom: 420 }
+    assert transferred(corner, source, to) == win.Rect { left: -800, top: 100, right: 0, bottom: 580 }
+    assert transferred(source, source, to) == to
+    assert transferred(to, to, source) == win.Rect { left: 200, top: 80, right: 1720, bottom: 880 }
+}
+
+test "snap needs a window and a side, even if a partial query uniquely identifies the action" {
+    let actions = [snap(false, "Dieses Fenster nach links andocken"), snap(true, "Dieses Fenster nach rechts andocken")]
+    for query in ["Snap this window left", "snap window to the left", "Fenster links andocken"] {
+        assert suggested(actions, query, false) == [0u64]
+    }
+    for query in ["snap window right", "Dieses Fenster nach rechts andocken"] {
+        assert suggested(actions, query, false) == [1u64]
+    }
+    for query in ["left", "snap left", "snap this window", "Fenster nach rechts", "snap this window left right", "snap window left 30%"] {
+        assert suggested(actions, query, false).is_empty()
+    }
+    assert suggested(actions, "snap", true) == [0u64, 1]
+}
+
+test "search stays in the work area on scaled displays to the left and above" {
+    let left = win.Rect { left: -1927, top: -450, right: -47, bottom: 594 }
+    assert panel_bounds(left, 400.0, 1.25, 0) == win.Rect { left: -1300, top: 79, right: -675, bottom: 579 }
+    let above = win.Rect { left: 1800, top: -900, right: 2440, bottom: -200 }
+    assert panel_bounds(above, 710.0, 1.5, 0) == win.Rect { left: 1818, top: -882, right: 2422, bottom: -218 }
+    assert panel_bounds(win.NO_RECT, 115.0, 1.0, 0) == win.NO_RECT
+}
+
+test "visible halves meet on an odd-width screen with a dock at the top and left" {
+    let all = win.Rect { left: -1920, top: -450, right: 0, bottom: 630 }
+    let free = win.Rect { left: -1873, top: -414, right: 0, bottom: 630 }
+    let screen = win.Screen { size: 40, all, free, flags: 0 }
+    let inset = win.Rect { left: 7, top: 0, right: 7, bottom: 7 }
+    assert half(screen, inset, false) == win.Rect { left: -1927, top: -450, right: -977, bottom: 601 }
+    assert half(screen, inset, true) == win.Rect { left: -991, top: -450, right: -40, bottom: 601 }
+}
+
+test "volume takes a whole percentage and a specific request to change it" {
+    let slider = [volume("Adjust system volume", "Volume Control")]
+    assert suggested(slider, "control", false).is_empty()
+    assert suggested(slider, "volume control", false) == [0u64]
+    let actions = [volume("Adjust system volume", "Lautstärke"), sound(true, ""), colors(false, "")]
+    for text in ["volume", "volume 0", "Adjust system volume", "Lautstärke auf 25 %", "set volume to 100%"] {
+        assert suggested(actions, text, false) == [0u64]
+    }
+    assert percent("volume 0") == .Some((6u64, 0u32))
+    assert percent("volume 35 %") == .Some((6u64, 35u32))
+    assert percent("volume 100%") == .Some((6u64, 100u32))
+    assert percent("lautstärke auf 150 prozent setzen") == .Some((15u64, 100u32))
+    assert suggested(actions, "ton 40", false) == [0u64] && suggested(actions, "ton", false).is_empty()
+    for text in ["set 50", "volume -1", "volume +20", "volume 10.5%", "volume 20 30", "volume mixer", "mute 0", "dark mode 50"] {
+        assert suggested(actions, text, false).is_empty()
+    }
+}
+
+test "brightness requires a display request and accepts the localized name" {
+    let actions = [brightness("Helligkeitsstufe ändern", "Helligkeitsstufe"), volume("Adjust system volume", "Lautstärke"), colors(true, "Hellen Modus aktivieren")]
+    for text in ["brightness", "set brightness to 25%", "Helligkeit 0", "Bildschirmhelligkeit auf 80 %", "Helligkeitsstufe ändern"] {
+        assert suggested(actions, text, false) == [0u64]
+    }
+    for text in ["hell", "light", "ändern", "set 40", "volume brightness 20"] {
+        assert !suggested(actions, text, false).contains(0)
+    }
+    assert suggested(actions, "light", false) == [2u64]
+    assert suggested(actions, "volume 41", false) == [1u64]
+}
+
+test "level changes require one direction and keep speaker and microphone commands apart" {
+    let actions = [brightness("Change brightness", "Brightness"), volume("Adjust system volume", "Volume"),
+        sound(true, ""), sound(false, ""), sound(true, "", true)]
+    for text in ["increase brightness", "brightness down", "Helligkeit erhöhen", "Bildschirmhelligkeit verringern"] {
+        assert suggested(actions, text, false) == [0u64]
+    }
+    for text in ["volume up", "lower the volume", "Lautstärke senken"] {
+        assert suggested(actions, text, false) == [1u64]
+    }
+    assert suggested(actions, "mute volume", false) == [2u64]
+    assert suggested(actions, "Lautstärke stummschalten", false) == [2u64]
+    assert suggested(actions, "unmute volume", false) == [3u64]
+    assert suggested(actions, "mute microphone", false) == [4u64]
+    for text in ["up", "volume up down", "increase brightness 50", "volume mute mic", "turn down"] {
+        assert suggested(actions, text, false).is_empty()
+    }
+    assert step(["volume", "down"]) == .Some(-10i32)
+    assert step(["increase", "brightness"]) == .Some(10i32)
+    assert shifted(96, 10) == 100
+    assert shifted(4, -10) == 0
+}
+
+test "radio changes need a specific device and an explicit request to enable it" {
+    let actions = [Band.Bluetooth.target("Bluetooth aktivieren"), Band.Wifi.target("WLAN einschalten")]
+    for text in ["Enable Bluetooth", "turn bluetooth on", "Bluetooth aktivieren"] {
+        assert suggested(actions, text, false) == [0u64]
+    }
+    for text in ["Turn on Wi-Fi", "wifi aktivieren", "WLAN einschalten"] {
+        assert suggested(actions, text, false) == [1u64]
+    }
+    for text in ["Bluetooth", "wifi", "disable bluetooth", "turn bluetooth on 90%", "turn wifi off", "enable bluetooth and wifi"] {
+        assert suggested(actions, text, false).is_empty()
+    }
+}
+
+test "a display must report its current level and at least one other valid choice" {
+    let levels = [40u8, 10, 5, 75, 25, 100, 60]
+    assert supported(levels, 40, 0) == .Some(5u32)
+    assert supported(levels, 40, 49) == .Some(40u32)
+    assert supported(levels, 40, 50) == .Some(60u32)
+    assert supported(levels, 40, 100) == .Some(100u32)
+    assert supported([0, 40, 80], 40, 50, true) == .Some(80u32)
+    assert supported([0, 40, 80], 40, 30, true) == .Some(0u32)
+    assert supported([0, 40, 80], 80, 90, true) == .Some(80u32)
+    assert supported(levels, 40, 101).is_none()
+    assert supported(levels, 41, 60).is_none()
+    assert supported([5, 101], 5, 80).is_none()
+    assert supported([40, 40], 40, 20).is_none()
+}
+
+test "inline answers use decimal operations and show how a percentage was calculated" {
+    provide { std.Unsafe } { provide { Desktop, win.Sys, index.Shell } {
+        assert calculation("12% of 1137", ".") == .Some(("(12/100)*1137", "136.44"))
+        assert calculation("12% von 1137", ",") == .Some(("(12/100)*1137", "136,44"))
+        assert calculation("0,1 + 0,2", ",") == .Some(("0,1+0,2", "0,3"))
+        assert calculation("2 + 4 × 3", ".") == .Some(("2+4*3", "14"))
+        assert calculation("−(2 + 4) × 3 ÷ 2", ".") == .Some(("-(2+4)*3/2", "-9"))
+        assert calculation("-2^2", ".") == .Some(("-2^2", "-4"))
+        assert calculation("(-2)^2", ".") == .Some(("(-2)^2", "4"))
+        assert calculation("2^3^2", ".") == .Some(("2^3^2", "512"))
+        assert calculation("2^-3", ".") == .Some(("2^-3", "0.125"))
+        assert calculation("8/4/2", ".") == .Some(("8/4/2", "1"))
+        assert calculation("9007199254740992+1", ".") == .Some(("9007199254740992+1", "9007199254740993"))
+        for text in ["1", "-2", "1.5", "1+", "2^1.5", "2^10000", "0^-2", "8/(3-3)", "10%%", "12% of", "2 4+5", "2+4blah", "2026.txt",
+            "1,23.4-1", "2+10)", "(2+3", "1-.", "1+2\0x", "9999999999999999999999999999*10"] {
+            assert calculation(text, ".").is_none()
+        }
+        let deep = std.text.repeat("(", 20)
+        assert calculation("${deep}1+1${std.text.repeat(")", 20)}", ".").is_none()
+    } }
+}
+
+test "units use the right scale, offset and language" {
+    provide { std.Unsafe } { provide { Desktop } {
+        let units = Units { terms: win.Names.new() }
+        for (text, result) in [
+            ("1 mile to km", "1.60934"), ("1 mi in km", "1.60934"), (".5 km in m", "500"), ("12 in to cm", "30.48"),
+            ("1 ft to in", "12"), ("90 minutes to hours", "1.5"), ("0 m → mm", "0"),
+            ("-40°c to °f", "-40"), ("32°F in c", "0"), ("−273.15 c -> k", "0"), ("-459.67 F to kelvin", "0"),
+            ("1 lb to kg", "0.453592"), ("100 km/h to mph", "62.1371"), ("1 gal to l", "3.78541"),
+            ("1 m² to ft²", "10.7639"), ("2 GB to MB", "2000"), ("1 tb to bytes", "1000000000000"), ("1 kcal to kj", "4.184")
+        ] {
+            let row = units.convert(text, "en-US", ".") ?? { assert false; return }
+            assert row.path == result
+        }
+        let mile = units.convert("1,5 Meilen in km", "de-DE", ",") ?? { assert false; return }
+        assert mile.path == "2,41402"
+        let picker = mile.units ?? { assert false; return }
+        assert picker.names[picker.sides[0]] == "Meile"
+        assert picker.names[picker.sides[1]] == "Kilometer"
+        for query in ["1", "m to km", "1.1.1 m to km", "2 kg to km", "1 mi to", "2 m to ft notes", "1 to 2", "my 1 mile to km", "2 .m to cm"] {
+            assert units.convert(query, "en-US", ".").is_none()
+        }
+    } }
+}
+
+test "the Web page completes words, never paths, addresses or query expressions" {
+    for plain in ["weather", "Wetter für Köln", "São Paulo", "東京", "City 24", "rock 'n' roll", "state-of-the-art"] {
+        assert can_suggest(plain)
+    }
+    for local in ["", "a", "123456", "C:\\Lab", "folder/file", "file.txt", "*.png", "size:tiny", "mail@example.test", "https://example.test", "a\tb", "ab\u{202E}cd"] {
+        assert !can_suggest(local)
+    }
+    assert !can_suggest(std.text.repeat("x", 129))
+}
+
+test "accept only distinct completions of the echoed query" {
+    let reply = "[\"sun\", [\"sun\", \"Sunny\", \"sunny\", \" sun rise \", 3, null, \"sun\\nset\", \"wind\", \"sun.example\"], [\"https://example.test\"]]"
+    assert completions("sun", reply) == ["Sunny", "sun rise"]
+    assert completions("snow", reply).is_empty()
+    for bad in ["", "{}", "[\"sun\", 5]", "[\"sun\", [\"sunset\"]", "[\"sun\", [[[[]]]]]"] {
+        assert completions("sun", bad).is_empty()
+    }
+    assert completions("sun", [0xFFu8, 0xFE]).is_empty()
+}
+
+test "only explicit administrator requests name a console action" {
+    let cmd = Console.Prompt
+    let terminal = Console.Terminal
+    for text in ["cmd admin", "Administrator cmd.exe", "Run Command Prompt as an administrator", "Eingabeaufforderung als Administrator öffnen"] {
+        assert cmd.requested(text, "Eingabeaufforderung")
+        assert !terminal.requested(text, "Terminal")
+    }
+    for text in ["terminal admin", "wt.exe as administrator", "Windows Terminal als Admin starten"] {
+        assert terminal.requested(text, "Terminal")
+        assert !cmd.requested(text, "Eingabeaufforderung")
+    }
+    for text in ["cmd", "admin", "terminal", "not cmd admin", "wt admin -p", "cmd /c echo admin", "admin*.cmd", "cmd administrator.txt"] {
+        assert !cmd.requested(text, "Eingabeaufforderung") && !terminal.requested(text, "Terminal")
+    }
+    let apps = [
+        Target { kind: .App, name: "Eingabeaufforderung", path: "shell:AppsFolder\\{1AC14E77-02E7-4E5D-B744-2EB1AE5198B7}\\cmd.exe", hints: "" },
+        Target { kind: .App, name: "Terminal", path: "shell:AppsFolder\\Microsoft.WindowsTerminal_8wekyb3d8bbwe!App", hints: "" }
+    ]
+    assert ranked(apps, "command prompt") == [(0u32, 0u64)]
+    assert ranked(apps, "cmd.exe") == [(0u32, 0u64)]
+    assert ranked(apps, "WT") == [(0u32, 1u64)]
+    assert console("C:\\Windows\\System32\\cmd.exe").is_none()
+    assert console("shell:AppsFolder\\cmd.exe").is_none()
+}
+
+test "the VPN action takes a profile name only after a connection request" {
+    assert vpn_query("connect vpn", false) == .Some("")
+    assert vpn_query("Connect to My Contoso Enterprise VPN", false) == .Some("contoso enterprise")
+    assert vpn_query("Mit  Beispiel VPN verbinden", false) == .Some("beispiel")
+    assert vpn_query("VPN Süd", true) == .Some("süd")
+    for words in ["", "VPN", "connect", "disconnect vpn", "VPN Einstellungen", "openvpn connect", "vpn.txt connect"] {
+        assert vpn_query(words, false).is_none()
+    }
+}
+
+test "empty searches and spaces within the query" {
+    for input in ["", "    ", "\t\r\n", "\u{3000}\u{A0}"] { assert query_text(input) == "" }
+    for text in ["猫", "Köln  West", "\" a  b \"", "📁", "date:today"] {
+        assert query_text(text) == text
+        assert query_text("\u{3000} $text\u{A0}\t") == text
+    }
+}
+
+priv fn started(text: str) -> (str, str) needs { win.Sys, Desktop } { if Line.read(text) is .Some(line) { (line.path, line.arguments) } else { ("", "") } }
+
+test "a typed command names a program and what it starts with" {
+    provide { std.Unsafe } { provide { Desktop, win.Sys } {
+        let windows = win.windows()
+        let (ping, address) = started("ping localhost -n 1")
+        assert ping.lower().ends_with("\\ping.exe") && address == "localhost -n 1"
+        assert started("%windir%").0 == windows && started(windows[0..2]).0 == "${windows[0..2]}\\"
+        assert started("\"$windows\\explorer.exe\" /e") == ("$windows\\explorer.exe", "/e")
+        assert started(win.stem(win.program())).0.is_empty()
+        assert started("\\\\server\\share").0 == "\\\\server\\share"
+        for other in ["", "\\", "\\\\?\\C:", "winblood-missing", "https://example.test", "ms-settings:display", "win.ini"] { assert started(other).0.is_empty() }
+    } }
+}
+
+test "everyday words and programs in the list aren't commands" {
+    assert program_extension(".MSC") && program_extension(".cpl") && !program_extension(".txt")
+    provide { std.Unsafe } { provide { Desktop, win.Sys } {
+        let apps = [Target { kind: .App, name: "Registry Editor", hints: "", path: "$APPS_FOLDER{F38BF404-1D43-42F2-9305-67DE0B28FC23}\\regedit.exe" }]
+        for text in ["winver", "winver.exe", "WINVER", "ipconfig /all", "shutdown /?", "notepad a", "regedit /e", "%temp%", "control.exe", "sc.exe"] {
+            assert typed_rows(text, apps, "").1 is .Some(row) && row.title == text
+        }
+        for text in ["shutdown", "find", "print test", "where is", "notepad", "regedit", "regedit.exe", "cmd", "sc", "control"] {
+            assert typed_rows(text, apps, "").1.is_none()
+        }
+    } }
+}
+
+test "the files page applies its type choices to a typed path before limiting the list" {
+    provide { std.Unsafe } { provide { win.Sys } {
+        let system = path_rows("%windir%\\System3", 9, ["folder"])
+        assert system.len() == 1 && system[0].kind == .Folder
+        assert path_rows("%windir%\\System3", 9, ["pdf", "text"]).is_empty()
+        assert path_rows("%windir%\\win.ini", 9, ["folder"]).is_empty()
+        let file = path_rows("%windir%\\win.ini", 9)
+        assert file.len() == 1 && file[0].kind == .File
+    } }
+}
+
+test "a typed path lists what begins with it" {
+    provide { std.Unsafe } { provide { Desktop, win.Sys } {
+        let (folder, _) = typed_rows("%windir%\\System3", [], "")
+        assert folder.len() == 1 && folder[0].kind == .Folder && folder[0].title == "%windir%\\System32" && folder[0].path == "${win.windows()}\\System32"
+        distinguish(mut folder)
+        assert folder[0].location == win.file_name(win.windows())
+        let (file, _) = typed_rows("%windir%\\win.ini", [], "")
+        assert file[0].kind == .File && file[1].kind == .Run && file[0].title == "%windir%\\win.ini"
+        let partial = path_rows("%windir%\\win.in")
+        assert partial[0].title == "%windir%\\win.ini"
+        let (program, _) = typed_rows("%windir%\\explorer.exe", [], "")
+        assert program[0].kind == .Run && program[1].kind == .File
+        let (inside, _) = typed_rows("%windir%\\", [], "")
+        assert inside.len() == RESULTS && inside[1].kind == .Run && inside[0].kind == .Folder
+        assert typed_rows("%windir%\\winblood-missing", [], "").0.is_empty()
+    } }
+}
+
+test "a keyword comes before the inside of another word" {
+    let kiosk = Target { kind: .Setting, name: "Kiosk einrichten", hints: "", path: "" }
+    let keyboard = Target { kind: .App, name: "Bildschirmtastatur", hints: "Bildschirmtastatur {1AC14E77}\\osk.exe", path: "" }
+    let order = ranked([kiosk, keyboard], "osk")
+    assert order.len() == 2 && order[0].1 == 1
+}
+
+test "a date has a year unless it is this one" {
+    provide { std.Unsafe } { provide { winrt.Runtime, win.Sys, win.Ordinals } {
+        let apartment = win.Apartment.new()
+        defer apartment.close()
+        // Noon of 1 April 2024.
+        let (short, long) = (day(133564464000000000, false), day(133564464000000000, true))
+        assert !short.is_empty() && short.contains("1") && long.contains("24") && !short.contains("24") && !long.contains("\u{200E}")
+    } }
+}
+
+test "a switch takes the place of its actions unless the request says to turn it" {
+    let base = Target { kind: .Switch(.Flip(Flip { switch: 0, on: true })), name: "Animation effects", hints: "an aus on off", asks: "animationen|animations;animation effects", path: "" }
+    let actions = [base.clone(),
+        Target { kind: .Action(.Flip(Flip { switch: 0, on: true })), name: "Turn on animation effects", hints: "$TURN_ON turn", ..base.clone() },
+        Target { kind: .Action(.Flip(Flip { switch: 0, on: false })), name: "Turn off animation effects", hints: "$TURN_OFF turn", ..base.clone() }]
+    assert suggested(actions, "Animationen", false) == [0u64, 1, 2]
+    assert suggested(actions, "animations on", false) == [0u64, 1]
+    assert suggested(actions, "turn off animations", false) == [2u64]
+    assert suggested(actions, "animationen aktivieren", false) == [1u64]
+    for text in ["turn on", "animations 5", "animation film", "aktivieren"] { assert suggested(actions, text, false).is_empty() }
+}
+
+test "a request to change something is about its other words" {
+    assert subject("Farbfilter aktivieren") == "Farbfilter"
+    assert subject("turn off game mode") == "game mode"
+    assert subject("Updates öffnen") == "Updates"
+    assert subject("Textgröße erhöhen") == "Textgröße"
+    assert way(["turn", "off", "x"]) == .Some(false) && way(["turn", "x"]).is_none() && way(["on", "off"]).is_none()
+}

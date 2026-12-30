@@ -1,0 +1,182 @@
+/// WMI exposes a panel's current brightness and the discrete levels its driver accepts.
+/// Both lookup and Apply run in worker apartments. No interface crosses between them.
+namespace search
+
+shareable extern service Display {
+    fn secure(proxy: u64, auth: u32, authz: u32, name: u64, level: u32, access: u32, identity: u64, flags: u32) -> i32 = "CoSetProxyBlanket";
+    fn dimensions(array: u64) -> u32 = "SafeArrayGetDim";
+    fn width(array: u64) -> u32 = "SafeArrayGetElemsize";
+    fn last(array: u64, dimension: u32, mut index: i32) -> i32 = "SafeArrayGetUBound";
+    fn step(array: u64, @ptr index: [i32], mut value: u8) -> i32 = "SafeArrayGetElement";
+    @indirect fn connect(f: u64, locator: u64, space: u64, user: u64, password: u64, locale: u64, flags: u32, authority: u64, context: u64, mut services: u64) -> i32;
+    @indirect fn query(f: u64, services: u64, language: u64, query: u64, flags: u32, context: u64, mut items: u64) -> i32;
+    @indirect fn next(f: u64, items: u64, ms: i32, count: u32, @ptr mut out: [u64], mut got: u32) -> i32;
+    @indirect fn get(f: u64, item: u64, @ptr name: [u16], flags: i32, mut value: win.Variant, kind: u64, flavor: u64) -> i32;
+    @indirect fn put(f: u64, item: u64, @ptr name: [u16], flags: i32, mut value: win.Variant, kind: i32) -> i32;
+    @indirect fn class(f: u64, services: u64, name: u64, flags: i32, context: u64, mut item: u64, result: u64) -> i32;
+    @indirect fn method(f: u64, item: u64, @ptr name: [u16], flags: i32, mut input: u64, output: u64) -> i32;
+    @indirect fn invoke(f: u64, services: u64, path: u64, name: u64, flags: i32, context: u64, input: u64, mut output: u64, result: u64) -> i32;
+}
+
+@derive(Copy, Eq)
+struct Brightness { device: u64 = 0, level: u32 = 0 }
+
+priv const METHODS: str = "WmiMonitorBrightnessMethods"
+priv const SET: str = "WmiSetBrightness"
+
+priv fn bstr(text: [u16]) -> Option<u64> needs { win.Sys, index.Shell } {
+    let at = index.Shell.bstr(win.Sys.address(text, 0, 0))
+    if at != 0 { .Some(at) } else { .None }
+}
+
+priv fn monitors() -> Option<win.Object> needs { win.Sys, win.Ordinals, Display, Desktop, index.Shell } {
+    if win.Sys.metric(0x1000, 96) != 0 || Desktop.restricted(0x40000027) != 0 { return .None }
+    let policy = "Software\\Microsoft\\Windows\\CurrentVersion\\Policies\\System"
+    if (win.registry_flag(policy, "NoDispCPL")? ?? false) || (win.registry_flag(policy, "NoDispSettingsPage")? ?? false) { return .None }
+    let locator = win.Object { at: 0 }
+    if win.Sys.create([0x11D01D3A4590F811, 0x242E4B00AA001F89], 0, 1, [0x11CF737FDC12A687, 0x242E4B00AA004D88], mut locator.at) != 0 { return .None }
+    defer locator.release()
+    let space = bstr(win.wide("ROOT\\WMI"))?
+    defer index.Shell.free(space)
+    let wmi = win.Object { at: 0 }
+    if Display.connect(locator.method(3), locator.at, space, 0, 0, 0, 0x80, 0, 0, mut wmi.at) != 0 { return .None }
+    if Display.secure(wmi.at, 10, 0, 0, 6, 3, 0, 0) != 0 { wmi.release(); return .None }
+    .Some(wmi)
+}
+
+// Only one active panel is unambiguous. A timeout can hide a second one.
+priv fn panel(wmi: win.Object, class: str) -> Option<win.Object> needs { win.Sys, win.Ordinals, Display, index.Shell } {
+    let language = bstr(win.wide("WQL"))?
+    defer index.Shell.free(language)
+    let query = bstr(win.wide("SELECT * FROM $class WHERE Active = TRUE"))?
+    defer index.Shell.free(query)
+    let items = win.Object { at: 0 }
+    if Display.query(wmi.method(20), wmi.at, language, query, 0x130, 0, mut items.at) != 0 { return .None }
+    defer items.release()
+    let out = [0u64; 2]
+    let got = 0u32
+    let hr = Display.next(items.method(4), items.at, 300, 2, mut out, mut got)
+    if hr == 1 && got == 1 && out[0] != 0 { return .Some(win.Object { at: out[0] }) }
+    for at in out { if at != 0 { win.Object { at }.release() } }
+    .None
+}
+
+priv fn property(item: win.Object, name: str, tag: u16) -> Option<win.Variant> needs { win.Sys, Display, index.Shell } {
+    let value = win.Variant {}
+    if Display.get(item.method(4), item.at, win.wide(name), 0, mut value, 0, 0) != 0 { return .None }
+    if value.tag.to_u16() == tag { return .Some(value) }
+    let _ = index.Shell.clear_value(mut value)
+    .None
+}
+
+priv fn device(item: win.Object) -> Option<u64> needs { win.Sys, Display, index.Shell } {
+    let name = property(item, "InstanceName", 8)?
+    defer { let _ = index.Shell.clear_value(mut name) }
+    let size = index.Shell.length(name.data).to_u64()
+    if size == 0 || size > 1024 { return .None }
+    let units = [0u16; 1024]
+    let _ = win.Sys.copy_id(mut units, name.data, size * 2)
+    .Some(std.hash.xxh64(win.narrow(units), 0))
+}
+
+priv fn Brightness.read(item: win.Object) -> Option<Brightness> needs { win.Sys, Display, index.Shell } {
+    let level = property(item, "CurrentBrightness", 17)?.data.to_u8()
+    if level > 100 { return .None }
+    .Some(Brightness { device: device(item)?, level: level.to_u32() })
+}
+
+fn supported(levels: [u8], current: u32, wanted: u32, relative: bool = false) -> Option<u32> {
+    let found = false
+    let other = false
+    let nearest = current
+    let distance = 101u32
+    for level in levels {
+        let n = level.to_u32()
+        if n > 100 { return .None }
+        if n == current { found = true } else { other = true }
+        if relative && (wanted > current && n <= current || wanted < current && n >= current) { continue }
+        let delta = if n > wanted { n - wanted } else { wanted - n }
+        if delta < distance || delta == distance && n > nearest { nearest = n; distance = delta }
+    }
+    if found && other && wanted <= 100 { .Some(nearest) } else { .None }
+}
+
+priv fn steps(item: win.Object) -> Option<Vec<u8>> needs { win.Sys, Display, index.Shell } {
+    let value = property(item, "Level", 0x2011)?
+    defer { let _ = index.Shell.clear_value(mut value) }
+    let array = value.data
+    let last = 0i32
+    if array == 0 || Display.dimensions(array) != 1 || Display.width(array) != 1 ||
+        Display.last(array, 1, mut last) != 0 || last < 1 || last > 255 { return .None }
+    let levels: Vec<u8> = []
+    for i in 0..last.to_u64() + 1 {
+        let level = 0u8
+        if Display.step(array, [i.to_i32()], mut level) != 0 { return .None }
+        levels.push(level)
+    }
+    .Some(move levels)
+}
+
+priv fn parameters(wmi: win.Object, level: u32) -> Option<win.Object> needs { win.Sys, win.Ordinals, Display, index.Shell } {
+    let name = bstr(win.wide(METHODS))?
+    defer index.Shell.free(name)
+    let class = win.Object { at: 0 }
+    if Display.class(wmi.method(6), wmi.at, name, 0, 0, mut class.at, 0) != 0 { return .None }
+    defer class.release()
+    let input = win.Object { at: 0 }
+    if Display.method(class.method(19), class.at, win.wide(SET), 0, mut input.at, 0) != 0 { return .None }
+    defer input.release()
+    let args = win.Object { at: 0 }
+    if input.ask(15, 0, mut args.at) != 0 { return .None }
+    // WMI represents CIM_UINT32 as VT_I4. Zero seconds requests an immediate change.
+    let timeout = win.Variant { tag: 3 }
+    let percent = win.Variant { tag: 17, data: level.to_u64() }
+    if Display.put(args.method(5), args.at, win.wide("Timeout"), 0, mut timeout, 0) != 0 ||
+        Display.put(args.method(5), args.at, win.wide("Brightness"), 0, mut percent, 0) != 0 {
+        args.release()
+        return .None
+    }
+    .Some(args)
+}
+
+fn Brightness.current(by: i32 = 0) -> Option<Brightness> needs { win.Sys, win.Ordinals, Desktop, Display, index.Shell } {
+    let wmi = monitors()?
+    defer wmi.release()
+    let item = panel(wmi, "WmiMonitorBrightness")?
+    defer item.release()
+    let state = Brightness.read(item)?
+    state.level = supported(steps(item)?, state.level, shifted(state.level, by), by != 0)?
+    let methods = panel(wmi, METHODS)?
+    defer methods.release()
+    if device(methods)? == state.device { .Some(state) } else { .None }
+}
+
+fn Brightness.apply(target: Brightness, expected: Option<Brightness>) -> Option<(Change, Change)> needs { win.Sys, win.Ordinals, Desktop, Display, index.Shell } {
+    let wmi = monitors()?
+    defer wmi.release()
+    let methods = panel(wmi, METHODS)?
+    defer methods.release()
+    if device(methods)? != target.device { return .None }
+    let path = property(methods, "__RELPATH", 8)?
+    defer { let _ = index.Shell.clear_value(mut path) }
+    if index.Shell.length(path.data) == 0 { return .None }
+    let name = bstr(win.wide(SET))?
+    defer index.Shell.free(name)
+    let item = panel(wmi, "WmiMonitorBrightness")?
+    defer item.release()
+    let before = Brightness.read(item)?
+    if before.device != target.device || expected is .Some(after) && after != before { return .None }
+    let level = supported(steps(item)?, before.level, target.level)?
+    if level == before.level || expected.is_some() && level != target.level { return .None }
+    let args = parameters(wmi, level)?
+    defer args.release()
+    let output = win.Object { at: 0 }
+    let hr = Display.invoke(wmi.method(24), wmi.at, path.data, name, 0, 0, args.at, mut output.at, 0)
+    if output.at != 0 { output.release() }
+    if hr != 0 { return .None }
+    // Some providers have no output parameter. Confirm the new value on the same display.
+    let changed = panel(wmi, "WmiMonitorBrightness")?
+    defer changed.release()
+    let after = Brightness.read(changed)?
+    if after.device == target.device && after.level == level { .Some((.Brightness(before), .Brightness(after))) } else { .None }
+}

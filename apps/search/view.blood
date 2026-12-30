@@ -1,0 +1,546 @@
+/// The field stays just above the taskbar. Results grow up from it.
+namespace search
+
+const THUMBNAIL: u32 = 0xFFFF_FFFF
+const WIDTH: f32 = 500.0
+const FIELD: f32 = 99.0
+// How much of the typed text and the space around it is in view at most.
+const TEXT: f32 = 126.0
+const ROW: f32 = 60.0
+const CORNER: f32 = 24.0
+const BROWSE: f32 = 47.0
+// A title has room for two lines.
+const TITLE: f32 = 336.0
+const LINE: f32 = 15.6
+const FIELD_PITCH: f32 = 37.6
+
+fn workspace() -> win.Rect needs { win.Sys } {
+    let pos = win.Point { x: 0, y: 0 }
+    let _ = win.Sys.cursor(mut pos)
+    let screen = win.Sys.screen_at(win.Rect { left: pos.x, top: pos.y, right: pos.x + 1, bottom: pos.y + 1 }, 2)
+    let info = win.Screen { size: 40, all: win.NO_RECT, free: win.NO_RECT, flags: 0 }
+    if win.Sys.screen_info(screen, mut info) != 0 { info.free } else { win.NO_RECT }
+}
+
+fn Panel.answer(s: Panel) -> bool { s.selected < s.rows.len() && s.rows[s.selected].kind == .Answer }
+
+fn Panel.count(s: Panel) -> u64 {
+    if s.section() == .Files && !s.texts.explorer.is_empty() {
+        if !s.rows.is_empty() { return s.rows.len() + 1 }
+        if s.ready && !s.sent.is_empty() && !s.types.any({ t => t.selected }) { return 1 }
+    }
+    s.rows.len() + s.links()
+}
+
+fn Panel.list_top(s: Panel) -> f32 { if s.page.is_some() { 60.0 } else { 8.0 } }
+
+// A command has just one button beside its title.
+priv fn Row.room(row: Row) -> f32 { if row.kind == .Run { TITLE + 40.0 } else { TITLE } }
+
+fn Row.height(row: Row) -> f32 { if row.lines.len() > 1 { ROW + LINE } else { ROW } }
+
+// How far down a result starts. The card of the selected one moves those after it.
+priv fn Panel.result_top(s: Panel, i: u64) -> f32 {
+    let y = if i > s.selected { s.extra() } else { 0.0 }
+    for j in 0..std.num.min(i, s.rows.len()) { y += s.rows[j].height() }
+    std.f32.round(y)
+}
+
+fn Panel.top(s: Panel, i: u64) -> f32 {
+    s.result_top(i) + i.saturating_sub(s.rows.len()).to_f32() * ROW + if i >= s.rows.len() && s.links() != 0 { BROWSE } else { 0.0 }
+}
+
+fn Preview.height(card: Preview) -> f32 {
+    let more = card.fields.len().to_f32() - 1.0
+    if card.size.is_some() { 170.0 } else { 0.0 } + if more == 0.0 { 46.0 } else { 50.8 + more * FIELD_PITCH }
+}
+
+fn Panel.card(s: Panel) -> f32 { if s.answer() { 112.0 } else if s.level().is_some() { 110.0 } else if s.preview is .Some(card) { card.height() } else { 0.0 } }
+
+fn Panel.extra(s: Panel) -> f32 { if s.card() == 0.0 { 0.0 } else { s.card() + 18.0 } }
+
+fn Panel.all(s: Panel) -> f32 { s.top(s.count()) }
+
+// The links stay below the fold until somebody goes there.
+fn Panel.view(s: Panel) -> f32 { std.num.min(s.space, if s.expanded || s.links() == 0 { s.all() } else { s.result_top(s.rows.len()) }) }
+
+fn Panel.range(s: Panel, offset: f32) -> (u64, u64) {
+    let first: u64 = 0
+    while first < s.count() && s.top(first + 1) <= offset { first += 1 }
+    let end = first
+    while end < s.count() && s.top(end) < offset + s.view() { end += 1 }
+    (first, end)
+}
+
+fn contain(at: pane.Rect, w: i32, h: i32) -> pane.Rect {
+    let scale = std.num.min(at.w / w.to_f32(), at.h / h.to_f32())
+    let (width, height) = (w.to_f32() * scale, h.to_f32() * scale)
+    pane.rect(at.x + (at.w - width) / 2.0, at.y + (at.h - height) / 2.0, width, height)
+}
+
+// Work areas are desktop coordinates. Their origin can be on either side
+// of the primary display and can exclude a dock along any edge.
+fn panel_bounds(room: win.Rect, h: f32, scale: f32, sunk: i32) -> win.Rect {
+    let gap = win.px(12.0, scale)
+    let width = std.num.min(win.px(WIDTH, scale), room.right - room.left - gap * 2)
+    let height = std.num.min(win.px(h, scale), room.bottom - room.top - gap * 2)
+    if width <= 0 || height <= 0 { return win.NO_RECT }
+    let x = room.left + (room.right - room.left - width) / 2
+    let y = room.bottom - gap - height + sunk
+    win.Rect { left: x, top: y, right: x + width, bottom: y + height }
+}
+
+fn Panel.fit(mut s: Panel, w: win.Window) needs { win.Sys, winrt.Composing } {
+    let scale = w.scale()
+    let room = s.work
+    let base = s.list_top() + s.high + 19.0 + s.strip()
+    s.space = std.num.max(ROW, (room.bottom - room.top).to_f32() / scale * 0.76 - base)
+    s.scroll.fit(s.view(), s.all())
+    let h = if s.count() != 0 { base + s.view() } else if s.message().is_some() { base + 35.0 } else { s.high + 16.0 + s.strip() }
+    let bounds = panel_bounds(room, h, scale, s.sunk)
+    if bounds != win.NO_RECT && w.place() != bounds {
+        let (width, height) = (bounds.right - bounds.left, bounds.bottom - bounds.top)
+        let before = w.size()
+        let grows = before != (width, height)
+        if grows && s.glass is .Some(g) { g.fit(before, (width, height), CORNER * scale) }
+        let _ = win.Sys.place_window(w.hwnd, 0, bounds.left, bounds.top, width, height, 0x14)
+        // Until the next frame is painted, the last one stays where it was.
+        if grows { let _ = win.Sys.place_window(w.layer, 0, 0, height - before.1, 0, 0, 0x15) }
+    }
+}
+
+fn fade(w: win.Window, part: f32) needs { Desktop } { let _ = Desktop.fade(w.hwnd, 0, std.f32.round(part * 255.0).to_u8(), 2) }
+
+// Comes up like on a spring and sinks while it fades away, both as measured on the original.
+fn Panel.move_on(mut s: Panel, w: win.Window) needs { win.Sys, winrt.Composing, Desktop } {
+    let glide = s.glide ?? { return }
+    let t = (std.perf.now_ns() - glide.since).to_f32() / 1000000.0
+    if glide.from is .Some(top) {
+        let part = pane.ease(std.num.min(t / 170.0, 1.0), 0.17, 0.17, 0.0, 1.0)
+        let _ = win.Sys.place_window(w.hwnd, 0, w.place().left, top + win.px(34.0 * part, w.scale()), 0, 0, 0x15)
+        fade(w, 1.0 - part)
+        if t >= 170.0 { win.hide(w.hwnd); s.glide = .None }
+        return
+    }
+    let (turn, still) = (t * 0.021, t >= 450.0)
+    s.sunk = if still { 0 } else { win.px(56.0 * std.f32.exp(t * -0.0115) * (std.f32.cos(turn) + 0.55 * std.f32.sin(turn)), w.scale()) }
+    s.fit(w)
+    fade(w, pane.ease(std.num.min(t / 200.0, 1.0), 0.5, 1.0, 0.89, 1.0))
+    if still { s.glide = .None }
+}
+
+fn saving_power() -> bool needs { Desktop } {
+    // SystemStatusFlag is the fourth byte of SYSTEM_POWER_STATUS.
+    let status: [u32; 3] = [0; 3]
+    Desktop.power(mut status) != 0 && status[0] >> 24 == 1
+}
+
+fn Panel.dress(mut s: Panel, w: win.Window) needs { winrt.Composing, Desktop } {
+    s.theme = fluent.Theme.shell()
+    s.saving = saving_power()
+    w.dress(s.theme.dark)
+    let glass = s.glass ?? { return }
+    let accent = s.theme.accents[5] & 0xFFFFFF
+    glass.paint(if !s.theme.dark { winrt.Acrylic { color: 0xF3F3F3, light: 0.85, solid: 0xEEEEEE } }
+        // Windows offers its accent colour for Start and the taskbar only when they are dark.
+        else if win.registry_number(PERSONALIZE, "ColorPrevalence", win.USER) == 1 { winrt.Acrylic { color: accent, light: 0.96, tint: 0.8, solid: accent } }
+        else { winrt.Acrylic { color: 0x202020, light: 0.96, solid: 0x1C1C1C } }, s.saving)
+}
+
+fn Panel.show(mut s: Panel, mut p: pane.Pane<Spot>, w: win.Window) needs { win.Sys, winrt.Composing, pane.Ink, std.Unsafe } {
+    if s.notice.is_none() && p.focus == .Some(.Dismiss) { p.focus = .Some(.Input) }
+    for i in 0..s.rows.len() {
+        if s.rows[i].lines.is_empty() { s.rows[i].lines = p.lines(s.rows[i].title, fluent.BODY, s.rows[i].room(), 2) }
+    }
+    s.hint = if s.notice is .Some(notice) { p.wrap(notice.message, fluent.CAPTION, 396.0) }
+        else if s.advice is .Some(tip) && s.starting() && !s.rows.is_empty() { p.wrap(tip.text, fluent.CAPTION, 416.0) } else { [] }
+    // It grows with the lines up to six, and then scrolls to the one with the caret whenever that moves.
+    let (row, high) = s.field.wrap(mut p, w.size().0.to_f32() / w.scale() - 58.0, fluent.TYPED)
+    s.high = FIELD + std.num.clamp(std.f32.round(high) - 21.0, 0.0, 93.0)
+    s.written = high + 12.0
+    if s.field.lit > s.writing.at { s.writing.show(row, fluent.BODY_LINE, TEXT - 12.0, high) }
+    s.writing.fit(TEXT, s.written)
+    s.fit(w)
+    s.now = win.now()
+    p.frame(w, s.theme.dark, { mut p => s.draw(mut p) })
+    w.point_with(if p.hot == .Some(.Input) { 32513 } else { 32512 })
+}
+
+// How high the strip above the field is.
+priv fn Panel.strip(s: Panel) -> f32 { if s.hint.is_empty() { 0.0 } else { s.hint.len().to_f32() * 16.0 + 16.0 } }
+
+// Without results, only a page of one source says so.
+priv fn Panel.message(s: Panel) -> Option<view str> {
+    let i = s.page?
+    .Some(if !s.ready { s.texts.loading } else if s.sent.is_empty() { s.texts.pages[i].hint }
+        else if s.types.any({ t => t.selected }) { s.texts.no_match } else { s.texts.pages[i].empty })
+}
+
+// Keeps what `draw` paints from screen readers, which the original doesn't tell about it either.
+priv fn unread(mut p: pane.Pane<Spot>, draw: (mut pane.Pane<Spot>) -> ()) {
+    let reading = p.reading
+    p.reading = false
+    draw(mut p)
+    p.reading = reading
+}
+
+// A text that a screen reader finds even where nothing of it is in view.
+fn write(mut p: pane.Pane<Spot>, text: str, color: u32, at: pane.Rect, move automation_id: str = "") needs { pane.Ink } {
+    p.element(pane.Rect { h: 18.0, ..at }, win.Control { role: .Text, automation_id, name: text.clone() })
+    p.text(text, fluent.BODY, color, at)
+}
+
+priv fn Panel.draw(mut s: Panel, mut p: pane.Pane<Spot>) needs { win.Sys, pane.Ink } {
+    let c = s.theme
+    let card = pane.rect(0.0, 0.0, p.w, p.h)
+    if s.glass.is_none() { p.round(card, CORNER, c.pick(0xFFEEEEEE, 0xFF1C1C1C)) }
+    p.ring(card, CORNER, 0x66757575)
+    let input = pane.rect(8.0, p.h - s.high - 8.0, p.w - 16.0, s.high)
+    if s.page is .Some(i) { s.draw_header(mut p, i) }
+    if !s.hint.is_empty() { s.draw_strip(mut p, input) }
+    let box = pane.rect(17.0, input.y + 9.0, p.w - 34.0, s.high - 66.0)
+    let _ = p.spot(input, .Input)
+    if p.reading {
+        p.describe(.Input, win.Control { role: .Edit, automation_id: "Entry", name: s.texts.title.clone(), value: s.field.text.clone() })
+        p.bounds(.Input, box)
+    }
+    let top = s.list_top()
+    if s.count() != 0 { p.wheel(pane.rect(0.0, 0.0, p.w, input.y), .Scroller(.Thumb)) }
+    else if s.message() is .Some(message) {
+        let age = p.age(.Waiting)
+        if s.ready || age >= 83.0 { write(mut p, message, c.text_secondary(), pane.rect(24.0, top + 8.0, p.w - 48.0, 20.0), "CategoryEmptyStateMessage") }
+        else { p.later(83 - age.to_u32()) }
+    }
+    if s.count() != 0 {
+        let offset = s.scroll.place(s.now)
+        if offset != s.scroll.to { p.moves = true }
+        let viewport = pane.rect(0.0, top, p.w, s.view())
+        p.viewer(pane.rect(8.0, top, p.w - 8.0, viewport.h), win.Control { role: .List, automation_id: "ResultsList" }, { mut p =>
+            let y = top - offset
+            // A screen reader knows the results out of view too.
+            let (first, end) = if p.reading { (0u64, s.count()) } else { s.range(offset) }
+            for i in first..end {
+                if i == s.rows.len() && s.links() != 0 { write(mut p, s.texts.browse, c.text_secondary(), pane.rect(24.0, y + s.result_top(i) + 20.0, p.w - 52.0, 20.0)) }
+                let height = if i < s.rows.len() { s.result_top(i + 1) - s.result_top(i) } else { ROW } - 4.0
+                s.draw_row(mut p, i, pane.rect(12.0, y + s.top(i) + 4.0, p.w - 24.0, height))
+            }
+        }, .None, false)
+        unread(mut p, { mut p => c.scroll_bar(mut p, viewport, s.all(), offset, { part => .Scroller(part) }) })
+    }
+    c.edge(mut p, input, pane.Lit { over: false, down: false }, 16.0)
+    p.inside(input, 16.0, c.pick(0xFFFFFFFF, 0xB31E1E1E))
+    let offset = s.writing.place(s.now)
+    if offset != s.writing.to { p.moves = true }
+    let at = pane.rect(29.0, input.y + 21.0 - std.f32.round(offset), p.w - 58.0, 20.0)
+    let entering = s.active && p.focus == .Some(.Input)
+    if s.field.text.is_empty() { p.text(s.texts.hint, fluent.BODY, c.text_secondary(), at) }
+    p.within(pane.rect(at.x, input.y + 21.0, at.w, box.h - 12.0), { mut p => s.field.draw(mut p, at, fluent.TYPED, c.text(), entering, c.accent()) })
+    if s.written > TEXT {
+        p.wheel(box, .Writing(.Thumb))
+        unread(mut p, { mut p => c.scroll_bar(mut p, box.within(1.0), s.written - 2.0, offset, { part => .Writing(part) }) })
+    }
+    // Tab goes from the list to the strip above the field, then to the header and the button.
+    if !s.hint.is_empty() { let _ = p.stop(if s.notice.is_some() { Spot.Dismiss } else { .Tip(.More) }) }
+    if s.page.is_some() {
+        let _ = p.stop(.Back)
+        if !s.types.is_empty() { let _ = p.stop(.Filter) }
+    }
+    if s.selected < s.count() && !s.filtering() {
+        let (_, text) = s.button(s.selected)
+        let width = std.num.max(70.0, 2.0 * std.f32.round(p.width(text, fluent.BODY) / 2.0) + 22.0)
+        let box = pane.rect(p.w - width - 17.0, p.h - 47.0, width, 30.0)
+        let lit = p.spot(box, .Action)
+        if p.reading { p.identify(.Action, "PrimaryCommandButton", text); p.bounds(.Action, box.within(-1.0)) }
+        p.round(box, 11.0, c.turning(mut p, lit, { lit => c.accent() & if lit.down { 0xCCFFFFFF } else if lit.over { 0xE6FFFFFF } else { 0xFFFFFFFF } }))
+        c.stop(mut p, box.within(-1.0), .Action, 12.0)
+        p.text(text, fluent.BODY, c.text_on_accent(lit.down), pane.rect(box.x, box.y + 5.0, width, 20.0), .Middle)
+    }
+    let at = pane.rect(16.0, p.h - 48.0, 32.0, 32.0)
+    let id = Spot.Feedback
+    let lit = p.spot(at, id)
+    if p.reading { p.identify(id, "FeedbackCommandButton", s.texts.feedback) }
+    p.round(at, 12.0, c.turning(mut p, lit, { lit => if lit.down { c.pick(0x0F000000, 0x0BFFFFFF) } else if lit.over { c.pick(0x18000000, 0x12FFFFFF) } else { 0 } }))
+    c.stop(mut p, at, id, 12.0)
+    p.text("\u{ED15}", fluent.glyphs(18.0), c.text(), pane.rect(at.x, at.y + 7.0, at.w, 18.0), .Middle)
+    s.tip(mut p, id, s.texts.feedback)
+    if !s.choosing_tip() { let _ = p.stop(.Input) }
+    if s.choosing_tip() { s.draw_tip_buttons(mut p, input.y - s.strip() / 2.0) }
+    if s.picker.is_open() && p.focus is .Some(id) {
+        let owner = p.owner(id)
+        p.cover()
+        s.picker.draw(mut p, c, owner, { part => .Choice(part) })
+    } else if s.menu.is_open() {
+        p.cover()
+        if s.menu.items[0].choice is .Some(.Filter(_)) | .Some(.Dismiss(_)) {
+            let _ = p.spot(pane.rect(0.0, 0.0, p.w, p.h), .Popup(0, .Around), false)
+        }
+        s.menu.draw(mut p, c, { depth, part => .Popup(depth, part) }, { mut p, item, at, ink =>
+            p.text(win.narrow([item.icon.to_u16()]), fluent.glyphs(16.0), ink, at, .Middle)
+        })
+        p.identify(.Popup(0, .Back), "ContextMenuFlyout")
+    }
+}
+
+// It peeks out above the field.
+priv fn Panel.draw_strip(s: Panel, mut p: pane.Pane<Spot>, field: pane.Rect) needs { pane.Ink } {
+    let c = s.theme
+    let height = s.strip()
+    let box = pane.rect(field.x, field.y - height, field.w, field.h + height)
+    let row = pane.Rect { h: height, ..box }
+    let lit = p.spot(row, .Strip, false)
+    c.edge(mut p, box, pane.Lit { over: false, down: false }, 16.0)
+    p.inside(box, 16.0, c.control_fill(pane.Lit { over: false, down: false }))
+    let text = pane.rect(28.0, row.y + 8.0, 416.0, 16.0)
+    let (message, mark, id, automation_id, glyph, name) = if s.notice is .Some(notice) {
+        let sign = pane.rect(28.0, row.y + height / 2.0 - 6.0, 12.0, 12.0)
+        let warning = notice.key == "IndexingOff"
+        p.text("\u{F127}", fluent.glyphs(12.0), if warning { c.pick(0xFF9D5D00, 0xFFFCE100) } else { c.accent() }, sign)
+        p.text(if warning { "\u{EDB1}" } else { "\u{E625}" }, fluent.glyphs(8.0), c.text_on_accent(), sign.within(2.0))
+        text = pane.Rect { x: 48.0, w: 396.0, ..text }
+        (notice.message.clone(), 0u64, Spot.Dismiss, "Status", "\u{E711}", notice.close.clone())
+    } else if s.advice is .Some(tip) { (tip.text.clone(), tip.mark, Spot.Tip(.More), "Tip", "\u{E712}", tip.more.clone()) } else { return }
+    if p.reading { p.element(pane.Rect { h: height - 16.0, ..text }, win.Control { role: .Text, automation_id: "Composer${automation_id}Text", name: message, live: true }) }
+    let ink = if s.notice.is_some() { c.text() } else { c.text_secondary() }
+    for i in 0..s.hint.len() {
+        let line = pane.Rect { y: text.y + i.to_f32() * 16.0, ..text }
+        let start = if i == 0 { s.hint[0][0..mark] } else { "" }
+        let strong = pane.Font { size: 12.0, ..fluent.BODY_STRONG }
+        p.text(start, strong, ink, line)
+        let x = p.width(start, strong)
+        p.text(s.hint[i][start.len()..s.hint[i].len()], fluent.CAPTION, ink, pane.Rect { x: line.x + x, w: line.w - x, ..line })
+    }
+    let at = pane.rect(p.w - 44.0, row.y + height / 2.0 - 12.0, 24.0, 24.0)
+    let hot = p.spot(at, id)
+    if p.reading { p.identify(id, if s.notice.is_some() { "DismissStatusButton" } else { "MoreButton" }, name) }
+    if lit.over || hot.over || p.focus == .Some(id) || s.choosing_tip() {
+        if s.choosing_tip() { c.subtle(mut p, at, pane.Lit { over: true, down: true }) } else { c.subtle_button(mut p, at, hot) }
+        p.text(glyph, fluent.glyphs(16.0), c.text_of(hot), at.within(4.0), .Middle)
+    }
+    if p.marks(id) { c.focus(mut p, at.within(-4.0)) }
+    s.tip(mut p, id, name)
+}
+
+fn Panel.tip(s: Panel, mut p: pane.Pane<Spot>, id: Spot, text: str) needs { pane.Ink } {
+    if !s.popup() && p.explains(id) is .Some(seen) { s.theme.tip(mut p, id, seen, .Above, text) }
+}
+
+fn Row.description(row: Row, locations: Locations) -> str {
+    if row.kind == .Folder && row.used == 0 { return if row.location.is_empty() { "" } else { locations.folder.replace("{0}", row.location) } }
+    let detail = if row.prefix.is_empty() { row.modified } else { row.prefix }
+    if row.location.is_empty() { return together(detail, row.subtitle) }
+    if row.kind != .File || row.used != 0 || detail.is_empty() {
+        return together(detail, locations.folder.replace("{0}", row.location))
+    }
+    let pattern = if row.prefix.is_empty() { locations.modified } else { locations.relevance }
+    // A folder or the search term can itself contain a placeholder.
+    std.text.join([part.replace("{0}", detail) for part in pattern.split("{1}")], row.location)
+}
+
+// Some Settings pages use symbols that only ship in the Search package.
+priv fn symbol(mut letters: pane.Letters, move glyph: str, size: f32) -> (str, pane.Font) needs { pane.Ink } {
+    let regular = fluent.glyphs(size)
+    if letters.has_glyph(glyph, regular) { return (move glyph, regular) }
+    ("\u{E713}", fluent.glyphs(20.0))
+}
+
+fn row_fill(c: fluent.Theme, lit: pane.Lit) -> u32 {
+    if lit.down { c.pick(0xFFEEEEEE, 0x20FFFFFF) } else if lit.over { c.pick(0xFFF9F9F9, 0x11FFFFFF) } else { c.pick(0xFFFFFFFF, 0x15FFFFFF) }
+}
+
+// Goes around a rectangle and back to where it began, as one of the loops of a shape.
+priv fn outline(mut points: Vec<(f32, f32)>, r: pane.Rect, radius: f32) {
+    let first = points.len()
+    for (x, y, from) in [(r.x + r.w - radius, r.y + radius, -90.0f32), (r.x + r.w - radius, r.y + r.h - radius, 0.0), (r.x + radius, r.y + r.h - radius, 90.0), (r.x + radius, r.y + radius, 180.0)] {
+        for k in 0..=12 {
+            let angle = (from + k.to_f32() * 7.5) * std.f32.PI / 180.0
+            points.push((x + std.f32.cos(angle) * radius, y + std.f32.sin(angle) * radius))
+        }
+    }
+    points.push(points[first])
+}
+
+priv fn Panel.draw_row(s: Panel, mut p: pane.Pane<Spot>, i: u64, box: pane.Rect) needs { pane.Ink } {
+    let c = s.theme
+    let lit = p.spot(box, .Row(i))
+    let selected = s.selected == i && !s.filtering()
+    let within = p.hot is .Some(.Open(at) | .Menu(at) | .Place(at) | .Preview(at)) && at == i
+    // Its menu keeps the button lit.
+    let open = selected && s.row_menu()
+    let actions = selected || lit.over || within
+    let card = pane.rect(box.x + 12.0, box.y + 62.0 + if i < s.rows.len() { std.f32.round(s.rows[i].height() - ROW) } else { 0.0 }, box.w - 24.0, if selected { s.card() } else { 0.0 })
+    if actions {
+        let points: Vec<(f32, f32)> = []
+        outline(mut points, box, 12.0)
+        // The backdrop shows through the card.
+        if card.h > 0.0 { outline(mut points, card, 8.0); points.push(points[0]) }
+        p.shape(points, row_fill(c, pane.Lit { over: lit.over || within || open, ..lit }), .EvenOdd)
+        if card.h > 0.0 { p.round(card, 8.0, c.card_fill()) }
+    }
+    if selected {
+        p.round(pane.rect(box.x, box.y + 20.0, 3.0, 16.0), 1.5, c.accent())
+        c.stop(mut p, box, .Row(i), 12.0)
+    }
+    if i >= s.rows.len() { s.draw_link(mut p, i, box, lit); return }
+    let row = s.rows[i]
+    let command = row.kind is .Action(_) | .Switch(_) | .Layout(_) | .Connect(_) | .Answer || row.kind is .Tool(_) | .Verb(_) && row.subtitle.is_empty()
+    let subtitle = if command { together(row.prefix, s.texts.action) } else { row.description(s.texts.locations) }
+    if p.reading {
+        let name = if subtitle.is_empty() { row.title.clone() } else { "${row.title}, $subtitle" }
+        if row.kind is .Switch(change) { name = "$name, ${if change.turns_on() { s.texts.switched.0 } else { s.texts.switched.1 }}" }
+        p.describe(.Row(i), win.Control { role: .ListItem, name, selected, disabled: !s.ready, live: selected && s.ready })
+    }
+    let icon = pane.rect(box.x + 12.0, box.y + 16.0, 24.0, 24.0)
+    if row.picture is .Some((id, w, h)) { p.image(id, contain(icon, w, h)) } else {
+        let glyph = match row.kind { .Applied { .. } | .Told { done: true, .. } => "\u{E930}", .App | .Verb(_) | .Run => "\u{ECAA}", .Store => "\u{E719}", .Setting | .Action(_) | .Switch(_) | .Tool(_) | .Told { .. } | .Layout(_) | .Connect(_) => row.glyph.clone(), .File => "\u{E8A5}", .Folder => "\u{E8B7}", .Web | .Answer => "\u{E721}" }
+        let ink = if row.kind is .Applied { .. } | .Told { done: true, .. } { c.pick(0xFF0F7B0F, 0xFF6CCB5F) } else { c.text() }
+        let (size, x, y): (f32, f32, f32) = match row.kind {
+            .Web | .Answer => (24.0, 13.0, 13.0)
+            .Layout(.Together(_)) => (22.0, 13.0, 12.0)
+            _ => (if glyph == "\u{E790}" { 22.0 } else if glyph == "\u{F5B4}" { 25.0 } else { 20.0 }, 12.0, 12.0)
+        }
+        let (icon_text, font) = if row.kind is .Setting | .Action(_) | .Switch(_) { symbol(mut p.letters, move glyph, size) } else { (move glyph, fluent.glyphs(size)) }
+        p.text(icon_text, font, ink, pane.rect(icon.x + x - 15.0, icon.y + y - font.size / 2.0, 30.0, font.size), .Middle)
+    }
+    let previews = row.kind == .File && s.page.is_none() && !s.sent.is_empty() && (lit.over || within || p.focus is .Some(.Row(at) | .Open(at) | .Menu(at) | .Place(at) | .Preview(at)) && at == i)
+    let width = row.room() - if previews { 40.0 } else { 0.0 }
+    let lines = if previews { p.lines(row.title, fluent.BODY, width, row.lines.len()) } else { row.lines.clone() }
+    for j in 0..lines.len() { p.text(lines[j], fluent.BODY, c.text(), pane.rect(box.x + 48.0, box.y + 8.0 + j.to_f32() * 19.0, width, 20.0)) }
+    let below = box.y + if row.lines.len() > 1 { 47.0 } else { 29.0 }
+    if command {
+        let offset = 0.0f32
+        if !row.prefix.is_empty() {
+            let prefix = "${row.prefix} •"
+            p.text(prefix, fluent.BODY, c.text_secondary(), pane.rect(box.x + 48.0, below, width, 20.0))
+            offset = p.width(prefix, fluent.BODY) + 5.0
+        }
+        let badge = pane.rect(box.x + 48.0 + offset, below + 4.0, 12.0, 12.0)
+        // The icons of older Windows only have the other bolt.
+        let bolt = if p.letters.has_glyph("\u{E67B}", fluent.glyphs(12.0)) { "\u{E67B}" } else { "\u{E945}" }
+        p.text(bolt, fluent.glyphs(12.0), c.accent_text(), badge)
+        p.text(s.texts.action, fluent.BODY, c.accent_text(), pane.rect(badge.x + 16.0, below, width - 16.0 - offset, 20.0))
+    } else {
+        p.text(subtitle, fluent.BODY, c.text_secondary(), pane.rect(box.x + 48.0, below, width, 20.0))
+    }
+    if !row.location.is_empty() { s.tip(mut p, .Row(i), row.path) }
+    else if !row.lines.is_empty() && p.width(row.lines[row.lines.len() - 1], fluent.BODY) > width { s.tip(mut p, .Row(i), row.title) }
+    if selected && row.kind == .Answer { s.draw_answer(mut p, card, row) }
+    else if selected && row.level() is .Some(level) {
+        let at = card
+        let _ = p.spot(at, .Level)
+        if p.reading { p.describe(.Level, win.Control { role: .Group, name: row.subtitle.clone() }) }
+        p.text(row.subtitle, fluent.BODY, c.text_secondary(), pane.rect(at.x + 24.0, at.y + 25.0, at.w - 48.0, 20.0))
+        let track = pane.rect(at.x + 24.0, at.y + 52.0, at.w - 48.0, 32.0)
+        p.wheel(track, .Track)
+        p.grip(track)
+        let percent = std.f32.round(level * 100.0)
+        c.slider(mut p, track, level, .Track, .Thumb, "${percent.to_u32()}")
+        if p.reading {
+            let range = win.Range { value: percent.to_f64(), max: 100.0, small: 1.0, large: 10.0, inset: 9.0 }
+            let automation_id = if row.kind is .Action(.Brightness(_)) { "BrightnessSlider" } else { "VolumeSlider" }
+            p.describe(.Track, win.Control { role: .Slider, automation_id, name: row.subtitle.clone(), range })
+        }
+    } else if selected && s.preview is .Some(preview) { s.draw_preview(mut p, card, preview) }
+    let room = 84.0f32
+    if row.kind is .Switch(change) {
+        let on = !change.turns_on()
+        let width = std.f32.ceil(std.num.max(p.width(s.texts.on, fluent.BODY), p.width(s.texts.off, fluent.BODY)))
+        let x = box.x + box.w - 56.0
+        p.text(if on { s.texts.on } else { s.texts.off }, fluent.BODY, c.text(), pane.rect(x - 12.0 - width, box.y + 19.0, width + 1.0, 20.0))
+        unread(mut p, { mut p => c.toggle(mut p, x, box.y + 18.0, .Open(i), on, "") })
+        room = width + 112.0
+    }
+    if actions {
+        let (symbol, text) = s.button(i)
+        let buttons: Vec<(f32, Spot, str, str)> = [(room, Spot.Menu(i), "\u{E712}", s.texts.actions.clone()), (44.0, .Open(i), win.narrow([symbol.to_u16()]), text)]
+        if row.kind == .Run { buttons[0].0 = 44.0 }
+        if row.kind is .Run | .Switch(_) { buttons.truncate(1) }
+        let shown = selected && s.previews
+        if previews { buttons.insert(0, (124.0, .Preview(i), if shown { "\u{E70E}" } else { "\u{E70D}" }, if shown { s.texts.conceal.clone() } else { s.texts.preview.clone() })) ?? {} }
+        for (x, spot, icon, tip) in buttons {
+            let at = pane.rect(box.x + box.w - x, box.y + 12.0, 32.0, 32.0)
+            let hot = p.spot(at, spot)
+            if open && spot == .Menu(i) { hot.over = true }
+            if p.reading {
+                let id = if spot == .Menu(i) { "MoreActionsButton" } else if spot == .Preview(i) { "PreviewButton" } else { "ActionButton" }
+                let shortcut = if spot == .Menu(i) { "Shift+F10" } else if spot == .Preview(i) { "Alt+P" } else { "Enter" }
+                p.describe(spot, win.Control { automation_id: id, name: tip.clone(), shortcut, disabled: !s.ready, expandable: spot == .Preview(i), expanded: shown })
+            }
+            p.round(at, 8.0, c.turning(mut p, hot, { lit => if lit.down { c.pressed() } else if lit.over { c.hover() } else { 0 } }))
+            p.text(icon, fluent.glyphs(16.0), c.text_of(hot), at.within(8.0), .Middle)
+            if selected { c.stop(mut p, at, spot, 8.0) }
+            s.tip(mut p, spot, tip)
+        }
+    }
+}
+
+priv fn Panel.draw_preview(s: Panel, mut p: pane.Pane<Spot>, at: pane.Rect, card: Preview) needs { pane.Ink } {
+    let c = s.theme
+    let y = at.y + 12.0
+    p.element(pane.rect(at.x - 12.0, at.y - 6.0, at.w + 24.0, at.h + 17.0), win.Control { role: .Custom, automation_id: "AdaptiveCardPresenter" })
+    if card.size is .Some((w, h)) {
+        let picture = contain(pane.rect(at.x + 8.0, y, at.w - 16.0, 150.0), w, h)
+        p.image(THUMBNAIL, picture)
+        p.element(picture, win.Control { role: .Image })
+        y += 170.0
+    }
+    let right = at.x + at.w - 25.0
+    for i in 0..card.fields.len() {
+        let (key, value) = card.fields[i]
+        if i > 0 { p.fill(pane.rect(at.x + 12.0, y - 10.1, at.w - 24.0, 1.0), c.divider()) }
+        write(mut p, key, c.text_secondary(), pane.rect(at.x + 24.0, y, std.num.min(180.0, std.f32.ceil(p.width(key, fluent.BODY))), 20.0))
+        // The original measures its texts a little shorter than it draws them.
+        let width = std.f32.ceil(p.width(value, fluent.BODY)) - 2.0
+        if i == 0 {
+            // The folder is a link.
+            let (link, id) = (pane.rect(right - width - 8.0, y, width + 8.0, 21.0), Spot.Place(s.selected))
+            let lit = p.spot(link, id)
+            c.subtle_button(mut p, link, lit)
+            p.text(value, fluent.BODY, c.text(), pane.rect(link.x + 4.0, y + 1.0, width + 2.0, 20.0))
+            if p.reading { p.describe(id, win.Control { name: value.clone() }) }
+            c.stop(mut p, link, id)
+            s.tip(mut p, id, card.place)
+        } else {
+            width = std.num.min(width, right - at.x - 204.0)
+            write(mut p, value, c.text(), pane.rect(right - width, y, width + 2.0, 20.0))
+        }
+        y += if i == 0 { 40.6 } else { FIELD_PITCH }
+    }
+}
+
+priv fn Panel.draw_answer(s: Panel, mut p: pane.Pane<Spot>, at: pane.Rect, answer: Row) needs { pane.Ink } {
+    let c = s.theme
+    let mid = at.x + at.w / 2.0
+    p.round(pane.rect(mid, at.y + 8.0, at.w / 2.0 - 8.0, 96.0), 8.0, c.pick(0xFFFFFFFF, 0x16FFFFFF))
+    let room = at.w / 2.0 - 40.0
+    let offset: f32 = if answer.units.is_some() { 8.0 } else { 0.0 }
+    for side in 0..2u64 {
+        if answer.units is .Some(units) {
+            let name = units.names[units.sides[side]]
+            let width = std.num.min(room - 20.0, std.f32.round(p.width(name, fluent.BODY)))
+            let left = if side == 0 { at.x } else { mid }
+            let button = pane.rect(left + 16.0, at.y + 12.0, width + if side == 0 { 28.0 } else { 31.0 }, 32.0)
+            let lit = p.spot(button, .Unit(side))
+            if p.reading { p.describe(.Unit(side), win.Control { role: .ComboBox, name: name.clone(), value: name.clone() }) }
+            c.subtle_button(mut p, button, lit)
+            p.text(name, fluent.BODY, c.text_of(lit), pane.rect(button.x + 8.0, button.y + 6.0, width + 1.0, 20.0))
+            c.drop_sign(mut p, button.x + button.w - 12.0, button.y + 16.0, lit)
+            c.stop(mut p, button, .Unit(side), 4.0)
+        }
+        let x = if side == 0 { at.x + 14.0 } else { mid + 16.0 }
+        let value = if side == 0 { answer.subtitle } else { answer.path }
+        if p.reading { p.element(pane.rect(x, at.y + 32.0 + offset, room, 48.0), win.Control { role: .Text, name: value.clone() }) }
+        let font = pane.Font { face: 1, size: 28.0 }
+        let length = p.width(value, font)
+        if length > room { font.size = std.num.max(18.0, std.f32.floor(28.0 * room / length)) }
+        let y = at.y + 56.0 + offset - font.line_height(p.scale) / 2.0
+        if length > room && p.width(value, font) > room {
+            let at_byte = std.text.floor_char_boundary(value, value.len() / 2)
+            p.text(value[0..at_byte], font, c.text(), pane.rect(x, y - 12.0, room, 24.0), .Middle)
+            p.text(value[at_byte..value.len()], font, c.text(), pane.rect(x, y + 12.0, room, 24.0), .Middle)
+        } else { p.text(value, font, c.text(), pane.rect(x, y, room, 36.0), .Middle) }
+    }
+    let sign = pane.rect(mid - 14.0, at.y + if answer.units.is_some() { 54.0 } else { 42.0 }, 28.0, 28.0)
+    p.ring(sign, 4.0, c.card_line())
+    p.inside(sign, 4.0, c.pick(0xFFFFFFFF, 0xFF3B3B3B))
+    for dy in [12.0f32, 15.0] { p.fill(pane.rect(mid - 6.0, sign.y + dy, 12.0, 1.0), c.text()) }
+}

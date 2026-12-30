@@ -1,0 +1,274 @@
+/// The Settings app describes its own searchable pages, including synonyms and icons.
+namespace search
+
+// Direct navigation to a hidden page takes the user to Settings Home.
+// The installed search catalog still contains all of those pages.
+struct SettingPages { blocked: bool = false, rules: Vec<(bool, Vec<str>)> = [] }
+
+fn SettingPages.read() -> SettingPages needs { win.Sys, Desktop } {
+    if Desktop.restricted(0x40000027) != 0 { return SettingPages { blocked: true } }
+    let key = "Software\\Microsoft\\Windows\\CurrentVersion\\Policies\\Explorer"
+    let pages = SettingPages {}
+    for root in [win.USER, win.MACHINE] { pages.restrict(win.registry_text(key, "SettingsPageVisibility", root, 2)) }
+    pages
+}
+
+fn SettingPages.restrict(mut s: SettingPages, value: str) {
+    let rule = value.trim().lower()
+    let only = rule.starts_with("showonly:")
+    if !only && !rule.starts_with("hide:") { return }
+    let start = if only { 9u64 } else { 5u64 }
+    let list = rule[start..rule.len()].clone()
+    s.rules.push((only, [id.trim().clone() for id in std.text.split_views(list, ";")]))
+}
+
+fn SettingPages.includes(s: SettingPages, path: str) -> bool {
+    if s.blocked { return false }
+    let prefix = "ms-settings:"
+    if s.rules.is_empty() || !path.starts_with(prefix) { return true }
+    let page = path[prefix.len()..path.len()].lower()
+    for (only, names) in s.rules { if names.contains(page) != only { return false } }
+    true
+}
+
+priv const BLUETOOTH: u32 = 1
+priv const WIFI: u32 = 2
+priv const MOBILE: u32 = 4
+priv const TOUCHPAD: u32 = 8
+priv const TOUCH: u32 = 16
+priv const SENSOR: u32 = 32
+priv const BATTERY: u32 = 64
+
+// The hardware that some of Settings is for, any of it, by the first part that fits of the ids of a page and what is on it.
+priv const PARTS: [(str, u32); 20] = [
+    ("NetworkWiFi", WIFI), ("NetworkMobileHotspot", WIFI), ("NetworkMobileBroadband", MOBILE)
+    ("NetworkAirplaneMode", BLUETOOTH | WIFI | MOBILE), ("PrivacyRadios", BLUETOOTH | WIFI | MOBILE)
+    ("Bluetooth", BLUETOOTH), ("RadialController", BLUETOOTH)
+    ("DevicesTouchpad", TOUCHPAD), ("TrackpadGestures", TOUCHPAD), ("DevicesTouch", TOUCH), ("IsTouchGestures", TOUCH)
+    ("PrivacyMotionData", SENSOR), ("HumanPresence", SENSOR)
+    ("OnBattery", BATTERY), ("VideoBattery", BATTERY), ("BatteryCapacity", BATTERY), ("BatteryPercentage", BATTERY), ("SmartCharging", BATTERY), ("_Lid_", BATTERY), ("_DC", BATTERY)
+]
+
+priv fn present(kind: [u64]) -> bool needs { Desktop } {
+    let n = 0u32
+    Desktop.devices(mut n, kind, 0, 0) != 0 || n > 1
+}
+
+// What of that the PC has, even if it is off.
+priv fn hardware() -> u32 needs { win.Sys, Desktop } {
+    let found = 0u32
+    if present([0x4FDAB3440850302A, 0xF0468D6B5790E99B]) { found |= BLUETOOTH }
+    if present([0x48339B7ABA1BB692, 0xE2E734D15E521E9A]) { found |= SENSOR }
+    if present([0x11D078A472631E54, 0x2AB3B700AA00F7BC]) { found |= BATTERY }
+    if win.Sys.metric(95, 96) > 0 { found |= TOUCH }
+    // Before version 24H2 Windows doesn't say. The lowest bits are for a touchpad and for an old one.
+    let touchpad: [u32; 11] = [0; 11]
+    touchpad[0] = 1
+    if win.Sys.setting(0xAE, 44, mut touchpad, 0) == 0 || touchpad[3] & 3 != 0 { found |= TOUCHPAD }
+    let list: Vec<u64> = Vec.filled(8192, 0u64)
+    let bytes: u32 = 65536
+    if Desktop.adapters(0, 0x2F, 0, mut list, mut bytes) != 0 { return found | WIFI | MOBILE }
+    let base = win.Sys.read(mut list, 0, 0)
+    let next = base
+    while next != 0 {
+        let a = (next - base) / 8
+        next = list[a + 1]
+        match list[a + 12] >> 32 { 71 => found |= WIFI, 243 | 244 => found |= MOBILE, _ => {} }
+    }
+    found
+}
+
+/// Settings hides what is for hardware that isn't there.
+fn Target.reachable(t: Target, mut found: Option<u32>) -> bool needs { win.Sys, Desktop } {
+    if !t.path.starts_with("ms-settings:") { return true }
+    // The Devices page is useful without a radio even where its title
+    // mentions Bluetooth. Only a hardware-specific control needs one.
+    let needs = for (id, parts) in PARTS { if t.place.contains(id) { break parts } } else { return true }
+    if found.is_none() { found = .Some(hardware()) }
+    (found ?? 0) & needs != 0
+}
+
+@derive(Copy, Eq)
+enum Setting { Other, Brightness, PointerSize }
+
+// Match the subject as well as the verb so "decrease" can't pick it.
+fn pointer_command(text: str) -> bool {
+    if text.len() > 256 || !["mouse pointer", "mouse cursor", "mauszeiger", "mauscursor"].any({ name => text.contains(name) }) { return false }
+    let words = text.split(" ")
+    let size = "size bigger smaller larger increase decrease mauszeigergröße mauscursorgröße größe größer kleiner vergrößern verkleinern erhöhen verringern".split(" ")
+    let terms = "the my mouse pointer cursor set change adjust make mauszeiger mauscursor den die ändern einstellen machen".split(" ")
+    words.any({ word => size.contains(word) }) && words.all({ word => word.is_empty() || size.contains(word) || terms.contains(word) })
+}
+
+priv fn value(item: str, tag: str) -> str {
+    let at = (item.find("<$tag>") ?? { return "" }) + tag.len() + 2
+    let end = std.bytes.find_byte(item, at, item.len(), '<')
+    item[at..end].trim().clone()
+}
+
+// "@{windows?ms-resource://…}" with the file of the texts already open.
+priv fn translated(pri: win.Pri, item: str, tag: str) -> str needs { win.Sys, win.Ordinals } {
+    let source = value(item, tag)
+    let at = source.find("?ms-resource:") ?? { return "" }
+    if !source.ends_with("}") { "" } else { pri.text(source[at + 1..source.len() - 1]).trim().clone() }
+}
+
+// Policy ids are the ms-settings names for the page and its subpages.
+// Some pages omit them, or put a subpage first.
+fn destination(page: str, group: str, ids: str) -> str {
+    match group {
+        "SettingsGroupDevicesBluetoothRadioToggle" => return "ms-settings:bluetooth"
+        "SettingsGroupDisplayNightLightSettings" => return "ms-settings:nightlight"
+        "SettingsGroupOtherSoundOptions2" => return "ms-settings:apps-volume"
+        "SettingsGroupEnergyRecommendationsNav" => return "ms-settings:energyrecommendations"
+        "SettingsPageStorageSenseAutomaticallyManageStorage" => return "ms-settings:storagepolicies"
+        _ => {}
+    }
+    let route = match page {
+        "SettingsPageGroupNetwork" => "network"
+        "SettingsPageGroupPrivacy" => "privacy"
+        "SettingsPagePCSystemBluetooth" => "bluetooth"
+        "SettingsPageDevices" | "SettingsPagePCSystemDevices" => "connecteddevices"
+        "SettingsPageAudio" => "sound"
+        "SettingsPagePowerAndBattery" => "powersleep"
+        "SettingsPageStorageSenseStorageOverview" => "storagesense"
+        "SettingsPageSearchIndex" | "SettingsPageRationalizedSearchSettings" => "search"
+        "SettingsPageTimeRegionKeyboard" | "SettingsPageTimeRegionSpelling" => "typing"
+        "SettingsPageTimeRegionLanguage" => "regionlanguage"
+        "SettingsPageOtherUsers" | "SettingsPageAccountsUsers" => "otherusers"
+        "SettingsPagePasskeysManagement" => "savedpasskeys"
+        "SettingsPageNetworkWorkplace" => "workplace"
+        "SettingsPageFlights" => "windowsinsider"
+        "SettingsPageAccountsSync" | "SettingsPageRestoreOneBackup" => "backup"
+        "SettingsPagePCSystemDisplayRemote" => "display"
+        "SettingsPageAdvancedSystemSettings" => "about"
+        "SettingsPageAIComponents" | "SettingsPagePrivacySystemAIModels" | "SettingsPagePersonalizeCopilot" | "SettingsPageA9" | "SettingsPageC2D" => return ""
+        _ => ids[0..ids.find(";") ?? ids.len()].clone()
+    }
+    if route.is_empty() { return "" }
+    for i in 0..route.len() {
+        let c = route.byte(i)
+        if !std.text.is_ascii_alnum(c) && c != '-' { return "" }
+    }
+    "ms-settings:$route"
+}
+
+fn phone_link() -> bool needs { win.Sys } {
+    win.association("ms-phone", 21, 0x1400) == "Microsoft.YourPhone_8wekyb3d8bbwe!App"
+}
+
+// "@shell32.dll,-24202" or, for keywords, "@@shell32.dll,-25070@shell32.dll,-25220".
+priv fn classic(source: str) -> str needs { win.Sys } {
+    let texts = ""
+    for part in std.text.split_views(source, "@") {
+        let text = [0u16; 2048]
+        if part.len() > 0 && win.Sys.load_indirect(win.wide("@$part"), mut text, 2048, 0) == 0 { texts = if texts.is_empty() { win.narrow(text) } else { "$texts;${win.narrow(text)}" } }
+    }
+    texts.trim().clone()
+}
+
+// Windows chooses between two wordings by what of it is switched on. These are, and nothing tells it from outside.
+priv const ON: [str; 5] = ["KeywordsCleanupOffRemoveActionWordsOff", "SettingsL3SearchOffRemoveActionWordsOff", "ScreenTintOnRemoveActionWordsOff", "L1_Privacy_Settings_Redesign", "NarratorScripting2"]
+
+priv fn worded(item: str) -> bool {
+    let feature = item[0..std.bytes.find_byte(item, 0, item.len(), '>')]
+    let include = feature.contains("IncludeWithFeature")
+    for name in ON { if feature.contains("\"$name\"") { return include } }
+    !include
+}
+
+// The programs behind tasks that the Control Panel's own folder lacks. "shcond://v1#RegvalExists;0;Regkey;HKEY_LOCAL_MACHINE\…;Regval;…"
+priv fn task_program(item: str) -> Option<str> needs { win.Sys } {
+    let link = value(item, "DeepLink")
+    if !link.starts_with("%windir%\\") || !link.ends_with(".exe") { return .None }
+    let condition = value(item, "Condition")
+    if !condition.is_empty() {
+        let parts = condition.split(";")
+        let machine = "HKEY_LOCAL_MACHINE\\"
+        if parts.len() != 6 || !parts[0].ends_with("#RegvalExists") || !parts[3].starts_with(machine) { return .None }
+        if win.registry_text(parts[3][machine.len()..parts[3].len()], parts[5], win.MACHINE).is_empty() { return .None }
+    }
+    .Some("${win.windows()}${link[8..link.len()]}")
+}
+
+// The pages of the app Windows Security.
+priv fn security(xml: str) -> Vec<Target> needs { win.Sys, win.Ordinals } {
+    let app = win.Package.find("Microsoft.SecHealthUI_8wekyb3d8bbwe") ?? { return [] }
+    let pri = win.Pri.open("${app.path}\\resources.pri") ?? { return [] }
+    defer pri.close()
+    let pages: Vec<Target> = []
+    for item in std.text.split_views(xml, "<SearchableContent") {
+        if !value(item, "Filename").starts_with("Defender_") { continue }
+        let name = translated(pri, item, "Description")
+        if name.is_empty() { continue }
+        let page = value(item, "DeepLink")
+        let path = "windowsdefender://${if page == "None" { "" } else { page }}"
+        pages.push(Target { kind: .Setting, path, hints: ";$name;${translated(pri, item, "HighKeywords")};".lower(), name, glyph: value(item, "Glyph"), child: !value(item, "SettingsEnvironmentID").is_empty() })
+    }
+    pages
+}
+
+// What an action that only opens a page is called there.
+priv fn plan(key: str) -> str needs { win.Sys } { catalogue("settings_plans/$key/display_name") }
+
+// The pages and controls of Settings, and the Control Panel tasks that Windows lists with them, by name with their hints.
+fn settings() -> Vec<Target> needs { win.Sys, win.Ordinals, Desktop } {
+    let pages: Vec<Target> = []
+    let tasks = win.Words.new()
+    let scores = priorities("settings")
+    let pri = win.Pri.system("Windows.UI.SettingsAppThreshold") ?? { return control_panel(tasks, scores) }
+    defer pri.close()
+    let root = "${win.windows()}\\ImmersiveControlPanel\\Settings"
+    let remote = win.Sys.metric(0x1000, 96) != 0
+    let seen = win.Names.new()
+    let panel = label("Label_ControlPanel")
+    let files = win.Directory.open(root, "AllSystemSettings_*.xml") ?? { return control_panel(tasks, scores) }
+    defer files.close()
+    while files.next() is .Some(file) {
+        let xml = win.file_text("$root\\${file.name}", 8 * 1024 * 1024) ?? { continue }
+        if !xml.contains("<PolicyIds>") { continue }
+        for item in std.text.split_views(xml, "<SearchableContent") {
+            if !worded(item) { continue }
+            let filename = value(item, "Filename")
+            let priority = (scores.get(filename.lower()) ?? 0).to_i32()
+            if filename.lower().starts_with("classic_") {
+                let name = classic(value(item, "Description"))
+                let hints = ";$name;${classic(value(item, "Keywords"))};".lower()
+                if task_program(item) is .Some(path) { pages.push(Target { kind: .Setting, name, path, hints, priority, child: true, label: panel.clone(), glyph: "\u{E713}" }); continue }
+                if priority > 0 { scores.insert(name.lower(), priority.to_u64()) }
+                tasks.insert(name.lower(), hints)
+                continue
+            }
+            let group = value(item, "GroupID")
+            let page = value(item, "PageID")
+            let path = destination(if page.is_empty() { value(item, "PageGroupID") } else { page }, group, value(item, "PolicyIds"))
+            if path == "" || remote && page is "SettingsPagePCSystemDisplay" | "SettingsPagePowerAndBattery" { continue }
+            if path == "ms-settings:mobile-devices" && !phone_link() && win.association("ms-crossdevice-settings", 21, 0x1400).is_empty() { continue }
+            let name = translated(pri, item, "Description")
+            if name == "" || !seen.add(name.lower()) { continue }
+            let plans = match filename {
+                "AAA_SettingsPageAppsDefaults" => "${plan("set-default-browser")};${plan("set-default-pdf-viewer")}"
+                "AAA_SettingsPageBackground" => plan("change-wallpaper")
+                "AAA_SettingsPageGroupNetwork" => plan("check-internet-connection")
+                _ => ""
+            }
+            // Between semicolons, so that a whole keyword can be found.
+            let asks = ";${translated(pri, item, "HighKeywords")};$plans;".lower()
+            let hints = ";$name;${name.replace("-", "")}$asks${translated(pri, item, "Keywords")};".lower()
+            let glyph = if path == VPN_PAGE { "\u{F5B4}" } else { value(item, "Glyph") }
+            let setting = match group {
+                "SettingsGroupDisplayBrightnessSliders" => Setting.Brightness
+                "SettingsGroupEaseOfAccessMouseCursorSize" => Setting.PointerSize
+                _ => Setting.Other
+            }
+            let part = value(item, "SettingID")
+            let place = if !part.is_empty() { "$page&target=$part" } else if !group.is_empty() { "$page&target=$group" } else { page.clone() }
+            pages.push(Target { kind: .Setting, name, path, place, hints, asks, priority, glyph, child: !group.is_empty(), setting })
+        }
+        pages.append_move(security(xml))
+        break
+    }
+    pages.append_move(control_panel(tasks, scores))
+    synonyms(mut pages, "settings")
+    pages
+}

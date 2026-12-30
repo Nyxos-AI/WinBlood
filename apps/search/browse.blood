@@ -1,0 +1,229 @@
+/// Past the last matches, Search offers a page of results from each source.
+namespace search
+
+@derive(Copy, Eq)
+enum Section { All, Files, Actions, Settings, Apps, Web }
+
+struct Page { section: Section, title: str, glyph: str, hint: str, empty: str }
+
+// Windows Search policy can also restrict the web just on metered networks.
+fn web_results() -> bool needs { win.Sys, Desktop } {
+    let path = "Software\\Policies\\Microsoft\\Windows\\Windows Search"
+    let allowed = win.registry_flag(path, "ConnectedSearchUseWeb", win.MACHINE) ?? { return false }
+    let off = win.registry_flag(path, "DisableWebSearch", win.MACHINE) ?? { return false }
+    if !(allowed ?? true) || (off ?? false) { return false }
+    let metered = win.registry_flag(path, "ConnectedSearchUseWebOverMeteredConnections", win.MACHINE) ?? { return false }
+    if metered ?? true { return true }
+    let hint: [u32; 3] = [0; 3]
+    Desktop.connection(mut hint) == 0 && hint[1] == 1 && hint[2] & 0xFFFFFF == 0
+}
+
+fn pages(web: bool) -> Vec<Page> needs { win.Sys } {
+    let list: Vec<Page> = []
+    let hint = label("MoreResultsCategory_EmptyQuery")
+    let empty = label("MoreResultsCategory_NoResults")
+    for (section, name, glyph) in [
+        (Section.Files, "FilesAndFolders", "\u{E8B7}"),
+        (.Settings, "WindowsSettings", "\u{E713}"),
+        (.Actions, "Actions", "\u{E945}"),
+        (.Apps, "AppsAndStore", "\u{ECAA}"),
+        (.Web, "Web", "\u{E721}")
+    ] {
+        if section == .Web && !web { continue }
+        let title = label("MoreResultsCategory_$name")
+        list.push(Page { section, glyph: glyph.clone(), hint: hint.replace("{0}", title), empty: empty.replace("{0}", title), title })
+    }
+    list
+}
+
+fn Panel.sources(mut s: Panel) needs { win.Sys, Desktop } {
+    let web = web_results()
+    if web && s.section() == .Web && s.rows.len() > 1 && !suggestions_allowed() {
+        s.menu.close()
+        s.rows.truncate(1)
+        s.reset()
+    }
+    if s.texts.pages.any({ p => p.section == .Web }) == web { return }
+    if s.section() == .Web { s.page = .None }
+    s.return_to = .None
+    s.texts.pages = pages(web)
+    if s.page.is_none() && !s.settled { s.menu.close(); s.reload() }
+}
+
+fn Panel.section(s: Panel) -> Section { if s.page is .Some(i) { s.texts.pages[i].section } else { .All } }
+
+fn Panel.links(s: Panel) -> u64 { if s.page.is_none() && !s.rows.is_empty() { s.offers.len() } else { 0 } }
+
+fn Panel.go(mut s: Panel, page: Option<u64>) {
+    s.return_to = if page.is_none() { s.page } else { .None }
+    s.types.clear()
+    s.page = page
+    s.reload()
+}
+
+fn Panel.reload(mut s: Panel) {
+    s.settled = false
+    s.rows.clear()
+    s.ready = false
+    s.refresh = true
+    s.reset()
+}
+
+fn Panel.reset(mut s: Panel) {
+    s.waiting = .None
+    s.notice = .None
+    s.picker.close()
+    s.selected = if s.page.is_some() || s.sent.is_empty() { NONE } else { 0 }
+    s.previews = s.page.is_none() && !s.sent.is_empty()
+    s.preview = .None
+    s.scroll = fluent.Scroll {}
+    s.expanded = false
+}
+
+fn Panel.draw_header(s: Panel, mut p: pane.Pane<Spot>, page: u64) needs { pane.Ink } {
+    let c = s.theme
+    let at = pane.rect(20.0, 16.0, 32.0, 32.0)
+    let lit = p.spot(at, .Back)
+    if p.reading { p.identify(.Back, "NavigationBackButton", s.texts.back) }
+    p.round(at, 4.0, c.turning(mut p, lit, { lit => if lit.over { c.control_fill(lit) } else { 0 } }))
+    p.text("\u{E72B}", fluent.glyphs(16.0), c.text_of(lit), pane.rect(at.x, 24.0, at.w, 16.0), .Middle)
+    if p.marks(.Back) { c.focus(mut p, at) }
+    s.tip(mut p, .Back, s.texts.back)
+    let end = p.w - 20.0
+    if !s.types.is_empty() {
+        let title = s.texts.all.clone()
+        let n: u64 = 0
+        for t in s.types {
+            if t.selected { n += 1; title = t.title.clone() }
+        }
+        if n > 1 { title = s.texts.several.replace("{0}", "$n") }
+        let width = std.num.min(p.w * 0.5, std.f32.ceil(p.width(title, fluent.BODY)) + 36.0)
+        let button = pane.rect(end - width, 16.0, width, 32.0)
+        let hot = p.spot(button, .Filter)
+        if p.reading {
+            p.describe(.Filter, win.Control { role: .ComboBox, automation_id: "NavigationFilter", name: s.texts.filter.clone(), value: title.clone(), expanded: s.filtering() })
+        }
+        p.round(button, 4.0, c.turning(mut p, hot, { lit => if lit.over { c.control_fill(lit) } else { 0 } }))
+        p.text(title, fluent.BODY, c.text_of(hot), pane.rect(button.x + 10.0, 22.0, width - 36.0, 20.0))
+        p.text("\u{E70D}", fluent.glyphs(10.0), c.text_of(hot), pane.rect(end - 20.0, 27.0, 10.0, 10.0), .Middle)
+        if p.marks(.Filter) { c.focus(mut p, button) }
+        s.tip(mut p, .Filter, s.texts.filter)
+        end = button.x
+    }
+    let title = pane.rect(60.0, 22.0, end - 60.0, 18.0)
+    p.text(s.texts.pages[page].title, fluent.BODY_STRONG, c.text(), pane.Rect { w: title.w - 8.0, h: 20.0, ..title })
+    p.element(title, win.Control { role: .Text, automation_id: "NavigationTitleText", name: s.texts.pages[page].title.clone() })
+}
+
+fn Panel.draw_link(s: Panel, mut p: pane.Pane<Spot>, i: u64, box: pane.Rect, lit: pane.Lit) needs { pane.Ink } {
+    let files = s.section() == .Files
+    let page = s.texts.pages[if files { s.page ?? { return } } else { s.offers[i - s.rows.len()] }]
+    let title = if files { s.texts.explorer } else { page.title }
+    if p.reading { p.describe(.Row(i), win.Control { role: .ListItem, name: title.clone(), selected: s.selected == i }) }
+    let c = s.theme
+    p.text(page.glyph, fluent.glyphs(20.0), c.text(), pane.rect(box.x + 12.0, box.y + 18.0, 24.0, 20.0), .Middle)
+    p.text(title, fluent.BODY, c.text(), pane.rect(box.x + 48.0, box.y + 18.0, box.w - 100.0, 20.0))
+    if i == s.selected { c.stop(mut p, box.within(3.0), .Row(i), 9.0) }
+    p.text(if files { "\u{E8A7}" } else { "\u{EBE7}" }, fluent.glyphs(16.0), c.text(), pane.rect(box.x + box.w - 36.0, box.y + 20.0, 16.0, 16.0), .Middle)
+}
+
+// The shell puts PDF and Office files in the same kind. The menu separates them.
+priv const FORMATS: [(str, str); 6] = [
+    ("pdf", "pdf"), ("text", "txt"), ("presentation", "ppt pptx pptm odp"),
+    ("spreadsheet", "xls xlsx xlsm ods"), ("compressed", "zip rar 7z cab"), ("webpage", "htm html")
+]
+
+struct FileType { key: str, title: str, selected: bool = false }
+struct FileFilter { keys: Vec<str> = [], query: str = "" }
+
+fn type_key(name: str, kinds: win.Words) -> str {
+    let at = win.extension_start(name)
+    if at == name.len() { return "other" }
+    let ext = name[at + 1..name.len()].lower()
+    for (key, formats) in FORMATS {
+        for format in std.text.split_views(formats, " ") { if format == ext { return key.clone() } }
+    }
+    let kind = kinds.get(ext) ?? { return "other" }
+    let first = kind[0..std.bytes.find_byte(kind, 0, kind.len(), ';')].clone()
+    match first {
+        "calendar" | "contact" | "document" | "email" | "game" | "link" | "music" |
+        "note" | "picture" | "program" | "recordedtv" | "video" => first,
+        _ => "other"
+    }
+}
+
+fn kind_title(kind: str) -> str needs { win.Sys } {
+    let title = label("MoreResultsFilterKind_$kind")
+    if !title.is_empty() { return title }
+    for (name, formats) in FORMATS {
+        if name == kind {
+            let ext = formats[0..formats.find(" ") ?? formats.len()]
+            let file = file_type(".$ext", .File)
+            return if file.0.subtitle.is_empty() { ext.upper() } else { file.0.subtitle }
+        }
+    }
+    let key: [u32; 5] = [0; 5]
+    if win.Sys.property_key(win.wide("System.Kind"), mut key) != 0 { return "" }
+    let name = win.wide(kind)
+    defer win.keep(name)
+    win.display_property(key, [31, win.Sys.address(name, 0, 0), 0])
+}
+
+fn Panel.gather(mut s: Panel) needs { win.Sys, index.Shell } {
+    s.recognize()
+    distinguish(mut s.rows)
+    if s.section() != .Files || s.filtering() || s.types.any({ t => t.selected }) { return }
+    if s.kinds.is_empty() { s.kinds = index.file_kinds() }
+    let seen = win.Names.new()
+    s.types.clear()
+    for row in s.rows {
+        let key = if row.kind == .Folder { "folder" } else { type_key(row.path, s.kinds) }
+        if seen.add(key.clone()) { s.types.push(FileType { title: kind_title(key), key }) }
+    }
+}
+
+// Exclude the special extensions from their parent kinds so that each result
+// belongs to a single choice, including files beyond the first page.
+fn filter_for(types: [FileType]) -> FileFilter {
+    let keys = [t.key.clone() for t in types if t.selected]
+    if keys.is_empty() { return FileFilter {} }
+    let kinds = ["kind:$key" for key in keys if !FORMATS.any({ pair => pair.0 == key })]
+    let clauses: Vec<str> = []
+    let skip: Vec<str> = []
+    for (key, formats) in FORMATS {
+        let include = keys.contains(key)
+        for ext in std.text.split_views(formats, " ") {
+            let term = "System.FileExtension:=.$ext"
+            if include { clauses.push(move term) } else { skip.push(move term) }
+        }
+    }
+    if !kinds.is_empty() {
+        let kind = std.text.join(kinds, " OR ")
+        if !skip.is_empty() && (keys.contains("document") || keys.contains("other")) {
+            clauses.push("(($kind) AND NOT (${std.text.join(skip, " OR ")}))")
+        } else { clauses.push(move kind) }
+    }
+    FileFilter { keys, query: std.text.join(clauses, " OR ") }
+}
+
+fn Panel.filtering(s: Panel) -> bool { s.menu.is_open() && s.menu.items[0].choice is .Some(.Filter(_)) }
+
+fn Panel.show_types(mut s: Panel, width: f32, keyboard: bool) {
+    if s.types.is_empty() { return }
+    let choices: Vec<fluent.Item<Command>> = []
+    for i in 0..s.types.len() + 1 {
+        let all = i == 0
+        let text = if all { s.texts.all.clone() } else { s.types[i - 1].title.clone() }
+        let selected = if all { !s.types.any({ t => t.selected }) } else { s.types[i - 1].selected }
+        choices.push(fluent.Item { text, choice: .Some(.Filter(i)), mark: if selected { .Tick } else { .Off }, apart: i == 1 })
+    }
+    let at = fluent.Anchor { x: width - 20.0, below: 52.0, above: 12.0, side: .Right }
+    s.menu.show(move choices, at, 282.0, 40.0, keyboard, fluent.MenuOptions { style: .List })
+}
+
+fn Panel.narrow(mut s: Panel, choice: u64) {
+    if choice > s.types.len() { return }
+    if choice == 0 { for t in mut s.types { t.selected = false } }
+    else { s.types[choice - 1].selected = !s.types[choice - 1].selected }
+    s.reload()
+}

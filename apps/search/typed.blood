@@ -1,0 +1,128 @@
+/// Commands and paths as the Run dialog takes them.
+namespace search
+
+// Everyday words need either an explicit extension or an option.
+priv const WORDS: str = " change choice clip comp compact control convert expand find format help label logoff more net print query recover replace reset shutdown sort subst time timeout tree where write "
+priv const PROGRAMS: str = " .exe .com .bat .cmd .msc .cpl "
+
+fn program_extension(ending: str) -> bool { PROGRAMS.contains(" ${ending.lower()} ") }
+
+struct Line { path: str, arguments: str = "" }
+
+// The bits of the drive types that answer at once.
+fn local(path: str) -> bool needs { win.Sys } {
+    path.len() > 1 && path.byte(1) == ':' && std.text.is_ascii_alpha(path.byte(0)) && win.Sys.drive_type(win.wide("${path[0..2]}\\")) is 2 | 3 | 5 | 6
+}
+
+priv fn located(move name: str) -> Option<str> needs { win.Sys, Desktop } {
+    if local(name) {
+        if name.len() == 2 { return .Some("$name\\") }
+        for path in [name.clone(), "$name.exe"] { if win.Sys.attributes(win.wide(path)) != 0xFFFF_FFFF { return .Some(path.clone()) } }
+        return .None
+    }
+    if name.is_empty() || ["\\", "/", ":", "*", "?"].any({ sign => name.contains(sign) }) { return .None }
+    let ending = win.extension(name)
+    if !ending.is_empty() && !program_extension(ending) { return .None }
+    let out: Vec<u16> = Vec.filled(1024, 0u16)
+    // Without folders it would look in the one of this program first.
+    let folders = win.expanded("%SystemRoot%\\System32;%SystemRoot%;%PATH%")
+    let _ = Desktop.search(win.wide(folders), win.wide(name), win.wide(".exe"), 1024, mut out, 0)
+    if out[0] != 0 { return .Some(win.narrow(out)) }
+    let file = if ending.is_empty() { "$name.exe" } else { name.clone() }
+    for root in [win.USER, win.MACHINE] {
+        let path = win.registry_text("Software\\Microsoft\\Windows\\CurrentVersion\\App Paths\\$file", "", root).replace("\"", "")
+        if !path.is_empty() { return .Some(path) }
+    }
+    .None
+}
+
+fn Line.read(text: str) -> Option<Line> needs { win.Sys, Desktop } {
+    let line = win.expanded(text).trim().clone()
+    // Asking a server for a share can take seconds.
+    if line.starts_with("\\\\") { return if line.len() > 2 && !(line.byte(2) is '\\' | '?' | '.' | ' ') { .Some(Line { path: line }) } else { .None } }
+    if line.starts_with("\"") {
+        let end = line[1..line.len()].find("\"") ?? { return .None }
+        return .Some(Line { path: located(line[1..end + 1].clone())?, arguments: line[end + 2..line.len()].trim().clone() })
+    }
+    for end in 1..=line.len() {
+        if end < line.len() && line.byte(end) != ' ' { continue }
+        if located(line[0..end].clone()) is .Some(path) { return .Some(Line { path, arguments: line[end..line.len()].trim().clone() }) }
+        // Only a path can have spaces without quotes.
+        if !local(line) { return .None }
+    }
+    .None
+}
+
+fn Line.run(line: Line) needs { win.Sys } {
+    let _ = win.try_launch(line.path, line.arguments, win.expanded("%USERPROFILE%"))
+}
+
+/// Whether the text is a place and not a name.
+fn placed(text: str) -> bool { ["\\", ":", "%"].any({ sign => text.contains(sign) }) }
+
+/// Whether the words are more likely to mean a program than a search.
+priv fn meant(text: str, targets: [Target]) -> bool {
+    if placed(text) { return true }
+    let line = text.trim().lower()
+    let end = line.find(" ") ?? line.len()
+    let file = line[0..end]
+    let arguments = line[end..line.len()].trim()
+    if WORDS.contains(" $file ") { return arguments.starts_with("/") || arguments.starts_with("-") }
+    // The app of the same name is in the list already.
+    let word = win.stem(file)
+    !arguments.is_empty() || file.len() > 2 && !(word is "notepad" | "calc") && console_name(word).is_none() && !targets.any({ t => t.kind == .App && t.path.lower().ends_with("\\$word.exe") })
+}
+
+priv fn command_row(text: str, targets: [Target], label: str) -> Option<Row> needs { win.Sys, Desktop } {
+    if Desktop.restricted(1) != 0 || !meant(text, targets) { return .None }
+    .Some(Row { kind: .Run, title: text.trim().clone(), subtitle: label.clone(), path: Line.read(text)?.path })
+}
+
+/// What is in a typed folder and begins with the rest of the path.
+fn path_rows(text: str, limit: u64 = RESULTS, keys: Vec<str> = []) -> Vec<Row> needs { win.Sys } {
+    let cut = text.rfind("\\") ?? { return [] }
+    let typed = text[0..cut + 1].clone()
+    let folder = win.expanded(typed)
+    let rest = text[cut + 1..text.len()].lower()
+    if !local(folder) || folder.byte(2) != '\\' || ["*", "?", "/", "\""].any({ sign => rest.contains(sign) }) { return [] }
+    let entries = win.Directory.open(folder, "$rest*") ?? { return [] }
+    defer entries.close()
+    let kinds = if keys.is_empty() { win.Words.new() } else { index.file_kinds() }
+    let found: Vec<(bool, str, str)> = []
+    while entries.next() is .Some(entry) {
+        let name = entry.name.lower()
+        // The short name of another file can match, too.
+        if !name.starts_with(rest) || entry.attributes & 2 != 0 && name != rest { continue }
+        let file = entry.attributes & 16 == 0
+        if !keys.is_empty() && !keys.contains(if file { type_key(name, kinds) } else { "folder" }) { continue }
+        found.insert_top_k((file, name, move entry.name), limit, { a, b => a < b })
+    }
+    // The shortest names of the first in the alphabet.
+    let order: Vec<(bool, u64, str)> = []
+    for (file, _, name) in found { order.insert_top_k((file, name.len(), name.clone()), limit, { a, b => a < b }) }
+    let rows: Vec<Row> = []
+    for (file, _, name) in order {
+        // While completing a path use the shell's display name. Once the
+        // user types into the extension, keep the full spelling visible.
+        let label = if file && rest.len() <= win.extension_start(name) { file_type(name, .File).0.title } else { name.clone() }
+        rows.push(Row { kind: if file { Kind.File } else { .Folder }, title: "$typed$label", subtitle: "", path: "$folder$name" })
+    }
+    rows
+}
+
+/// All there is to show for a path, or the command to list with the other results.
+fn typed_rows(text: str, targets: [Target], label: str) -> (Vec<Row>, Option<Row>) needs { win.Sys, Desktop } {
+    let rows = path_rows(text)
+    let command = command_row(text, targets, label)
+    let whole = text.ends_with("\\") && command.is_some()
+    if rows.is_empty() && !whole { return ([], move command) }
+    if move command is .Some(row) {
+        let same = !rows.is_empty() && rows[0].kind == .File && rows[0].path.lower() == row.path.lower()
+        if whole || same {
+            let first = rows.is_empty() || same && program_extension(win.extension(row.path))
+            rows.insert(if first { 0 } else { 1 }, row) ?? {}
+        }
+    }
+    rows.truncate(RESULTS)
+    (move rows, .None)
+}

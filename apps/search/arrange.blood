@@ -1,0 +1,448 @@
+namespace search
+
+// Never substitute a different foreground window while the user is typing.
+@derive(Copy, Eq)
+struct Previous { hwnd: u64 = 0, pid: u32 = 0, thread: u32 = 0 }
+
+fn Previous.read(hwnd: u64) -> Previous needs { win.Sys } {
+    if hwnd == 0 { return Previous {} }
+    let pid = 0u32
+    let thread = win.Sys.window_pid(hwnd, mut pid)
+    Previous { hwnd, pid, thread }
+}
+
+fn Previous.take_over(w: Previous) -> bool needs { win.Sys } {
+    w.thread != 0 && Previous.read(w.hwnd) == w && win.Sys.is_visible(w.hwnd) != 0 && win.Sys.is_iconic(w.hwnd) == 0 && win.Sys.focus(w.hwnd) != 0
+}
+
+priv fn arranging() -> bool needs { win.Sys } {
+    let enabled = [0u32; 1]
+    win.Sys.setting(0x82, 0, mut enabled, 0) != 0 && enabled[0] != 0
+}
+
+priv fn Previous.available(w: Previous, required: i64 = 0x00C4_0000) -> bool needs { win.Sys } {
+    // Snapping needs a caption and resize borders. Minimizing only needs a minimize box.
+    w.thread != 0 && w.pid != win.Sys.pid() && Previous.read(w.hwnd) == w && win.in_taskbar(w.hwnd)
+        && win.Sys.style(w.hwnd, -16) & (0x4800_0000 | required) == required && win.Sys.is_hung(w.hwnd) == 0
+}
+
+priv fn shift_rect(r: win.Rect, x: i32, y: i32) -> win.Rect {
+    win.Rect { left: r.left + x, top: r.top + y, right: r.right + x, bottom: r.bottom + y }
+}
+
+// WINDOWPLACEMENT discounts a taskbar at the left or top. Its rectangle
+// includes resize borders, whereas the two visible frames must meet exactly.
+fn half(screen: win.Screen, inset: win.Rect, right: bool) -> win.Rect {
+    let left = screen.all.left
+    let top = screen.all.top
+    let width = screen.free.right - screen.free.left
+    let middle = left + width / 2
+    win.Rect {
+        left: (if right { middle } else { left }) - inset.left, top: top - inset.top,
+        right: (if right { left + width } else { middle }) + inset.right, bottom: top + screen.free.bottom - screen.free.top + inset.bottom
+    }
+}
+
+struct Arrangement { before: Change, after: Change, placement: Option<win.Placement>, bounds: win.Rect }
+
+fn Previous.plan(w: Previous, change: Change, destination: Option<win.Screen> = .None) -> Option<Arrangement> needs { win.Sys } {
+    let minimized = win.Sys.is_iconic(w.hwnd) != 0
+    if minimized && destination.is_none() || !w.available() || !arranging() { return .None }
+    let p = win.Placement {}
+    let r = win.NO_RECT
+    let frame = win.NO_RECT
+    if win.Sys.placement(w.hwnd, mut p) == 0 || win.Sys.window_rect(w.hwnd, mut r) == 0 ||
+        !minimized && win.Sys.dwm_rect(w.hwnd, 9, mut frame, 16) != 0 { return .None }
+    let screen = destination ?? { screen_at(r)?.1 }
+    let maximized = p.show == 3
+    let dx = screen.all.left - screen.free.left
+    let dy = screen.all.top - screen.free.top
+    let normal = if maximized || minimized { p.normal } else { shift_rect(r, dx, dy) }
+    let before = Change.Place { normal, maximized }
+    let restore = maximized || minimized || normal != p.normal
+    let after = if change is .Snap(right) {
+        let inset = if maximized || minimized {
+            let border = win.NO_RECT
+            if win.Sys.dwm_rect(w.hwnd, 37, mut border, 4) != 0 { return .None }
+            let dpi = win.Sys.dpi(w.hwnd)
+            let width = if minimized { win.Sys.metric(32, dpi) + win.Sys.metric(92, dpi) } else { frame.left - r.left }
+            let edge = std.num.max(0, width - border.left)
+            win.Rect { left: edge, top: 0, right: edge, bottom: edge }
+        } else { win.Rect { left: frame.left - r.left, top: frame.top - r.top, right: r.right - frame.right, bottom: r.bottom - frame.bottom } }
+        Change.Place { normal: half(screen, inset, right), maximized: false }
+    } else { change }
+    let .Place { normal: target, maximized: zoom } = after else { return .None }
+    if before == after && destination.is_none() { return .None }
+    let placement: Option<win.Placement> = if restore || zoom {
+        p.normal = target
+        p.show = if zoom { 3u32 } else { 4u32 }
+        p.flags = 4
+        .Some(p)
+    } else { .None }
+    let bounds = if zoom { win.NO_RECT } else { shift_rect(target, -dx, -dy) }
+    .Some(Arrangement { before, after, placement, bounds })
+}
+
+fn Previous.arrange(w: Previous, change: Change, expected: Option<Change>) -> Option<(Change, Change)> needs { win.Sys } {
+    let a = w.plan(change)?
+    if expected.is_some() && expected != .Some(a.before) || !w.place(a.placement, a.bounds, false) { return .None }
+    .Some((a.before, a.after))
+}
+
+priv fn Previous.place(w: Previous, placement: Option<win.Placement>, r: win.Rect, raise: bool) -> bool needs { win.Sys } {
+    if Previous.read(w.hwnd) != w { return false }
+    // A maximized or arranged window can ignore the requested size on
+    // restore. Queue the resize separately on the same thread.
+    if placement is .Some(p) && win.Sys.restore(w.hwnd, p) == 0 { return false }
+    r == win.NO_RECT || win.Sys.place_window(w.hwnd, 0, r.left, r.top, r.right - r.left, r.bottom - r.top, if raise { 0x4010 } else { 0x4014 }) != 0
+}
+
+priv fn named_app(targets: [Target], name: str) -> Option<u64> {
+    if name.is_empty() { return .None }
+    let alias = if name == "rechner" || name == "calculator" { "${APPS_FOLDER}Microsoft.WindowsCalculator_8wekyb3d8bbwe!App" }
+        else if name == "notepad" || name == "editor" { "${APPS_FOLDER}Microsoft.WindowsNotepad_8wekyb3d8bbwe!App" }
+        else { "" }
+    let found: Option<u64> = .None
+    for i in 0..targets.len {
+        let t = targets[i]
+        if t.kind != .App || !t.path.starts_with(APPS_FOLDER) { continue }
+        let title = t.name.lower()
+        if name != title && title != "microsoft $name" && t.path != alias { continue }
+        if found is .Some(other) && t.path != targets[other].path { return .None }
+        found = .Some(i)
+    }
+    found
+}
+
+// “Snap A and B” acts on open windows. “A and B” and “Open A and B
+// snapped” can also start the two apps.
+fn pair(text: str, targets: [Target]) -> Option<(u64, u64, bool)> {
+    if !text.contains(" ") { return .None }
+    let lower = text.lower()
+    let words = if lower.contains(" and ") { lower.split(" and ") } else if lower.contains(" und ") { lower.split(" und ") } else { return .None }
+    if words.len() != 2 { return .None }
+    let first = words[0].trim()
+    let last = words[1].trim()
+    let open = !first.starts_with("snap ") && !last.ends_with(" andocken")
+    for start in ["snap ", "open ", "öffne "] {
+        if first.starts_with(start) { first = first[start.len()..first.len()].trim(); break }
+    }
+    for end in [" snapped", " andocken", " nebeneinander öffnen", " nebeneinander"] {
+        if last.ends_with(end) { last = last[0..last.len() - end.len()].trim(); break }
+    }
+    let a = named_app(targets, first)?
+    let b = named_app(targets, last)?
+    if a == b { .None } else { .Some((a, b, open)) }
+}
+
+struct Program { id: str, image: str }
+
+fn process_image(pid: u32) -> str needs { Desktop, win.Sys } {
+    let process = win.Sys.open_process(0x1000, 0, pid)
+    if process == 0 { return "" }
+    defer { let _ = win.Sys.close_handle(process) }
+    let n = 1024u32
+    let path = [0u16; 1024]
+    if Desktop.image(process, 0, mut path, mut n) != 0 { win.narrow(path).lower() } else { "" }
+}
+
+// The explicit ID distinguishes both the apps in ApplicationFrameHost
+// and profiles of the same browser. Only fall back to a known executable.
+priv fn Program.matches(p: Program, installed: Program) -> bool {
+    p.id == installed.id || !p.image.is_empty() && p.image == installed.image
+}
+
+priv fn visit_windows(each: (Previous, Program) -> bool) needs { Desktop, win.Sys, win.Ordinals } {
+    let next = win.Sys.top_window(0)
+    for _ in 0..4096 {
+        let h = next
+        if h == 0 { break }
+        next = win.Sys.related(h, 2)
+        if !win.in_taskbar(h) { continue }
+        let w = Previous.read(h)
+        if w.thread == 0 || w.pid == win.Sys.pid() { continue }
+        let id = win.window_app(h)
+        if id.is_empty() { id = win.process_app(w.pid) }
+        let image = if id.is_empty() { process_image(w.pid) } else { "" }
+        if id.is_empty() && image.is_empty() { continue }
+        if !each(w, Program { id, image }) { break }
+    }
+}
+
+priv fn windows(apps: [Program; 2]) -> [Previous; 2] needs { Desktop, win.Sys, win.Ordinals } {
+    let found = [Previous {}; 2]
+    visit_windows({ w, app =>
+        for i in 0..2u64 {
+            if found[i].hwnd == 0 && app.matches(apps[i]) { found[i] = w }
+        }
+        found[0].hwnd == 0 || found[1].hwnd == 0
+    })
+    found
+}
+
+priv fn Previous.minimizable(w: Previous) -> bool needs { win.Sys } {
+    win.Sys.is_iconic(w.hwnd) == 0 && w.available(0x0002_0000)
+}
+
+priv fn except(app: Program) -> Option<(Previous, Vec<Previous>)> needs { Desktop, win.Sys, win.Ordinals } {
+    let keep: Option<Previous> = .None
+    let others: Vec<Previous> = []
+    visit_windows({ w, candidate =>
+        if candidate.matches(app) {
+            if keep.is_none() && win.Sys.is_iconic(w.hwnd) == 0 && w.available(0) { keep = .Some(w) }
+        } else if w.minimizable() { others.push(w) }
+        true
+    })
+    if others.is_empty() { .None } else { .Some((keep?, move others)) }
+}
+
+priv fn window_name(text: str, targets: [Target], start: u64, tail: u64) -> Option<(u64, str)> {
+    // Case conversion can change the number of bytes in the original command.
+    let words = text.split(" ")
+    if words.len() <= start + tail { return .None }
+    let end = words.len() - tail
+    let name = std.text.join([words[n].clone() for n in start..end], " ").trim().lower()
+    let i = named_app(targets, name)?
+    let title = [if n == start { targets[i].name.clone() } else { words[n].clone() } for n in 0..words.len() if n <= start || n >= end]
+    .Some((i, std.text.join(title, " ")))
+}
+
+fn keep_app(text: str, targets: [Target]) -> Option<(u64, str)> {
+    let lower = text.lower()
+    for (before, after) in [
+        ("minimize all but ", ""), ("minimize all except ", ""), ("minimize all windows except ", ""),
+        ("alle außer ", " minimieren"), ("alle fenster außer ", " minimieren"), ("alle fenster bis auf ", " minimieren")
+    ] {
+        if lower.starts_with(before) && lower.ends_with(after) { return window_name(text, targets, before.count(" "), after.count(" ")) }
+    }
+    .None
+}
+
+fn move_app(text: str, targets: [Target]) -> Option<(u64, str, u32)> {
+    let lower = text.lower()
+    let german = lower.ends_with(" verschieben")
+    if !german && !lower.starts_with("move ") { return .None }
+    let words = lower.split(" ")
+    if words.len() < 5 { return .None }
+    let last = words.len() - if german { 2u64 } else { 1u64 }
+    let to = last - 2
+    if words[to] == (if german { "den" } else { "the" }) { to -= 1 }
+    if words[to] != (if german { "auf" } else { "to" }) { return .None }
+    let number = std.num.parse_u32(words[last]) ?? 0
+    let display = if number != 0 { words[last - 1] } else { words[last] }
+    if display != "monitor" && display != (if german { "bildschirm" } else { "screen" }) { return .None }
+    if number == 0 {
+        number = match words[last - 1] {
+            "first" | "ersten" => 1u32
+            "second" | "zweiten" => 2u32
+            "third" | "dritten" => 3u32
+            _ => return .None
+        }
+    }
+    let (i, title) = window_name(text, targets, if german { 0 } else { 1 }, words.len() - to)?
+    .Some((i, title, number))
+}
+
+priv fn screen_at(area: win.Rect) -> Option<(u64, win.Screen)> needs { win.Sys } {
+    let id = win.Sys.screen_at(area, 0)
+    let screen = win.Screen { size: 40, all: win.NO_RECT, free: win.NO_RECT, flags: 0 }
+    if id == 0 || win.Sys.screen_info(id, mut screen) == 0 { .None } else { .Some((id, screen)) }
+}
+
+// The display number belongs to the GDI source, not its position in the
+// current path list. Clones have the same source and work area.
+priv fn monitor_number(number: u32) -> Option<(u64, win.Screen)> needs { win.Sys } {
+    let name = "\\\\.\\DISPLAY$number"
+    for path in win.display_paths() {
+        if path.source != name || path.area == win.NO_RECT { continue }
+        let (id, screen) = screen_at(path.area)?
+        if screen.all == path.area { return .Some((id, screen)) }
+    }
+    .None
+}
+
+priv fn transfer(app: Program, number: u32) -> Option<(Layout, win.Screen, win.Screen)> needs { Desktop, win.Sys, win.Ordinals } {
+    let (monitor, to) = monitor_number(number)?
+    let window = Previous {}
+    visit_windows({ w, candidate =>
+        if !candidate.matches(app) || win.Sys.is_iconic(w.hwnd) != 0 { return true }
+        window = w
+        false
+    })
+    let r = win.NO_RECT
+    if !window.available(0x00C0_0000) || win.Sys.window_rect(window.hwnd, mut r) == 0 { return .None }
+    let (current, from) = screen_at(r)?
+    if current == monitor { return .None }
+    .Some((Layout.Move { window, number, monitor }, from, to))
+}
+
+priv fn offset(at: i32, room: i32, remaining: i32) -> i32 {
+    if room <= 0 { return remaining / 2 }
+    ((std.num.clamp(at, 0, room).to_i64() * remaining.to_i64() + (room / 2).to_i64()) / room.to_i64()).to_i32()
+}
+
+// Keep the visible frame the same size where possible and keep the
+// proportions of the free space on either side of it.
+fn transferred(r: win.Rect, from: win.Rect, to: win.Rect) -> win.Rect {
+    let width = std.num.min(r.right - r.left, to.right - to.left)
+    let height = std.num.min(r.bottom - r.top, to.bottom - to.top)
+    let left = to.left + offset(r.left - from.left, from.right - from.left - width, to.right - to.left - width)
+    let top = to.top + offset(r.top - from.top, from.bottom - from.top - height, to.bottom - to.top - height)
+    win.Rect { left, top, right: left + width, bottom: top + height }
+}
+
+priv fn Previous.transfer(w: Previous, from: win.Screen, to: win.Screen) needs { win.Sys } {
+    let p = win.Placement {}
+    let r = win.NO_RECT
+    let frame = win.NO_RECT
+    if win.Sys.placement(w.hwnd, mut p) == 0 { return }
+    let zoom = p.show == 3
+    if zoom {
+        r = shift_rect(p.normal, from.free.left - from.all.left, from.free.top - from.all.top)
+        frame = r
+    } else if win.Sys.window_rect(w.hwnd, mut r) == 0 || win.Sys.dwm_rect(w.hwnd, 9, mut frame, 16) != 0 { return }
+    if frame.left >= frame.right || frame.top >= frame.bottom { return }
+    let next = transferred(frame, from.free, to.free)
+    let bounds = win.Rect {
+        left: next.left + r.left - frame.left, top: next.top + r.top - frame.top,
+        right: next.right + r.right - frame.right, bottom: next.bottom + r.bottom - frame.bottom
+    }
+    // Windows maximizes on the monitor holding most of the restored frame.
+    // Queue both placements in order, even when its thread is busy.
+    if zoom {
+        p.normal = shift_rect(bounds, to.all.left - to.free.left, to.all.top - to.free.top)
+        p.flags = 4
+        p.show = 4
+        if !w.place(.Some(p), win.NO_RECT, false) { return }
+        p.show = 3
+        let _ = w.place(.Some(p), win.NO_RECT, true)
+    } else { let _ = w.place(.None, bounds, true) }
+}
+
+priv fn ready(pair: [Previous; 2], open: bool) -> bool needs { win.Sys } {
+    if pair[0].hwnd != 0 && pair[0].hwnd == pair[1].hwnd { return false }
+    for w in pair {
+        if w.hwnd == 0 { if !open { return false } }
+        else if !w.available() { return false }
+    }
+    true
+}
+
+@derive(Copy, Eq)
+enum Layout { Together(bool), Keep(Previous), Move { window: Previous, number: u32, monitor: u64 }, Act { window: Previous, act: Act } }
+
+/// What is done to one window by the name of its app or its title.
+@derive(Copy, Eq)
+enum Act { Close, Minimize, Maximize, Restore, Front, Side(bool) }
+
+priv fn Act.fits(a: Act, w: Previous) -> bool needs { win.Sys } {
+    let small = win.Sys.is_iconic(w.hwnd) != 0
+    match a {
+        .Close | .Front => true
+        .Minimize => w.minimizable()
+        .Maximize => (small || win.Sys.is_zoomed(w.hwnd) == 0) && w.available(0x0001_0000)
+        .Restore => small || win.Sys.is_zoomed(w.hwnd) != 0
+        .Side(_) => arranging() && w.available()
+    }
+}
+
+fn Act.window(a: Act, targets: [Target], name: str) -> Option<(Previous, str)> needs { Desktop, win.Sys, win.Ordinals } {
+    let q = index.Query.names(name)?
+    let app: Option<Program> = if leading_app(targets, name) is .Some(i) { program(targets[i].path) } else { .None }
+    let found: Option<(Previous, str)> = .None
+    visit_windows({ w, candidate =>
+        let text = [0u16; 512]
+        let _ = win.Sys.window_text(w.hwnd, mut text, 512)
+        let title = win.narrow(text)
+        if title.is_empty() || !(app is .Some(p) && candidate.matches(p) || q.name_score(title).is_some()) || !a.fits(w) { return true }
+        found = .Some((w, title))
+        false
+    })
+    found
+}
+
+priv fn Act.apply(a: Act, w: Previous, screen: win.Screen) needs { win.Sys } {
+    if Previous.read(w.hwnd) != w || !a.fits(w) { return }
+    let small = win.Sys.is_iconic(w.hwnd) != 0
+    if a is .Side(right) {
+        let to: Option<win.Screen> = if small { .Some(screen) } else { .None }
+        if w.plan(.Snap(right), to) is .Some(plan) { let _ = w.place(plan.placement, plan.bounds, true) }
+    } else {
+        let command = match a { .Close => 0xF060u64, .Minimize => 0xF020, .Maximize => 0xF030, _ => 0xF120 }
+        if a != .Front || small { let _ = win.Sys.post(w.hwnd, 0x112, command, 0) }
+    }
+    if !(a is .Close | .Minimize) { let _ = win.Sys.focus(w.hwnd) }
+}
+
+fn layout_action(text: str, targets: [Target]) -> Option<Row> needs { Desktop, win.Sys, win.Ordinals } {
+    if !text.contains(" ") { return .None }
+    if keep_app(text, targets) is .Some((i, title)) {
+        let path = targets[i].path
+        let (w, _) = except(program(path)?)?
+        return .Some(Row { kind: .Layout(.Keep(w)), title, subtitle: "", path: path.clone(), glyph: "\u{E7FB}" })
+    }
+    if move_app(text, targets) is .Some((i, title, number)) {
+        let path = targets[i].path
+        let (task, _, _) = transfer(program(path)?, number)?
+        return .Some(Row { kind: .Layout(task), title, subtitle: "", path: path.clone(), glyph: "\u{E7F4}" })
+    }
+    let (a, b, open) = pair(text, targets)?
+    if !arranging() { return .None }
+    let left = targets[a]
+    let right = targets[b]
+    let apps = [program(left.path)?, program(right.path)?]
+    if !ready(windows(apps), open) { return .None }
+    let label = win.system_text("twinui.pcshell.dll", 2004).split("%s")
+    if label.len() != 3 { return .None }
+    let title = "${label[0]}${left.name}${label[1]}${right.name}${label[2]}"
+    .Some(Row { kind: .Layout(.Together(open)), title, subtitle: "", path: left.path.clone(), partner: right.path.clone(), glyph: "\u{F57C}" })
+}
+
+fn Layout.apply(l: Layout, paths: [str; 2], screen: win.Screen) needs { Desktop, win.Sys, win.Ordinals } {
+    match l {
+        .Together(open) => arrange_pair(paths, screen, open)
+        .Act { window, act } => act.apply(window, screen)
+        .Move { window, number, .. } => {
+            let app = program(paths[0]) ?? { return }
+            let (now, from, to) = transfer(app, number) ?? { return }
+            if l == now { window.transfer(from, to) }
+        }
+        .Keep(target) => {
+            let app = program(paths[0]) ?? { return }
+            let (active, others) = except(app) ?? { return }
+            if active != target { return }
+            for w in others {
+                if !target.available(0) || win.Sys.is_iconic(target.hwnd) != 0 { return }
+                if w.minimizable() { let _ = win.Sys.post(w.hwnd, 0x112, 0xF020, 0) }
+            }
+        }
+    }
+}
+
+priv fn arrange_pair(paths: [str; 2], screen: win.Screen, open: bool) needs { Desktop, win.Sys, win.Ordinals } {
+    if !arranging() || screen.free == win.NO_RECT { return }
+    let left = program(paths[0]) ?? { return }
+    let right = program(paths[1]) ?? { return }
+    if left.id == right.id { return }
+    let apps = [left, right]
+    let pair = windows(apps)
+    if !ready(pair, open) { return }
+    let started = false
+    for i in 0..2u64 {
+        if pair[i].hwnd != 0 { continue }
+        if !win.try_launch(paths[i]) { return }
+        started = true
+    }
+    // A packaged app can report activation long before it has a window.
+    let until = std.perf.now_ns() + 4_000_000_000
+    while true {
+        if pair[0].hwnd != pair[1].hwnd && pair[0].plan(.Snap(false), .Some(screen)) is .Some(a) &&
+            pair[1].plan(.Snap(true), .Some(screen)) is .Some(b) {
+            if pair[0].place(a.placement, a.bounds, true) { let _ = pair[1].place(b.placement, b.bounds, true) }
+            return
+        }
+        if !started || std.perf.now_ns() >= until { return }
+        win.Sys.sleep(80)
+        pair = windows(apps)
+    }
+}

@@ -1,0 +1,430 @@
+/// Changes made in the panel use the current user's settings, never the indexer.
+namespace search
+
+priv const PERSONALIZE: str = "Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize"
+priv const APPS: str = "AppsUseLightTheme"
+priv const WINDOWS: str = "SystemUsesLightTheme"
+
+/// Custom mode has two independent choices. An absent value must also
+/// survive Apply and Undo.
+@derive(Copy, Eq)
+struct Mode { apps: Option<bool>, windows: Option<bool> }
+
+@derive(Copy, Eq)
+enum Change { Colors(Mode), Audio(Sound), Brightness(Brightness), Flip(Flip), Radio(Radio), Snap(bool), Place { normal: win.Rect, maximized: bool } }
+
+@derive(Copy, Eq)
+struct Sound { change: Adjustment, device: u64 = 0 }
+
+// The original level goes back to the device on Undo, including any fraction of a per cent.
+@derive(Copy, Eq)
+enum Adjustment { Mute(bool), Microphone(bool), Level(u32) }
+
+fn Adjustment.flow(c: Adjustment) -> u32 { if c is .Microphone(_) { 1 } else { 0 } }
+
+fn Kind.level(k: Kind) -> Option<f32> {
+    if k is .Action(.Brightness(b)) { return .Some(b.level.to_f32() / 100.0) }
+    if k is .Action(.Audio(s)) && s.change is .Level(bits) { .Some(std.f32.from_bits(bits)) } else { .None }
+}
+
+@derive(Copy, Eq)
+enum Console { Prompt, Terminal }
+
+priv const TERMINAL: str = "shell:AppsFolder\\Microsoft.WindowsTerminal_8wekyb3d8bbwe!App"
+
+fn console(path: str) -> Option<Console> {
+    match path {
+        "shell:AppsFolder\\{1AC14E77-02E7-4E5D-B744-2EB1AE5198B7}\\cmd.exe" => .Some(.Prompt)
+        name if name == TERMINAL => .Some(.Terminal)
+        _ => .None
+    }
+}
+
+fn console_name(name: str) -> Option<Console> {
+    match name {
+        "cmd" | "cmd.exe" | "command prompt" => .Some(.Prompt)
+        "terminal" | "windows terminal" | "wt" | "wt.exe" => .Some(.Terminal)
+        _ => .None
+    }
+}
+
+fn Console.allowed(c: Console) -> bool needs { win.Sys, Desktop } {
+    if Desktop.restricted(1) != 0 { return false }
+    if c == .Terminal { return true }
+    let off = win.registry_flag("Software\\Policies\\Microsoft\\Windows\\System", "DisableCMD") ?? { return false }
+    !(off ?? false)
+}
+
+// The shell receives only the fixed program and the runas verb. No part of
+// the query is a path, argument or command line.
+fn Console.run_as(c: Console) needs { win.Sys, win.Ordinals, Desktop } {
+    if !c.allowed() { return }
+    let path = if c == .Terminal { TERMINAL } else {
+        let windows = win.windows()
+        if windows.is_empty() { return }
+        "$windows\\System32\\cmd.exe"
+    }
+    let item = win.shell_item(path) ?? { return }
+    defer item.release()
+    let id = item.id() ?? { return }
+    let _ = id.open("runas")
+}
+
+fn Console.requested(c: Console, text: str, name: str) -> bool {
+    let words = text.lower().split(" ")
+    if !words.contains("admin") && !words.contains("administrator") { return false }
+    let other = ["", "admin", "administrator", "as", "an", "run", "open", "als", "öffnen", "starten", "ausführen"]
+    let program = std.text.join([w.clone() for w in words if !other.any({ part => part == w })], " ")
+    !program.is_empty() && (program == name.lower() || console_name(program) == .Some(c))
+}
+
+fn consoles(mut rows: Vec<Row>, targets: [Target], text: str) needs { win.Sys, Desktop } {
+    if text.len() > 256 { return }
+    for app in targets {
+        if app.kind != .App { continue }
+        let c = console(app.path) ?? { continue }
+        if !c.requested(text, app.name) || !c.allowed() { continue }
+        let label = win.system_text("shell32.dll", if c == .Prompt { 37444 } else { 37417 }).replace("&", "")
+        if label.is_empty() { continue }
+        let title = if c == .Prompt { label } else { together(app.name, label) }
+        rows.push(Row { kind: .Verb(.RunAs), title, subtitle: "", path: app.path.clone() })
+    }
+}
+
+fn colors(light: bool, name: str) -> Target {
+    let words = if light { "light hell heller hellen helles hellem" } else { "dark dunkel dunklen dunkler dunkles dunklem" }
+    let hints = "$name $words mode theme change switch set turn on to windows the modus design farbmodus aktivieren einstellen wechseln ändern zu auf in"
+    let mode = Mode { apps: .Some(light), windows: .Some(light) }
+    Target { kind: .Action(.Colors(mode)), name: name.clone(), hints, glyph: "\u{E790}", path: "ms-settings:colors" }
+}
+
+fn sound(mute: bool, name: str, microphone: bool = false) -> Target {
+    let words = if mute { "mute stumm stummschalten $TURN_OFF" } else { "unmute aufheben von $TURN_ON" }
+    let (change, device) = if microphone {
+        (Adjustment.Microphone(mute), "mic microphone mikrofon mikrofons mein meines")
+    } else {
+        (Adjustment.Mute(mute), "audio system sound speakers lautsprecher systemaudio systemton ton output")
+    }
+    Target { kind: .Action(.Audio(Sound { change })), name: name.clone(), hints: "$name $words turn $device the my", glyph: "\u{E713}", path: "ms-settings:sound" }
+}
+
+fn volume(name: str, label: str) -> Target {
+    let hints = "volume lautstärke systemlautstärke"
+    Target { kind: .Action(.Audio(Sound { change: .Level(0) })), name: name.clone(), hints, asks: "menge ton", label: label.clone(), glyph: "\u{E767}", path: "ms-settings:sound" }
+}
+
+fn brightness(name: str, label: str) -> Target {
+    let hints = "brightness helligkeit bildschirmhelligkeit"
+    Target { kind: .Action(.Brightness(Brightness {})), name: name.clone(), hints, label: label.clone(), glyph: "\u{E706}", path: "ms-settings:display" }
+}
+
+fn snap(right: bool, name: str) -> Target {
+    let (direction, glyph) = if right { ("right rechts", "\u{ED72}") } else { ("left links", "\u{ED71}") }
+    let hints = "$name $direction snap this window to the dieses fenster nach andocken"
+    Target { kind: .Action(.Snap(right)), name: name.clone(), hints, path: name.clone(), glyph }
+}
+
+fn commands() -> Vec<Target> needs { win.Sys, win.Ordinals } {
+    let list: Vec<Target> = []
+    for (light, theme, prompt) in [(false, "dark", "TurnOnDarkMode"), (true, "light", "SwitchToLightMode")] {
+        let name = titled("settings_plans/switch-system-theme-to-$theme", prompt)
+        if !name.is_empty() { list.push(colors(light, name)) }
+    }
+    for (mute, mic, key, prompt) in [(true, false, "mute-system-audio", "MuteSystemAudio"), (false, false, "unmute-system-audio", "UnmuteSystemAudio"),
+        (true, true, "mute-microphone-input", "MuteMicrophone"), (false, true, "unmute-microphone-input", "UnmuteMicrophone")] {
+        let name = titled("settings_plans/$key", prompt)
+        if !name.is_empty() { list.push(sound(mute, name, mic)) }
+    }
+    let bluetooth = win.resource("windows", "ms-resource://Windows.UI.SettingsAppThreshold/SearchResources/SystemSettings_Device_BluetoothRadioToggle/Description")
+    let wifi = command_label("TurnOnWifi")
+    if !bluetooth.is_empty() { list.push(Band.Bluetooth.target(bluetooth)) }
+    if !wifi.is_empty() { list.push(Band.Wifi.target(wifi)) }
+    for (right, prompt) in [(false, "SnapWindowLeft"), (true, "SnapWindowRight")] {
+        let name = command_label(prompt)
+        if !name.is_empty() { list.push(snap(right, name)) }
+    }
+    let title = win.system_text("shell32.dll", 24244)
+    if !title.is_empty() { list.push(volume(title, win.system_text("shell32.dll", 22066))) }
+    let audio = catalogue("settings_entities/SystemAudioMute/display_name")
+    if !audio.is_empty() {
+        list.push(Target { kind: .Switch(.Audio(Sound { change: .Mute(true) })), name: audio.clone(), hints: "an aus on off", asks: "$audio;systemaudio|lautstärke|volume;system audio".lower(), glyph: "\u{E713}", path: "SystemAudioMute" })
+    }
+    let resource = "ms-resource://Windows.UI.SettingsAppThreshold/SearchResources/SettingsGroupDisplayBrightnessSliders"
+    let display = win.resource("windows", "$resource/Description")
+    let level = win.resource("windows", "$resource-2/Description")
+    if !display.is_empty() && !level.is_empty() { list.push(brightness(display, level)) }
+    list.append_move(tools())
+    list.append_move(switches())
+    list
+}
+
+// A percentage has to be the last of the words that count. Leave signs and decimals in the query.
+fn percent(text: str) -> Option<(u64, u32)> {
+    let end = text.len()
+    for word in ["setzen", "stellen", "%", "prozent", "percent"] { if text[0..end].ends_with(word) { end = text[0..end - word.len()].trim().len() } }
+    let words = text[0..end]
+    let at = std.bytes.rfind_byte(words, ' ')?
+    let digits = words[at + 1..words.len()]
+    if digits.is_empty() || digits.len() > 3 { return .None }
+    let n: u32 = 0
+    for i in 0..digits.len() {
+        let c = digits.byte(i)
+        if c < '0' || c > '9' { return .None }
+        n = n * 10 + (c - '0').to_u32()
+    }
+    .Some((at, std.num.min(n, 100)))
+}
+
+// A relative request takes one large slider step. Two directions, or a
+// direction with a number, leave it unclear whether the number is a target.
+priv fn direction(word: str) -> i32 {
+    match word {
+        "increase" | "raise" | "up" | "erhöhen" | "hoch" => 10
+        "decrease" | "lower" | "down" | "verringern" | "senken" | "runter" => -10
+        _ => 0
+    }
+}
+
+fn step(words: [str]) -> Option<i32> {
+    let by = 0i32
+    for word in words {
+        let n = direction(word)
+        if n == 0 { continue }
+        if by != 0 { return .None }
+        by = n
+    }
+    .Some(by)
+}
+
+fn shifted(level: u32, by: i32) -> u32 { std.num.clamp(level.to_i32() + by, 0, 100).to_u32() }
+
+// Words shared by opposite commands are not enough to suggest a change.
+fn suggested(actions: [Target], text: str, page: bool) -> Vec<u64> {
+    if text.len() < 3 || text.len() > 256 { return [] }
+    let amount = percent(text)
+    let query = if amount is .Some((end, _)) { text[0..end].trim() } else { text }
+    if query.len() < 3 { return [] }
+    let lower = query.lower()
+    let terms = lower.split(" ")
+    let picks: Vec<u64> = []
+    let changes = 0u64
+    for i in 0..actions.len {
+        if !(actions[i].kind is .Tool(_) | .Action(_) | .Switch(_)) { continue }
+        if actions[i].kind is .Action(.Radio(radio)) {
+            if amount.is_none() && (lower == actions[i].name.lower() || radio.band.requested(lower)) { picks.push(i) }
+            continue
+        }
+        let hints = actions[i].hints.lower()
+        if actions[i].kind is .Switch(_) | .Action(.Flip(_)) {
+            let words = "$hints ${actions[i].asks.replace(";", " ").replace("|", " ")}".split(" ")
+            let all = amount.is_none() && (page || asked(actions[i].asks, terms)) && terms.all({ term => words.any({ word => word.starts_with(term) }) })
+            if all || lower == actions[i].name.lower() { picks.push(i) }
+            continue
+        }
+        if actions[i].kind is .Action(.Audio(audio)) && !(audio.change is .Level(_)) {
+            let mute = audio.change is .Mute(true) | .Microphone(true)
+            let explicit = terms.len() > 1 && way(terms) == .Some(!mute) || if mute { terms.any({ word => word == "mute" || word == "stumm" || word == "stummschalten" }) }
+                else { terms.contains("unmute") || terms.contains("aufheben") }
+            if audio.change is .Mute(_) && explicit { hints = "$hints volume lautstärke" }
+            // Require an explicit direction and microphone, or the full localized command.
+            if lower != actions[i].name.lower() && (audio.change is .Microphone(_) || !page) {
+                if !explicit || audio.change is .Microphone(_) && !terms.any({ word => word.starts_with("mic") || word.starts_with("mikro") }) { continue }
+            }
+        }
+        if !page && actions[i].kind is .Action(.Snap(right)) && lower != actions[i].name.lower() {
+            if !(terms.contains("snap") && terms.contains("window") && terms.contains(if right { "right" } else { "left" }) ||
+                terms.contains("andocken") && terms.contains("fenster") && terms.contains(if right { "rechts" } else { "links" })) { continue }
+        }
+        if actions[i].kind is .Tool(tool) && (!page || tool == .Lock) && lower != actions[i].name.lower() && !asked(actions[i].asks, terms) { continue }
+        let slider = actions[i].kind.level().is_some()
+        if slider {
+            let by = step(terms) ?? { continue }
+            if by != 0 && amount.is_some() { continue }
+            let title = actions[i].name.lower()
+            // A word in a label like "Volume Control" need not name the slider.
+            let label = actions[i].label.lower()
+            let names = if amount.is_some() { "$hints ${actions[i].asks.lower()}" } else { hints }.split(" ")
+            if title != lower && (label.is_empty() || !lower.contains(label)) && !terms.any({ t => !t.is_empty() && names.contains(t) }) { continue }
+            hints = "$title $label $hints ${actions[i].asks.lower()} adjust set system the turn to die auf einstellen ändern"
+            if actions[i].kind is .Action(.Brightness(_)) { hints = "$hints screen display bildschirm" }
+        } else if amount.is_some() { continue }
+        let words = hints.split(" ")
+        if terms.all({ term => slider && direction(term) != 0 || words.any({ word => word.starts_with(term) }) }) {
+            picks.push(i)
+            if actions[i].kind is .Action(_) { changes += 1 }
+        }
+    }
+    if !page && changes > 1 { picks.retain({ i => actions[i].kind is .Tool(_) }) }
+    picks
+}
+
+/// Words that don't ask for a command but make one likely. It comes behind the first page.
+fn Kind.near(k: Kind, word: str) -> bool {
+    match word {
+        "zwischenablage" | "clipboard" => k == .Tool(.ClearClipboard)
+        "arbeitsplatz" | "workstation" => k == .Tool(.Lock)
+        "lautsprecher" | "speakers" => k is .Action(.Audio(sound)) && sound.change == .Mute(true)
+        "benachrichtigungen" | "notifications" => k is .Action(.Flip(flip)) && SWITCHES[flip.switch].key == "EnableQuietHours"
+        _ => false
+    }
+}
+
+priv fn current() -> Option<Mode> needs { win.Sys } {
+    let high: [u32; 4] = [16, 0, 0, 0]
+    if win.Sys.setting(0x42, 16, mut high, 0) == 0 || high[1] & 1 != 0 { return .None }
+    let policies = "Software\\Microsoft\\Windows\\CurrentVersion\\Policies"
+    for (key, name) in [("System", "NoColorChoice"), ("System", "NoDispAppearancePage"), ("Explorer", "NoThemesTab")] {
+        if win.registry_flag("$policies\\$key", name)? ?? false { return .None }
+    }
+    .Some(Mode { apps: win.registry_flag(PERSONALIZE, APPS)?, windows: win.registry_flag(PERSONALIZE, WINDOWS)? })
+}
+
+fn Change.offered(c: Change, mut audio: [Endpoint; 2], text: str, previous: Previous) -> Option<Change> needs { win.Sys, win.Ordinals, Desktop, Display, index.Shell, winrt.Runtime } {
+    match c {
+        .Snap(_) => if previous.plan(c).is_some() { .Some(c) } else { .None }
+        // Turning on is there even if nothing changes, and both are when the request says which way.
+        .Flip(flip) => {
+            let on = flip.on()?
+            if on || flip.on || way(text.lower().split(" ")).is_some() { .Some(c) } else { .None }
+        }
+        .Place { .. } => .None
+        .Radio(target) => if text.is_empty() { .None } else { target.offered() }
+        .Brightness(_) => {
+            if text.is_empty() { return .None }
+            let state = Brightness.current(step(text.lower().split(" "))?)?
+            if percent(text) is .Some((_, n)) { state.level = n }
+            .Some(.Brightness(state))
+        }
+        .Colors(mode) => if mode != current()? { .Some(c) } else { .None }
+        .Audio(target) => {
+            let state = audio[target.change.flow().to_u64()].current(target.change)?
+            if state.change is .Level(bits) {
+                let by = step(text.lower().split(" "))?
+                if percent(text) is .Some((_, n)) { state.change = .Level(std.f32.to_bits(n.to_f32() / 100.0)) }
+                else if by != 0 {
+                    let level = std.f32.round(std.f32.from_bits(bits) * 100.0).to_u32()
+                    state.change = .Level(std.f32.to_bits(shifted(level, by).to_f32() / 100.0))
+                }
+                return .Some(.Audio(state))
+            }
+            // Turning it on is offered even if it is, when the request says so.
+            let words = text.lower().split(" ")
+            let on = target.change is .Mute(false) | .Microphone(false) && (way(words) == .Some(true) || words.contains("unmute") || words.contains("aufheben"))
+            if state.change == target.change && !on { .None } else { .Some(.Audio(Sound { device: state.device, ..target })) }
+        }
+    }
+}
+
+priv fn Sound.apply(target: Sound, expected: Option<Change>) -> Option<(Change, Change)> needs { win.Sys, win.Ordinals, Desktop } {
+    if win.Sys.start_com(0, 2) < 0 { return .None }
+    defer win.Sys.end_com()
+    let endpoint = Endpoint {}
+    defer endpoint.close()
+    let before = endpoint.current(target.change)?
+    if expected.is_some() && expected != .Some(.Audio(before)) { return .None }
+    if before == target { return .Some((.Audio(before), .Audio(before))) }
+    .Some((.Audio(before), .Audio(endpoint.set(target)?)))
+}
+
+priv fn set_mode(name: str, light: Option<bool>) -> bool needs { win.Sys } {
+    if light is .Some(on) {
+        win.write_registry_number(PERSONALIZE, name, if on { 1 } else { 0 })
+    } else {
+        let status = win.Sys.reg_erase(win.USER, win.wide(PERSONALIZE), win.wide(name))
+        status == 0 || status == 2
+    }
+}
+
+fn Mode.apply(mode: Mode, expected: Option<Mode> = .None) -> Option<Mode> needs { win.Sys, Desktop } {
+    let previous = current()?
+    // Leave alone a newer choice made in Settings.
+    if mode == previous || expected is .Some(after) && after != previous { return .None }
+    if previous.apps != mode.apps && !set_mode(APPS, mode.apps) { return .None }
+    if previous.windows != mode.windows && !set_mode(WINDOWS, mode.windows) {
+        if previous.apps != mode.apps { let _ = set_mode(APPS, previous.apps) }
+        return .None
+    }
+    .Some(previous)
+}
+
+// The caption is that of the slider.
+fn Row.level(row: Row) -> Option<f32> { if row.subtitle.is_empty() { .None } else { row.kind.level() } }
+
+fn Panel.level(s: Panel) -> Option<f32> {
+    if s.selected < s.rows.len() { s.rows[s.selected].level() } else { .None }
+}
+
+fn Panel.adjust(mut s: Panel, level: f32) {
+    let percent = std.f32.round(std.num.clamp(level, 0.0, 1.0) * 100.0)
+    match s.rows[s.selected].kind {
+        .Action(.Audio(sound)) => s.rows[s.selected].kind = .Action(.Audio(Sound { change: .Level(std.f32.to_bits(percent / 100.0)), ..sound }))
+        .Action(.Brightness(b)) => s.rows[s.selected].kind = .Action(.Brightness(Brightness { level: percent.to_u32(), ..b }))
+        _ => {}
+    }
+}
+
+fn Panel.applied(s: Panel) -> bool { !s.rows.is_empty() && s.rows[0].kind is .Applied { .. } }
+
+fn Panel.apply(mut s: Panel, w: win.Window, change: Change, expected: Option<Change> = .None) needs { win.Sys, win.Ordinals, Desktop } {
+    let result: Option<(Change, Change)> = match change {
+        .Snap(_) | .Place { .. } => s.previous.arrange(change, expected)
+        .Colors(mode) => {
+            let after: Option<Mode> = if expected is .Some(.Colors(value)) { .Some(value) } else { .None }
+            if mode.apply(after) is .Some(before) { .Some((.Colors(before), change)) } else { .None }
+        }
+        _ => {
+            s.number += 1
+            s.ready = false
+            let (number, row) = (s.number, s.selected)
+            s.launch = .Some(if change is .Radio(target) { .Radio(RadioChange { number, row, target }) } else { .Change { number, row, change, expected } })
+            return
+        }
+    }
+    s.finish(w, s.selected, result)
+}
+
+fn Change.apply(change: Change, expected: Option<Change>) -> Option<(Change, Change)> needs { win.Sys, win.Ordinals, Desktop, Display, index.Shell, winrt.Runtime } {
+    match change {
+        .Audio(target) => target.apply(expected)
+        .Flip(target) => target.apply(expected)
+        .Brightness(target) => target.apply(if expected is .Some(.Brightness(value)) { .Some(value) } else { .None })
+        _ => .None
+    }
+}
+
+fn Panel.finish(mut s: Panel, w: win.Window, i: u64, result: Option<(Change, Change)>) needs { win.Sys, win.Ordinals } {
+    s.enter = .None
+    s.ready = true
+    if result is .Some((.Colors(_), _)) { s.changed_mode(w) }
+    let .Some((before, after)) = result else { if s.applied() { s.reload() } else { s.refresh = true }; return }
+    if s.rows[i].kind is .Switch(_) { s.rows[i].kind = .Switch(before); return }
+    let row = s.rows[i].clone()
+    let undone = s.applied() && before != after
+    row.kind = if undone { .Action(before) } else { .Applied { before, after } }
+    row.subtitle = if undone { "" } else if before == after { already(after) } else { s.outcome(true) }
+    s.settle(move row)
+}
+
+// What a finished command was stays above the empty field.
+fn Panel.settle(mut s: Panel, move row: Row) {
+    s.settled = true
+    s.field.set("")
+    s.sent = ""
+    s.number += 1
+    s.page = .None
+    s.return_to = .None
+    s.types.clear()
+    s.rows = [move row]
+    s.reset()
+    s.selected = 0
+}
+
+fn Panel.undo(mut s: Panel, w: win.Window) needs { win.Sys, win.Ordinals, Desktop } {
+    if s.ready && !s.rows.is_empty() && s.rows[0].kind is .Applied { before, after } { s.apply(w, before, .Some(after)) }
+}
+
+priv fn Panel.changed_mode(mut s: Panel, w: win.Window) needs { win.Sys } {
+    s.theme = fluent.Theme.shell()
+    w.dress(s.theme.dark)
+    s.launch = .Some(.Colors)
+}
