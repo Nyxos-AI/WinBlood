@@ -1,0 +1,301 @@
+/// The focused row, the start of a Shift range and the selected files can all differ.
+namespace explorer
+
+struct Selection {
+    chosen: Vec<bool>
+    count: u64 = 0
+    focus: Option<u64> = .None
+    priv anchor: Option<u64> = .None
+}
+
+fn Selection.new(n: u64) -> Selection { Selection { chosen: Vec.filled(n, false) } }
+
+priv fn Selection.set(mut s: Selection, i: u64, on: bool) {
+    if s.chosen[i] == on { return }
+    s.chosen[i] = on
+    if on { s.count += 1 } else { s.count -= 1 }
+}
+
+fn Selection.all(mut s: Selection, on: bool = true) {
+    let count = if on { s.chosen.len() } else { 0 }
+    if count == s.count { return }
+    for v in mut s.chosen { v = on }
+    s.count = count
+}
+
+fn Selection.invert(mut s: Selection) {
+    for v in mut s.chosen { v = !v }
+    s.count = s.chosen.len() - s.count
+}
+
+@derive(Copy, Eq)
+enum Pick { Only, Toggle, Add, Focus, Mark, Extend, Include }
+
+fn Selection.pick(mut s: Selection, i: u64, how: Pick = .Only) {
+    if i >= s.chosen.len() { return }
+    let from = s.anchor ?? 0
+    if how != .Mark { s.focus = .Some(i) }
+    if how == .Focus { return }
+    if how == .Only || how == .Mark || how == .Extend { s.all(false) }
+    if how == .Extend || how == .Include {
+        s.anchor = .Some(from)
+        for j in std.num.min(from, i)..std.num.max(from, i) + 1 { s.set(j, true) }
+    } else {
+        s.anchor = .Some(i)
+        let on = how != .Toggle || !s.chosen[i]
+        s.set(i, on)
+    }
+}
+
+/// Each drag update starts from the selection at mouse-down, even after changing direction.
+fn Selection.band(before: Selection, rows: [u64], how: Pick = .Only) -> Selection {
+    let s = before.clone()
+    if how == .Only { s.all(false) }
+    for i in rows {
+        if i < s.chosen.len() { s.set(i, how != .Toggle || !before.chosen[i]) }
+    }
+    if rows.len > 0 && rows[0] < s.chosen.len() { s.anchor = .Some(rows[0]) }
+    s
+}
+
+/// Group operations start at the focused file and wrap in display order.
+fn Selection.rows(s: Selection, first: bool = false) -> Vec<u64> {
+    let out: Vec<u64> = Vec.with_capacity(s.count)
+    let start = if first && s.focus is .Some(i) && s.chosen[i] { i } else { 0 }
+    let n = s.chosen.len()
+    for at in start..start + n {
+        if out.len() == s.count { break }
+        let i = if at < n { at } else { at - n }
+        if s.chosen[i] { out.push(i) }
+    }
+    out
+}
+
+/// The selection tracks screen positions. Shell commands take entry numbers in screen order.
+struct Rows {
+    order: Vec<u64>
+    selection: Selection
+}
+
+fn Rows.new(move order: Vec<u64>) -> Rows {
+    let selection = Selection.new(order.len())
+    if !order.is_empty() { selection.pick(0, .Focus) }
+    Rows { order, selection }
+}
+
+fn Rows.selected(r: Rows, first: bool = false) -> Vec<u64> {
+    [r.order[i] for i in r.selection.rows(first)]
+}
+
+fn Rows.add(mut r: Rows, id: u64) {
+    r.order.push(id)
+    r.selection.chosen.push(false)
+    if r.order.len() == 1 { r.selection.pick(0, .Focus) }
+}
+
+priv fn shift(position: Option<u64>, at: u64, n: u64) -> Option<u64> {
+    if n == 0 { return .None }
+    let i = position ?? { return .None }
+    .Some(if i > at { i - 1 } else { std.num.min(i, n - 1) })
+}
+
+fn Rows.remove(mut r: Rows, id: u64) {
+    let at = r.order.index_of(id) ?? { return }
+    if r.selection.count > 1 { r.selection.all(false) }
+    let _ = r.order.remove_copy(at) ?? { return }
+    let was_selected = r.selection.chosen.remove_copy(at) ?? { return }
+    if was_selected { r.selection.count -= 1 }
+    r.selection.focus = shift(r.selection.focus, at, r.order.len())
+    r.selection.anchor = shift(r.selection.anchor, at, r.order.len())
+}
+
+/// Refresh and travel history restore a single item, even if it has moved to another row.
+fn Rows.remember(r: Rows, l: Listing) -> Option<Item> needs { Shell, win.Sys, win.Ordinals } {
+    if r.selection.count != 1 { return .None }
+    let source = l.source(r.selected()[0]) ?? { return .None }
+    (try Source.resolve(move source)).ok()
+}
+
+fn Rows.index(r: Rows, l: Listing, target: Item, o: Options) -> Option<u64> needs { Categories, Shell, win.Sys } {
+    let id = match l.contents {
+        .Hits(hits) => {
+            let path = target.path().lower()
+            hits.find_index({ h => h.path.lower() == path }) ?? { return .None }
+        },
+        .Files { data, .. } => {
+            let name = target.relative(l.folder) ?? { return .None }
+            data.find(l.names, name, o) ?? { return .None }
+        },
+        .Shell(items) => items.find_index({ (item: Item) -> bool => item.same(target) }) ?? { return .None },
+    }
+    (try r.order.index_of(id)).ok()
+}
+
+fn Rows.restore(mut r: Rows, l: Listing, target: Item, o: Options, how: Pick = .Only) needs { Categories, Shell, win.Sys } {
+    if r.index(l, target, o) is .Some(at) { r.selection.pick(at, how) }
+}
+
+/// Names what stays the same when a folder is read again.
+priv fn Listing.key(l: Listing, id: u64) -> str needs { Shell, win.Sys } {
+    match l.contents {
+        .Hits(hits) => hits[id].path.clone()
+        .Files { data, .. } => data.name(id)
+        .Shell(items) => items[id].parsing_name()
+    }
+}
+
+priv fn by_key(mut rows: Vec<u64>, key: [u64]) { rows.sort_by({ (a: u64, b: u64) -> std.Ordering => key[a].cmp(key[b]) }) }
+
+/// A live change keeps the order, the selection and the folded groups. New items come last in their group until the next refresh.
+fn Folder.follow(mut page: Folder, old: Folder, renamed: [(Item, Item)]) needs { Shell, win.Sys } {
+    let count = old.rows.order.len()
+    let places = win.Names.new()
+    for i in 0..count { places.insert(old.listing.key(old.rows.order[i]), i) }
+    let form: u32 = if page.listing.contents is .Files { .. } { 0x80018001 } else { 0x80028000 }
+    for (before, after) in renamed {
+        if places.get(before.name(form)) is .Some(i) { places.insert(after.name(form), i) }
+    }
+    let size = 0u64
+    for id in page.rows.order { size = std.num.max(size, id + 1) }
+    let place = Vec.filled(size, count)
+    let key = Vec.filled(size, 0u64)
+    for i in 0..page.rows.order.len() {
+        let id = page.rows.order[i]
+        place[id] = places.get(page.listing.key(id)) ?? count
+        key[id] = place[id] * size + i
+    }
+    if page.groups.is_empty() { by_key(mut page.rows.order, key) }
+    else { page.rows.order.clear() }
+    for group in mut page.groups {
+        by_key(mut group.rows, key)
+        page.rows.order.append_copy(group.rows)
+    }
+    page.rows.carry(old.rows.selection, place)
+    for group in mut page.groups { group.closed = old.groups.any({ (g: Group) -> bool => g.closed && g.title == group.title }) }
+}
+
+/// Each search update appends to the same enumeration, even when display order changes.
+fn Rows.resume(mut rows: Rows, old: Rows, size: u64) {
+    let place = Vec.filled(size, old.order.len())
+    for i in 0..old.order.len() { if old.order[i] < size { place[old.order[i]] = i } }
+    rows.carry(old.selection, place)
+}
+
+priv fn Rows.carry(mut rows: Rows, was: Selection, place: [u64]) {
+    let n = rows.order.len()
+    if n > 0 && was.focus is .Some(i) { rows.selection.focus = .Some(std.num.min(i, n - 1)) }
+    for i in 0..n {
+        let at = place[rows.order[i]]
+        if at == was.chosen.len() { continue }
+        rows.selection.set(i, was.chosen[at])
+        if was.focus == .Some(at) { rows.selection.focus = .Some(i) }
+        if was.anchor == .Some(at) { rows.selection.anchor = .Some(i) }
+    }
+}
+
+struct Typing { units: Vec<u16> = [], until: u64 = 0, waiting: bool = false }
+
+fn Typing.push(mut t: Typing, unit: u16, now: u64, delay: u64) -> bool {
+    if now >= t.until { t.units.clear() }
+    if unit == 32 && t.units.is_empty() { return false }
+    t.until = now + delay
+    t.units.push(unit)
+    unit < 0xD800 || unit >= 0xDC00
+}
+
+struct Seek { word: Vec<u16>, at: u64, left: u64, revision: u64 }
+
+fn Typing.seek(t: Typing, n: u64, focus: Option<u64>, revision: u64) -> Seek {
+    let first = t.units.len() == 1 || t.units.len() == 2 && t.units[0] >= 0xD800 && t.units[0] < 0xDC00
+    let at = if focus is .Some(i) { i + if first { 1u64 } else { 0u64 } } else { 0u64 }
+    Seek { word: t.units.clone(), at: if at < n { at } else { 0 }, left: n, revision }
+}
+
+fn Seek.next(mut q: Seek, n: u64) -> u64 {
+    let i = q.at
+    q.at = if i + 1 == n { 0 } else { i + 1 }
+    q.left -= 1
+    i
+}
+
+/// A real longer prefix takes priority over cycling among names with the same initial.
+fn Seek.more(mut q: Seek, n: u64) -> bool {
+    if q.left > 0 { return true }
+    if q.word.len() < 2 { return false }
+    for c in q.word { if c != q.word[0] { return false } }
+    q.word.truncate(1)
+    q.left = n
+    q.at = if q.at + 1 == n { 0 } else { q.at + 1 }
+    true
+}
+
+priv fn Directory.starts(d: Directory, parent: str, i: u64, word: [u16], extensions: bool) -> bool needs { Address, win.Sys } {
+    let entry = d.entries[i]
+    if !entry.localizable() {
+        if !matches(d.units(i), word) { return false }
+        if extensions || entry.folder() { return true }
+        let dot = for c in word { if c == 46 { break true } } else { false }
+        if !dot { return true }
+    }
+    matches(std.utf16.utf8_to_utf16(d.labels(parent, i).0), word)
+}
+
+fn State.character(mut s: State, unit: u16, words: win.Worker<Lookup, Answer>) -> bool needs { Address, Editing, Shell, Verbs, Ops, win.Sys, win.Ordinals } {
+    if unit < 32 || unit == 127 || s.fly.from.is_some() || s.table.filters.is_some() { return false }
+    if s.bar.edit.is_none() && !s.tree.focus && s.options.type_to_search { s.edit(.Search) }
+    if s.bar.edit.is_some() { return s.bar.input(unit) }
+    if !s.typing.push(unit, win.now(), win.Sys.double_click_time().to_u64() * 2) { return false }
+    if !s.tree.focus { s.table.cell = 0 }
+    let .Some(page) = s.tabs.tabs[s.tabs.active].page else { return false }
+    let n = if s.tree.focus { s.tree.rows.len() } else { page.rows.order.len() }
+    let focus = if s.tree.focus { s.tree.selected } else { page.rows.selection.focus }
+    words.reset()
+    s.typing.waiting = false
+    s.seek(s.typing.seek(n, focus, s.commands.revision), words)
+    true
+}
+
+/// A file found by its name comes to the upper edge, unless it is in view already.
+fn State.found(mut s: State, i: u64) needs { Verbs, Shell, Ops, win.Sys, win.Ordinals } {
+    let scroll = s.tabs.tabs[s.tabs.active].scroll
+    if s.table.start.is_none() && s.table.wall.is_none() && s.table.reveal(i, scroll) != scroll { s.tabs.tabs[s.tabs.active].scroll = s.table.height }
+    s.table.keyboard = true
+    s.select(i, .Only)
+}
+
+fn State.seek(mut s: State, move q: Seek, words: win.Worker<Lookup, Answer>) needs { Address, Shell, Verbs, Ops, win.Sys, win.Ordinals } {
+    let .Some(page) = s.tabs.tabs[s.tabs.active].page else { return }
+    let n = if s.tree.focus { s.tree.rows.len() } else { page.rows.order.len() }
+    if n == 0 { return }
+    let batch: Vec<(u64, Item)> = []
+    while q.more(n) {
+        while q.left > 0 {
+            let i = q.next(n)
+            if s.tree.focus {
+                if !matches(std.utf16.utf8_to_utf16(s.tree.rows[i].label), q.word) { continue }
+                s.tree.selected = .Some(i)
+                s.tree.reveal(s.tree.rows[i].slot)
+                return
+            }
+            if !s.table.grid.sections.is_empty() && s.table.grid.section(i).closed { continue }
+            let raw = page.rows.order[i]
+            if page.home is .Some(home) {
+                let view = s.tabs.tabs[s.tabs.active].current().home
+                if i < home.quick && !view.folders || i >= home.quick && !view.files { continue }
+                if !matches(std.utf16.utf8_to_utf16(home.entry(i).name), q.word) { continue }
+            } else if page.listing.contents is .Files { path, data } {
+                if !data.starts(path, raw, q.word, s.options.extensions) { continue }
+            } else if page.listing.contents is .Hits(hits) {
+                if !matches(std.utf16.utf8_to_utf16(win.file_name(hits[raw].path)), q.word) { continue }
+            } else if page.listing.contents is .Shell(items) {
+                // A namespace provider can block on I/O. Ask in batches so new input can interrupt it.
+                batch.push((i, items[raw].clone()))
+                if batch.len() == 64 { break }
+                continue
+            }
+            s.found(i)
+            return
+        }
+        if !batch.is_empty() { s.typing.waiting = words.ask(.Seek(move q, move batch)); return }
+    }
+}

@@ -1,0 +1,1389 @@
+namespace explorer
+
+test "Gallery chooses the least stretched rows and counts both partly visible months" {
+    let photos = [
+        Photo { ratio: 16.0 / 9.0, year: 2027 }, Photo { ratio: 4.0 / 3.0, year: 2027 },
+        Photo { ratio: 2.0 / 3.0, year: 2026 }, Photo { ratio: 1920.0 / 822.0, year: 2025 }
+    ]
+    let wall = Wall.new(820.0, 320.0, photos, [0, 1, 2, 3])
+    assert wall.breaks == [0, 2, 4]
+    assert std.f32.round(wall.tiles[0].w) == 462.0
+    assert std.f32.round(wall.tiles[2].w) == 179.0
+    assert wall.tiles[3].y == 332.0 && wall.tiles[3].x + wall.tiles[3].w == 820.0
+    assert wall.years == [(2027, 0), (2026, 1), (2025, 1)]
+    assert wall.range(319.0, 14.0) == (0, 4)
+    assert wall.range(320.0, 12.0) == (2, 2)
+    assert wall.range(321.0, 380.0) == (2, 4)
+    assert wall.step(0, 0x28, 538.0) == 3 && wall.step(2, 0x26, 538.0) == 0
+    assert wall.offset(493.0, 0.0, 538.0) == 0 && wall.offset(493.0, 514.0, 538.0) == 1
+    assert Wall.new(1.0, 96.0, photos, [2, 3]).lines() == 2
+    assert Wall.new(100.0, 96.0, [], []).range(0.0, 100.0) == (0, 0)
+}
+
+test "Gallery keeps the bottom label in a cluster and centers the clicked date on a whole row" {
+    let wall = Wall { width: 820.0, pitch: 172.0, years: [(2032, 0), (2031, 1), (2030, 6), (2029, 10), (2028, 15), (2026, 16), (2025, 51), (2024, 53)] }
+    for i in 1u64..55 { wall.breaks.push(i) }
+    let labels = wall.labels(493.0)
+    assert labels.len() == 5
+    assert [labels[0].0, labels[1].0, labels[2].0, labels[3].0, labels[4].0] == [2032, 2030, 2029, 2026, 2025]
+    assert wall.offset(493.0, 194.0, 538.0) == 20
+    wall.pitch = 332.0
+    for i in 55u64..98 { wall.breaks.push(i) }
+    assert wall.offset(493.0, 189.0, 538.0) == 37
+    assert wall.offset(493.0, 459.0, 538.0) == 91
+}
+
+test "Gallery joins literal and escaped catalog URLs to shell paths and reads ADO dates" {
+    assert gallery_path("file:C:/Pictures/50% and #1.jpg") == "c:\\pictures\\50% and #1.jpg"
+    assert gallery_path("file:///C:/Test/O%27Brien%20A.jpg") == "c:\\test\\o'brien a.jpg"
+    assert gallery_path("mapi:message") == ""
+    assert gallery_number(win.Variant { tag: 7, data: 25569.0f64.to_bits() }) == 116444736000000000u64
+    assert gallery_number(win.Variant { tag: 18, data: 0xFFFF0006 }) == 6
+    provide { std.Unsafe } { provide { win.Sys } {
+        assert Photo.new(0, 1200, 800, 1, 0).ratio == 1.5
+        assert Photo.new(0, 800, 1200, 6, 0).ratio == 1.5
+    } }
+}
+
+test "Gallery keeps date order when choosing a folder and falls back to all when it disappears" {
+    let g = Gallery {
+        photos: [Photo { folder: 0, taken: 3 }, Photo { folder: 1, taken: 2 }, Photo { folder: 0, taken: 5 }]
+        folders: [("a", "One"), ("b", "Two")]
+    }
+    assert g.rows([0, 1, 2], "a").order == [2, 0]
+    assert g.rows([0, 1, 2], "b").order == [1]
+    assert g.rows([0, 1, 2], "c").order == [2, 0, 1]
+}
+
+test "Gallery crops the center before rounding the corners of a picture" {
+    let photo = win.Image { w: 4, h: 2, pixels: [1, 2, 3, 4, 5, 6, 7, 8] }
+    assert cropped(photo.clone(), 32, 32).pixels == [2, 3, 6, 7]
+    photo.w = 2
+    photo.h = 4
+    assert cropped(move photo, 32, 32).pixels == [3, 4, 5, 6]
+}
+
+test "directory records end in counted names, even on a boundary" {
+    let data: [u16; 108] = [0; 108]
+    for i in [0u64, 36, 72] { data[i + 30] = 4 }
+    for i in [0u64, 36] { data[i] = 72 }
+    data[34] = 46
+    data[35] = 46
+    data[56] = 12
+    data[58] = 1
+    data[70] = 46
+    data[71] = 120
+    data[100] = 16
+    data[106] = 0xD83C
+    data[107] = 0xDFA8
+    let d = Directory {}
+    d.append(data)?
+    assert d.entries.len() == 2 && d.name(0) == ".x" && d.name(1) == "🎨"
+    assert d.entries[0].bytes == 4_294_967_308 && d.entries[1].folder()
+    assert d.path("C:\\", 0)? == "C:\\.x"
+    d.names[3] = 46
+    assert (try d.path("C:\\", 1)).is_err()
+    data[102] = 6
+    assert (try d.append(data)).is_err()
+}
+
+test "a drag can land on other folders but cannot move the selection into itself" {
+    let point = win.Point { x: 15, y: 80 }
+    let row = Destination { left: 15, top: 80, right: 365, bottom: 104, kind: DROP_MEMBER, index: 4, offset: 0 }
+    assert row.hit(point, DROP_MEMBER, 1)
+    assert !row.hit(win.Point { x: 365, y: 80 }, DROP_MEMBER, 1)
+    row.selected = 1
+    assert !row.hit(point, DROP_MEMBER, 9) && row.hit(point, 0, 1)
+    let folder = Destination { kind: DROP_BACKGROUND, selected: 0, ..row }
+    assert folder.hit(point, 0, 1) && folder.hit(point, DROP_MEMBER, 9)
+    assert !folder.hit(point, DROP_MEMBER, 1) && !folder.hit(point, DROP_MEMBER, 5)
+}
+
+test "dragging slowly past an edge advances a row and keeps the first and last rows in reach" {
+    let g = DragScroll {}
+    assert g.delay(0, 100, 1.0).is_none() && g.delay(2, 160, 1.0).is_none()
+    assert g.delay(42, 230, 1.0).is_none() && g.delay(44, 260, 1.0).is_none()
+    assert g.delay(46, 320, 1.0) == .Some(625) && g.delay(46, 600, 1.0).is_none()
+    assert g.delay(48, 610, 1.0) == .Some(175)
+    let t = Table { body: pane.rect(0.0, 0.0, 400.0, 302.0), height: 810.0 }
+    assert t.drag_step(0.0, 1.0) == 32.0 && t.drag_step(32.0, 1.0) == 60.0
+    assert t.drag_step(32.0, -1.0) == 0.0 && t.drag_step(490.0, 1.0) == 508.0
+}
+
+test "an empty directory differs from a missing one" {
+    provide { Files, win.Sys, std.sys.Host, std.tasks.PoolTasks } {
+        let t = std.r#test.TempDir.with_prefix("explorer")?
+        let path = t.path().clone()
+        let empty = try directory(path, Options {})
+        std.r#test.TempDir.close(move t)?
+        let missing = try directory(path, Options {})
+        let (files, order) = empty?
+        assert files.entries.len() == 0 && order.is_empty()
+        assert missing is .Err(Problem { code: 2 }) || missing is .Err(Problem { code: 3 })
+    }
+}
+
+@derive(std.Json)
+priv struct FolderReference { order: Vec<str> }
+
+@tag("order")
+test "a fresh folder has the same name order as File Explorer" {
+    provide { Files, win.Sys, std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("explorer")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        std.sys.Fs.make_dir_all(dir.join("Archive")?)?
+        for n in [10u64, 2, 1] { std.sys.write_text(dir.join("file$n.txt")?, "test$n")? }
+        let (files, order) = directory(dir.path(), Options {})?
+        let names: Vec<str> = []
+        for i in order { names.push(files.name(i).replace(".txt", "")) }
+        let reference = std.sys.Fs.read_text("tests/references/explorer.json")?
+        assert names == std.json.decode<FolderReference>(reference)?.order
+    }
+}
+
+test "the name breaks ties even when sorting largest first" {
+    provide { std.Unsafe } { provide { Files, Shell, Props, win.Sys, win.Ordinals } {
+        let apartment = win.Apartment.new()
+        defer apartment.close()
+        let d = Directory {}
+        let files = [("Note 10", 0u32, 4u64), ("Note 2", 0, 4), ("Note 010", 0, 1), ("Folder 10", 16, 0), ("Folder 2", 16, 0), ("Hidden", 2, 0), ("System", 6, 0)]
+        for (name, attributes, bytes) in files {
+            d.entries.push(Entry { start: d.names.len().to_u32(), attributes, bytes, created: 0, modified: 0, accessed: 0 })
+            d.names.append_copy(std.utf16.utf8_to_utf16(name))
+        }
+        let names = d.alphabetical("", Options {})?
+        assert names == [4u64, 3, 1, 2, 0]
+        assert d.alphabetical("", Options { numbers: false })? == [3u64, 4, 2, 0, 1]
+        assert d.alphabetical("", Options { hidden: true })?.len() == 6
+        assert d.alphabetical("", Options { hidden: true, protected: true })?.len() == 7
+        let l = Listing { folder: Item.parse("C:\\")?, contents: .Files { path: "C:\\", data: d }, names }
+        let fields = file_columns()?
+        let sort = Sort {}
+        sort.click(fields[0])
+        assert l.ordered(sort)? == [0u64, 2, 1, 3, 4]
+        sort.click(fields[3])
+        assert l.ordered(sort)? == [1u64, 0, 2, 4, 3]
+        sort.click(fields[3])
+        assert l.ordered(sort)? == [4u64, 3, 2, 1, 0]
+        sort.click(fields[2])
+        assert !sort.down && l.ordered(sort)? == [4u64, 3, 1, 2, 0]
+    } }
+}
+
+test "shell parents include folders without file paths" {
+    provide { std.Unsafe } { provide { Shell, win.Sys, win.Ordinals } {
+        let apartment = win.Apartment.new()
+        defer apartment.close()
+        let pc = Item.parse(THIS_PC)?
+        let desktop = Item.parse("shell:Desktop")?
+        assert pc.path() == "" && pc.name() != "" && desktop.parent().is_none()
+        assert pc.parent() is .Some(p) && p.same(desktop)
+        assert Location.of(pc).kind == .Computer && Location.of(Item.parse("C:\\")?).kind == .Other
+        assert Location.of(Item.parse("shell:RecycleBinFolder")?).kind == .Bin
+        assert pc.attributes(0x60000000)? == 0x20000000
+        let file = Item.parse("C:\\Windows\\explorer.exe")?
+        assert file.parent() is .Some(windows) && windows.same(Item.parse("C:\\Windows")?)
+        assert Item.parse(file.parsing_name())?.same(file)
+        assert (try Item.parse("C:\\Windows\0\\explorer.exe")).is_err()
+    } }
+}
+
+test "the directory record and the shell agree on size and modification time" {
+    provide { std.Unsafe } { provide { std.tasks.PoolTasks, Files, Shell, Props, win.Sys, win.Ordinals } {
+        let apartment = win.Apartment.new()
+        defer apartment.close()
+        let (d, _) = directory("C:\\Windows", Options {})?
+        let index = [i for i in 0..d.entries.len() if d.name(i).lower() == "explorer.exe"]
+        assert index.len() == 1
+        let e = d.entries[index[0]]
+        let columns = [Property.named("System.Size")?, Property.named("System.DateModified")?]
+        let file = Item.parse("C:\\Windows\\explorer.exe")?
+        let values = file.details(columns)?
+        assert columns[0].total([Item.parse(THIS_PC)?]).is_none()
+        assert columns[0].total([Item.parse(THIS_PC)?, file]) == .Some(e.bytes)
+        for i in 0..2u64 {
+            assert columns[i].title != "" && values[i] != ""
+            assert columns[i].cell(e) is .Some(text) && text == values[i]
+        }
+    } }
+}
+
+test "inline renaming keeps a hidden extension and a multi-selection starts a series" {
+    assert hidden_extension("report.2.txt", "report.2") == ".txt"
+    assert hidden_extension("report.txt", "report.txt") == ""
+    assert hidden_extension("Downloads", "Downloads") == ""
+    assert series_stem("Letters.rtf", "Beta.rtf") == "Letters"
+    assert series_stem("Final.test.md", "C.md") == "Final.test"
+    assert series_stem("Résumé", "C.md") == "Résumé"
+    assert first_name("Series") == "Series (1)" && first_name("Series (15)") == "Series (15)"
+    assert first_name("Series (draft)") == "Series (draft) (1)"
+}
+
+test "the picture worker skips the old folder and stops even with requests left" {
+    provide { std.Unsafe } { provide { Images, Shell, win.Sys, win.Ordinals, std.tasks.PoolTasks } {
+        let p: win.Worker<ImageRequest, Picture> = win.Worker.new(64, 8)
+        defer win.Worker.close(move p)
+        assert p.ask(ImageRequest { row: 1, source: .Path(""), size: 16, kind: .Icon })
+        p.reset()
+        let size = win.small_icon().to_u32()
+        assert p.ask(ImageRequest { row: 2, source: .Path("C:\\Windows\\explorer.exe"), size, kind: .Icon })
+        for i in 3..66u64 { assert p.ask(ImageRequest { row: i, source: .Path(""), size, kind: .Icon }) }
+        assert !p.ask(ImageRequest { row: 66, source: .Path(""), size, kind: .Icon })
+        scope {
+            let worker = fork {
+                let (finder, icons) = (Finder {}, Icons {})
+                p.run(0) { move request => Picture.load(move request, mut finder, mut icons) }
+            }
+            let result = p.ready.next_within(5_000_000_000)
+            p.stop()
+            std.tasks.Task.join_ok(move worker)
+            assert result is .Some(x) && x.value.row == 2 && x.value.icon is .Some(icon) && icon.w == size.to_i32()
+        }
+    } }
+}
+
+test "a file is the same one, whether its folder is known already or not" {
+    provide { std.Unsafe } { provide { Shell, win.Sys, win.Ordinals, std.sys.Host } {
+        let apartment = win.Apartment.new()
+        defer apartment.close()
+        let dir = std.r#test.TempDir.with_prefix("explorer")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let file = dir.join("Folder\\File.txt")?
+        assert win.write_text(file, "")
+        let finder = Finder {}
+        for path in [file.clone(), win.folder_of(file), dir.path().clone()] {
+            // The bytes tell when the folders around it were changed, too, and others may do so meanwhile.
+            for (found, item) in [(finder.find(.Path(path.clone()))?, Item.at(path)?), (finder.find(.Known(path.clone()))?, Item.parse(path)?)] {
+                assert found.same(item) && found.on_drive() == item.on_drive() && found.id.len() == item.id.len()
+            }
+        }
+    } }
+}
+
+test "many files at once are the same as each looked up" {
+    provide { std.Unsafe } { provide { Files, Props, Shell, win.Sys, win.Ordinals, std.sys.Host, std.tasks.PoolTasks } {
+        let apartment = win.Apartment.new()
+        defer apartment.close()
+        let dir = std.r#test.TempDir.with_prefix("explorer")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        for i in 0..40u64 {
+            assert win.make_folder("${dir.path()}\\Folder $i")
+            for end in ["txt", "zip", "lnk"] { std.sys.write_text("${dir.path()}\\File $i.$end", "")? }
+        }
+        let l = Listing.read(Item.at(dir.path())?, Options {}, .None)?
+        assert l.names.len() == 160
+        let items = l.items(l.names)?
+        for i in 0..items.len() {
+            let one = Source.resolve(l.source(l.names[i])?)?
+            assert items[i].same(one) && items[i].path() == one.path()
+            assert items[i].attributes(0x60CF0177)? == one.attributes(0x60CF0177)?
+        }
+    } }
+}
+
+test "sign-in keeps the nearest surviving tab and never opens a file as a folder" {
+    provide { std.Unsafe } { provide { Shell, win.Sys, win.Ordinals } {
+        let apartment = win.Apartment.new()
+        defer apartment.close()
+        let windows = Item.parse("C:\\Windows")?
+        let paths = [
+            Stop { folder: "C:\\Windows\\System32\\kernel32.dll", title: "" }
+            Stop { folder: "C:\\Windows", title: "", query: .Some("Bücher") }
+            Stop { folder: "", title: "" }
+            Stop { folder: THIS_PC, title: "" }
+        ]
+        let saved = SavedWindow { tabs: paths.to_vec(), active: 2, left: 0, top: 0, right: 960, bottom: 700, zoomed: false }
+        let (visits, active) = saved.visits()
+        assert visits.len() == 2 && active == 0
+        assert visits[0].base().same(windows) && visits[0].query() == "Bücher"
+        saved.active = 3
+        assert saved.visits().1 == 1
+        saved.active = 4
+        assert saved.visits().0.is_empty()
+    } }
+}
+
+test "reopening the current folder preserves forward visits, branching replaces them" {
+    provide { std.Unsafe } { provide { Shell, win.Sys } {
+        let apartment = win.Apartment.new()
+        defer apartment.close()
+        let root = Item.parse("C:\\Windows")?
+        let child = Item.parse("C:\\Windows\\System32")?
+        let t = Tab { id: 1, history: [Visit { folder: root.clone() }] }
+        assert t.can_travel(.Up) && !t.can_travel(.Back) && !t.can_travel(.Forward)
+        t.visit(child.clone())
+        t.visit(root.clone())
+        assert t.current().selected is .Some(item) && item.same(child)
+        assert t.destinations(false) == [1u64, 0]
+        t.at = 0
+        t.visit(root)
+        assert t.destinations(true) == [1u64, 2]
+        assert !t.can_travel(.Back) && t.can_travel(.Forward)
+        t.visit(Item.parse(THIS_PC)?)
+        assert t.history.len() == 2 && t.at == 1 && t.destinations(true).is_empty()
+    } }
+}
+
+test "moving a tab keeps the same one active and closing prefers the left" {
+    let t = Tabs {}
+    for _ in 0..4u64 { t.add(Journey { history: [Visit { folder: Item { id: [0, 0] } }] }) }
+    t.cycle(false)
+    assert t.active == 0
+    t.cycle(true)
+    assert t.active == 3
+    t.reorder(3, 1)
+    assert t.active == 1 && t.tabs[1].id == 4
+    t.reorder(0, 3)
+    assert t.active == 0 && t.tabs[0].id == 4
+    t.reorder(3, 0)
+    t.close(1)
+    assert t.active == 0 && t.tabs[0].id == 1
+    t.close(0)
+    assert t.tabs[t.active].id == 2
+    t.add(Journey { history: [Visit { folder: Item { id: [0, 0] } }] }, true)
+    assert t.tabs[t.active].id == 2 && t.tabs[2].id == 5
+}
+
+test "the command line groups with quotes and separates with commas" {
+    let folder: fn(str) -> str = { line => Request.of(line).folder }
+    assert folder("explorer.exe \"C:\\\"") == "C:\\" && folder("\"C:\\a b\\explorer.exe\" C:\\x y") == "C:\\x y"
+    assert folder("explorer") == "" && folder("\"explorer\"") == "" && folder("explorer /e,/root,\"D:\\a,b\"") == "D:\\a,b"
+    for line in ["explorer /select, \"C:\\x y\"", "explorer \"/select,C:\\x y\"", "explorer /Select,C:\\x y"] {
+        let r = Request.of(line)
+        assert r.select && r.folder == "C:\\x y"
+    }
+}
+
+test "the address bar resolves from the tab and completes the original spelling" {
+    provide { std.Unsafe } { provide { Address, Files, Shell, win.Sys, win.Ordinals } {
+        let apartment = win.Apartment.new()
+        defer apartment.close()
+        let pc = Item.parse(THIS_PC)?
+        let windows = pc.resolve("\"%SystemRoot%\"")?
+        let file = windows.resolve("System32/../explorer.exe")?
+        assert file.same(windows.resolve("explorer.exe")?)
+        assert windows.resolve(pc.name())?.same(pc) && windows.resolve(".")?.same(windows)
+        let parts = file.crumbs()
+        assert parts[0].same(pc) && parts[parts.len() - 2].same(windows)
+        assert !pc.crumbs().is_empty() && (try pc.resolve("C:\0\\Windows")).is_err()
+        let names = pc.suggest("%SystemRoot%\\EXPLORER.EXE", Options {}, 1)?
+        assert names.len() == 1 && names[0].lower() == "%systemroot%\\explorer.exe"
+    } }
+}
+
+test "a command is a program and what follows it" {
+    assert(command(" cmd ") == ("cmd", ""))
+    assert(command("notepad my notes.txt") == ("notepad", "my notes.txt"))
+    assert(command("\"C:\\Program Files\\a.exe\" /x \"b c\"") == ("C:\\Program Files\\a.exe", "/x \"b c\""))
+}
+
+test "a search address opens as a folder and survives a new window" {
+    provide { std.Unsafe } { provide { Address, Shell, win.Sys, win.Ordinals } {
+        let apartment = win.Apartment.new()
+        defer apartment.close()
+        let base = Item.parse(THIS_PC)?
+        let windows = base.resolve("%SystemRoot%")?
+        let url = SearchUrl.parse(windows.path()).address("Files in Windows", "System.Generic.String:explorer")
+        let scope = base.resolve(url)?
+        assert scope.attributes(0x20000000)? != 0 && scope.name() == "Files in Windows"
+        assert scope.name(0x8004C000) == url
+        let tab = Tab { id: 1, history: [Visit { folder: scope.clone(), search: .Some(Search { scope, query: "" }) }] }
+        let stops = tab.stops()
+        assert stops[0].folder == url && stops[0].query == .Some("")
+    } }
+}
+
+test "middle click anchors a new range without moving keyboard focus" {
+    let s = Selection.new(6)
+    s.pick(3)
+    s.pick(1, .Mark)
+    assert s.rows() == [1u64] && s.focus == .Some(3u64)
+    s.pick(4, .Extend)
+    assert s.rows() == [1u64, 2, 3, 4]
+}
+
+test "Ctrl moves focus, Space resets the anchor and Shift can cross it" {
+    let s = Selection.new(20)
+    s.pick(4)
+    s.pick(7, .Focus)
+    assert s.rows() == [4u64]
+    s.pick(7, .Add)
+    assert s.rows(true) == [7u64, 4]
+    s.pick(8, .Extend)
+    s.pick(4, .Extend)
+    assert s.rows() == [4u64, 5, 6, 7]
+    s.pick(19, .Focus)
+    s.pick(18, .Extend)
+    assert s.count == 12 && s.chosen[7] && s.chosen[18]
+    s.pick(1, .Include)
+    assert s.count == 18 && s.focus == .Some(1u64)
+    s.invert()
+    assert s.rows(true) == [0u64, 19]
+    s.all()
+    s.pick(4, .Toggle)
+    s.pick(5, .Extend)
+    assert s.rows() == [4u64, 5]
+}
+
+test "a batch starts at the focused file and wraps past unselected rows" {
+    let s = Selection.new(6)
+    s.all()
+    s.pick(4, .Toggle)
+    s.pick(3, .Focus)
+    assert s.rows(true) == [3u64, 5, 0, 1, 2]
+    assert s.rows() == [0u64, 1, 2, 3, 5]
+    s.pick(4, .Focus)
+    assert s.rows(true) == s.rows()
+}
+
+test "mixed selections keep only commands that every file supports" {
+    let image = FileTools.Picture(true)
+    assert image.common(.Picture(false)) == .Picture(false)
+    assert image.common(.Archive) == .None
+    assert FileTools.Disc(true).common(.Disc(false)) == .Disc(false)
+    assert FileTools.Archive.common(.Archive) == .Archive
+    assert FileTools.None.common(.Archive) == .None
+}
+
+test "a band keeps focus and toggles against the original selection" {
+    let s = Selection.new(20)
+    s.pick(4)
+    s.pick(7, .Toggle)
+    assert s.band([6u64, 7, 8], .Toggle).rows() == [4u64, 6, 8]
+    assert s.band([6u64], .Toggle).rows() == [4u64, 6, 7]
+    assert s.band([6u64, 7, 8], .Add).rows() == [4u64, 6, 7, 8]
+    let band = s.band([10u64, 11, 12])
+    assert band.focus == .Some(7u64)
+    band.pick(8, .Extend)
+    assert band.rows() == [8u64, 9, 10] && s.rows() == [4u64, 7]
+}
+
+test "sorting across batches compares the full key on a shared prefix" {
+    provide { Files, win.Sys } {
+        let d = Directory {}
+        let keys = SortKeys {}
+        for part in 0..2u64 {
+            for i in 0..256u64 {
+                let n = 511 - (part * 256 + i)
+                d.entries.push(Entry { start: d.names.len().to_u32(), attributes: 0, bytes: 0, created: 0, modified: 0, accessed: 0 })
+                let prefix = if n % 2 == 0 { "Invoices" } else { "Inventory" }
+                d.names.append_copy(std.utf16.utf8_to_utf16("Shared prefix $prefix $n.txt"))
+            }
+            keys.add(mut d, "", Options {})?
+        }
+        let order = SortKeys.finish(move keys, d)
+        for i in 0..256u64 {
+            assert order[i] == 510 - i * 2 && order[256 + i] == 511 - i * 2
+        }
+    }
+}
+
+test "view settings keep their column order and reject truncated shell records" {
+    let layout = Layout {
+        columns: [Field { name: "System.ItemNameDisplay", width: 272 }, Field { name: "System.Size", width: 80 }]
+        group: .Some(Sort { by: "System.DateModified", down: true })
+    }
+    layout.choose(.Large)
+    assert layout.size == 96 && Layout.decode(win.to_json(layout)) == .Some(layout.clone())
+    layout.columns[1].width = 0
+    assert Layout.decode(win.to_json(layout)).is_none() && Layout.decode("{").is_none()
+    provide { std.Unsafe } { provide { Views, Shell, win.Sys } {
+        let apartment = win.Apartment.new()
+        defer apartment.close()
+        let record: [u32; 12] = [0xFDDFDFFD, 16, 0, 0, 1, 24, 0xB725F130, 0x101A47EF, 0x6002F1A5, 0xACEB9E8C, 10, 272]
+        for n in 0..12u64 { assert fields(record[0..n]).is_empty() }
+        let columns = fields(record)
+        assert columns.len() == 1 && columns[0] == layout.columns[0]
+    } }
+}
+
+test "group direction only reverses headers and filtering keeps the current order" {
+    let g = Groups { labels: ["A", "B", "C", "D"], index: [2, 0, 2, 3, 0] }
+    let order = [4u64, 3, 2, 1, 0]
+    assert g.filter(order, []) == order
+    let rows = g.filter(order, [0, 2])
+    assert rows == [4u64, 2, 1, 0]
+    let groups = g.split(rows, true)
+    assert groups.len() == 2 && groups[0].title == "C" && groups[0].rows == [2u64, 0]
+    assert groups[1].id == 0 && groups[1].rows == [4u64, 1]
+}
+
+test "the shell's size boundaries separate zero bytes and missing sizes" {
+    provide { std.Unsafe } { provide { Categories, Props, Verbs, Shell, win.Sys, win.Ordinals } {
+        let apartment = win.Apartment.new()
+        defer apartment.close()
+        let d = Directory {}
+        for bytes in [0u64, 1, 16_382, 16_383, 1_048_576, 1_048_577, 0] {
+            d.entries.push(Entry { start: 0, attributes: 0, bytes, created: 0, modified: 0, accessed: 0 })
+        }
+        d.entries[6].attributes = 16
+        let l = Listing { folder: Item.parse("C:\\")?, contents: .Files { path: "C:\\", data: d }, names: [6, 0, 1, 2, 3, 4, 5] }
+        let groups = l.groups(Property.named("System.Size")?).split(l.names, false)
+        assert groups.len() == 5 && groups[0].rows == [0u64] && groups[4].rows == [6u64]
+        assert groups[1].rows == [1u64, 2] && groups[2].rows == [3u64, 4] && groups[3].rows == [5u64]
+    } }
+}
+
+priv fn edit(before: str, after: str, attributes: u32 = 0) -> Patch {
+    let entry = Entry { start: 0, attributes, bytes: 42, created: 0, modified: 0, accessed: 0 }
+    let old = std.utf16.utf8_to_utf16(before)
+    let name = std.utf16.utf8_to_utf16(after)
+    if name.is_empty() { Patch { old } } else { Patch { old, next: .Some(Record { name, entry }) } }
+}
+
+test "notifications keep rows in place and the next sort sees the new names" {
+    provide { std.Unsafe } { provide { Categories } {
+        let l = Listing { folder: Item { id: [0, 0] }, contents: .Files { path: "C:\\", data: Directory {} }, names: [] }
+        let rows = Rows.new([])
+        for name in ["A", "B10", "C", "B2", "A"] { assert l.patch(mut rows, edit(name, name), Options {}) }
+        assert rows.order == [0u64, 1, 2, 3] && l.names == [0u64, 3, 1, 2]
+        rows.selection.pick(1)
+        assert l.patch(mut rows, edit("B10", "A longer name 🎨"), Options {})
+        assert l.names == [0u64, 1, 3, 2] && rows.selected() == [1u64]
+        assert l.patch(mut rows, edit("A longer name 🎨", "Z"), Options {})
+        assert l.names == [0u64, 3, 2, 1] && rows.order == [0u64, 1, 2, 3]
+        assert l.patch(mut rows, edit("A", ""), Options {})
+        assert rows.selected() == [0u64] && rows.selection.focus == .Some(0u64)
+        assert l.patch(mut rows, edit("B2", "B2", 2), Options {})
+        assert rows.order == [0u64, 1] && l.names == [1u64, 0]
+        assert l.patch(mut rows, edit("B2", "B2"), Options {})
+        assert l.patch(mut rows, edit("Folder", "Folder", 16), Options {})
+        assert rows.order == [0u64, 1, 2, 3] && l.names == [3u64, 2, 1, 0]
+        rows.selection.pick(3)
+        assert l.patch(mut rows, edit("Folder", ""), Options {})
+        assert rows.selection.count == 0 && rows.selection.focus == .Some(2u64)
+        let .Files { data, .. } = l.contents else { assert false; return }
+        assert [data.name(i) for i in rows.order] == ["Z", "C", "B2"]
+    } }
+}
+
+test "a path leads to the folder on the drive and not to its place below the desktop" {
+    provide { std.Unsafe } { provide { Shell, win.Sys, win.Ordinals } {
+        let apartment = win.Apartment.new()
+        defer apartment.close()
+        let known = Item.parse("shell:Downloads")?
+        let folder = Item.at(known.path())?
+        assert folder.on_drive() && !known.on_drive() && folder.path() == known.path()
+        assert folder.parent() is .Some(up) && folder.path().starts_with(up.path())
+    } }
+}
+
+test "a typed folder of the profile gets the crumbs Windows gives it" {
+    provide { std.Unsafe } { provide { Address, Shell, win.Sys, win.Ordinals } {
+        let apartment = win.Apartment.new()
+        defer apartment.close()
+        let (profile, desktop) = (Item.parse("shell:Profile")?.path(), Item.parse("shell:Desktop")?)
+        // On the drive: This PC, C:, Users, NAME, AppData, Roaming. In the profile: NAME, Downloads.
+        for (name, count) in [("appdata\\Roaming", 6u64), ("Downloads", 2), ("Downloads\\", 2), ("", 1)] {
+            assert Location.of(Item.resolve(desktop, "$profile\\$name")?).parts.len() == count
+        }
+    } }
+}
+
+test "a folder with a localized name keeps its place among live changes" {
+    provide { std.Unsafe } { provide { Categories } {
+        let data = Directory {}
+        for name in ["Apps", "Users", "Games"] {
+            data.entries.push(Entry { start: data.names.len().to_u32(), attributes: 17, bytes: 0, created: 0, modified: 0, accessed: 0 })
+            data.names.append_copy(std.utf16.utf8_to_utf16(name))
+        }
+        data.titles = [(1, std.utf16.utf8_to_utf16("Benutzer"))]
+        let l = Listing { folder: Item { id: [0, 0] }, contents: .Files { path: "C:\\", data }, names: [0, 1, 2] }
+        let rows = Rows.new([0, 1, 2])
+        assert l.patch(mut rows, edit("Data", "Data", 16), Options {}) && l.names == [0u64, 1, 3, 2]
+        assert l.patch(mut rows, edit("Apps", ""), Options {}) && l.names == [0u64, 2, 1]
+        assert l.patch(mut rows, edit("Users", "Users", 17), Options {}) && rows.order == [0u64, 1, 2]
+        assert l.patch(mut rows, edit("Users", ""), Options {}) && l.names == [1u64, 0]
+    } }
+}
+
+test "refresh restores one selection by identity across a new sort order" {
+    provide { std.Unsafe } { provide { Categories, Shell, win.Sys, win.Ordinals } {
+        let apartment = win.Apartment.new()
+        defer apartment.close()
+        let folder = Item.parse("shell:Desktop")?
+        let pc = Item.parse(THIS_PC)?
+        let bin = Item.parse("shell:RecycleBinFolder")?
+        let l = Listing { folder, contents: .Shell([pc, bin]), names: [0, 1] }
+        let old = Rows.new([0, 1])
+        old.selection.pick(0)
+        let current = Rows.new([1, 0])
+        if old.remember(l) is .Some(target) { current.restore(l, target, Options {}) }
+        assert current.selection.focus == .Some(1u64) && current.selected() == [0u64]
+        current.selection.all()
+        assert current.remember(l).is_none()
+        current.remove(1)
+        assert current.selection.count == 0 && current.selection.focus == .Some(0u64)
+    } }
+}
+
+test "Favorites and Recent have separate shell IDs, even for the same file" {
+    let h = Home {}
+    for (row, group, pinned, accessed) in [(0u64, 1u64, true, 1u64), (1, 3, true, 0), (2, 3, false, 0), (3, 3, true, 1), (4, 3, false, 1), (5, 5, false, 1)] {
+        h.add(group, Activity { row, pinned, location: "", accessed })
+    }
+    assert h.rows(HomeView {}).order == [0u64, 4]
+    assert h.rows(HomeView { pivot: .Favorites }).order == [0u64, 1, 3]
+    assert h.rows(HomeView { pivot: .Shared }).order == [0u64, 5]
+    assert h.quick == 1 && h.count == 6
+}
+
+test "Home filters the three lists together and leaves Quick access out of the results" {
+    let h = Home {}
+    for (row, group, suffix) in [(0u64, 1u64, ""), (1, 2, ".RTF"), (2, 3, ".csv"), (3, 5, ".docx"), (4, 3, ".odt")] {
+        h.add(group, Activity { row, kind: file_kind(suffix, 0), pinned: false, location: "", accessed: 1 })
+    }
+    let view = HomeView { filter: .Word }
+    assert h.rows(view).order == [4u64] && h.entry(0).row == 4 && h.count == 3 && h.quick == 0
+    assert h.rows(HomeView { pivot: .Favorites, ..view }).order == [1u64]
+    assert h.rows(HomeView { filter: .Excel }).order.is_empty() && h.count == 0
+    assert h.rows(HomeView {}).order == [0u64, 2, 4] && h.count == 5
+}
+
+test "a shell reply that races with navigation never replaces the new folder" {
+    provide { std.Unsafe } { provide { Shell, win.Sys, std.tasks.PoolTasks } {
+        let w: win.Worker<u64, u64> = win.Worker.new()
+        defer win.Worker.close(move w)
+        let started: std.sync.Channel<bool> = std.sync.Channel.new(1)
+        let resume: std.sync.Channel<bool> = std.sync.Channel.new(1)
+        defer std.sync.Channel.release(move started)
+        defer std.sync.Channel.release(move resume)
+        assert w.ask(1)
+        scope {
+            let worker = fork {
+                w.run(0) { move id =>
+                    if id == 1 {
+                        let _ = started.send(true)
+                        let _ = resume.recv() ?? false
+                    }
+                    id
+                }
+            }
+            let waiting = started.recv_timeout(5_000_000_000)
+            w.reset()
+            let queued = w.ask(2)
+            let _ = resume.send(true)
+            let reply = w.ready.next_within(5_000_000_000)
+            w.stop()
+            std.tasks.Task.join_ok(move worker)
+            assert waiting.is_ok() && queued && reply is .Some(x) && x.value == 2 && w.take().is_none()
+        }
+    } }
+}
+
+test "the strip keeps a newly selected tab in view and allows scrolling past it" {
+    let r = Strip {}
+    r.fit(1098.0, 3, 1, 2)
+    assert r.pitch == 240.0 && r.add == 735.0
+    assert r.insertion(247.0, 3) == 0 && r.insertion(248.0, 3) == 1
+    assert r.insertion(960.0, 3) == 3
+    r.fit(658.0, 3, 1, 2)
+    assert r.pitch == 142.0 && r.add == 441.0
+    r.fit(658.0, 5, 4, 5)
+    assert r.pitch == 100.0 && r.scroll == 155.0
+    assert r.insertion(90.0, 5) == 2
+    r.scroll -= 50.0
+    r.fit(658.0, 5, 4, 5)
+    assert r.scroll == 105.0
+    r.fit(658.0, 5, 0, 1)
+    assert r.scroll == 0.0
+    r.fit(658.0, 5, 3, 4)
+    assert r.scroll == 55.0
+    r.fit(1098.0, 5, 3, 4)
+    assert r.scroll == 0.0 && r.pitch == 173.0
+}
+
+test "the address and search fields share the remaining width and keep their gap" {
+    for (wide, address, search) in [(1098.0f32, 626.0f32, 252.0f32), (658.0, 318.0, 120.0), (885.0, 477.0, 188.0), (358.0, 108.0, 30.0)] {
+        let (a, b) = (Edit.Location.box(wide), Edit.Search.box(wide))
+        assert a.w == address && b.w == search && a.x + a.w + 8.0 == b.x && b.x + b.w == wide - 11.0
+    }
+}
+
+test "the address and Up inside a search refer to its scope" {
+    provide { std.Unsafe } { provide { Shell, win.Sys } {
+        let options = SearchOptions { deep: false, contents: true }
+        let v = Visit { folder: Item { id: [1, 0] }, search: .Some(Search { scope: Item { id: [0, 0] }, query: "sample", options }) }
+        let refine = v.refine("other")
+        assert refine.query == .Some("other") && refine.options == .Some(options) && refine.history.is_none()
+        assert v.base().id == [0u8, 0]
+        let t = Tab { id: 1, history: [v] }
+        let .Some(up) = t.destination(.Up) else { assert false; return }
+        assert up.query == .Some("") && up.source is .Shell(item) && item.id == [0u8, 0]
+        let .Some(again) = t.destination(.Refresh) else { assert false; return }
+        assert again.query == .Some("sample") && again.history == .Some(0u64) && again.options == .Some(options)
+    } }
+}
+
+test "indexed search mixes files and folders by rank while a disk walk lists folders first" {
+    let hits = [
+        HitOrder { folder: true, rank: 9, name: "Wolkenbogenordner", modified: 4 }
+        HitOrder { rank: 9, name: "Bericht der Wolkenbogen", modified: 4 }
+        HitOrder { rank: 9, name: "Wolkenbogenliste", modified: 3 }
+        HitOrder { rank: 9, name: "Wolkenbogenplan", modified: 1 }
+        HitOrder { rank: 8, name: "Fund", modified: 2 }
+    ]
+    assert relevance(hits, true) == [1u64, 2, 0, 3, 4]
+    assert relevance(hits, false) == [0u64, 1, 2, 3, 4]
+}
+
+test "search completion keeps one visit, the chosen view, and a dismissed warning" {
+    provide { std.Unsafe } { provide { Categories, Shell, win.Sys, win.Ordinals } {
+        let apartment = win.Apartment.new()
+        defer apartment.close()
+        let scope = Item.parse(THIS_PC)?
+        let results = Item.parse("shell:Desktop")?
+        let tab = Tab { id: 1, history: [Visit { folder: scope.clone() }] }
+        let opened = empty_folder()
+        opened.listing.folder = results.clone()
+        opened.layout.choose(.Large)
+        tab.arrive(Opened { contents: opened, name: "sample", search: .Some(Search { scope, query: "sample" }), location: Location {}, history: .None, incomplete: true }, Options {})
+        let full = empty_folder()
+        full.listing.folder = move results
+        full.warning = .Some(IndexBar { text: "index", due: 0 })
+        tab.results(move full, Options {})
+        assert tab.history.len() == 2 && tab.at == 1 && tab.current().query() == "sample"
+        assert tab.page is .Some(page) && page.warning.is_none() && page.layout.view == .Large
+        assert tab.destination(.Back) is .Some(back) && back.history == .Some(0u64) && back.query.is_none()
+    } }
+}
+
+test "a name hit improves the rank of the same document without moving its selection" {
+    let rows = LocalResults { seen: win.Names.new() }
+    let doc = index.Hit { path: "C:\\Notes\\Green.txt", folder: false, score: 0xFF00_0000 }
+    let name = index.Hit { path: "C:\\NOTES\\Green.txt", folder: false, score: 15 }
+    let other = index.Hit { path: "C:\\More\\Green.txt", folder: false, score: 9 }
+    assert rows.add([doc], Options {}, "", true, { page => page.len == 1 })
+    assert rows.add([other, name], Options {}, "", true, { _ => true })
+    assert rows.items.len() == 2 && rows.items[0].rank == 15 && rows.items[0].path == "C:\\Notes\\Green.txt"
+}
+
+test "search updates keep the selected hits and the start of the shift range when the order changes" {
+    let old = Rows.new([2, 0, 1])
+    old.selection.pick(1)
+    old.selection.pick(2, .Extend)
+    let rows = Rows.new([3, 1, 4, 2, 0])
+    rows.resume(old, 5)
+    assert rows.selected() == [1, 0] && rows.selection.focus == .Some(1u64)
+    rows.selection.pick(3, .Extend)
+    assert rows.selected() == [2, 0]
+}
+
+test "a compression request ignores unrelated files and accepts the shell's collision suffix" {
+    let e = Expected { source: "pictures.2026", ending: ".zip" }
+    assert e.matches("pictures.2026.zip") && e.matches("pictures.2026 (2).zip")
+    assert !e.matches("pictures.2026 (copy).zip") && !e.matches("another.zip")
+    assert !e.matches("pictures.2026.7z") && !e.matches("pictures.2026.zip.tmp")
+    assert Expected { source: "file.txt", ending: ".7z" }.matches("file.7z")
+}
+
+test "a search address keeps literal percent escapes and separates its scope" {
+    let url = SearchUrl.parse("C:\\A & B").address("In \"A & B\"", "Ä=10%20+X/Y")
+    assert SearchUrl.parse(url).terms() == "Ä=10%20+X/Y"
+    let link = SearchUrl.parse("search-ms:query=Desk%2010&crumb=location:C%3A&crumb=System.Kind%3Adocument&crumb=location:D%3A")
+    assert link.terms() == "Desk 10 System.Kind:document"
+    assert link.address("Files", "pdf") == "search-ms:displayname=Files&crumb=Desk%2010&crumb=System.Kind%3Adocument&crumb=pdf&crumb=location:C%3A&crumb=location:D%3A"
+    assert url == "search-ms:displayname=In%20\"A%20%26%20B\"&crumb=Ä%3D10%2520+X%2FY&crumb=location:C%3A%5CA%20%26%20B"
+}
+
+test "typing starts one search after the latest edit and clearing it goes back" {
+    let v = Visit { folder: Item { id: [0, 0] }, title: "Work" }
+    let q = LiveSearch {}
+    assert !q.ready("one", v, 10) && !q.ready("one", v, 159) && q.title == ""
+    assert !q.ready("one", v, 160) && q.title == "one - Work"
+    assert !q.ready("once", v, 350) && !q.ready("once", v, 500)
+    assert !q.ready("once", v, 999) && q.ready("once", v, 1000) && !q.ready("once", v, 2000)
+    v.search = .Some(Search { scope: v.folder.clone(), query: "once" })
+    assert !q.ready("on", v, 2100) && !q.ready("once", v, 2250) && !q.ready("once", v, 2800)
+    assert !q.ready("", v, 3050) && q.ready("", v, 3550) && q.title == ""
+}
+
+test "the address list returns to the typed prefix in both directions" {
+    let list = Suggestions {}
+    list.remember("A")
+    list.remember("B")
+    list.remember("A")
+    assert list.recent == ["A", "B"]
+    list.show("Folder", ["Folder $i" for i in 1..13u64])
+    list.step(false)
+    assert list.text() == "Folder 12" && list.scroll.to == 106.0
+    list.step(true)
+    assert list.row.is_none() && list.text() == "Folder"
+    list.step(true)
+    assert list.text() == "Folder 1" && list.scroll.to == 0.0
+    list.step(false)
+    assert list.text() == "Folder"
+}
+
+test "a folder has the type of most of its items" {
+    for (found, total, yes) in [(1u64, 2u64, true), (2, 4, true), (1, 3, false), (3, 6, false), (4, 7, true), (5, 9, true), (5, 10, false), (6, 11, false), (11, 20, false), (12, 20, true), (0, 0, false)] {
+        assert prevails(found, total) == yes
+    }
+}
+
+test "grouping chooses a sorting column and removing groups resets the order" {
+    let l = Layout {}
+    let size = Sort { by: "System.Size", down: true }
+    l.apply(.Sort(size.clone()))
+    l.apply(.Group(.Some(Sort { by: "System.ItemTypeText" })))
+    assert l.sorted && l.sort.by == "System.ItemTypeText" && !l.sort.down
+    l.apply(.Sort(size.clone()))
+    assert l.sort == size && l.group is .Some(g) && g.by == "System.ItemTypeText"
+    l.apply(.Group(.None))
+    assert !l.sorted && l.sort == Sort {} && l.group.is_none()
+}
+
+test "only complete, expanded roots are restored from the navigation pane" {
+    provide { std.Unsafe } { provide { Props, win.Sys } {
+        let data = std.bytes.Bytes.new()
+        data.push_u32_le(2)
+        for id in [1u16, 2] {
+            for word in [6u16, 4, id, 0] { data.push_u16_le(word) }
+            for word in [1u32, 49, 45, 0x53505331, 0x77C77E35, 0x43501BE3, 0x63758CA4, 0x6D7727D7, 17, 2] { data.push_u32_le(word) }
+            data.push_byte(0)
+            for word in [11u32, if id == 1 { 0xFFFF } else { 0 }, 0, 0] { data.push_u32_le(word) }
+        }
+        let roots = expanded_ids(data)
+        assert roots.len() == 1 && roots[0] == [4u8, 0, 1, 0, 0, 0]
+        for n in 0..data.len() { assert expanded_ids(data.view_of()[0..n]).is_empty() }
+    } }
+}
+
+test "the tree closes descendants together and ignores late replies" {
+    provide { std.Unsafe } { provide { Shell } {
+        let root = Branch { item: Item { id: [0, 0] }, label: "Computer", more: true }
+        let disk = Branch { label: "Disk", ..root.clone() }
+        let t = Tree {}
+        t.fit(319.0)
+        t.receive(Branches { rows: [root.clone(), Branch { divider: true, ..root.clone() }] })
+        assert t.page == 8 && t.count() == 3 && t.max_scroll() == 0
+        assert !t.toggle(0)
+        t.receive(Branches { parent: 1, rows: [disk] })
+        assert t.rows[1].level == 1 && t.rows[2].slot == 3
+        assert !t.toggle(1)
+        let drive = t.rows[1].id
+        t.receive(Branches { parent: drive, rows: [root.clone() for _ in 0..10u64] })
+        assert t.count() == 14 && t.rows[11].level == 2 && t.scroll == 1
+        t.selected = .Some(8)
+        assert t.toggle(0)
+        assert t.count() == 3 && t.scroll == 0 && t.selected == .Some(0)
+        t.receive(Branches { parent: drive, rows: [root.clone()] })
+        t.receive(Branches { parent: 1, rows: [root] })
+        assert t.count() == 3
+    } }
+}
+
+fn branch_named(n: u8) -> Branch { Branch { item: Item { id: [n, 0] }, label: "$n", more: true } }
+
+test "reading a branch again keeps what is open below it" {
+    provide { std.Unsafe } { provide { Shell } {
+        let named: fn(u8) -> Branch = { n => branch_named(n) }
+        let t = Tree {}
+        t.fit(640.0)
+        t.receive(Branches { rows: [Branch { root: true, open: true, ..named(1) }, named(2)] })
+        t.receive(Branches { parent: 1, rows: [named(3), named(5)] })
+        assert !t.toggle(2)
+        t.receive(Branches { parent: t.rows[2].id, rows: [named(6)] })
+        t.selected = .Some(3)
+        let id = t.rows[3].id
+        t.receive(Branches { parent: 1, rows: [named(4), named(5)] })
+        assert [row.label.clone() for row in t.rows] == ["1", "4", "5", "6", "2"] && t.rows[3].id == id && t.selected == .Some(3)
+        t.receive(Branches { rows: [named(7), Branch { root: true, ..named(1) }] })
+        assert [row.label.clone() for row in t.rows] == ["7", "1", "4", "5", "6"] && t.selected == .Some(4)
+        t.receive(Branches { parent: 1, rows: [named(4)] })
+        assert t.count() == 3 && t.selected == .Some(1)
+    } }
+}
+
+test "expand to current folder follows one ancestor at a time below the desktop" {
+    provide { std.Unsafe } { provide { Shell, win.Sys, win.Ordinals } {
+        let apartment = win.Apartment.new()
+        defer apartment.close()
+        let t = Tree {}
+        t.fit(160.0)
+        let desktop = Branch { item: Item.parse("shell:Desktop")?, label: "", more: true, open: true }
+        let pc = Branch { item: Item.parse(THIS_PC)?, label: "", root: true, more: true, level: 1 }
+        t.receive(Branches { rows: [desktop, pc] })
+        let path = Location.of(Item.parse("C:\\Windows")?)
+        t.track(path)
+        assert t.selected == .Some(1) && t.requests.is_empty()
+        t.follow = true
+        t.track(path)
+        assert t.requests.pop()? is .Children(2, _)
+        t.receive(Branches { parent: 2, rows: [Branch { item: Item.parse("C:\\")?, label: "", more: true }] })
+        t.track(path)
+        assert t.rows[2].level == 2 && t.requests.pop()? is .Children(3, _)
+        let windows = Branch { item: Item.parse("C:\\Windows")?, label: "", more: true }
+        t.receive(Branches { parent: 3, rows: [windows, Branch { item: Item.parse("C:\\Windows\\System32")?, label: "" }] })
+        t.track(path)
+        assert t.scroll == 0 && t.selected == .Some(3) && t.requests.is_empty() && !t.rows[3].open
+        assert t.remember.is_none()
+        assert t.toggle(1) && t.remember is .Some((_, false))
+    } }
+}
+
+test "the tree keeps its selection for folders outside it and opens the current one on demand" {
+    provide { std.Unsafe } { provide { Shell, win.Sys, win.Ordinals } {
+        let apartment = win.Apartment.new()
+        defer apartment.close()
+        let windows = Item.parse("C:\\Windows")?
+        let row = Branch { item: windows.clone(), label: "", more: true }
+        let pinned = Branch { shortcut: .Some(windows.clone()), pinned: true, ..row.clone() }
+        let t = Tree {}
+        t.fit(320.0)
+        t.receive(Branches { rows: [Branch { item: Item.parse("shell:RecycleBinFolder")?, label: "" }, pinned, Branch { item: Item.parse("C:\\")?, label: "", more: true }] })
+        assert t.selected == .Some(0)
+        t.track(Location.of(Item.parse("shell:ControlPanelFolder")?))
+        assert t.selected == .Some(0)
+        let path = Location.of(windows)
+        t.track(path)
+        assert t.selected == .Some(2)
+        t.selected = .Some(1)
+        t.track(path)
+        assert t.selected == .Some(1)
+        t.expand = true
+        t.track(path)
+        assert t.selected == .Some(2) && t.requests.pop()? is .Children(3, _)
+        t.receive(Branches { parent: 3, rows: [row.clone()] })
+        t.track(path)
+        assert t.selected == .Some(3) && t.rows[3].open && !t.expand && t.requests.pop()? is .Children(4, _)
+        t.selected = .Some(0)
+        let _ = t.toggle(2)
+        t.selected = .Some(2)
+        t.spread(2)
+        t.receive(Branches { parent: 3, rows: [row] })
+        assert t.selected == .Some(2) && t.rows[3].open && t.rows[3].deep
+    } }
+}
+
+test "a reused screen slot never shows the last branch's icon" {
+    let t = Tree {}
+    t.icons[4] = TreeIcon { id: 9 }
+    let image = (BRANCH + 4).to_u64()
+    assert !t.accept(8u64 << 32 | image) && !t.icons[4].ready
+    assert t.accept(9u64 << 32 | image) && t.icons[4].ready
+    assert t.accept(1)
+}
+
+test "the first Details wheel notch takes up the margin and the next scrolls three rows" {
+    let table = Table { body: pane.rect(160.0, 161.0, 481.0, 277.0), height: 562.0 }
+    let y = table.turn(0.0, 3.0)
+    assert y == 63.0 && table.turn(y, 3.0) == 147.0
+    assert table.turn(y, -3.0) == 0.0
+    assert table.reveal(0, 285.0) == 0.0 && table.reveal(19, 0.0) == 285.0
+    assert table.reveal(8, 0.0) == 0.0 && table.reveal(9, 0.0) == 7.0
+}
+
+test "Details moves focus to the last fully visible row before advancing by a page" {
+    let t = Table { body: pane.rect(160.0, 161.0, 511.0, 197.0), height: 562.0 }
+    assert t.page_step(1, 19, 0.0, true) == 5 && t.page_step(5, 19, 0.0, true) == 11
+    assert t.reveal(6, 0.0) == 3.0 && t.reveal(11, 0.0) == 143.0
+    assert t.page_step(11, 19, 143.0, false) == 5
+    assert t.page_step(19, 19, 365.0, false) == 13 && t.page_step(13, 19, 365.0, false) == 7
+    assert t.page_step(13, 19, 365.0, true) == 19
+    assert t.reveal(7, 365.0) == 200.0 && t.reveal(0, 200.0) == 0.0
+}
+
+test "icon pages keep the column through a tall first row and an incomplete last row" {
+    let t = Table {
+        grid: Grid { view: .Medium, across: 8, size: 48.0, ends: [114.0] }
+        tall: 68.0, pitch: 69.0, height: 257.0, body: pane.rect(161.0, 136.0, 618.0, 371.0)
+    }
+    assert t.page_step(9, 19, 0.0, true) == 17 && t.page_step(17, 19, 0.0, true) == 19
+    assert t.page_step(19, 19, 0.0, false) == 3 && t.page_step(3, 19, 0.0, false) == 0
+    t.body.h = 240.0
+    assert t.page_step(1, 19, 0.0, true) == 9
+}
+
+test "page keys align Tiles to the trailing gap and Small icons to whole lines" {
+    let t = Table {
+        grid: Grid { view: .Tiles, across: 2 }
+        tall: 52.0, pitch: 56.0, height: 2242.0, body: pane.rect(161.0, 136.0, 553.0, 328.0)
+    }
+    assert t.page_step(0, 79, 0.0, true) == 8 && t.page_step(8, 79, 0.0, true) == 18
+    let scroll = t.show_item(18, 0.0)
+    assert scroll == 238.0 && t.page_step(18, 79, scroll, false) == 10
+    assert t.page_step(10, 79, scroll, false) == 0
+    t.grid = Grid { view: .Small }
+    t.tall = 30.0
+    t.pitch = 31.0
+    assert t.page_step(9, 79, 0.0, true) == 18
+}
+
+test "List fits whole columns from the focus when the widths differ" {
+    let t = Table {
+        grid: Grid { view: .List, down: 6, across: 4, step: 66.0, ends: [315.0, 434.0, 561.0, 678.0] }
+        tall: 32.0, pitch: 33.0, body: pane.rect(161.0, 136.0, 498.0, 223.0)
+    }
+    assert t.page_step(1, 19, 0.0, true) == 7 && t.page_step(7, 19, 0.0, true) == 19
+    assert t.show_item(19, 0.0) == 0.0 && t.left == 329.0
+    assert t.page_step(19, 19, 0.0, false) == 7 && t.page_step(7, 19, 0.0, false) == 1
+    assert t.show_item(1, 0.0) == 0.0 && t.left == 0.0
+}
+
+test "Details scrolls just enough to expose the focused property" {
+    let t = Table { body: pane.rect(160.0, 161.0, 511.0, 197.0) }
+    let layout = Layout { columns: [
+        Field { name: "name", width: 272 }, Field { name: "date", width: 144 }
+        Field { name: "type", width: 120 }, Field { name: "size", width: 80 }
+    ] }
+    for (column, offset) in [(1u64, 0.0f32), (2, 25.0), (3, 105.0), (2, 105.0), (0, 0.0)] {
+        t.show_column(layout, column)
+        assert t.left == offset
+    }
+}
+
+test "a band in the gap between rows misses both rows" {
+    let table = Table { width: 626.0 }
+    assert table.inside(pane.rect(15.0, 30.0, 20.0, 4.0), 20).is_empty()
+    assert table.inside(pane.rect(613.0, 12.0, 20.0, 70.0), 20).is_empty()
+    let band = Band { x: 678.0, y: 106.0, to_x: 529.0, to_y: 224.0, before: Selection.new(20), how: .Only }
+    assert table.inside(band.area() ?? pane.rect(0.0, 0.0, 0.0, 0.0), 20) == [3u64, 4, 5, 6, 7]
+    assert table.inside(pane.rect(-5.0, -4.0, 36.0, 180.0), 2) == [0u64, 1]
+}
+
+test "reusing an icon slot discards both late kinds of reply" {
+    let old = 1u64 << 32 | FILE_ICON.to_u64()
+    let new = 2u64 << 32 | FILE_ICON.to_u64()
+    let table = Table { rows: [Row { index: 20, ticket: new }] }
+    assert !table.accept(old) && !table.receive(Cells { ticket: old, values: ["old"] })
+    assert table.rows[0].image.is_none() && table.rows[0].values.is_empty()
+    assert table.accept(new) && table.receive(Cells { ticket: new, values: ["new"] })
+    assert table.rows[0].image.is_some() && table.rows[0].values[0] == "new"
+    table.reset()
+    assert !table.accept(new) && !table.receive(Cells { ticket: new, values: ["new"] })
+}
+
+test "the name column can be moved past narrower columns" {
+    let table = Table {}
+    let layout = Layout { columns: [
+        Field { name: "name", width: 295 }, Field { name: "date", width: 121 }
+        Field { name: "type", width: 152 }, Field { name: "size", width: 80 }
+    ] }
+    table.drag_column(layout, 1, 3.0)
+    assert table.drag.is_none()
+    table.drag_column(layout, 1, 18.0)
+    table.drag_column(layout, 1, 216.0)
+    assert table.drag is .Some(d) && d.to == 2
+    table.drag = .None
+    table.drag_column(layout, 0, 40.0)
+    table.drag_column(layout, 0, 493.0)
+    assert table.drag is .Some(d) && d.to == 3
+    table.drag_column(layout, 0, -180.0)
+    assert table.drag is .Some(d) && d.to == 0
+}
+
+test "the longest icon caption advances the whole row, but only that item fills the gap" {
+    let table = Table {
+        grid: Grid { view: .Large, width: 105.0, size: 96.0, across: 4, step: 116.0, ends: [147.0] }
+        tall: 116.0, pitch: 117.0, height: 620.0, body: pane.rect(160.0, 136.0, 481.0, 319.0)
+        rows: [Row { ticket: 1, index: 0, lines: ["one", "two", "three"] }]
+    }
+    assert table.item(0).h == 146.0 && table.item(1).h == 116.0
+    assert table.item(4).y == 153.0 && table.item(8).y == 270.0
+    assert table.inside(pane.rect(15.0, 134.0, 460.0, 10.0), 10) == [0u64]
+    let y = table.turn(0.0, 3.0)
+    assert y == 68.0 && table.turn(y, 3.0) == 185.0
+    assert table.turn(y, -3.0) == 0.0
+}
+
+test "list columns scroll independently of their widths" {
+    let table = Table {
+        grid: Grid { view: .List, down: 9, step: 66.0, ends: [315.0, 442.0, 559.0] }
+        tall: 32.0, pitch: 33.0, width: 954.0, body: pane.rect(160.0, 136.0, 498.0, 302.0)
+    }
+    assert table.item(9).x == 329.0 && table.item(9).w == 117.0
+    assert table.item(19).x == 456.0 && table.item(19).y == 39.0
+    assert table.inside(pane.rect(331.0, 7.0, 3.0, 45.0), 20) == [9u64, 10]
+    table.left = table.column(1.0)
+    assert table.left == 329.0 && table.column(1.0) == 456.0 && table.column(-1.0) == 0.0
+}
+
+test "the wheel passes through the named views and snaps the menu sizes to adjacent steps" {
+    let l = Layout {}
+    l.zoom(false)
+    assert l.view == .Tiles
+    l.zoom(false)
+    l.zoom(false)
+    assert l.view == .Content
+    for v in [View.Tiles, .Details, .List, .Small] { l.zoom(true); assert l.view == v }
+    for _ in 0..38u64 { l.zoom(true) }
+    assert l.view == .ExtraLarge && l.size == 256
+    l.zoom(false)
+    assert l.size == 239
+    l.choose(.Large)
+    l.zoom(false)
+    assert l.size == 89
+    l.choose(.Medium)
+    l.zoom(false)
+    assert l.size == 44
+}
+
+test "zoom keeps the current picture while replacing it and spares tree and tab requests" {
+    let row = 1u64 << 32 | FILE_ICON.to_u64()
+    let table = Table { rows: [Row { index: 0, ticket: row, image: .Some((96.0, 60.0)), values: ["photo"] }], next: 2 }
+    table.zoom(48.0)
+    assert table.rows[0].image == .Some((48.0, 30.0))
+    assert table.rows[0].asked && !table.rows[0].loading && !table.accept(row)
+    let w: win.Worker<ImageRequest, Picture> = win.Worker.new(3)
+    defer win.Worker.close(move w)
+    for ticket in [1u64, row, BRANCH.to_u64()] {
+        assert w.ask(ImageRequest { row: ticket, source: .Path(""), size: 16, kind: .Icon })
+    }
+    table.recall(w)
+    assert w.requests.take() is .Some(job) && job.value.row == 1
+    assert w.requests.take() is .Some(job) && job.value.row == BRANCH.to_u64()
+    assert w.requests.take().is_none()
+    w.stop()
+}
+
+test "group headings use one wheel step and collapsed rows keep their item numbers" {
+    let table = Table { body: pane.rect(160.0, 161.0, 481.0, 277.0), width: 626.0, height: 643.0 }
+    let groups = [
+        Group { id: 2, title: "Unknown", rows: [0, 1, 2, 3] }
+        Group { id: 1, title: "Medium", rows: [4] }
+        Group { id: 0, title: "Tiny", rows: [i for i in 5..20u64] }
+    ]
+    assert table.grid.divide(groups, 20) == (20u64, 81.0f32)
+    assert table.heading(1).y == 145.0 && table.turn(0.0, 3.0) == 61.0 && table.turn(61.0, 3.0) == 145.0
+    assert table.turn(145.0, -6.0) == 0.0 && table.item(4).y == 173.0
+    assert table.inside(pane.rect(15.0, 145.0, 80.0, 28.0), 20).is_empty()
+    assert table.page_step(0, 19, 0.0, true) == 5 && table.page_step(5, 19, 0.0, true) == 13
+    assert table.page_step(13, 19, 206.0, false) == 5 && table.page_step(5, 19, 227.0, false) == 0
+    assert table.group_step(5, 0, 0x21) == .Group(0) && table.reveal(0, 227.0) == 0.0
+    assert table.group_step(3, 4, 0x28) == .Group(1)
+    assert table.group_step(4, 3, 0x26) == .Group(1)
+    table.group = .Some(1)
+    assert table.group_step(4, 5, 0x28) == .Row(4)
+    assert table.group_step(4, 3, 0x26) == .Row(3)
+    groups[0].closed = true
+    assert table.grid.divide(groups, 20) == (16u64, 84.0f32)
+    assert table.group_step(4, 3, 0x26) == .Group(0)
+    assert table.heading(1).y == 36.0 && table.grid.cache(4) == 0
+    assert table.inside(pane.rect(15.0, 0.0, 80.0, 160.0), 20) == [4u64, 5, 6]
+}
+
+test "Home wraps Quick access, then folds either section without changing item numbers" {
+    let view = HomeView {}
+    let g = StartGrid.new(938.0, view, true, 8, 21)
+    assert g.across == 3 && g.strip == 244.0
+    assert g.item(4) == pane.rect(295.0, 104.0, 270.0, 64.0)
+    assert g.item(8).y == 330.0 && g.date == 458.0 && g.activity == 686.0
+    assert g.step(.Quick, 0x28, 0.0, 599.0) == .Row(0)
+    assert g.step(.Row(1), 0x28, 0.0, 599.0) == .Row(4)
+    assert g.step(.Row(7), 0x28, 0.0, 599.0) == .Pivot(.Recent)
+    assert g.step(.Pivot(.Shared), 0x28, 0.0, 599.0) == .Row(8)
+    assert g.step(.Row(8), 0x26, 0.0, 599.0) == .Pivot(.Recent)
+    assert g.step(.Row(1), 0x23, 0.0, 599.0) == .Row(7)
+    assert g.step(.Quick, 0x23, 0.0, 599.0) == .Row(20)
+    assert StartGrid.new(579.0, view, true, 8, 21).across == 2
+    assert StartGrid.new(578.0, view, true, 8, 21).across == 1
+    view.folders = false
+    let folded = StartGrid.new(498.0, view, true, 8, 21)
+    assert folded.strip == 59.0 && folded.date == 331.0 && folded.activity == 498.0
+    assert folded.inside(pane.rect(0.0, 0.0, 498.0, 180.0)) == [8u64]
+    view.files = false
+    let shut = StartGrid.new(498.0, view, false, 8, 21)
+    assert shut.inside(pane.rect(0.0, 0.0, 498.0, 600.0)).is_empty()
+    assert shut.step(.Quick, 0x28, 0.0, 180.0) == .Pivot(.Recent)
+    assert shut.step(.Pivot(.Recent), 0x28, 0.0, 180.0) == .Pivot(.Recent)
+}
+
+test "the selected Home list stays outside the overflow menu" {
+    let labels: [f32; 3] = [100.0, 105.0, 126.0]
+    let view = HomeView {}
+    assert view.visible(labels, 347.0) == 7 && view.visible(labels, 346.0) == 3
+    assert view.visible(labels, 248.0) == 3 && view.visible(labels, 247.0) == 1
+    view.pivot = .Shared
+    assert view.visible(labels, 248.0) == 5 && view.visible(labels, 247.0) == 4
+    let g = StartGrid.new(458.0, view, true, 8, 8)
+    g.visible = view.visible(labels, 248.0)
+    assert g.step(.Pivot(.Recent), 0x27, 0.0, 324.0) == .Pivot(.Shared)
+    assert g.step(.Pivot(.Shared), 0x27, 0.0, 324.0) == .StartMore(5)
+    assert g.step(.StartMore(5), 0x25, 0.0, 324.0) == .Pivot(.Shared)
+    assert g.step(.Pivot(.Recent), 0x25, 0.0, 324.0) == .Activity
+}
+
+test "Home keeps a margin around keyboard selections and clips the last page to its content" {
+    let grid = StartGrid.new(938.0, HomeView {}, true, 8, 21)
+    let t = Table { body: pane.rect(160.0, 136.0, 938.0, 599.0), height: grid.height(), start: .Some(grid), keyboard: true }
+    assert grid.step(.Quick, 0x22, 0.0, 599.0) == .Row(13)
+    assert t.reveal(13, 0.0) == 17.0
+    assert grid.step(.Row(13), 0x21, 17.0, 599.0) == .Pivot(.Recent)
+    assert t.reveal(20, 17.0) == grid.item(20).y + 49.0 - 599.0
+}
+
+test "inactive tabs bound the number of pending shell changes and refresh after overflow" {
+    let tab = Tab { id: 1, history: [] }
+    for _ in 0..LIMIT { tab.record(.Added(Item { id: [0, 0] })) }
+    assert tab.changes.len() == LIMIT
+    tab.record(.Removed(Item { id: [0, 0] }))
+    tab.record(.Updated(Item { id: [0, 0] }))
+    assert tab.changes.len() == 1 && tab.changes[0] is .Refresh
+}
+
+priv fn empty_folder() -> Folder {
+    let listing = Listing { folder: Item { id: [0, 0] }, contents: .Files { path: "C:\\", data: Directory {} }, names: [] }
+    Folder { listing, rows: Rows.new([]) }
+}
+
+test "a live rename discards only the affected row's pending thumbnail" {
+    provide { std.Unsafe } { provide { Categories } {
+        let page = empty_folder()
+        let t = Table {}
+        assert t.apply(mut page, [edit("B", "B"), edit("A", "A")], Options {})
+        t.reserve(2)
+        let first = t.assign(0)
+        let next = t.assign(1)
+        let (old, saved) = (t.rows[first].ticket, t.rows[next].ticket)
+        page.rows.selection.pick(0)
+        assert t.apply(mut page, [], Options {}) && t.accept(old)
+        assert t.apply(mut page, [edit("B", "C")], Options {})
+        assert !t.accept(old) && t.accept(saved)
+        assert t.apply(mut page, [edit("B", "C")], Options {})
+        assert page.rows.selected() == [0u64] && t.accept(saved)
+        assert page.rows.order == [0u64, 1] && page.listing.names == [1u64, 0]
+        assert t.apply(mut page, [edit("C", "")], Options {})
+        assert page.rows.order == [0u64] && !t.accept(saved)
+    } }
+}
+
+test "Tab shows the new name behind the next editor without moving its row" {
+    provide { std.Unsafe } { provide { Categories } {
+        let page = empty_folder()
+        let t = Table {}
+        assert t.apply(mut page, [edit("A", "A"), edit("B", "B")], Options {})
+        t.editing = .Some(1)
+        page.rows.selection.pick(1)
+        assert t.apply(mut page, [edit("A", "Z")], Options {})
+        assert !t.apply(mut page, [edit("Z", "")], Options {})
+        assert !t.apply(mut page, [edit("Z", "Z", 2)], Options {})
+        assert !t.apply(mut page, [edit("C", "C")], Options {})
+        assert page.rows.order == [0u64, 1] && page.listing.names == [1u64, 0]
+    } }
+}
+
+test "the column picker keeps Name, the displayed order and the minimum width" {
+    provide { std.Unsafe } { provide { win.Sys, win.Ordinals, Props, Shell } {
+        let apartment = win.Apartment.new()
+        defer apartment.close()
+        let columns = file_columns()?
+        let layout = Layout { columns: [columns[1].field(38), columns[0].field(289)] }
+        layout.toggle(columns[0])
+        layout.toggle(columns[3])
+        assert layout.column(columns[3].name) == .Some(2u64) && layout.columns[0].width == 80
+        layout.toggle(columns[1])
+        assert layout.columns.len() == 2 && layout.columns[0].width == 289
+        assert layout.column(columns[3].name) == .Some(1u64)
+    } }
+}
+
+test "column checks preserve group order, other filters and the previous visit" {
+    let folder = Item { id: [0, 0] }
+    let visit = Visit { folder: folder.clone() }
+    let page = Folder { listing: Listing { folder, contents: .Shell([]), names: [] }, rows: Rows.new([]) }
+    let b = Buckets {
+        by: "System.Size"
+        groups: Groups { labels: ["Small", "Other", "Big"], index: [2, 0, 1, 0] }
+        available: [0, 2], before: [false, false, false], checked: [true, false, false]
+        order: [3, 0, 1], sections: [Group { id: 2, title: "C", closed: true, rows: [3, 0] }, Group { id: 0, title: "A", rows: [1] }]
+    }
+    visit.filters.push(Filter { by: "System.ItemTypeText", checked: ["Folder"] })
+    b.apply(mut visit.filters, mut page)
+    assert page.rows.order == [3u64, 1] && page.groups[0].rows == [3u64] && page.groups[0].closed && page.groups[1].id == 0
+    let saved = visit.trip(0)
+    b.checked = b.before.clone()
+    b.apply(mut visit.filters, mut page)
+    assert page.rows.order == [3u64, 0, 1] && page.groups[0].rows == [3u64, 0]
+    assert visit.filters.len() == 1 && visit.filters[0].checked.contains("Folder")
+    assert saved.filters.len() == 2 && saved.filters[1].checked.contains("Small")
+}
+
+test "replacing a search filter preserves quoted names and other fields" {
+    let query = "Äpfel \"größe:leer\" Größe:Sehr klein art:document"
+    let terms = [SearchTerm { title: "Leer", text: "größe:leer" }, SearchTerm { title: "Sehr klein", text: "größe:sehr klein" }]
+    let found = term_in(query, terms)
+    assert found == .Some(("Äpfel \"größe:leer\" ".len(), 1))
+    let start = "Äpfel \"größe:leer\" ".len()
+    assert with_term(query, terms[0].text, .Some((start, start + terms[1].text.len()))) == "Äpfel \"größe:leer\" größe:leer art:document"
+    assert term_in("a-größe:leer größe:leeren \"größe:leer\"", terms).is_none()
+    assert with_term("note", terms[0].text, .None) == "note größe:leer"
+}
+
+test "search spans count UTF-16 units including both halves of a supplementary character" {
+    let name = "🎨 Résumé 01.txt"
+    let hits = Matches {}
+    hits.add(0, name, 2u64 << 32)
+    hits.add(0, name, 3 | (6u64 << 32))
+    hits.add(1, name, 10 | (2u64 << 32))
+    hits.add(1, name, 16 | (7u64 << 32))
+    hits.add(0, name, 1 | (1u64 << 32))
+    assert hits.spans == [
+        Match { column: 0, start: 0, end: 4 }
+        Match { column: 0, start: 5, end: 13 }
+        Match { column: 1, start: 14, end: 16 }
+    ]
+}
+
+test "typing first wraps behind the focus, then narrows from the focus before cycling" {
+    let t = Typing {}
+    assert !t.push(32, 0, 1000)
+    assert t.push(100, 1, 1000)
+    let q = t.seek(3, .Some(2), 0)
+    assert q.next(3) == 0
+    assert t.push(100, 200, 1000)
+    q = t.seek(3, .Some(1), 0)
+    assert q.next(3) == 1 && q.next(3) == 2 && q.next(3) == 0
+    assert q.more(3) && q.word == [100u16] && q.next(3) == 2
+    assert t.push(101, 800, 1000)
+    q = t.seek(1, .Some(0), 0)
+    assert q.next(1) == 0 && !q.more(1)
+    assert t.push(98, 1800, 1000) && t.units == [98u16]
+}
+
+priv fn grouped(names: [str], move groups: Vec<Group>) -> Folder {
+    let page = empty_folder()
+    let data = Directory {}
+    for name in names {
+        data.entries.push(Entry { start: data.names.len().to_u32(), attributes: 0, bytes: 0, created: 0, modified: 0, accessed: 0 })
+        data.names.append_copy(std.utf16.utf8_to_utf16(name))
+    }
+    page.listing.contents = .Files { path: "C:\\", data }
+    page.rows = Rows.new([i for i in 0..names.len])
+    page.groups = move groups
+    page
+}
+
+test "a live change keeps order, selection and folded groups, and puts new files last in their group" {
+    provide { std.Unsafe } { provide { Shell, win.Sys } {
+        let old = grouped(["d", "b", "a", "c"], [Group { id: 0, title: "X", rows: [0, 1] }, Group { id: 1, title: "Y", rows: [2, 3], closed: true }])
+        old.rows.selection.pick(1)
+        old.rows.selection.pick(3, .Add)
+        let next = grouped(["a", "b", "c", "d", "e"], [Group { id: 0, title: "X", rows: [1, 4, 3] }, Group { id: 1, title: "Y", rows: [0, 2] }])
+        next.rows.order = [1, 4, 3, 0, 2]
+        next.follow(old, [])
+        assert next.rows.order == [3u64, 1, 4, 0, 2]
+        assert next.rows.selection.rows() == [1u64, 4] && next.rows.selection.focus == .Some(4)
+        assert !next.groups[0].closed && next.groups[1].closed
+    } }
+}
+
+test "items are as high as those of Windows at every scale" {
+    // Pixels at 100, 125, 150 and 175 %: the size of the pictures, the height of an item and the way to the next one
+    for (view, size, heights, steps) in [
+        (View.Details, 16.0f32, [24.0f32, 31.0, 37.0, 43.0], [28.0f32, 37.0, 43.0, 51.0])
+        (View.List, 16.0, [32.0, 40.0, 48.0, 56.0], [33.0, 41.0, 50.0, 58.0])
+        (View.Small, 16.0, [30.0, 39.0, 49.0, 58.0], [31.0, 40.0, 51.0, 60.0])
+        (View.Medium, 48.0, [68.0, 87.0, 105.0, 124.0], [69.0, 88.0, 107.0, 126.0])
+        (View.Tiles, 48.0, [52.0, 66.0, 78.0, 92.0], [56.0, 71.0, 84.0, 99.0])
+        (View.Content, 32.0, [49.0, 61.0, 79.0, 92.0], [48.0, 60.0, 79.0, 90.0])
+    ] {
+        for i in 0..4u64 {
+            let scale = [1.0f32, 1.25, 1.5, 1.75][i]
+            let g = Grid { view, scale, line: [15.0f32, 20.0, 25.0, 30.0][i] / scale, large: [20.0f32, 25.0, 30.0, 36.0][i] / scale }
+            g.size = g.px(size)
+            let (h, step) = g.heights()
+            assert std.f32.round(h * scale) == heights[i] && std.f32.round(step * scale) == steps[i]
+        }
+    }
+}

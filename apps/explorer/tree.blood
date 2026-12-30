@@ -1,0 +1,543 @@
+/// The visible branches only. Home shortcuts keep their own IDs for shell commands.
+namespace explorer
+
+struct Branch {
+    item: Item
+    label: str
+    shortcut: Option<Item> = .None
+    pinned: bool = false
+    root: bool = false
+    divider: bool = false
+    more: bool = false
+    open: bool = false
+    /// Everything below opens too.
+    deep: bool = false
+    level: u32 = 0
+    id: u32 = 0
+    slot: u64 = 0
+}
+
+/// Quick access supplies its own shell item with the pin, remove and drag verbs.
+fn Branch.source(b: Branch) -> view Item from { b } {
+    if b.shortcut is .Some(link) { link } else { b.item }
+}
+
+struct Branches {
+    parent: u32 = 0
+    rows: Vec<Branch> = []
+}
+
+enum Expand { Roots, Children(u32, Item) }
+
+fn Branch.of(move item: Item, divider: bool = false) -> Branch needs { Shell, win.Sys, win.Ordinals } {
+    let label = item.name()
+    let more = (item.attributes(0x80000000) ?? 0) & 0x80000000 != 0
+    Branch { item, label, more, divider }
+}
+
+priv fn Branch.at_root(move item: Item, roots: Vec<Vec<u8>>, divider: bool = false) -> Branch needs { Views, Shell, win.Sys, win.Ordinals } {
+    let row = Branch.of(move item, divider)
+    row.root = true
+    row.open = row.more && row.item.expanded(roots)
+    row
+}
+
+fn Branches.load(job: Expand, o: Options) -> Branches needs { Views, Props, Shell, win.Sys, win.Ordinals } {
+    let b = Branches {}
+    if job is .Children(parent, folder) {
+        b.parent = parent
+        if folder.id.len() != 2 {
+            let children = folder.branches(o) ?? []
+            for item in move children { b.rows.push(Branch.of(move item)) }
+            return b
+        }
+    }
+    let all = b.parent != 0 || advanced("NavPaneShowAllFolders", false)
+    let places = Places.read(o, all) ?? { return b }
+    let roots = expanded_roots()
+    if all {
+        // The Desktop is the one root. It also exposes Home and the user's folders.
+        if b.parent == 0 {
+            let root = Branch.of(Item { id: [0, 0] })
+            root.open = true
+            b.rows.push(move root)
+        }
+        for item in move places.roots {
+            let child = Branch.at_root(move item, roots)
+            if b.parent == 0 { child.level = 1 }
+            b.rows.push(move child)
+        }
+        return b
+    }
+    for item in move places.roots {
+        // Home exposes its children separately in Quick access.
+        if item.parsing_name() == HOME { b.rows.push(Branch { label: item.name(), item }) }
+        else { b.rows.push(Branch.at_root(move item, roots)) }
+    }
+    let divider = !b.rows.is_empty()
+    if (try Item.parse(HOME)) is .Ok(home) && (try Property.named("System.Home.IsPinned")) is .Ok(pin) {
+        let links = home.branches(o) ?? []
+        for shortcut in move links {
+            // A folder that is gone or on a drive that isn't there stays in the list.
+            let item = Item.parse(shortcut.parsing_name()) ?? shortcut.clone()
+            let store = shortcut.store(0x60) ?? { continue }
+            defer release(store)
+            let label = shortcut.name(0x80080001)
+            b.rows.push(Branch { item, label, shortcut: .Some(shortcut), pinned: pin.scalar(store) != 0, divider })
+            divider = false
+        }
+    }
+    divider = !b.rows.is_empty()
+    for item in move places.devices {
+        b.rows.push(Branch.at_root(move item, roots, divider))
+        divider = false
+    }
+    b
+}
+
+/// What a tab keeps of its tree while another tab is shown.
+struct Grown { rows: Vec<Branch> = [], selected: Option<u64> = .Some(0), scroll: u64 = 0 }
+
+@derive(Copy)
+struct TreeIcon { id: u32 = 0, ready: bool = false }
+
+struct Tree {
+    target: Option<u64> = .None
+    rows: Vec<Branch> = []
+    next: u32 = 1
+    selected: Option<u64> = .Some(0)
+    focus: bool = false
+    requests: Vec<Expand> = []
+    /// The open folders whose changes are awaited.
+    watched: Vec<u32> = []
+    remember: Option<(Item, bool)> = .None
+    reveal_children: u32 = 0
+    dirty: bool = true
+    follow: bool = false
+    /// Open the path to the current folder once, and that folder.
+    expand: bool = false
+    width: f32 = 154.0
+    start: f32 = 0.0
+    scroll: u64 = 0
+    /// What the wheel has turned beyond whole rows.
+    rest: f32 = 0.0
+    held: u64 = 0
+    page: u64 = 1
+    icons: [TreeIcon; 128] = [TreeIcon {}; 128]
+}
+
+fn Tree.count(t: Tree) -> u64 { if t.rows.is_empty() { 0 } else { t.rows[t.rows.len() - 1].slot + 1 } }
+
+fn Tree.max_scroll(t: Tree) -> u64 { t.count().saturating_sub(t.page) }
+
+fn Tree.fit(mut t: Tree, height: f32) {
+    t.page = std.num.max(2u64, (std.num.max(height, 0.0) / 32.0).to_u64()) - 1
+    t.scroll = std.num.min(t.scroll, t.max_scroll())
+}
+
+fn Tree.reveal(mut t: Tree, slot: u64) {
+    if slot < t.scroll { t.scroll = slot }
+    else if slot >= t.scroll + t.page { t.scroll = slot + 1 - t.page }
+}
+
+/// A folder outside the tree leaves the selection where it was. So does one opened from Quick access, which only a click selects.
+fn Tree.track(mut t: Tree, path: Location, reveal: bool = true) needs { Shell } {
+    if path.parts.is_empty() { return }
+    let last = path.parts.len() - 1
+    let following = t.follow || t.expand
+    if !following && t.selected is .Some(j) && j < t.rows.len() && t.rows[j].shortcut.is_some() && t.rows[j].item.same(path.parts[last].item) { return }
+    for i in 0..last + 1 {
+        for j in 0..t.rows.len() {
+            if t.rows[j].shortcut.is_some() || !t.rows[j].item.same(path.parts[last - i].item) { continue }
+            if reveal || following || t.selected != .Some(j) { t.reveal(t.rows[j].slot) }
+            t.selected = .Some(j)
+            if (t.follow && i != 0 || t.expand) && !t.rows[j].open { let _ = t.toggle(j, false) }
+            if i == 0 { t.expand = false }
+            return
+        }
+    }
+}
+
+priv fn Tree.slots(mut t: Tree) {
+    let slot = 0u64
+    for row in mut t.rows {
+        if row.divider { slot += 1 }
+        row.slot = slot
+        slot += 1
+    }
+    t.scroll = std.num.min(t.scroll, t.max_scroll())
+}
+
+/// Known rows keep their icons and what is open below them.
+fn Tree.receive(mut t: Tree, move result: Branches) needs { Shell } {
+    let at = 0u64
+    let end = t.rows.len()
+    let level = 0u32
+    let deep = false
+    if result.parent != 0 {
+        let i = for j in 0..end { if t.rows[j].id == result.parent { break j } } else { return }
+        if !t.rows[i].open { return }
+        if result.rows.is_empty() { t.rows[i].open = false; t.rows[i].more = false }
+        level = t.rows[i].level + 1
+        deep = t.rows[i].deep
+        at = i + 1
+        end = t.below(i)
+    }
+    let chosen = if t.selected is .Some(i) && i < t.rows.len() { t.rows[i].id } else { 0 }
+    let top = for row in t.rows { if row.slot >= t.scroll { break (row.id, row.slot - t.scroll) } } else { (0u32, 0u64) }
+    let old: Vec<Branch> = []
+    let after: Vec<Branch> = []
+    let j = 0u64
+    let all = std.mem.replace(mut t.rows, [])
+    for row in move all {
+        if j < at { t.rows.push(move row) } else if j < end { old.push(move row) } else { after.push(move row) }
+        j += 1
+    }
+    let count = result.rows.len()
+    for i in 0..count {
+        let row = result.rows[i].clone()
+        row.level += level
+        let known = for k in 0..old.len() { if old[k].level == row.level && old[k].label == row.label && old[k].shortcut.is_some() == row.shortcut.is_some() && old[k].item.same(row.item) { break k } } else { old.len() }
+        row.id = t.next
+        if known < old.len() {
+            row.id = old[known].id
+            row.deep = old[known].deep
+            row.open = row.more && old[known].open
+        } else { t.next += 1 }
+        if deep && row.more { row.deep = true; row.open = true }
+        let (open, depth) = (row.open, row.level)
+        if (row.root || deep) && open { t.requests.push(.Children(row.id, row.item.clone())) }
+        t.rows.push(move row)
+        // The one root of all folders comes together with its children.
+        if !open || i + 1 < count && result.rows[i + 1].level + level > depth { continue }
+        for k in known + 1..old.len() {
+            if old[k].level <= depth { break }
+            if result.parent == 0 && old[k].open { t.requests.push(.Children(old[k].id, old[k].item.clone())) }
+            t.rows.push(old[k].clone())
+        }
+    }
+    let last = t.rows.len()
+    for row in move after { t.rows.push(move row) }
+    t.selected = .Some(for i in 0..t.rows.len() { if t.rows[i].id == chosen { break i } } else { at.saturating_sub(1) })
+    t.slots()
+    if t.scroll > 0 {
+        let slot = for row in t.rows { if row.id == top.0 { break row.slot } } else { t.scroll }
+        t.scroll = std.num.min(slot.saturating_sub(top.1), t.max_scroll())
+    }
+    // A click exposes the children. Following the address reveals just the path.
+    if at > 0 && result.parent == t.reveal_children {
+        t.reveal(t.rows[last - 1].slot)
+        t.reveal(t.rows[at - 1].slot)
+        t.reveal_children = 0
+    }
+}
+
+/// The first row that isn't below row `i`.
+priv fn Tree.below(t: Tree, i: u64) -> u64 {
+    let end = i + 1
+    while end < t.rows.len() && t.rows[end].level > t.rows[i].level { end += 1 }
+    end
+}
+
+/// Reads an open folder again after a folder in it came, went or got another name.
+fn Tree.hear(mut t: Tree, changed: Item, inside: bool) needs { Shell, win.Sys } {
+    let folder = if inside { changed.parent() ?? { return } } else { changed }
+    for row in t.rows {
+        if row.open && row.item.same(folder) { t.requests.push(.Children(row.id, row.item.clone())); return }
+    }
+    t.dirty = true
+}
+
+/// Collapsing the current folder's ancestor also goes there.
+fn Tree.toggle(mut t: Tree, i: u64, manual: bool = true) -> bool {
+    if i >= t.rows.len() || !t.rows[i].more { return false }
+    let row = t.rows[i]
+    if manual && row.root {
+        t.remember = .Some((row.item.clone(), !row.open))
+    }
+    if !row.open {
+        t.rows[i].open = true
+        if manual { t.reveal_children = t.rows[i].id }
+        t.requests.push(.Children(t.rows[i].id, t.rows[i].item.clone()))
+        return false
+    }
+    t.rows[i].open = false
+    t.rows[i].deep = false
+    let end = t.below(i)
+    let first = t.rows[i].slot + 1
+    let n = end - i - 1
+    let moved = false
+    if t.selected is .Some(j) && j > i {
+        moved = j < end
+        t.selected = .Some(if moved { i } else { j - n })
+    }
+    t.rows.retain({ row => row.slot < first || row.slot >= first + n })
+    t.slots()
+    moved
+}
+
+/// Opens the row and everything below it.
+fn Tree.spread(mut t: Tree, i: u64) {
+    let level = t.rows[i].level
+    let j = i
+    while j < t.rows.len() && (j == i || t.rows[j].level > level) {
+        t.rows[j].deep = true
+        if !t.rows[j].open { let _ = t.toggle(j, j == i) }
+        j += 1
+    }
+}
+
+/// Every tab has a tree of its own. A new one starts with the topmost rows of the last until its own are read.
+fn State.change_tree(mut s: State) {
+    let rows: Vec<Branch> = []
+    let known = s.tabs.index(s.current)
+    let all = !s.tree.rows.is_empty() && s.tree.rows[0].more && !s.tree.rows[0].root
+    for row in s.tree.rows {
+        if row.level > if all { 2 } else { 1 } { continue }
+        rows.push(row.clone())
+        let i = rows.len() - 1
+        if !row.root && row.level != 0 { rows[i].open = false }
+        rows[i].deep = false
+    }
+    if known is .Some(i) {
+        s.tabs.tabs[i].grown = Grown { rows: std.mem.replace(mut s.tree.rows, []), selected: s.tree.selected, scroll: s.tree.scroll }
+    }
+    let next = std.mem.replace(mut s.tabs.tabs[s.tabs.active].grown, Grown {})
+    s.tree.rows = if next.rows.is_empty() { rows } else { next.rows }
+    s.tree.selected = next.selected
+    s.tree.scroll = next.scroll
+    s.tree.expand = false
+    s.tree.dirty = true
+}
+
+fn State.grow(mut s: State, jobs: win.Worker<(Expand, Options), Branches>, mut watches: Watches, mut p: pane.Pane<Spot>) needs { Changes, Views, Shell, win.Sys, win.Ordinals } {
+    if s.tree.remember.take() is .Some((item, open)) { item.save_expansion(open) }
+    if !s.has_tree() { return }
+    if s.tree.dirty {
+        jobs.reset()
+        s.tree.follow = advanced("NavPaneExpandToCurrentFolder", false)
+        s.tree.requests = [.Roots]
+        s.tree.dirty = false
+    }
+    while jobs.take() is .Some(rows) {
+        let own = rows.parent == 0 || rows.parent != s.tree.reveal_children
+        s.tree.receive(move rows)
+        // With the keyboard the mark can be at another folder than the open one.
+        if own && !s.tree.focus || s.tree.follow || s.tree.expand { s.tree.track(s.tabs.tabs[s.tabs.active].location, false) }
+        p.stale = true
+    }
+    while (try s.tree.requests.pop()) is .Ok(job) {
+        if !jobs.ask((job.clone(), s.options)) { s.tree.requests.push(move job); break }
+    }
+    watches.follow(mut s.tree)
+}
+
+fn State.tree_menu(mut s: State, x: f32, y: f32) needs { Verbs, Shell, win.Sys, win.Ordinals } {
+    let items: Vec<fluent.Item<Choice>> = []
+    for (name, id) in [("NavPaneShowLibraries", 3u32), ("NavPaneShowAllFolders", 1), ("NavPaneExpandToCurrentFolder", 2)] {
+        let text = menu_text(s.texts.shell, 275, id)
+        if text == "" { continue }
+        let flags = command_flags(name) ?? { continue }
+        if flags & 2 != 0 { continue }
+        items.push(fluent.Item {
+            text, automation_id: name.clone(), choice: .Some(.Navigation(name.clone()))
+            mark: if flags & 8 != 0 { .Tick } else { .None }, usable: flags & 1 == 0
+        })
+    }
+    if items.is_empty() { return }
+    s.bar.leave()
+    let f = Flyout.at(.Context, x, y)
+    f.menus.show(move items, f.anchor, 96.0, 0.0, false, fluent.MenuOptions { style: .Context, width: 480.0, estimate: 39.0 })
+    s.fly = move f
+}
+
+fn State.tree_option(mut s: State, name: str, hwnd: u64) needs { Verbs, Shell, win.Sys, win.Ordinals } {
+    let flags = match try command_flags(name, true) {
+        .Err(e) => { s.report(e, hwnd); return }
+        .Ok(flags) => flags
+    }
+    if flags & 3 != 0 { return }
+    if name == "NavPaneExpandToCurrentFolder" {
+        s.tree.follow = flags & 8 == 0
+        if s.tree.follow { s.tree.track(s.tabs.tabs[s.tabs.active].location) }
+    } else { s.tree.dirty = true }
+    for other in win.siblings(CABINET, hwnd) { win.look_again(other) }
+}
+
+const PIN: u32 = 0x40000000
+const ARROW: u32 = PIN + 1
+const BRANCH: u32 = PIN + 16
+
+fn Tree.load(mut p: pane.Pane<Spot>, dark: bool, images: win.Resources) needs { pane.Ink } {
+    if images.icon(5100) is .Some(icon) { p.keep(PIN, move icon) }
+    let style = if dark { "DarkMode_Explorer::TreeView" } else { "Explorer::TreeView" }
+    for i in 0..4u32 {
+        p.keep_part(ARROW + i, style, if i < 2 { 2 } else { 4 }, (i % 2).to_i32() + 1)
+    }
+}
+
+/// A deep tree can contain thousands of folders. Keep one screen of icons and ignore late answers.
+fn Tree.picture(mut t: Tree, row: u64, images: win.Worker<ImageRequest, Picture>) -> Option<u32> needs { win.Sys } {
+    let node = t.rows[row]
+    let i = node.slot % 128
+    let icon = BRANCH + i.to_u32()
+    if t.icons[i].id != node.id {
+        let ticket = node.id.to_u64() << 32 | icon.to_u64()
+        // The icon of a folder that is gone would be that of a link.
+        let kind: ImageKind = if node.shortcut is .Some(link) && link.id == node.item.id { .Cover } else { .Icon }
+        if images.ask(ImageRequest { row: ticket, source: .Shell(node.item.clone()), size: win.small_icon().to_u32(), kind }) {
+            t.icons[i] = TreeIcon { id: node.id }
+            // Thumbnails of the files can take much longer.
+            images.prefer({ request => request.row.to_u32() >= BRANCH && request.row.to_u32() < BRANCH + 128 })
+        }
+        return .None
+    }
+    if t.icons[i].ready { .Some(icon) } else { .None }
+}
+
+fn Tree.accept(mut t: Tree, ticket: u64) -> bool {
+    let id = ticket.to_u32()
+    if id < BRANCH || id >= BRANCH + 128 { return true }
+    let i = (id - BRANCH).to_u64()
+    if ticket >> 32 != t.icons[i].id.to_u64() { return false }
+    t.icons[i].ready = true
+    true
+}
+
+fn Tree.bound(t: Tree, width: f32, height: f32, top: f32) -> pane.Rect {
+    pane.rect(2.0, top, std.num.min(t.width, width - 122.0), std.num.max(0.0, height - top))
+}
+
+fn Tree.draw(mut t: Tree, mut p: pane.Pane<Spot>, theme: fluent.Theme, at: pane.Rect, focused: bool, images: win.Worker<ImageRequest, Picture>) needs { pane.Ink } {
+    t.fit(at.h)
+    let side = at.x + at.w
+    p.fill(pane.rect(0.0, at.y, side + 1.0, at.h), theme.pick(0xFFFFFFFF, 0xFF131313))
+    p.fill(at, theme.pane())
+    let split = pane.rect(side + 1.0, at.y, 3.0, at.h)
+    let _ = p.spot(pane.Rect { x: side, w: 4.0, ..split }, .Splitter, false)
+    p.fill(split, theme.pick(0xFFFFFFFF, 0xFF202020))
+    p.fill(pane.Rect { x: side + 2.0, w: 1.0, ..split }, theme.pick(0xFFF7F7F7, 0xFF2B2B2B))
+    p.wheel(at, .Tree, .Upright)
+    let scrolling = t.max_scroll() > 0
+    if !scrolling { p.grip(at) }
+    p.classic(at)
+    let body = pane.Rect { w: at.w - if scrolling { 17.0 } else { 0.0 }, ..at }
+    let top = at.y + if t.scroll == 0 { 6.0 } else { -32.0 * t.scroll.to_f32() }
+    p.within(body, { mut p =>
+        for i in t.scroll.saturating_sub(2)..t.rows.len() {
+            let y = top + 32.0 * t.rows[i].slot.to_f32()
+            if y + 32.0 <= at.y { continue }
+            if t.rows[i].divider { p.fill(pane.rect(body.x + 8.0, y - 16.0, body.w - 16.0, 1.0), theme.pick(0xFFD6D6D6, 0xFF383838)) }
+            if y >= at.y + at.h { break }
+            let image = t.picture(i, images)
+            let node = t.rows[i]
+            let x = body.x + node.level.to_f32() * 8.0
+            let row = pane.rect(body.x, y, body.w, 32.0)
+            let lit = p.spot(row, .Place(i))
+            let over = p.hot == .Some(.Expand(i))
+            let hot = lit.over || over
+            let chosen = t.selected == .Some(i)
+            let text = if p.reading || chosen || lit.over { p.width(node.label, fluent.classic(12.0)) } else { 0.0 }
+            if p.reading {
+                p.describe(.Place(i), win.Control { role: .TreeItem, name: node.label.clone(), selected: chosen, expandable: node.more, expanded: node.open })
+                p.bounds(.Place(i), pane.rect(x + 51.0, y, text + 4.0, 32.0))
+            }
+            if t.target == .Some(i) {
+                p.round(row, 2.0, theme.any(0xFFCCE8FF, 0xFF626262, { c => c.mark }))
+                p.ring(row, 2.0, theme.pick(0xFF0078D4, 0xFF60CDFF))
+            } else if chosen {
+                let active = hot || t.focus && focused
+                let color = if theme.contrast is .Some(c) { c.mark } else if active { theme.pick(0xFFCCE8FF, 0xFF505050) } else { theme.pick(0xFFD9D9D9, 0xFF333333) }
+                let line = if active { theme.pick(0xFF000000, 0xFFC3C3C3) } else { theme.pick(0xFF949494, 0xFF2A2A2A) }
+                let width = std.num.max(body.w, x - body.x + 56.0 + text)
+                let area = pane.Rect { w: width, ..row }
+                let radius: f32 = if active { 1.0 } else { 1.5 }
+                p.round(area, radius, color)
+                p.ring(area, radius, line)
+            } else if hot { if theme.contrast.is_some() { p.ring(row, 0.0, theme.text()) } else { p.round(row, 2.0, theme.pick(0xFFE5F3FF, 0xFF4D4D4D)) } }
+            if node.more {
+                let _ = p.spot(pane.rect(x + 2.0, y, 25.0, 32.0), .Expand(i), false)
+                let arrow = ARROW + if node.open { 1 } else { 0 } + if over { 2 } else { 0 }
+                p.image(arrow, pane.rect(x + 7.0, y + 8.0, 16.0, 16.0))
+            }
+            if image is .Some(icon) { p.image(icon, pane.rect(x + 32.0, y + 8.0, 16.0, 16.0)) }
+            let end = body.x + body.w - if node.pinned { 16.0 } else { 0.0 }
+            let label = pane.rect(x + 53.0, y + 8.0, end - x - 53.0, 16.0)
+            if label.w > 0.0 {
+                p.within(label, { mut p => p.text(node.label, fluent.classic(12.0), theme.ink(), pane.Rect { w: 4096.0, ..label }) })
+                if lit.over && text > label.w { p.tip(label, node.label, true) }
+            }
+            if node.pinned { p.image(PIN, pane.rect(end, y + 8.0, 16.0, 16.0)) }
+        }
+    })
+    if scrolling {
+        t.bar(at.h).draw(mut p, theme, pane.rect(at.x + at.w - 17.0, at.y, 17.0, at.h), false, { part => .TreeBar(part) })
+    }
+}
+
+priv fn Tree.bar(t: Tree, height: f32) -> Track {
+    Track.new(height, t.page.to_f32(), t.count().to_f32(), t.scroll.to_f32())
+}
+
+fn State.place(mut s: State, i: u64) {
+    if i >= s.tree.rows.len() { return }
+    s.tree.selected = .Some(i)
+    s.tree.reveal(s.tree.rows[i].slot)
+    s.go = .Some(Trip { source: .Shell(s.tree.rows[i].item.clone()) })
+}
+
+fn State.tree_key(mut s: State, code: u32, keys: win.Keys) -> bool {
+    if keys.alt || keys.ctrl || !s.tree.focus || s.tree.rows.is_empty() { return false }
+    let i = s.tree.selected ?? 0
+    let row = s.tree.rows[i]
+    let last = s.tree.rows.len() - 1
+    let next = match code {
+        0x26u32 => i.saturating_sub(1)
+        0x28u32 => std.num.min(i + 1, last)
+        0x24u32 => 0u64
+        0x23u32 => last
+        0x21u32 => i.saturating_sub(s.tree.page)
+        0x22u32 => std.num.min(i + s.tree.page, last)
+        0x6Au32 if row.more => { s.tree.spread(i); return true }
+        0x25u32 | 0x6Du32 if row.open => { let _ = s.tree.toggle(i); return true }
+        0x27u32 | 0x6Bu32 if !row.open && row.more => { let _ = s.tree.toggle(i); return true }
+        0x27u32 if row.open && i < last && s.tree.rows[i + 1].level > row.level => i + 1
+        0x25u32 if row.level != 0 => for j in 1..i + 1 { if s.tree.rows[i - j].level < row.level { break i - j } } else { i }
+        13u32 | 32u32 => { s.place(i); return true }
+        _ => { return false }
+    }
+    s.tree.selected = .Some(next)
+    s.tree.reveal(s.tree.rows[next].slot)
+    true
+}
+
+fn State.tree_touch(mut s: State, touch: pane.Touch<Spot>, p: pane.Pane<Spot>, hwnd: u64) -> bool needs { win.Sys } {
+    let (id, kind) = (touch.id, touch.kind)
+    if kind == .Press || kind == .Twice {
+        if !(id is .Place(_)) && !(id is .Expand(_)) && !(id is .TreeBar(_)) && id != .Splitter { s.tree.focus = false }
+    }
+    if kind == .Click && (id is .Place(_) || id is .Expand(_)) { s.tree.focus = true; s.keyed = false }
+    match (id, kind) {
+        (.Splitter, .Press) | (.Splitter, .Twice) => s.tree.start = s.tree.width
+        (.Splitter, .Drag { dx, .. }) => s.tree.width = std.num.clamp(s.tree.start + dx, 64.0, p.w - 122.0)
+        (.Splitter, .Click) | (.Splitter, .Drop) if s.tree.start != s.tree.width => s.save_pane(.Navigation, hwnd)
+        (.Place(i), .Click) => s.place(i)
+        (.Expand(i), .Click) | (.Place(i), .Twice) => if s.tree.toggle(i) { s.place(i) }
+        (.Tree, .Wheel { dy, finger, .. }) => s.tree.shift(pane.whole(mut s.tree.rest, if finger { dy / 32.0 } else { dy * 4.0 }))
+        (.TreeBar(part), .Press) | (.TreeBar(part), .Twice) => {
+            s.tree.held = s.tree.scroll
+            s.tree.shift(match part { .Back => -1.0, .Before => -s.tree.page.to_f32(), .Thumb => 0.0, .After => s.tree.page.to_f32(), .On => 1.0 })
+        }
+        (.TreeBar(.Thumb), .Drag { dy, .. }) if s.tree.max_scroll() > 0 => {
+            let h = s.tree.bound(p.w, p.h - s.foot(), s.list_top(win.now())).h
+            s.tree.scroll = s.tree.held
+            s.tree.shift(dy * s.tree.bar(h).scale)
+        }
+        _ => { return false }
+    }
+    true
+}
+
+fn Tree.shift(mut t: Tree, by: f32) {
+    t.scroll = std.num.clamp(std.f32.round(t.scroll.to_f32() + by), 0.0, t.max_scroll().to_f32()).to_u64()
+}

@@ -1,0 +1,142 @@
+/// Read the directory in batches. Only names that reach the screen need to become strings.
+namespace explorer
+
+shareable extern service Files {
+    fn list(handle: u64, kind: u32, @ptr mut out: [u16], bytes: u32) -> i32 = "GetFileInformationByHandleEx";
+    fn settings(@ptr mut state: [u32], mask: u32, write: i32) = "SHGetSetSettings";
+    fn restricted(policy: u32) -> u32 = "SHRestricted";
+}
+
+@derive(Copy, Show)
+struct Problem { code: u32 }
+
+/// ERROR_FILE_NOT_FOUND and ERROR_PATH_NOT_FOUND, also as an HRESULT.
+fn Problem.missing(p: Problem) -> bool { p.code & 0xFFFF is 2u32 | 3 }
+
+@derive(Copy)
+struct Entry {
+    start: u32
+    attributes: u32
+    bytes: u64
+    modified: u64
+    created: u64
+    accessed: u64
+}
+
+fn Entry.folder(e: Entry) -> bool { e.attributes & 16 != 0 }
+
+/// Windows reads desktop.ini only in read-only and system folders.
+fn Entry.localizable(e: Entry) -> bool { e.folder() && e.attributes & 5 != 0 }
+
+struct Directory {
+    entries: Vec<Entry> = []
+    names: Vec<u16> = []
+    /// What desktop.ini calls a folder. It is sorted by that.
+    titles: Vec<(u64, Vec<u16>)> = []
+}
+
+fn Directory.units(d: Directory, i: u64) -> [u16] from { d } {
+    let end = if i + 1 < d.entries.len() { d.entries[i + 1].start.to_u64() } else { d.names.len() }
+    d.names.items.slice(d.entries[i].start.to_u64(), end)
+}
+
+fn Directory.title(d: Directory, i: u64) -> [u16] from { d } {
+    if d.entries[i].localizable() { for (at, title) in d.titles { if at == i { return title.items.slice(0, title.len()) } } }
+    d.units(i)
+}
+
+fn Directory.name(d: Directory, i: u64) -> str { win.narrow(d.units(i)) }
+
+priv fn dword(data: [u16], at: u64) -> u32 { data[at].to_u32() | (data[at + 1].to_u32() << 16) }
+
+priv fn quad(data: [u16], at: u64) -> u64 { dword(data, at).to_u64() | (dword(data, at + 2).to_u64() << 32) }
+
+/// FILE_FULL_DIR_INFO ends in a counted UTF-16 name. NextEntryOffset is in bytes.
+fn Directory.append(mut d: Directory, data: [u16]) fails { Problem } {
+    let at: u64 = 0
+    while true {
+        if at + 34 > data.len { fail Problem { code: 13 } }
+        let next = dword(data, at).to_u64()
+        let n = dword(data, at + 30).to_u64()
+        if n == 0 || n % 2 != 0 || at + 34 + n / 2 > data.len { fail Problem { code: 13 } }
+        let name = data[at + 34..at + 34 + n / 2]
+        if !(name[0] == 46 && (n == 2 || n == 4 && name[1] == 46)) {
+            if d.names.len() > std.u32.MAX.to_u64() { fail Problem { code: 8 } }
+            d.entries.push(Entry {
+                start: d.names.len().to_u32(), attributes: dword(data, at + 28), bytes: quad(data, at + 20)
+                modified: quad(data, at + 12), created: quad(data, at + 4), accessed: quad(data, at + 8)
+            })
+            for c in name { d.names.push(c) }
+        }
+        if next == 0 { break }
+        if next < 68 + n || next % 8 != 0 { fail Problem { code: 13 } }
+        at += next / 2
+    }
+}
+
+priv fn read_ahead(h: u64, blocks: win.Line<Vec<u16>>, free: win.Line<Vec<u16>>) -> u32 needs { Files, win.Sys } {
+    defer blocks.close()
+    let size = 262144u32
+    while true {
+        let data = free.take() ?? Vec.filled(size.to_u64() / 2, 0u16)
+        if Files.list(h, 14, mut data, size) == 0 {
+            let code = win.Sys.last_error()
+            // Some redirectors accept at most 64 KiB per request.
+            if size > 65536 && (code == 87 || code == 24 || code == 1784) { size = 65536; continue }
+            return code
+        }
+        data.truncate(size.to_u64() / 2)
+        if !blocks.send(move data) { return 1223 }
+    }
+    0
+}
+
+priv fn consume(mut d: Directory, mut keys: SortKeys, path: str, o: Options, blocks: win.Line<Vec<u16>>, free: win.Line<Vec<u16>>) needs { Files, win.Sys } fails { Problem } {
+    keys.add(mut d, path, o)?
+    while blocks.next() is .Some(data) {
+        d.append(data)?
+        let _ = free.try_send(move data)
+        keys.add(mut d, path, o)?
+    }
+}
+
+fn directory(path: str, o: Options) -> (Directory, Vec<u64>) needs { Files, win.Sys, std.tasks.Tasks } fails { Problem } {
+    if path == "" || path.contains("\0") { fail Problem { code: 123 } }
+    let h = win.Sys.open_file(win.wide(path), 1, 7, 0, 3, 0x02000000, 0)
+    if h == std.u64.MAX { fail Problem { code: win.Sys.last_error() } }
+    defer { let _ = win.Sys.close_handle(h) }
+    let d = Directory {}
+    let data: Vec<u16> = Vec.filled(32768, 0u16)
+    // Most folders fit in one batch. Only overlap reads and key generation for larger folders.
+    for _ in 0..2u64 {
+        if Files.list(h, 14, mut data, 65536) == 0 {
+            let code = win.Sys.last_error()
+            if code != 18 { fail Problem { code } }
+            let order = d.alphabetical(path, o)?
+            return (d, order)
+        }
+        d.append(data)?
+    }
+    let blocks: win.Line<Vec<u16>> = win.Line.new(2)
+    defer win.Line.release(move blocks)
+    let free: win.Line<Vec<u16>> = win.Line.new(3)
+    defer win.Line.release(move free)
+    let keys = SortKeys {}
+    scope {
+        let reader = fork { read_ahead(h, blocks, free) }
+        let status = try consume(mut d, mut keys, path, o, blocks, free)
+        blocks.close()
+        let code = std.tasks.Task.join_ok(move reader)
+        status?
+        if code != 18 { fail Problem { code } }
+    }
+    let order = SortKeys.finish(move keys, d)
+    (d, order)
+}
+
+/// An unrepresentable name must never turn a command on a child into one on its parent.
+fn Directory.path(d: Directory, folder: str, i: u64) -> str fails { Problem } {
+    let name = d.name(i)
+    if folder == "" || name == "" || name.ends_with(".") || name.ends_with(" ") { fail Problem { code: 123 } }
+    if folder.ends_with("\\") { "$folder$name" } else { "$folder\\$name" }
+}

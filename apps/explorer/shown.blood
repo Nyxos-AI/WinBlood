@@ -1,0 +1,498 @@
+/// Other programs find our windows where they find those of Windows, in IShellWindows. "Show in folder" (SHOpenFolderAndSelectItems)
+/// asks the window it finds for its document, that for the view of the folder, and lets the view select the file.
+namespace explorer
+
+shareable extern service Shown {
+    @c_symbol("shown_query") fn query() -> std.ffi.CFn<fn(u64, std.ffi.Ptr<[u64; 2]>, std.ffi.MutPtr<u64>) -> i32>;
+    @c_symbol("shown_free") fn free() -> std.ffi.CFn<fn(u64) -> ()>;
+    @c_symbol("shown_leave") fn leave() -> std.ffi.CFn<fn(u64) -> ()>;
+    @c_symbol("shown_nothing") fn nothing() -> std.ffi.CFn<fn(u64) -> u32>;
+    @c_symbol("shown_types") fn types() -> std.ffi.CFn<fn(u64, std.ffi.MutPtr<u32>) -> u32>;
+    @c_symbol("shown_type") fn kind() -> std.ffi.CFn<fn(u64, u32, u32, std.ffi.MutPtr<u64>) -> u32>;
+    @c_symbol("shown_names") fn names() -> std.ffi.CFn<fn(u64, u64, u64, u32, u32, u64) -> u32>;
+    @c_symbol("shown_invoke") fn invoke() -> std.ffi.CFn<fn(u64, u32, u64, u32, u32, u64, u64, u64, u64) -> u32>;
+    @c_symbol("shown_document") fn document() -> std.ffi.CFn<fn(u64, std.ffi.MutPtr<u64>) -> u32>;
+    @c_symbol("shown_name") fn name() -> std.ffi.CFn<fn(u64, std.ffi.MutPtr<u64>) -> u32>;
+    @c_symbol("shown_url") fn url() -> std.ffi.CFn<fn(u64, std.ffi.MutPtr<u64>) -> u32>;
+    @c_symbol("shown_program") fn program() -> std.ffi.CFn<fn(u64, std.ffi.MutPtr<u64>) -> u32>;
+    @c_symbol("shown_window") fn window() -> std.ffi.CFn<fn(u64, std.ffi.MutPtr<u64>) -> u32>;
+    @c_symbol("shown_visible") fn visible() -> std.ffi.CFn<fn(u64, std.ffi.MutPtr<u16>) -> u32>;
+    @c_symbol("shown_quit") fn quit() -> std.ffi.CFn<fn(u64) -> u32>;
+    @c_symbol("shown_folder") fn folder() -> std.ffi.CFn<fn(u64, std.ffi.MutPtr<u64>) -> u32>;
+    @c_symbol("shown_selected") fn selected() -> std.ffi.CFn<fn(u64, std.ffi.MutPtr<u64>) -> u32>;
+    @c_symbol("shown_focused") fn focused() -> std.ffi.CFn<fn(u64, std.ffi.MutPtr<u64>) -> u32>;
+    @c_symbol("shown_view") fn view() -> std.ffi.CFn<fn(u64, std.ffi.MutPtr<u64>) -> u32>;
+    @c_symbol("shown_items") fn items() -> std.ffi.CFn<fn(u64, u32, std.ffi.Ptr<[u64; 2]>, std.ffi.MutPtr<u64>) -> u32>;
+    @c_symbol("shown_count") fn count() -> std.ffi.CFn<fn(u64, u32, std.ffi.MutPtr<u32>) -> u32>;
+    @c_symbol("shown_place") fn place() -> std.ffi.CFn<fn(u64, std.ffi.Ptr<[u64; 2]>, std.ffi.MutPtr<u64>) -> u32>;
+    @c_symbol("shown_service") fn service() -> std.ffi.CFn<fn(u64, u64, std.ffi.Ptr<[u64; 2]>, std.ffi.MutPtr<u64>) -> u32>;
+    @c_symbol("shown_select") fn select() -> std.ffi.CFn<fn(u64, u64, u32) -> u32>;
+    fn text(@ptr s: [u16]) -> u64 = "SysAllocString";
+    fn join(folder: u64, child: u64) -> u64 = "ILCombine";
+    fn library(@ptr id: [u64], major: u16, minor: u16, language: u32, mut library: u64) -> u32 = "LoadRegTypeLib";
+    fn array(kind: u16, low: i32, count: u32) -> u64 = "SafeArrayCreateVector";
+    fn clear(@ptr mut value: [u64]) -> u32 = "VariantClear";
+    @indirect fn retain(f: u64, object: u64) -> u32;
+    @indirect fn info(f: u64, library: u64, @ptr id: [u64], mut info: u64) -> u32;
+    @indirect fn find(f: u64, info: u64, names: u64, count: u32, ids: u64) -> u32;
+    @indirect fn call(f: u64, info: u64, object: u64, id: u32, flags: u32, given: u64, result: u64, error: u64, wrong: u64) -> u32;
+    @indirect fn announce(f: u64, windows: u64, thread: u32, @ptr place: [u64], @ptr root: [u64], kind: i32, mut cookie: u32) -> u32;
+    @indirect fn add(f: u64, windows: u64, object: u64, hwnd: u32, kind: i32, mut cookie: u32) -> u32;
+    @indirect fn moved(f: u64, windows: u64, cookie: u32, @ptr place: [u64]) -> u32;
+    @indirect fn start(f: u64, list: u64, folder: u64) -> u32;
+    @indirect fn insert(f: u64, list: u64, child: u64) -> u32;
+    @indirect fn at(f: u64, list: u64, @ptr index: [u64], item: std.ffi.MutPtr<u64>) -> u32;
+    @indirect fn space(f: u64, shell: u64, @ptr place: [u64], folder: std.ffi.MutPtr<u64>) -> u32;
+}
+
+/// What the callbacks know of a tab. They run on the thread of the window, while it waits for messages.
+/// `chosen` is a packed [[Chosen]]. The first who may ask for it sets `asked` and wakes the window, which then keeps it up to date.
+/// For all items in the order shown `asked` is 2. They are an IShellItemArray in `all` until somebody takes it or `end` has passed.
+@repr(C) @derive(Copy)
+struct Listed { inbox: u64, window: u64, folder: u64, tab: u64, object: u64, asked: u64 = 0, chosen: u64 = 0, size: u64 = 0, all: u64 = 0, end: u64 = 0 }
+
+@derive(bind.Pack)
+struct Chosen { focus: Option<Source> = .None, items: Vec<Source> = [], count: u64 = 0 }
+
+struct ShownTab { id: u64, folder: Item, cookie: u32, object: win.Object }
+
+struct ShownTabs { windows: Option<win.Object> = .None, tried: bool = false, tabs: Vec<ShownTab> = [] }
+
+priv const SERVICE: [u64; 2] = [0x11CE74366D5140C1, 0xFA096000AA003480]
+/// IWebBrowser2 with the interfaces it builds on, IDispatch, IWebBrowser and IWebBrowserApp
+priv const BROWSER: [u64; 2] = [0x11D0CDAFD30C1661, 0x6EE2C94FC0003E8A]
+/// IShellFolderViewDual3
+priv const DOCUMENT: [u64; 2] = [0x411F46D329EC8E6C, 0x66AC9C6C1A61AABA]
+priv const SHELL_VIEW: [u64; 2] = [0x214E3, 0x46000000000000C0]
+priv const SHELL_BROWSER: [u64; 2] = [0x214E2, 0x46000000000000C0]
+priv const FOLDER_VIEW: [u64; 2] = [0x4519CCC9CDE725B0, 0xCEB4FA725D327E91]
+
+priv fn shown_tab(at: u64) -> Listed needs { std.Unsafe } { std.ffi.Ptr.from_raw<Listed>(win.context(at)).read() }
+
+priv fn Listed.tell(l: Listed, message: u32, flags: u32, first: u64) needs { std.Unsafe, win.Sys } {
+    if l.inbox == 0 { win.Sys.task_free(first); return }
+    Notice { message, kind: l.tab.to_u32() << 8 | flags & 255, first }.deliver(l.inbox, l.window)
+}
+
+priv fn Listed.item(l: Listed) -> Item needs { Shell, win.Sys } { Item.from_id(l.folder) }
+
+@c_fn("shown_free")
+pub fn shown_free(context: u64) {
+    provide { std.Unsafe } { provide { win.Sys, win.Ordinals } {
+        let l = std.ffi.Ptr.from_raw<Listed>(context).read()
+        if l.all != 0 { release(l.all) }
+        win.Sys.task_free(l.folder)
+        win.Sys.task_free(l.chosen)
+        win.Sys.task_free(context)
+    } }
+}
+
+/// The parts of a window keep it.
+@c_fn("shown_leave")
+pub fn shown_leave(context: u64) {
+    provide { std.Unsafe } { provide { win.Sys, win.Ordinals } { release(std.ffi.Ptr.from_raw<Listed>(context).read().object) } }
+}
+
+@c_fn("shown_nothing")
+pub fn shown_nothing(_at: u64) -> u32 { 0x80004001 }
+
+priv fn follow_selection(at: u64, asked: u64 = 1) needs { std.Unsafe, win.Sys } {
+    let l = shown_tab(at)
+    if l.asked >= asked { return }
+    std.ffi.MutPtr.from_raw<Listed>(win.context(at)).write(Listed { asked, ..l })
+    win.wake(l.window)
+}
+
+priv fn Listed.chosen(l: Listed) -> Chosen needs { Shell } fails { Problem } {
+    let bytes = Vec.filled(l.size, 0u8)
+    let _ = Shell.read(mut bytes, l.chosen, l.size)
+    let r = bind.reader(bytes) ?? { fail Problem { code: 13 } }
+    let chosen = Chosen.unpack(bytes, mut r) ?? { fail Problem { code: 13 } }
+    chosen
+}
+
+priv fn keep(object: u64) needs { Shown, win.Sys } { let _ = Shown.retain(method(object, 1), object) }
+
+priv fn shown_object(context: u64, interface: [u64; 2], methods: [u64], destroy: u64) -> u64 needs { std.Unsafe, Shown, win.Sys } {
+    let object = win.handler(interface, context, methods, destroy, false) ?? { return 0 }
+    let table = std.ffi.Ptr.from_raw<u64>(object.at).read()
+    std.ffi.MutPtr.from_raw<u64>(table).write(Shown.query().raw())
+    object.at
+}
+
+priv fn shown_part(at: u64, interface: [u64; 2], methods: [u64], out: std.ffi.MutPtr<u64>) -> u32 needs { std.Unsafe, Shown, win.Sys } {
+    let part = shown_object(win.context(at), interface, methods, Shown.leave().raw())
+    out.write(part)
+    if part == 0 { return 0x8007000E }
+    keep(shown_tab(at).object)
+    0
+}
+
+@c_fn("shown_query")
+pub fn shown_query(at: u64, iid: std.ffi.Ptr<[u64; 2]>, out: std.ffi.MutPtr<u64>) -> i32 {
+    provide { std.Unsafe } { provide { Shown, win.Sys } {
+        let id = iid.read()
+        let own = win.handler_id(at)
+        let scripted = own == BROWSER || own == DOCUMENT
+        if scripted && id == SERVICE { return if shown_part(at, SERVICE, [Shown.service().raw()], out) == 0 { 0 } else { -2147024882 } }
+        if own == SHELL_VIEW && id == FOLDER_VIEW { return if folder_view(at, out) == 0 { 0 } else { -2147024882 } }
+        let known = id == own || id == [0, 0x46000000000000C0] || scripted && id == [0x20400, 0x46000000000000C0] || own == BROWSER && (id == [0x2DF05, 0x46000000000000C0] || id == [0x11CF30C1EAB22AC1, 0x0BAE5BC00000EBA7])
+        out.write(if known { at } else { 0 })
+        if !known { return -2147467262 }
+        keep(at)
+        0
+    } }
+}
+
+@c_fn("shown_types")
+pub fn shown_types(_at: u64, count: std.ffi.MutPtr<u32>) -> u32 { provide { std.Unsafe } { count.write(1); 0 } }
+
+/// Scripts call by name. Windows' type libraries know the names and which method belongs to them.
+priv fn type_info(at: u64) -> Option<win.Object> needs { std.Unsafe, Shown, win.Sys, win.Ordinals } {
+    let id = win.handler_id(at)
+    let library: u64 = 0
+    // SHDocVw and Shell32
+    let found = if id == BROWSER { Shown.library([0x11CF30C1EAB22AC0, 0x0BAE5BC00000EBA7], 1, 1, 0, mut library) } else { Shown.library([0x11D170EF50A7E9B0, 0xFE6405C9A0005AB7], 1, 0, 0, mut library) }
+    if found != 0 { return .None }
+    defer release(library)
+    let info: u64 = 0
+    if Shown.info(method(library, 6), library, id, mut info) != 0 { .None } else { .Some(win.Object { at: info }) }
+}
+
+@c_fn("shown_type")
+pub fn shown_type(at: u64, _index: u32, _language: u32, out: std.ffi.MutPtr<u64>) -> u32 {
+    provide { std.Unsafe } { provide { Shown, win.Sys, win.Ordinals } {
+        let info = type_info(at) ?? { return 0x80004005 }
+        out.write(info.at)
+        0
+    } }
+}
+
+@c_fn("shown_names")
+pub fn shown_names(at: u64, _iid: u64, names: u64, count: u32, _language: u32, ids: u64) -> u32 {
+    provide { std.Unsafe } { provide { Shown, win.Sys, win.Ordinals } {
+        let info = type_info(at) ?? { return 0x80004005 }
+        defer info.release()
+        Shown.find(info.method(10), info.at, names, count, ids)
+    } }
+}
+
+@c_fn("shown_invoke")
+pub fn shown_invoke(at: u64, id: u32, _iid: u64, _language: u32, flags: u32, given: u64, result: u64, error: u64, wrong: u64) -> u32 {
+    provide { std.Unsafe } { provide { Shown, win.Sys, win.Ordinals } {
+        let info = type_info(at) ?? { return 0x80004005 }
+        defer info.release()
+        Shown.call(info.method(11), info.at, at, id, flags, given, result, error, wrong)
+    } }
+}
+
+@c_fn("shown_document")
+pub fn shown_document(at: u64, out: std.ffi.MutPtr<u64>) -> u32 {
+    provide { std.Unsafe } { provide { Shown, win.Sys } {
+        let methods = scripted(25)
+        methods[9 - 3] = Shown.folder().raw()
+        methods[10 - 3] = Shown.selected().raw()
+        methods[11 - 3] = Shown.focused().raw()
+        follow_selection(at)
+        shown_part(at, DOCUMENT, methods, out)
+    } }
+}
+
+/// `count` methods after those of IUnknown, the first four those of IDispatch.
+priv fn scripted(count: u64) -> Vec<u64> needs { Shown } {
+    let methods = Vec.filled(count, Shown.nothing().raw())
+    methods[0] = Shown.types().raw()
+    methods[1] = Shown.kind().raw()
+    methods[2] = Shown.names().raw()
+    methods[3] = Shown.invoke().raw()
+    methods
+}
+
+@c_fn("shown_name")
+pub fn shown_name(at: u64, out: std.ffi.MutPtr<u64>) -> u32 {
+    provide { std.Unsafe } { provide { Shown, Shell, win.Sys } { out.write(Shown.text(win.wide(shown_tab(at).item().name()))); 0 } }
+}
+
+@c_fn("shown_url")
+pub fn shown_url(at: u64, out: std.ffi.MutPtr<u64>) -> u32 {
+    provide { std.Unsafe } { provide { Shown, Shell, win.Sys } { out.write(Shown.text(win.wide(shown_tab(at).item().name(0x80068000)))); 0 } }
+}
+
+/// Scripts tell the windows of folders from those of the browser by this.
+@c_fn("shown_program")
+pub fn shown_program(_at: u64, out: std.ffi.MutPtr<u64>) -> u32 {
+    provide { std.Unsafe } { provide { Shown, win.Sys } { out.write(Shown.text(win.wide("${win.known_folder([0x42F21D43F38BF404, 0x23FC280BDE670593])}\\explorer.exe"))); 0 } }
+}
+
+@c_fn("shown_window")
+pub fn shown_window(at: u64, out: std.ffi.MutPtr<u64>) -> u32 { provide { std.Unsafe } { out.write(shown_tab(at).window); 0 } }
+
+@c_fn("shown_visible")
+pub fn shown_visible(_at: u64, out: std.ffi.MutPtr<u16>) -> u32 { provide { std.Unsafe } { out.write(0xFFFF); 0 } }
+
+@c_fn("shown_quit")
+pub fn shown_quit(at: u64) -> u32 {
+    provide { std.Unsafe } { provide { win.Sys } {
+        let l = shown_tab(at)
+        l.tell(QUIT_TAB, 0, 0)
+        0
+    } }
+}
+
+@c_fn("shown_folder")
+pub fn shown_folder(at: u64, out: std.ffi.MutPtr<u64>) -> u32 {
+    provide { std.Unsafe } { provide { Shown, Shell, win.Sys, win.Ordinals } {
+        out.write(0)
+        // Shell, IShellDispatch.NameSpace
+        let shell = win.Object.new([0x11CEC27913709620, 0x0000545345449EA4], [0x11CEC278D8F015C0, 0x0000545345449EA4]) ?? { return 0x80004005 }
+        defer shell.release()
+        let place: [u64; 3] = [8, Shown.text(win.wide(shown_tab(at).item().parsing_name())), 0]
+        defer { let _ = Shown.clear(mut place) }
+        Shown.space(shell.method(9), shell.at, place, out)
+    } }
+}
+
+@c_fn("shown_service")
+pub fn shown_service(at: u64, _service: u64, iid: std.ffi.Ptr<[u64; 2]>, out: std.ffi.MutPtr<u64>) -> u32 {
+    provide { std.Unsafe } { provide { Shown, win.Sys } {
+        out.write(0)
+        follow_selection(at)
+        let id = iid.read()
+        if id == SHELL_VIEW { return shell_view(at, out) }
+        if id == FOLDER_VIEW { return folder_view(at, out) }
+        if id != SHELL_BROWSER { return 0x80004002 }
+        let methods = [Shown.nothing().raw(); 15]
+        methods[0] = Shown.window().raw()
+        methods[15 - 3] = Shown.view().raw()
+        shown_part(at, SHELL_BROWSER, methods, out)
+    } }
+}
+
+@c_fn("shown_view")
+pub fn shown_view(at: u64, out: std.ffi.MutPtr<u64>) -> u32 { provide { std.Unsafe } { provide { Shown, win.Sys } { shell_view(at, out) } } }
+
+priv fn shell_view(at: u64, out: std.ffi.MutPtr<u64>) -> u32 needs { std.Unsafe, Shown, win.Sys } {
+    let methods = [Shown.nothing().raw(); 13]
+    methods[0] = Shown.window().raw()
+    methods[14 - 3] = Shown.select().raw()
+    methods[15 - 3] = Shown.items().raw()
+    shown_part(at, SHELL_VIEW, methods, out)
+}
+
+priv fn folder_view(at: u64, out: std.ffi.MutPtr<u64>) -> u32 needs { std.Unsafe, Shown, win.Sys } {
+    let methods = [Shown.nothing().raw(); 14]
+    methods[5 - 3] = Shown.place().raw()
+    methods[7 - 3] = Shown.count().raw()
+    methods[8 - 3] = Shown.items().raw()
+    shown_part(at, FOLDER_VIEW, methods, out)
+}
+
+/// The selection as Windows' own list of items, which scripts can walk through.
+priv fn Listed.list(_l: Listed, sources: [Source]) -> win.Object needs { Shown, Shell, win.Sys, win.Ordinals } fails { Problem } {
+    // FolderItemsFDF, which first wants to know through IPersistFolder which folder the items start from
+    let list = win.Object.new([0x4D33AB9953C74826, 0x88371DF51731A4AC], [0x11CECBE5744129E0, 0x0000545345445083]) ?? { fail Problem { code: 0x80004005 } }
+    errdefer list.release()
+    let place = query(list.at, [0x214EA, 0x46000000000000C0])?
+    defer release(place)
+    let root: [u8; 2] = [0; 2]
+    defer win.keep(root)
+    check(Shown.start(method(place, 4), place, Shell.address(root, 0, 0)))?
+    let items = query(list.at, [0x4B953D23D2B57227, 0x56C354D42B49C093])?
+    defer release(items)
+    for source in sources {
+        let item = Source.resolve(source.clone())?
+        defer win.keep(item)
+        check(Shown.insert(method(items, 3), items, Shell.address(item.id, 0, 0)))?
+    }
+    list
+}
+
+@c_fn("shown_selected")
+pub fn shown_selected(at: u64, out: std.ffi.MutPtr<u64>) -> u32 {
+    provide { std.Unsafe } { provide { Shown, Shell, win.Sys, win.Ordinals } {
+        let l = shown_tab(at)
+        out.write(0)
+        let chosen = l.chosen() ?? { return 0x80004005 }
+        let list = l.list(chosen.items) ?? { return 0x80004005 }
+        out.write(list.at)
+        0
+    } }
+}
+
+@c_fn("shown_focused")
+pub fn shown_focused(at: u64, out: std.ffi.MutPtr<u64>) -> u32 {
+    provide { std.Unsafe } { provide { Shown, Shell, win.Sys, win.Ordinals } {
+        out.write(0)
+        let l = shown_tab(at)
+        let chosen = l.chosen() ?? { return 0x80004005 }
+        let focus = chosen.focus ?? { return 1 }
+        let list = l.list([focus]) ?? { return 0x80004005 }
+        defer list.release()
+        Shown.at(list.method(10), list.at, [3, 0, 0], out)
+    } }
+}
+
+priv fn Listed.selection(l: Listed) -> u64 needs { Ops, Shell, win.Sys, win.Ordinals } fails { Problem } {
+    let items: Vec<Item> = []
+    let finder = Finder {}
+    for source in l.chosen()?.items { items.push(finder.find(source.clone())?) }
+    if items.is_empty() { fail Problem { code: 1168 } }
+    item_array(items)?
+}
+
+/// The window lines them up once it has been asked. Until then the answer is E_PENDING.
+priv fn take_all(at: u64) -> u64 needs { std.Unsafe, win.Sys } fails { Problem } {
+    let l = shown_tab(at)
+    if l.all == 0 {
+        follow_selection(at, 2)
+        fail Problem { code: 0x8000000A }
+    }
+    std.ffi.MutPtr.from_raw<Listed>(win.context(at)).write(Listed { all: 0, ..l })
+    l.all
+}
+
+priv fn shown_array(at: u64, all: bool, id: [u64; 2]) -> u64 needs { std.Unsafe, Verbs, Ops, Shell, win.Sys, win.Ordinals } fails { Problem } {
+    let array = if all { take_all(at)? } else { shown_tab(at).selection()? }
+    defer release(array)
+    if id == [0x10E, 0x46000000000000C0] { data_object(array)? } else { query(array, id)? }
+}
+
+/// IShellView::GetItemObject and IFolderView::Items
+@c_fn("shown_items")
+pub fn shown_items(at: u64, which: u32, iid: std.ffi.Ptr<[u64; 2]>, out: std.ffi.MutPtr<u64>) -> u32 {
+    provide { std.Unsafe } { provide { Verbs, Ops, Shell, win.Sys, win.Ordinals } {
+        out.write(0)
+        if which & 15 != 1 && which & 15 != 2 { return 0x80004001 }
+        match try shown_array(at, which & 15 == 2, iid.read()) {
+            .Ok(object) => { out.write(object); 0 },
+            .Err(problem) => if problem.code < 65536 { 0x80070000 | problem.code } else { problem.code },
+        }
+    } }
+}
+
+@c_fn("shown_count")
+pub fn shown_count(at: u64, which: u32, out: std.ffi.MutPtr<u32>) -> u32 {
+    provide { std.Unsafe } { provide { Shell } {
+        let chosen = shown_tab(at).chosen() ?? { return 0x80004005 }
+        out.write(if which & 15 == 1 { chosen.items.len() } else { chosen.count }.to_u32())
+        0
+    } }
+}
+
+/// The folder as IShellFolder, IPersistFolder2 or IShellItem
+@c_fn("shown_place")
+pub fn shown_place(at: u64, iid: std.ffi.Ptr<[u64; 2]>, out: std.ffi.MutPtr<u64>) -> u32 {
+    provide { std.Unsafe } { provide { Shell, win.Sys, win.Ordinals } {
+        out.write(0)
+        let folder = shown_tab(at).item()
+        let id = iid.read()
+        if (try folder.open(id)) is .Ok(item) { out.write(item); return 0 }
+        let object = folder.folder() ?? { return 0x80004002 }
+        defer release(object)
+        out.write(query(object, id) ?? { return 0x80004002 })
+        0
+    } }
+}
+
+@c_fn("shown_select")
+pub fn shown_select(at: u64, child: u64, flags: u32) -> u32 {
+    provide { std.Unsafe } { provide { Shown, win.Sys } {
+        let l = shown_tab(at)
+        if child != 0 { l.tell(SHOW_ITEM, flags, Shown.join(l.folder, child)) }
+        0
+    } }
+}
+
+fn ShownTabs.follow(mut s: ShownTabs, tabs: Tabs, window: u64, inbox: u64) needs { std.Unsafe, Shown, Ops, Changes, Shell, win.Sys, win.Ordinals } {
+    let i = s.tabs.len()
+    while i > 0 {
+        i -= 1
+        if tabs.index(s.tabs[i].id).is_none() { s.drop(i) }
+    }
+    for tab in tabs.tabs {
+        if tab.page.is_none() { continue }
+        let folder = tab.current().folder
+        let k = for j in 0..s.tabs.len() { if s.tabs[j].id == tab.id { break j } } else { s.tabs.len() }
+        if k < s.tabs.len() && s.tabs[k].folder.id == folder.id { continue }
+        if !s.tried {
+            s.tried = true
+            // ShellWindows, IShellWindows
+            s.windows = win.Object.new([0x11CFF6A89BA05972, 0x398F0AC9A00042A4], [0x11CF4D9585CB6900, 0x85EEF4C780000C96])
+        }
+        let windows = s.windows ?? { return }
+        let count = folder.id.len()
+        let bytes = Shown.array(17, 0, count.to_u32())
+        if bytes == 0 { continue }
+        let data = std.ffi.MutPtr.from_raw<u8>(std.ffi.Ptr.from_raw<u64>(bytes + 16).read())
+        for b in 0..count { data.write_at(b, folder.id[b]) }
+        let value: [u64; 3] = [0x2011, bytes, 0]
+        defer { let _ = Shown.clear(mut value) }
+        if k == s.tabs.len() {
+            let context = Ops.allocate(std.mem.size_of<Listed>())
+            if context == 0 { return }
+            let place = std.ffi.MutPtr.from_raw<Listed>(context)
+            place.write(Listed { inbox, window, folder: 0, tab: tab.id, object: 0 })
+            let methods = scripted(68)
+            for (slot, method) in [(18u64, Shown.document().raw()), (29, Shown.name().raw()), (30, Shown.url().raw()), (32, Shown.quit().raw()), (37, Shown.window().raw()), (38, Shown.program().raw()), (40, Shown.visible().raw())] { methods[slot - 3] = method }
+            let object = shown_object(context, BROWSER, methods, Shown.free().raw())
+            if object == 0 { win.Sys.task_free(context); return }
+            place.write(Listed { inbox, window, folder: 0, tab: tab.id, object })
+            let (program, cookie) = (0u32, 0u32)
+            // A program that has just opened the folder to show a file waits for a window announced with its folder. Windows registers its own as SWC_BROWSER too.
+            let _ = Shown.announce(windows.method(11), windows.at, win.Sys.window_pid(window, mut program), value, [0, 0, 0], 1, mut cookie)
+            let _ = Shown.add(windows.method(10), windows.at, object, window.to_u32(), 1, mut cookie)
+            s.tabs.push(ShownTab { id: tab.id, folder: folder.clone(), cookie, object: win.Object { at: object } })
+        }
+        s.tabs[k].folder = folder.clone()
+        let place = std.ffi.MutPtr.from_raw<Listed>(win.context(s.tabs[k].object.at))
+        let l = place.read()
+        win.Sys.task_free(l.folder)
+        l.folder = Changes.copy(Shell.address(s.tabs[k].folder.id, 0, 0))
+        place.write(l)
+        let _ = Shown.moved(windows.method(13), windows.at, s.tabs[k].cookie, value)
+    }
+}
+
+fn ShownTabs.choose(s: ShownTabs, tabs: Tabs) needs { std.Unsafe, Ops, Shell, win.Sys, win.Ordinals } {
+    for shown in s.tabs {
+        let l = shown_tab(shown.object.at)
+        if l.asked == 0 { continue }
+        let i = tabs.index(shown.id) ?? { continue }
+        let .Some(page) = tabs.tabs[i].page else { continue }
+        let chosen = Chosen { count: page.rows.order.len() }
+        if page.rows.selection.focus is .Some(at) && (try page.target(at)) is .Ok(source) { chosen.focus = .Some(source) }
+        for at in page.rows.selection.rows(true) { if (try page.target(at)) is .Ok(source) { chosen.items.push(source) } }
+        let bytes: Vec<u8> = []
+        chosen.pack(mut bytes.items)
+        win.Sys.task_free(l.chosen)
+        l.size = bytes.len()
+        l.chosen = Ops.allocate(l.size)
+        if l.chosen == 0 { l.size = 0 }
+        let data = std.ffi.MutPtr.from_raw<u8>(l.chosen)
+        for b in 0..l.size { data.write_at(b, bytes[b]) }
+        let now = std.perf.now_ns()
+        if l.all != 0 && now > l.end { release(l.all); l.all = 0 }
+        if l.asked == 2 {
+            l.asked = 1
+            l.all = item_array(page.listing.items(page.rows.order) ?? []) ?? 0
+            l.end = now + 2000000000
+        }
+        std.ffi.MutPtr.from_raw<Listed>(win.context(shown.object.at)).write(l)
+    }
+}
+
+priv fn ShownTabs.drop(mut s: ShownTabs, i: u64) needs { std.Unsafe, win.Sys, win.Ordinals } {
+    let tab = s.tabs.remove(i) ?? { return }
+    if s.windows is .Some(windows) { let _ = windows.call(12, tab.cookie.to_u64()) }
+    // A program may keep the window longer than we do.
+    let place = std.ffi.MutPtr.from_raw<Listed>(win.context(tab.object.at))
+    let l = place.read()
+    l.inbox = 0
+    place.write(l)
+    tab.object.release()
+}
+
+fn ShownTabs.shut(mut s: ShownTabs) needs { std.Unsafe, win.Sys, win.Ordinals } {
+    while !s.tabs.is_empty() { s.drop(s.tabs.len() - 1) }
+    if s.windows.take() is .Some(windows) { windows.release() }
+}

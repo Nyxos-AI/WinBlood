@@ -1,0 +1,352 @@
+/// The focused control and the actions available to the keyboard and accessibility clients.
+namespace explorer
+
+fn State.current_spot(s: State) -> Spot {
+    if s.bar.edit is .Some(kind) { return .Edit(kind) }
+    if s.tree.focus { return if s.tree.selected is .Some(i) { .Place(i) } else { .Tree } }
+    if s.table.header_focus is .Some(i) { return .Header(i) }
+    if s.table.group is .Some(i) { return .Group(i) }
+    if s.tabs.tabs[s.tabs.active].page is .Some(page) {
+        if page.home is .Some(home) {
+            if s.table.heading is .Some(id) { return id }
+            if page.rows.selection.focus.is_none() || !home.classic && !s.table.keyboard && page.rows.selection.count == 0 { return s.tabs.tabs[s.tabs.active].current().home.first() }
+        }
+        if page.rows.selection.focus is .Some(i) {
+            let column = s.table.cell
+            if page.layout.view == .Details && column != 0 && column < page.columns.len() && s.table.cached(i) is .Some(slot) {
+                return .Cell(s.table.rows[slot].ticket, column)
+            }
+            return .Row(i)
+        }
+        if page.home.is_none() && page.gallery.is_none() && page.rows.order.is_empty() { return .Hollow }
+    }
+    .Body
+}
+
+fn State.focus_at(mut s: State, id: Spot, mut p: pane.Pane<Spot>) needs { Shell, Ops, Verbs, win.Sys, win.Ordinals } {
+    if !(id is .Toolbar | .Command(_)) { s.before_tools = .Body }
+    s.typing = Typing {}
+    s.tree.focus = false
+    s.table.header_focus = .None
+    p.focus = .None
+    if id is .Edit(kind) { s.edit(kind, false); return }
+    s.bar.leave()
+    match id {
+        .Place(i) if i < s.tree.rows.len() => {
+            s.tree.focus = true
+            s.tree.selected = .Some(i)
+            s.tree.reveal(s.tree.rows[i].slot)
+        }
+        .Tree => {
+            s.tree.focus = true
+            if s.tree.selected is .Some(i) && i < s.tree.rows.len() { s.tree.reveal(s.tree.rows[i].slot) }
+        }
+        .Inspect(command) => {
+            s.inspector.reveal(command)
+            p.focus = .Some(id)
+        }
+        .Header(i) => s.table.header_focus = .Some(i)
+        .Row(i) => { s.table.cell = 0; s.table.keyboard = true; s.select(i, .Focus) }
+        .Cell(ticket, column) => {
+            let .Some(page) = s.tabs.tabs[s.tabs.active].page else { return }
+            let slot = s.table.slot(ticket) ?? { return }
+            let i = s.table.rows[slot].index
+            if i >= page.rows.order.len() { return }
+            s.table.cell = 0
+            if page.layout.view == .Details && column < page.columns.len() {
+                s.table.cell = column
+                s.table.show_column(page.layout, column)
+            }
+            s.select(i, .Focus)
+            s.table.keyboard = true
+        }
+        .Group(i) => s.group(i, false, .Focus)
+        .Quick | .Activity | .Pivot(_) | .StartMore(_) => s.home_heading(id, true)
+        .Body => s.table.focus = true
+        .Tab(key) | .Close(key) => if s.tabs.index(key) is .Some(i) {
+            let x = i.to_f32() * s.strip.pitch
+            s.strip.scroll = std.num.clamp(s.strip.scroll, std.num.max(0.0, x + s.strip.pitch - s.strip.width), x)
+            p.focus = .Some(id)
+        }
+        _ => p.focus = .Some(id)
+    }
+}
+
+/// Tab visits one member of each group. F6 treats all three toolbars as one.
+priv fn Spot.section(id: Spot, jump: bool) -> Spot {
+    match id {
+        .Header(_) => .Columns
+        .Inspect(_) if jump => .Inspector
+        .Index | .IndexClose if jump => .Index
+        .Welcome(_) if !jump => id
+        .Index | .IndexClose | .Reading | .Inspector | .Inspect(_) => id
+        .Mode(_) => .Mode(.Details)
+        .Place(_) | .Tree => .Tree
+        .Tab(_) | .Close(_) | .Toolbar | .Frame | .TopBar | .ContentHost => .Strip
+        .Edit(_) | .Add | .Travel(_) | .Command(_) | .PaneSwitch | .Root | .Crumb(_) | .More if jump => .Strip
+        .Root | .Crumb(_) | .More => .Root
+        .PaneSwitch | .Command(.Details) | .Command(.Preview) => .Command(.Details)
+        .Command(_) => .Command(.More)
+        .Edit(_) | .Add | .Travel(_) => id
+        _ => .Body
+    }
+}
+
+priv fn adjacent(stops: [Spot], at: u64, back: bool, wrap: bool) -> Spot {
+    let last = stops.len() - 1
+    if back { stops[if at == 0 && wrap { last } else { at.saturating_sub(1) }] }
+    else { stops[if at == last && wrap { 0u64 } else { std.num.min(at + 1, last) }] }
+}
+
+priv fn Spot.across(id: Spot, stops: [Spot], keys: win.Keys, jump: bool) -> Spot {
+    if id == .Results { return if jump && keys.shift { .Results } else { .Body } }
+    let section = id.section(jump)
+    let index = for i in 0..stops.len() { if stops[i].section(jump) == section { break i } } else { 0u64 }
+    // The frame sits before the tab strip. Tab inside the XAML host stays
+    // there, entering at its first or last control. F6 leaves it.
+    if !keys.shift && (id == .Frame || id == .ContentHost || id == .TopBar && !jump) { return stops[index] }
+    if id == .TopBar && keys.shift && !jump {
+        for stop in stops { if stop is .Command(.Details) | .Command(.Preview) { return stop } }
+    }
+    // The XAML pane takes focus at its first button from either direction. F6
+    // passes over it on the way out of the list and returns from it to the tree.
+    let next = adjacent(stops, index, keys.shift, true)
+    if jump && keys.shift && section == .Inspector { return stops[stops.len() - 1] }
+    if jump && !keys.shift && next.section(true) == .Inspector { return adjacent(stops, index + 1, false, true) }
+    if keys.shift && next == .Inspect(.Properties) && index >= 2 && stops[index - 2] == .Inspect(.Share) { return .Inspect(.Share) }
+    next
+}
+
+test "Tab groups split buttons, F6 skips the whole toolbar, and both wrap" {
+    let stops: [Spot; 8] = [.Body, .Header(0), .Mode(.Details), .Tab(7), .Add, .Root, .Edit(.Search), .Tree]
+    let back = win.Keys { shift: true, ..win.NO_KEYS }
+    assert Spot.Results.across(stops, back, false) == .Body
+    assert Spot.Results.across(stops, win.NO_KEYS, true) == .Body
+    assert Spot.Results.across(stops, back, true) == .Results
+    assert Spot.Row(4).across(stops, back, false) == .Tree
+    assert Spot.Cell(4, 2).across(stops, win.NO_KEYS, false) == .Header(0)
+    assert Spot.Place(2).across(stops, win.NO_KEYS, false) == .Body
+    assert Spot.Close(8).across(stops, win.NO_KEYS, false) == .Add
+    assert Spot.Toolbar.across(stops, back, false) == .Mode(.Details)
+    assert Spot.Crumb(5).across(stops, win.NO_KEYS, false) == .Edit(.Search)
+    assert Spot.Header(2).across(stops, win.NO_KEYS, false) == .Mode(.Details)
+    let jumps: [Spot; 4] = [.Body, .Header(0), .Tab(7), .Tree]
+    assert Spot.Edit(.Search).across(jumps, win.NO_KEYS, true) == .Tree
+    assert Spot.Command(.New).across(jumps, back, true) == .Header(0)
+    assert Spot.Frame.across(jumps, win.NO_KEYS, true) == .Tab(7)
+    assert Spot.ContentHost.across(jumps, win.NO_KEYS, false) == .Tab(7)
+    assert Spot.TopBar.across(jumps, win.NO_KEYS, true) == .Tree
+    assert Spot.TopBar.across([.Tab(7), .Command(.Preview), .Tree], back, false) == .Command(.Preview)
+    assert adjacent(stops, 0, true, false) == .Body && adjacent(stops, 7, false, false) == .Tree
+}
+
+test "Tab visits both buttons of the search warning and F6 treats them as a group" {
+    let stops: [Spot; 5] = [.Body, .Command(.Details), .Index, .IndexClose, .Tree]
+    let back = win.Keys { shift: true, ..win.NO_KEYS }
+    assert Spot.Command(.Details).across(stops, win.NO_KEYS, false) == .Index
+    assert Spot.Index.across(stops, win.NO_KEYS, false) == .IndexClose
+    assert Spot.IndexClose.across(stops, back, false) == .Index
+    assert Spot.IndexClose.across([.Tab(1), .Index, .Tree], win.NO_KEYS, true) == .Tree
+    assert Spot.Index.across([.Tab(1), .IndexClose, .Tree], back, true) == .Tab(1)
+}
+
+test "Tab reaches both Details commands and F6 returns through the first" {
+    let stops: [Spot; 7] = [.Body, .Header(0), .Inspect(.Share), .Inspect(.Properties), .Mode(.Details), .Tab(7), .Tree]
+    let back = win.Keys { shift: true, ..win.NO_KEYS }
+    assert Spot.Header(1).across(stops, win.NO_KEYS, false) == .Inspect(.Share)
+    assert Spot.Inspect(.Share).across(stops, win.NO_KEYS, false) == .Inspect(.Properties)
+    assert Spot.Inspect(.Properties).across(stops, back, false) == .Inspect(.Share)
+    assert Spot.Mode(.Large).across(stops, back, false) == .Inspect(.Share)
+    let jumps: [Spot; 6] = [.Body, .Header(0), .Inspect(.Share), .Mode(.Details), .Tab(7), .Tree]
+    assert Spot.Header(0).across(jumps, win.NO_KEYS, true) == .Mode(.Details)
+    assert Spot.Mode(.Details).across(jumps, back, true) == .Inspect(.Share)
+    assert Spot.Inspect(.Properties).across(jumps, back, true) == .Tree
+    assert Spot.Inspect(.Properties).across(jumps, win.NO_KEYS, true) == .Mode(.Details)
+}
+
+priv fn State.buttons(s: State, p: pane.Pane<Spot>) -> Vec<Spot> needs { win.Sys } {
+    let tab = s.tabs.tabs[s.tabs.active]
+    let buttons: Vec<Spot> = []
+    for b in s.commands.actions {
+        let id = Spot.Command(b.command)
+        if p.place(id).is_some() && s.commands.enabled(b.command, tab) { buttons.push(id) }
+    }
+    buttons.push(.Command(.More))
+    buttons
+}
+
+/// Alt and F10 focus the toolbar itself. The first arrow makes its focus ring visible.
+fn State.toolbar_key(mut s: State, mut p: pane.Pane<Spot>, code: u32, keys: win.Keys) -> bool needs { Shell, Ops, Verbs, win.Sys, win.Ordinals } {
+    if keys.ctrl || keys.alt || s.bar.edit.is_some() { return false }
+    let toggle = code == 0x79 && !keys.shift
+    if (toggle || code == 27) && (p.focus is .Some(.Toolbar) | .Some(.Command(_))) {
+        let back = s.before_tools
+        s.focus_at(back, mut p)
+        return true
+    }
+    if toggle {
+        s.before_tools = p.focus ?? if s.tree.focus { .Tree } else if s.table.header_focus is .Some(i) { .Header(i) } else { .Body }
+        s.focus_at(.Toolbar, mut p)
+        return true
+    }
+    if p.focus != .Some(.Toolbar) || code == 0x10 || code == 0x75 || code == 9 && keys.shift { return false }
+    let first = s.buttons(p)[0]
+    s.focus_at(first, mut p)
+    code != 0x27 && code != 13 && code != 32
+}
+
+fn State.traverse(mut s: State, mut p: pane.Pane<Spot>, code: u32, keys: win.Keys) -> bool needs { Shell, Ops, Verbs, win.Sys, win.Ordinals } {
+    if keys.ctrl || keys.alt || code != 9 && code != 0x75 { return false }
+    let jump = code == 0x75
+    let tab = s.tabs.tabs[s.tabs.active]
+    let stops: Vec<Spot> = [.Body]
+    if !jump && p.place(.Welcome(.AddPhone)).is_some() {
+        stops.push(.Welcome(.AddPhone))
+        stops.push(.Welcome(.Manage))
+    }
+    if tab.page is .Some(page) && page.home.is_none() && tab.mode() == .Details && !page.columns.is_empty() { stops.push(.Header(0)) }
+    if s.inspector.reader.sited { stops.push(.Reading) }
+    if p.place(.Inspector).is_some() {
+        let first = s.inspector.bounds.first()
+        stops.push(first)
+        if !jump && first == .Inspect(.Share) { stops.push(.Inspect(.Properties)) }
+    }
+    if s.has_status() && tab.location.kind != .Home && tab.location.kind != .Gallery {
+        let mode = tab.mode()
+        stops.push(.Mode(if mode == .Large || keys.shift && mode != .Details { .Large } else { .Details }))
+    }
+    stops.push(.Tab(tab.id))
+    if !jump {
+        stops.push(.Add)
+        for by in TRAVEL { if tab.can_travel(by) { stops.push(.Travel(by)) } }
+        if Edit.Location.box(p.w).w > 0.0 {
+            stops.push(.Edit(.Location))
+            if !tab.location.parts.is_empty() { stops.push(.Root) }
+        }
+        if Edit.Search.box(p.w).w > 0.0 { stops.push(.Edit(.Search)) }
+        stops.push(if keys.shift { .Command(.More) } else { s.buttons(p)[0] })
+        if !s.shows_fonts() { stops.push(.Command(s.commands.toggle().command)) }
+    }
+    if p.place(.Index).is_some() {
+        stops.push(if jump && keys.shift { .IndexClose } else { .Index })
+        if !jump { stops.push(.IndexClose) }
+    }
+    if s.has_tree() { stops.push(.Tree) }
+    let next = (p.focus ?? s.current_spot()).across(stops, keys, jump)
+    if next == .Reading && !s.inspector.reader.focus() { next = next.across(stops, keys, jump) }
+    s.focus_at(next, mut p)
+    true
+}
+
+/// Arrow keys stay in the current toolbar, except for the navigation buttons beside the address.
+priv fn State.beside(s: State, p: pane.Pane<Spot>, id: Spot, back: bool) -> Spot needs { win.Sys } {
+    let stops: Vec<Spot> = []
+    let tab = s.tabs.tabs[s.tabs.active]
+    let tabs = id is .Tab(_) | .Close(_) | .Add
+    if tabs {
+        for entry in s.tabs.tabs { stops.push(.Tab(entry.id)); stops.push(.Close(entry.id)) }
+        stops.push(.Add)
+    } else if id is .Travel(_) {
+        for by in TRAVEL { if tab.can_travel(by) { stops.push(.Travel(by)) } }
+        stops.push(.Edit(.Location))
+    } else if id is .Root | .Crumb(_) | .More {
+        stops.push(.Root)
+        if p.place(.More).is_some() { stops.push(.More) }
+        for i in 0..tab.location.parts.len() { if p.place(.Crumb(i)).is_some() { stops.push(.Crumb(i)) } }
+    } else if id is .Command(_) {
+        stops = s.buttons(p)
+        if !s.shows_fonts() { stops.push(.Command(s.commands.toggle().command)) }
+    }
+    for i in 0..stops.len() { if stops[i] == id { return adjacent(stops, i, back, tabs) } }
+    id
+}
+
+fn State.button_key(mut s: State, id: Spot, code: u32, mut p: pane.Pane<Spot>, images: win.Worker<ImageRequest, Picture>, w: win.Window) needs { Images, Sharing, Shell, Address, Verbs, Ops, win.Ordinals, pane.Ink, Views, Props, Categories } {
+    if (code == 0x24 || code == 0x23) && (id is .Tab(_) | .Close(_)) {
+        let i = if code == 0x24 { 0u64 } else { s.tabs.tabs.len() - 1 }
+        let key = s.tabs.tabs[i].id
+        s.focus_at(.Tab(key), mut p)
+        return
+    }
+    if code == 0x25 || code == 0x27 {
+        let back = code == 0x25
+        if id is .Mode(_) {
+            let view: View = if back { .Details } else { .Large }
+            if id != .Mode(view) { s.press(.Mode(view), mut p, images, w) }
+        } else {
+            let next = s.beside(p, id, back)
+            if next != id { s.focus_at(next, mut p) }
+        }
+        return
+    }
+    let target: Spot = match code {
+        // The screen before the first crumb only has an arrow.
+        13 | 32 if id != .Root => id
+        0x28 => match id {
+            .Index | .IndexClose => { s.focus_at(.Body, mut p); return }
+            .Root | .More => id
+            .Crumb(i) => .Branch(i)
+            _ => { return }
+        }
+        _ => { return }
+    }
+    s.press(target, mut p, images, w)
+    if id is .Add | .Close(_) | .Tab(_) || s.go.is_some() { p.focus = .None }
+}
+
+/// Keep the anchor of a drop-down at its button even when the pointer is elsewhere.
+fn State.press(mut s: State, id: Spot, mut p: pane.Pane<Spot>, images: win.Worker<ImageRequest, Picture>, w: win.Window) needs { Images, Sharing, Shell, Address, Verbs, Ops, win.Ordinals, pane.Ink, Views, Props, Categories } {
+    if id == .PaneSwitch { let side = s.commands.side; s.command(side, w.hwnd); return }
+    let box = p.place(id) ?? {
+        // A button in the scrolling pane may be invoked while completely off screen.
+        if !(id is .Inspect(_)) { return }
+        p.place(.Inspector) ?? { return }
+    }
+    let (x, y) = p.mouse()
+    let kind: pane.TouchKind = if id is .Check(_) { .Press } else { .Click }
+    s.touch(pane.Touch { id, kind, x: x - box.x, y: y - box.y }, mut p, images, w)
+}
+
+fn State.access(mut s: State, id: Spot, action: win.Action, mut p: pane.Pane<Spot>, images: win.Worker<ImageRequest, Picture>, w: win.Window) needs { Images, Sharing, Child, std.Unsafe, Shell, Address, Verbs, Ops, win.Ordinals, pane.Ink, Views, Props, Categories } {
+    if id is .Edit(kind) {
+        if s.bar.edit != .Some(kind) { s.focus_at(id, mut p) }
+        return
+    }
+    if id is .Submit(kind) {
+        if s.bar.edit == .Some(kind) { s.key(13, win.NO_KEYS, mut p, images, w) }
+        return
+    }
+    if action is .Replace && id is .Cell(ticket, column) {
+        if (try s.replace_name(ticket, column, w)) is .Err(e) { s.report(e, w.hwnd) }
+        return
+    }
+    if action is .Focus {
+        if id != .Reading || s.inspector.reader.focus() { s.focus_at(id, mut p) }
+        return
+    }
+    if id is .Group(i) { s.group(i, action is .Expand(_)); return }
+    if id is .Row(i) {
+        let .Some(page) = s.tabs.tabs[s.tabs.active].page else { return }
+        if i >= page.rows.selection.chosen.len() { return }
+        let how: Pick = match action {
+            .Select | .Click => .Only
+            .Add => .Add
+            .Remove if page.rows.selection.chosen[i] => .Toggle
+            _ => { return }
+        }
+        s.focus_at(.Body, mut p)
+        s.table.cell = 0
+        s.select(i, how)
+        if action is .Click { s.open_row(i) }
+        return
+    }
+    let target: Spot = if action is .Expand(_) {
+        match id {
+            .Crumb(i) => .Branch(i)
+            .Header(i) => .Filter(i)
+            .Place(i) => .Expand(i)
+            _ => id
+        }
+    } else { id }
+    s.press(target, mut p, images, w)
+}

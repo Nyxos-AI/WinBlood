@@ -1,0 +1,179 @@
+/// The text the user typed remains a choice between the first and last suggestion.
+namespace explorer
+
+struct Suggestions {
+    recent: Vec<str> = []
+    prefix: str = ""
+    paths: Vec<str> = []
+    pending: bool = false
+    row: Option<u64> = .None
+    scroll: fluent.Scroll = fluent.Scroll {}
+}
+
+fn Suggestions.load() -> Suggestions needs { win.Sys } {
+    let list = Suggestions {}
+    let key = "Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\TypedPaths"
+    for i in 1..26u64 {
+        let path = win.registry_text(key, "url$i", win.USER, 2)
+        if path == "" { break }
+        list.recent.push(path)
+    }
+    list
+}
+
+fn Suggestions.remember(mut list: Suggestions, text: str) {
+    if text == "" { return }
+    for i in 0..list.recent.len() {
+        if list.recent[i] == text { let _ = list.recent.remove(i) ?? { return }; break }
+    }
+    list.recent.insert(0, text.clone()) ?? { return }
+    if list.recent.len() > 25 { list.recent.truncate(25) }
+}
+
+fn Suggestions.show(mut list: Suggestions, input: str, move paths: Vec<str>) {
+    list.prefix = input.clone()
+    list.paths = move paths
+    list.row = .None
+    list.pending = false
+    list.scroll = fluent.Scroll {}
+}
+
+fn Suggestions.all(list: Suggestions) -> f32 { 40.0 * list.paths.len().to_f32() }
+
+fn Suggestions.height(list: Suggestions) -> f32 { std.num.min(374.0, list.all()) }
+
+fn Suggestions.text(list: Suggestions) -> view str from { list } {
+    if list.row is .Some(i) { list.paths[i] } else { list.prefix }
+}
+
+fn Suggestions.step(mut list: Suggestions, down: bool) {
+    let n = list.paths.len()
+    if n == 0 { return }
+    let i = ((list.row ?? n) + if down { 1u64 } else { n }) % (n + 1)
+    if i == n { list.row = .None; return }
+    list.row = .Some(i)
+    list.scroll.show(i.to_f32() * 40.0, 40.0, list.height(), list.all())
+}
+
+enum Lookup {
+    Seek(Seek, Vec<(u64, Item)>)
+    Context(Subject)
+    Values(FilterQuery)
+    Paths { folder: Item, text: str, options: Options }
+    Folders(Item, Options)
+    Templates(Item)
+}
+
+enum Answer { Hit(Seek, Option<u64>), Context(Subject, Option<ContextData>), Values(Option<Buckets>), Paths(Vec<str>), Folders(Vec<fluent.Item<Choice>>), Templates(Vec<ShellLine>) }
+
+fn Lookup.answer(move request: Lookup) -> Answer needs { Shell, Props, Files, Address, Categories, Verbs, Ops, Images, win.Sys, win.Ordinals } {
+    match move request {
+        .Seek(q, batch) => {
+            let at: Option<u64> = for (i, item) in batch {
+                if matches(std.utf16.utf8_to_utf16(item.name(0x80080001)), q.word) { break .Some(i) }
+            } else { .None }
+            .Hit(move q, at)
+        }
+        .Context(subject) => {
+            let data = (try subject.read()).ok()
+            .Context(subject, data)
+        }
+        .Values(query) => .Values((try query.read()).ok())
+        .Paths { folder, text, options } => .Paths(folder.suggest(text, options, 1001) ?? [])
+        .Templates(item) => .Templates(item.templates() ?? [])
+        .Folders(item, options) => {
+            let folders = item.branches(options) ?? []
+            .Folders([fluent.Item { text: f.name(), choice: .Some(.Folder(f.clone())) } for f in folders])
+        }
+    }
+}
+
+fn State.complete(mut s: State, words: win.Worker<Lookup, Answer>, extensions: win.Worker<ExtensionJob, Contribution>, mut p: pane.Pane<Spot>) needs { pane.Ink, win.Ordinals, Address, Shell, Verbs, Ops } {
+    if s.fly.from == .Some(.Context) && !s.fly.menus.is_open() {
+        if s.fly.subject.take() is .Some(subject) {
+            if s.providers != .Invoking { s.providers = subject.discover(extensions) }
+            words.reset()
+            let _ = words.ask(.Context(subject))
+        }
+        if words.take() is .Some(.Context(subject, data)) {
+            if data is .Some(entries) { s.offer(mut p, move subject, move entries) }
+            else { s.fly = Flyout {}; s.action = .Some((subject, .Classic(false))) }
+            p.stale = true
+        }
+        return
+    }
+    if s.table.filters.is_some() { s.filter_values(words, mut p); return }
+    if s.fly.folder.take() is .Some(item) {
+        words.reset()
+        let _ = words.ask(if s.fly.from == .Some(.Command(.New)) { .Templates(item) } else { .Folders(item, s.options) })
+    }
+    if s.fly.from.is_some() {
+        if !s.fly.menus.is_open() && words.take() is .Some(answer) {
+            let items: Vec<fluent.Item<Choice>> = []
+            match move answer {
+                .Folders(lines) => items = move lines
+                .Templates(templates) => for template in move templates {
+                    let ShellLine { label, verb, image } = move template
+                    let picture = PICTURE + items.len().to_u32()
+                    let image = if image is .Some(icon) { p.keep(picture, move icon); picture } else { 0u32 }
+                    items.push(fluent.Item { text: plain_label(label), choice: .Some(.Create(verb)), icon: image })
+                }
+                _ => return
+            }
+            // The folders behind a crumb open without a mark, also by key.
+            s.fly.show(move items, .None, p.focus.is_some() && s.fly.from == .Some(.Command(.New)))
+            p.stale = true
+        }
+        return
+    }
+    if s.typing.waiting {
+        let .Some(.Hit(q, at)) = words.take() else { return }
+        s.typing.waiting = false
+        if q.revision != s.commands.revision { return }
+        if at is .Some(i) { s.found(i); p.stale = true }
+        else { s.seek(move q, words) }
+        return
+    }
+    if s.bar.edit != .Some(.Location) { return }
+    let text = s.bar.address.text
+    if text != s.bar.list.text() {
+        words.reset()
+        let paths = if text == "" { s.bar.list.recent.clone() } else { [] }
+        s.bar.list.show(text, move paths)
+        if text != "" {
+            s.bar.list.pending = words.ask(.Paths { folder: s.tabs.tabs[s.tabs.active].current().base().to_owned(), text: text.clone(), options: s.options })
+        }
+    }
+    if s.bar.list.pending && words.take() is .Some(.Paths(paths)) { s.bar.list.show(text, move paths) }
+}
+
+fn Suggestions.draw(list: Suggestions, mut p: pane.Pane<Spot>, t: fluent.Theme, top: f32) needs { pane.Ink } {
+    let field = Edit.Location.box(p.w)
+    if list.paths.is_empty() || field.w < 32.0 { return }
+    let at = pane.rect(field.x, top + 10.0, field.w, list.height())
+    let frame = pane.rect(at.x, top, at.w, at.h + 13.0)
+    let now = win.now()
+    let position = list.scroll.place(now)
+    if position != list.scroll.to { p.moves = true }
+    let offset = std.f32.round(position)
+    t.popup(mut p, frame, pane.rect(at.x, top + 8.0, at.w, at.h + 5.0), 1.0, { mut p =>
+        let _ = p.spot(at, .Suggestions)
+        if p.reading { p.describe(.Suggestions, win.Control { role: .List, automation_id: "SuggestionsList" }) }
+        p.wheel(at, .Suggestions)
+        p.within(at, { mut p =>
+            for i in (offset / 40.0).to_u64()..std.num.min(list.paths.len(), std.f32.ceil((offset + at.h) / 40.0).to_u64()) {
+                let box = pane.rect(at.x, at.y + 40.0 * i.to_f32() - offset, at.w, 40.0)
+                let lit = p.spot(box, .Suggestion(i))
+                let chosen = list.row == .Some(i)
+                if p.reading { p.describe(.Suggestion(i), win.Control { role: .ListItem, name: list.paths[i].clone(), selected: chosen }) }
+                let row = pane.rect(box.x + 4.0, box.y + 2.0, box.w - 8.0, 36.0)
+                if chosen || lit.over {
+                    p.round(row, 4.0, if lit.down || chosen && lit.over { t.pressed() } else { t.hover() })
+                    if chosen { p.round(pane.rect(row.x, row.y + 10.0, 3.0, 16.0), 1.5, t.accent()) }
+                }
+                p.text(list.paths[i], fluent.BODY, t.text_of(lit), pane.rect(box.x + 16.0, box.y + 11.0, box.w - 32.0, 19.0))
+            }
+        })
+        t.scroll_bar(mut p, at, list.all(), position, { part => Spot.SuggestBar(part) })
+    })
+}

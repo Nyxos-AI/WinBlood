@@ -1,0 +1,320 @@
+/// A file path stays a string until the worker binds the shell item.
+namespace explorer
+
+shareable extern service Images {
+    fn list_icon(list: u64, index: i32, style: u32) -> u64 = "ImageList_GetIcon";
+    fn perceived(@ptr extension: [u16], mut kind: i32, mut flags: u32, name: u64) -> u32 = "AssocGetPerceivedType";
+    fn info(@ptr id: [u8], attributes: u32, mut info: win.FileInfo, bytes: u32, flags: u32) -> u64 = "SHGetFileInfoW";
+    fn list(size: i32, @ptr iid: [u64], mut list: u64) -> u32 = "SHGetImageList";
+    fn parent(@ptr id: [u8], @ptr iid: [u64], mut folder: u64, mut child: u64) -> u32 = "SHBindToParent";
+    @indirect fn overlay(f: u64, folder: u64, child: u64, mut index: i32) -> u32;
+    @indirect fn overlay_image(f: u64, list: u64, index: i32, mut image: i32) -> u32;
+}
+
+@derive(Copy, Eq)
+enum ImageKind { Icon, Thumbnail, Bare, Cover, Preview, Fill(u32, u32) }
+
+/// Files of a kind share their icon and frame, and Windows takes a millisecond or two for each. It also takes long to find out that a file has no thumbnail, so the kinds without one are known for the folder.
+struct Icons { size: u32 = 0, drawn: Vec<(i32, win.Image)> = [], frames: Vec<(u64, Frame)> = [], place: str = "", plain: Vec<str> = [], used: u64 = 0 }
+
+priv fn Icons.frame(mut k: Icons, id: u64, side: i32) -> Option<Frame> needs { win.Sys } {
+    for (known, frame) in k.frames { if known == id && frame.icon.w == side { return .Some(frame.clone()) } }
+    let frame = Frame.load(id, side)?
+    k.frames.push((id, frame.clone()))
+    .Some(frame)
+}
+
+priv fn Icons.draw(mut k: Icons, item: Item, factory: u64, size: u32) -> Option<win.Image> needs { Images, Shell, win.Sys, win.Ordinals } {
+    let info = win.FileInfo {}
+    // SFGAO_FILESYSTEM without SFGAO_LINK, then SHGFI_SYSICONINDEX | SHGFI_PIDL
+    let shared = (item.attributes(0x40010000) ?? 0) == 0x40000000 && Images.info(item.id, 0, mut info, 696, 0x4008) != 0
+    if k.size != size {
+        k.size = size
+        k.drawn.clear()
+    }
+    if shared { for (index, image) in k.drawn { if index == info.index { return .Some(image.clone()) } } }
+    let image = bitmap(factory, size, 4)?
+    if shared && k.drawn.len() < 8 { k.drawn.push((info.index, image.clone())) }
+    .Some(image)
+}
+
+fn Item.image(item: Item, size: u32, kind: ImageKind) -> Option<win.Image> needs { Images, Shell, win.Sys, win.Ordinals } {
+    let icons = Icons {}
+    item.draw(size, kind, item.storage(), mut icons)
+}
+
+priv fn Item.draw(item: Item, size: u32, kind: ImageKind, storage: Storage, mut icons: Icons) -> Option<win.Image> needs { Images, Shell, win.Sys, win.Ordinals } {
+    if size == 0 { return .None }
+    let small = size <= win.small_icon().to_u32()
+    if storage is .CloudLink(target) {
+        return if kind is .Preview | .Fill(_, _) { .None } else { win.type_icon(target, small) }
+    }
+    if storage is .Local && kind == .Icon && size == win.small_icon().to_u32() {
+        // SHGFI_PIDL | SHGFI_ICON | SHGFI_SMALLICON | SHGFI_ADDOVERLAYS
+        let info = win.FileInfo {}
+        let _ = Images.info(item.id, 0, mut info, 696, 0x129)
+        if info.icon != 0 {
+            defer { let _ = win.Sys.destroy_icon(info.icon) }
+            return win.icon_pixels(info.icon)
+        }
+    }
+    let factory = item.open([0x442FBA16BCC18B79, 0x3B460CC3598AC480]) ?? {
+        return if storage is .Placeholder(path) && !(kind is .Preview | .Fill(_, _)) { win.type_icon(path, small) } else { .None }
+    }
+    defer release(factory)
+    if kind is .Fill(w, h) {
+        let photo = bitmap(factory, size, if storage is .Placeholder(_) { 0x18 } else { 0x109 })?
+        return .Some(cropped(move photo, w, h))
+    }
+    // SIIGBF_INCACHEONLY keeps even a third-party thumbnail provider from opening the file.
+    if storage is .Placeholder(path) {
+        if kind == .Preview { return bitmap(factory, size, 0x18) }
+        if bitmap(factory, size, if kind == .Icon { 0x14 } else { 0x10 }) is .Some(image) { return .Some(image) }
+        return win.type_icon(path, small)
+    }
+    // The picture of an app has a margin around its icon.
+    let kind = if kind == .Thumbnail && item.parent() is .Some(folder) && folder.parsing_name() == APPS { ImageKind.Icon } else { kind }
+    if kind == .Thumbnail && size >= 32 {
+        if item.thumbnail(factory, size, mut icons) is .Some(photo) { return .Some(photo) }
+        kind = .Icon
+    }
+    if kind == .Bare {
+        // SIIGBF_THUMBNAILONLY | SIIGBF_SCALEUP
+        if bitmap(factory, size, 0x108) is .Some(photo) { return .Some(photo) }
+        kind = .Icon
+    }
+    if kind == .Icon { icons.draw(item, factory, size) } else { bitmap(factory, size, if kind == .Preview { 8 } else { 0 }) }
+}
+
+/// What the file shows, with the frame of its kind and the icon of its app.
+priv fn Item.thumbnail(item: Item, factory: u64, size: u32, mut icons: Icons) -> Option<win.Image> needs { Images, Shell, win.Sys, win.Ordinals } {
+    if (item.attributes(0x20000000) ?? 0) != 0 { return bitmap(factory, size, 8) }
+    let suffix = win.extension(item.name(0x80018001))
+    if suffix == ".lnk" {
+        let (to, _) = win.shortcut_command(item.path())
+        suffix = win.extension(to)
+    }
+    if icons.plain.contains(suffix) { return .None }
+    let (kind, flags) = (0i32, 0u32)
+    let _ = Images.perceived(win.wide(suffix), mut kind, mut flags, 0)
+    let image = win.Image { w: 0, h: 0, pixels: [] }
+    if kind != 2 {
+        image = bitmap(factory, size, 8) ?? {
+            // IThumbnailProvider and IExtractImage
+            if ["{E357FCCD-A995-4576-B01F-234630154E96}", "{BB2E617C-0920-11D1-9A0B-00C04FC2D6C1}"].all({ id => win.association(suffix, 16, 0, id) == "" }) { icons.plain.push(suffix.clone()) }
+            return .None
+        }
+    }
+    if kind == 4 && image.w > image.h && image.h >= 16 {
+        image = icons.frame(if image.w * 5 > image.h * 7 { 194 } else { 193 }, image.w)?.around(image, true)
+    } else if kind == 2 || kind == 4 {
+        // Squares and upright videos get the shadow of a photo.
+        let frame = icons.frame(191, size.to_i32())?
+        image = frame.around(bitmap(factory, size - (size.to_i32() - frame.right + frame.left).to_u32(), 8)?, false)
+    }
+    let small = win.small_icon().to_u32()
+    // Packaged apps have no executable here and get no badge.
+    let app = win.association(suffix, 2)
+    if kind != 2 && size > 2 * small && app != "" && !win.registry_values(win.association(suffix, 20), win.CLASSES).contains("TypeOverlay") && (try Item.parse(app)) is .Ok(app) {
+        if app.image(if size < 4 * small { small } else if size < 12 * small { small * 3 / 2 } else { small * 3 }, .Icon) is .Some(badge) { image.lay(badge, image.w - badge.w) }
+    }
+    .Some(image)
+}
+
+/// The arrow of a shortcut, or what another program marks its files with.
+priv fn Item.overlay(item: Item, size: u32) -> Option<win.Image> needs { Images, Shell, win.Sys, win.Ordinals } {
+    let (folder, child, index, image) = (0u64, 0u64, 0i32, 0i32)
+    // IShellIconOverlay
+    if Images.parent(item.id, [0x11D0C6137D688A70, 0xE155D64FC0009B99], mut folder, mut child) != 0 { return .None }
+    defer release(folder)
+    if Images.overlay(method(folder, 3), folder, child, mut index) != 0 || index < 1 { return .None }
+    let large = size.to_i32() > 3 * win.small_icon()
+    let list = 0u64
+    if Images.list(if large { 4 } else { 0 }, [0x4017582E46EB5926, 0x5009AA8D99E8DF9F], mut list) != 0 { return .None }
+    defer release(list)
+    if Images.overlay_image(method(list, 31), list, index, mut image) != 0 { return .None }
+    let icon = Images.list_icon(list, image, 1)
+    if icon == 0 { return .None }
+    defer { let _ = win.Sys.destroy_icon(icon) }
+    let mark = win.icon_pixels(icon)?
+    .Some(if large { shrunk(mark, if size < 192 { size.to_i32() / 2 } else { size.to_i32() * 3 / 8 }) } else { mark })
+}
+
+priv fn shrunk(image: win.Image, side: i32) -> win.Image {
+    let pixels: Vec<u32> = Vec.with_capacity((side * side).to_u64())
+    for y in 0i32..side {
+        for x in 0i32..side {
+            let sums: [u32; 4] = [8; 4]
+            for i in 0i32..16 {
+                let from = image.pixels[((8 * y + i / 4 * 2 + 1) * image.h / (8 * side) * image.w + (8 * x + i % 4 * 2 + 1) * image.w / (8 * side)).to_u64()]
+                for k in 0..4u32 { sums[k.to_u64()] += from >> 8 * k & 255 }
+            }
+            pixels.push(sums[0] / 16 | sums[1] / 16 << 8 | sums[2] / 16 << 16 | sums[3] / 16 << 24)
+        }
+    }
+    win.Image { w: side, h: side, pixels }
+}
+
+/// Puts a smaller picture onto the bottom edge.
+priv fn win.Image.lay(mut under: win.Image, top: win.Image, left: i32) {
+    for y in 1i32..=std.num.min(top.h, under.h) {
+        for x in std.num.max(0i32, -left)..std.num.min(top.w, under.w - left) {
+            let at = ((under.h - y) * under.w + left + x).to_u64()
+            under.pixels[at] = over(top.pixels[((top.h - y) * top.w + x).to_u64()], under.pixels[at])
+        }
+    }
+}
+
+/// The pictures of the first seven lie on each other, each a pixel further down and to the right.
+fn stacked(items: [Item], side: u32) -> Option<win.Image> needs { Images, Shell, win.Sys, win.Ordinals } {
+    if items.len < 2 { return if items.len == 1 { items[0].image(side, .Preview) } else { .None } }
+    let n = std.num.min(items.len, 7u64)
+    let size = side - n.to_u32() + 1
+    let out = win.Image { w: side.to_i32(), h: size.to_i32() - 1, pixels: Vec.filled((side * (size - 1)).to_u64(), 0u32) }
+    for i in 0..n {
+        out.h += 1
+        for _ in 0..side { out.pixels.push(0) }
+        if items[i].image(size, .Preview) is .Some(picture) { out.lay(picture, i.to_i32()) }
+    }
+    .Some(out)
+}
+
+/// Both colours are premultiplied.
+priv fn over(color: u32, under: u32) -> u32 {
+    let rest = 255 - (color >> 24)
+    let out = 0u32
+    for k in 0..4u32 { out |= (((under >> 8 * k & 255) * rest + 127) / 255 + (color >> 8 * k & 255)) << 8 * k }
+    out
+}
+
+priv fn bitmap(factory: u64, size: u32, flags: u32) -> Option<win.Image> needs { win.Sys, win.Ordinals } {
+    let bitmap: u64 = 0
+    let extent = size.to_u64() | size.to_u64() << 32
+    if win.Ordinals.image(method(factory, 3), factory, extent, flags, mut bitmap) != 0 { return .None }
+    defer { let _ = win.Sys.delete_object(bitmap) }
+    win.bitmap_pixels(bitmap)
+}
+
+/// Windows keeps the shadow and the film strips as icons with a hole.
+struct Frame { icon: win.Image, left: i32 = 0, top: i32 = 0, right: i32 = 0, bottom: i32 = 0 }
+
+fn Frame.clear(f: Frame, x: i32, y: i32) -> bool { f.icon.pixels[(y * f.icon.w + x).to_u64()] >> 24 == 0 }
+
+priv fn Frame.load(id: u64, side: i32) -> Option<Frame> needs { win.Sys } {
+    let images = win.Resources.open("C:\\Windows\\System32\\imageres.dll")
+    defer { let _ = win.Sys.unload(images.module) }
+    let icon = win.Sys.load_image(images.module, id, 1, side, side, 0)
+    if icon == 0 { return .None }
+    defer { let _ = win.Sys.destroy_icon(icon) }
+    let (x, y) = (side / 2, side / 4)
+    let f = Frame { icon: win.icon_pixels(icon)?, left: x, top: y, right: x, bottom: y }
+    while f.left > 0 && f.clear(f.left - 1, y) { f.left -= 1 }
+    while f.top > 0 && f.clear(x, f.top - 1) { f.top -= 1 }
+    while f.right < side && f.clear(f.right, y) { f.right += 1 }
+    while f.bottom < side && f.clear(x, f.bottom) { f.bottom += 1 }
+    .Some(f)
+}
+
+/// The shadow grows with the picture. The strip covers its edges and gets lower for a very wide one.
+priv fn Frame.around(f: Frame, photo: win.Image, strip: bool) -> win.Image {
+    let side = f.icon.w
+    let hole = f.bottom - f.top
+    let (w, h) = (photo.w + side - f.right + f.left, photo.h + side - hole)
+    let (left, top) = (f.left, f.top)
+    let low = if strip { std.num.min(photo.h, hole) } else { hole }
+    if strip {
+        let end = f.bottom
+        while end < side && !f.clear(side / 2, end) { end += 1 }
+        w = side
+        h = end * low / hole + if side == 96 { hole / 64 } else if side < 96 { 3 } else { side / 32 }
+        left += (f.right - f.left - photo.w) / 2
+        top = top * low / hole + (low - photo.h) / 2
+    }
+    let pixels: Vec<u32> = Vec.with_capacity((w * h).to_u64())
+    for y in 0i32..h {
+        let v = if strip { y * hole / low } else if y < h / 2 { y } else { side - h + y }
+        for x in 0i32..w {
+            let u = if x < w / 2 { x } else { side - w + x }
+            let seen = y >= top && y < top + photo.h && x >= left && x < left + photo.w && (!strip || u > f.left - 3 && u < f.right + 2 && v > f.top - 3 && v < f.bottom + 2)
+            pixels.push(over(f.icon.pixels[(v * side + u).to_u64()], if seen { photo.pixels[((y - top) * photo.w + x - left).to_u64()] } else { 0 }))
+        }
+    }
+    win.Image { w, h, pixels }
+}
+
+// The system image lists belong to the shell. Only the two HICONs
+// currently attached to the window belong to us.
+@derive(Copy, Eq)
+enum TabIcon { Folder(u64, u64, i32), Home, Search }
+
+fn Tab.symbol(tab: Tab) -> Option<TabIcon> {
+    if tab.current().search is .Some(search) && search.query != "" { return .Some(.Search) }
+    if tab.location.kind == .Home { .Some(.Home) } else { tab.icon }
+}
+
+fn State.window_icon(mut s: State, hwnd: u64) needs { Images, win.Sys } {
+    let source = s.tabs.tabs[s.tabs.active].symbol() ?? { return }
+    if s.symbol == .Some(source) { return }
+    s.symbol = .Some(source)
+    for k in 0..2u64 {
+        let icon = match source {
+            .Folder(small, large, index) => Images.list_icon(if k == 0 { small } else { large }, index, 1)
+            .Home | .Search => {
+                let (module, id) = if source == .Home { (win.Resources.current().module, 1u64) } else { (s.texts.images.module, 148u64) }
+                let size = win.Sys.metric(if k == 0 { 49 } else { 11 }, win.Sys.dpi(hwnd))
+                win.Sys.load_image(module, id, 1, size, size, 0)
+            }
+        }
+        if icon != 0 {
+            let _ = win.Sys.send(hwnd, 0x80, k, icon)
+            if s.icons[k] != 0 { let _ = win.Sys.destroy_icon(s.icons[k]) }
+            s.icons[k] = icon
+        }
+    }
+}
+
+struct ImageRequest { row: u64, source: Source, size: u32, kind: ImageKind, tab: bool = false }
+struct Picture { row: u64, icon: Option<win.Image> = .None, tab: Option<TabIcon> = .None }
+
+fn Picture.load(move request: ImageRequest, mut finder: Finder, mut icons: Icons) -> Picture needs { Images, Shell, win.Sys, win.Ordinals } {
+    let ImageRequest { row, source, size, kind, tab } = move request
+    let item = (try finder.find(move source)).ok() ?? { return Picture { row } }
+    let now = win.now()
+    if icons.place != finder.place { icons = Icons { place: finder.place.clone() } }
+    else if now > icons.used + 1000 {
+        // They may have changed since.
+        icons.drawn.clear()
+        icons.frames.clear()
+    }
+    icons.used = now
+    let storage = item.storage()
+    if tab && storage is .Local {
+        let info = win.FileInfo {}
+        // SHGFI_SYSICONINDEX | SHGFI_PIDL, then also the small icon to draw on the tab.
+        let large = Images.info(item.id, 0, mut info, 696, 0x4008)
+        let small = Images.info(item.id, 0, mut info, 696, 0x4129)
+        if info.icon != 0 {
+            defer { let _ = win.Sys.destroy_icon(info.icon) }
+            if large != 0 && small != 0 { return Picture { row, icon: win.icon_pixels(info.icon), tab: .Some(.Folder(small, large, info.index)) } }
+        }
+    }
+    let image = item.draw(size, kind, storage, mut icons) ?? { return Picture { row } }
+    if storage is .Local && size >= 32 && !(kind is .Fill(_, _)) && item.overlay(size) is .Some(mark) { image.lay(mark, 0) }
+    Picture { row, icon: .Some(image) }
+}
+
+/// Discard equal strips on both sides. Pane scales the rest to fit the tile.
+fn cropped(move photo: win.Image, width: u32, height: u32) -> win.Image {
+    let (w, h) = (photo.w.to_u64(), photo.h.to_u64())
+    let (x, y) = (width.to_u64(), height.to_u64())
+    if x == 0 || y == 0 || w == 0 || h == 0 { return photo }
+    let u = std.num.clamp((h * x + y / 2) / y, 1u64, w)
+    let v = std.num.clamp((w * y + x / 2) / x, 1u64, h)
+    if u == w && v == h { return photo }
+    for row in 0..v {
+        let start = ((h - v) / 2 + row) * w + (w - u) / 2
+        for i in 0..u { photo.pixels[row * u + i] = photo.pixels[start + i] }
+    }
+    photo.pixels.truncate(u * v)
+    win.Image { w: u.to_i32(), h: v.to_i32(), pixels: move photo.pixels }
+}

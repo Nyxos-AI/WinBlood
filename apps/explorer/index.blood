@@ -1,0 +1,129 @@
+/// Search works without an index. Gallery needs the SystemIndex catalog.
+namespace explorer
+
+const START_INDEX: str = "/startindex"
+const INDEX_CLOSE: u32 = 0x30000020
+
+shareable extern service Indexing {
+    @c_symbol("index_button") fn button() -> std.ffi.CFn<fn(u64, u32, u64, i64, i64) -> i32>;
+    @indirect fn prompt(f: u64, @ptr config: [u32], mut chosen: i32, radio: u64, verified: u64) -> i32;
+    fn configure(service: u64, kind: u32, start: u32, error: u32, file: u64, group: u64, tag: u64, dependencies: u64, account: u64, password: u64, display: u64) -> i32 = "ChangeServiceConfigW";
+}
+
+fn catalog() -> Option<win.Object> needs { Query, win.Sys, win.Ordinals } {
+    let manager = win.Object.new([0x4F1FAC087D096C5F, 0x39CE17C5225CB7BE], [0x11D1AC80AB310581, 0x69EFB64FC000F38D]) ?? { return .None }
+    defer manager.release()
+    let handle = 0u64
+    if Query.catalog(manager.method(10), manager.at, win.wide("SystemIndex"), mut handle) != 0 { return .None }
+    .Some(win.Object { at: handle })
+}
+
+struct IndexBar { text: str, due: u64 }
+
+fn State.list_top(s: State, now: u64) -> f32 {
+    s.top() + s.fonts.top + if s.tabs.tabs[s.tabs.active].page is .Some(page) && page.warning is .Some(bar) && bar.due <= now { 28.0 } else { 0.0 }
+}
+
+fn IndexBar.draw(bar: IndexBar, mut p: pane.Pane<Spot>, top: f32, now: u64, shell: win.Resources) needs { pane.Ink } {
+    if bar.due > now { p.later((bar.due - now).to_u32()); return }
+    let area = pane.rect(0.0, top, p.w, 28.0)
+    let lit = p.spot(area, .Index)
+    let close = p.spot(pane.rect(p.w - 31.0, top + 2.0, 29.0, 24.0), .IndexClose)
+    if p.reading {
+        p.describe(.Index, win.Control { role: .Button, class_name: "Button", automation_id: "InfoBarRoot", name: bar.text.clone() })
+        p.describe(.IndexClose, win.Control { role: .Button, class_name: "Button", automation_id: "Close", name: shell.text(38289) })
+    }
+    p.fill(area, if lit.over && !close.over || p.focus == .Some(.Index) { 0xFFD6EFFC } else { 0xFFFFFFE1 })
+    p.fill(pane.rect(0.0, top + 27.0, p.w, 1.0), 0xFFB3B3B3)
+    p.text(bar.text, fluent.classic(12.0), 0xFF000000, pane.rect(8.0, top + 6.0, p.w - 40.0, 17.0))
+    let state: u32 = if close.down { 3 } else if close.over || p.focus == .Some(.IndexClose) { 2 } else { 1 }
+    let icon = INDEX_CLOSE + state
+    if p.kept(icon).is_none() { p.keep_part(icon, "TOOLTIP", 5, state.to_i32(), .Some((17, 16))) }
+    p.image(icon, pane.rect(p.w - 25.0, top + 6.0, 17.0, 16.0))
+}
+
+@c_fn("index_button")
+pub fn index_button(hwnd: u64, event: u32, _id: u64, _l: i64, _data: i64) -> i32 {
+    provide { std.Unsafe } { provide { win.Sys } {
+        if event == 0 { let _ = win.Sys.send(hwnd, 0x473, 1, 1) }
+    } }
+    0
+}
+
+/// TASKDIALOGCONFIG and TASKDIALOG_BUTTON are byte-packed, including on x64.
+priv fn pointer(mut config: [u32], at: u64, value: u64) {
+    config[at] = value.to_u32()
+    config[at + 1] = (value >> 32).to_u32()
+}
+
+/// A question in the words of a module, answered with the number of the button. `links` shows the buttons as large ones with an explanation, and Cancel below.
+fn ask(hwnd: u64, module: u64, title: str, heading: u32, text: u32, buttons: [(u16, u16); 2], links: bool = false, icon: u64 = 0) -> i32 needs { Indexing, win.Sys } {
+    let caption = win.wide(title)
+    let choices: [u16; 12] = [buttons[0].0, 0, buttons[0].1, 0, 0, 0, buttons[1].0, 0, buttons[1].1, 0, 0, 0]
+    defer win.keep(caption)
+    defer win.keep(choices)
+    let config: [u32; 40] = [0; 40]
+    config[0] = 160
+    pointer(mut config, 1, hwnd)
+    pointer(mut config, 3, module)
+    config[5] = if links { 0x1A } else { 8 }
+    config[6] = if links { 8 } else { 0 }
+    pointer(mut config, 7, win.Sys.address(caption, 0, 0))
+    pointer(mut config, 9, icon)
+    config[11] = heading
+    config[13] = text
+    config[15] = 2
+    pointer(mut config, 16, win.Sys.address(choices, 0, 0))
+    if !links { pointer(mut config, 35, Indexing.button().raw()) }
+    win.themed({ =>
+        let controls = win.Sys.load_library(win.wide("comctl32.dll"), 0, 0x800)
+        defer { if controls != 0 { let _ = win.Sys.unload(controls) } }
+        let prompt = win.symbol(controls, "TaskDialogIndirect")
+        let chosen = 0i32
+        if prompt != 0 && Indexing.prompt(prompt, config, mut chosen, 0, 0) == 0 { chosen } else { 0 }
+    })
+}
+
+fn ask_index(hwnd: u64, gallery: bool, title: str, resources: win.Resources) -> bool needs { Indexing, win.Sys } {
+    let (heading, text, start, cancel) = if gallery { (51779u32, 51780u32, 51776u16, 51777u16) } else { (38282u32, 38285u32, 38283u16, 38284u16) }
+    ask(hwnd, resources.module, title, heading, text, [(1, start), (2, cancel)]) == 1
+}
+
+priv fn startup(service: u64, mode: u32) -> bool needs { Indexing } {
+    Indexing.configure(service, std.u32.MAX, mode, std.u32.MAX, 0, 0, 0, 0, 0, 0, 0) != 0
+}
+
+/// The elevated instance only starts Windows Search. Leave an existing start mode alone.
+fn start_index() -> u8 needs { Indexing, index.Ipc, Files, Verbs, win.Sys } {
+    let manager = index.Ipc.services(0, 0, 1)
+    defer { if manager != 0 { let _ = index.Ipc.close_service(manager) } }
+    let service = if manager != 0 { index.Ipc.service(manager, win.wide("WSearch"), 0x12) } else { 0u64 }
+    defer { if service != 0 { let _ = index.Ipc.close_service(service) } }
+    if service != 0 && index.Ipc.start(service, 0, 0) != 0 { return 0 }
+    let code = win.Sys.last_error()
+    if code == 1056 { return 0 }
+    if service != 0 && code == 1058 {
+        if startup(service, 2) {
+            if index.Ipc.start(service, 0, 0) != 0 { return 0 }
+            code = win.Sys.last_error()
+            if code == 1056 { return 0 }
+            let _ = startup(service, 4)
+        } else { code = win.Sys.last_error() }
+    }
+    let _ = Verbs.error(0, win.wide(win.error_text(code)), win.wide(win.system_text("SearchFolder.dll", 38281)), 0x10)
+    1
+}
+
+/// Something a second instance does with administrator rights, on the folder worker, which waits for the consent.
+struct Elevation { hwnd: u64, option: str }
+
+fn Elevation.run(e: Elevation) -> bool needs { Query, win.Sys, win.Ordinals } {
+    if win.run(win.program(), e.option, true, e.hwnd) != .Some(0) { return false }
+    if e.option != START_INDEX { return true }
+    // StartService returns before the catalog accepts clients.
+    for _ in 0..50 {
+        if catalog() is .Some(index) { index.release(); return true }
+        win.Sys.sleep(100)
+    }
+    false
+}

@@ -1,0 +1,275 @@
+/// The group headers and the column filter share the same categories.
+namespace explorer
+
+struct Groups {
+    labels: Vec<str> = []
+    /// Category of each entry, independent of the current sort order.
+    index: Vec<u64> = []
+}
+
+struct Group {
+    closed: bool = false
+    id: u64
+    title: str
+    rows: Vec<u64> = []
+}
+
+fn Groups.split(g: Groups, order: [u64], down: bool) -> Vec<Group> {
+    let groups = [Group { id: i, title: g.labels[i].clone() } for i in 0..g.labels.len()]
+    for row in order { groups[g.index[row]].rows.push(row) }
+    groups.retain({ x => !x.rows.is_empty() })
+    if down { groups.reverse() }
+    groups
+}
+
+fn Groups.filter(g: Groups, order: [u64], chosen: [u64]) -> Vec<u64> {
+    [i for i in order if chosen.is_empty() || chosen.any({ c => c == g.index[i] })]
+}
+
+priv fn Groups.sort(mut g: Groups) needs { win.Sys } {
+    let keys = [win.sort_key(label) for label in g.labels]
+    let order = win.sorted(keys.len(), { a, b =>
+        let empty = (g.labels[a] == "").cmp(g.labels[b] == "")
+        if empty == .Equal { keys[a].cmp(keys[b]) } else { empty }
+    })
+    let rank: Vec<u64> = Vec.filled(keys.len(), 0u64)
+    let labels: Vec<str> = []
+    for i in order {
+        if labels.is_empty() || labels[labels.len() - 1] != g.labels[i] { labels.push(g.labels[i].clone()) }
+        rank[i] = labels.len() - 1
+    }
+    if !rank.is_empty() { for i in mut g.index { i = rank[i] } }
+    g.labels = labels
+}
+
+/// Only ask the shell once for each extension. Its localized type can cover several extensions.
+fn Directory.types(d: Directory, folder: str, names: [u64]) -> Groups needs { win.Sys } {
+    let ids = win.Names.new()
+    let g = Groups { index: Vec.filled(d.entries.len(), 0u64) }
+    for i in names {
+        let ext = if d.entries[i].folder() { "\\" } else { win.extension(d.name(i)).lower() }
+        if ids.get(ext) is .Some(k) { g.index[i] = k; continue }
+        let (_, label) = d.labels(folder, i)
+        g.index[i] = g.labels.len()
+        ids.insert(move ext, g.labels.len())
+        g.labels.push(label)
+    }
+    g.sort()
+    g
+}
+
+shareable extern service Categories {
+    fn compare(locale: u64, flags: u32, @ptr a: [u16], n: i32, @ptr b: [u16], m: i32, version: u64, reserved: u64, handle: u64) -> i32 = "CompareStringEx";
+    @indirect fn ranges(f: u64, description: u64, @ptr iid: [u64], mut list: u64) -> u32;
+    @indirect fn at(f: u64, list: u64, index: u32, @ptr iid: [u64], mut item: u64) -> u32;
+    @indirect fn value(f: u64, item: u64, @ptr mut value: [u64]) -> u32;
+    @indirect fn find(f: u64, list: u64, @ptr value: [u64], mut index: u32) -> u32;
+    @indirect fn category(f: u64, provider: u64, @ptr key: [u32], @ptr mut guid: [u64]) -> u32;
+    @indirect fn create(f: u64, provider: u64, @ptr guid: [u64], @ptr iid: [u64], mut out: u64) -> u32;
+    @indirect fn assign(f: u64, category: u64, count: u32, @ptr items: [u64], @ptr mut codes: [u32]) -> u32;
+    @indirect fn info(f: u64, category: u64, id: u32, @ptr mut out: [u16]) -> u32;
+    @indirect fn order(f: u64, category: u64, flags: u32, a: u32, b: u32) -> u32;
+}
+
+/// Some folders supply their own ICategorizer, e.g. Devices and drives on This PC.
+priv fn Item.categories(item: Item, p: Property, items: [Item]) -> Option<Groups> needs { Categories, Verbs, Shell, win.Sys, win.Ordinals } {
+    let provider = item.view(0, [0x4C2658649AF64809, 0xE36E088CF7C120A7]) ?? { return .None }
+    defer release(provider)
+    let guid: [u64; 2] = [0; 2]
+    if Categories.category(method(provider, 5), provider, p.key, mut guid) != 0 { return .None }
+    let iid: [u64; 2] = [0x49A89174A3B14589, 0xA79B2BAEA106A389]
+    let c: u64 = 0
+    if Categories.create(method(provider, 8), provider, guid, iid, mut c) != 0 { return .None }
+    defer release(c)
+    defer win.keep(items)
+    let ids = [Shell.last(items[i].id) for i in 0..items.len]
+    let codes: Vec<u32> = Vec.filled(items.len, 0u32)
+    if Categories.assign(method(c, 4), c, items.len.to_u32(), ids, mut codes) != 0 { return .None }
+    let order: Vec<u64> = []
+    for code in codes { if !order.contains(code.to_u64()) { order.push(code.to_u64()) } }
+    let compare = method(c, 6)
+    order.sort_by({ (a: u64, b: u64) -> std.Ordering => compare_result(Categories.order(compare, c, 0, a.to_u32(), b.to_u32())) })
+    let labels: Vec<str> = []
+    for code in order {
+        let info: [u16; 262] = [0; 262]
+        if Categories.info(method(c, 5), c, code.to_u32(), mut info) != 0 { return .None }
+        labels.push(win.narrow(info[2..262]))
+    }
+    .Some(Groups { labels, index: [order.index_of(code.to_u64()) ?? 0 for code in codes] })
+}
+
+priv fn unspecified() -> str needs { win.Sys } {
+    let text: [u16; 260] = [0; 260]
+    let _ = win.Sys.load_indirect(win.wide("@%SystemRoot%\\System32\\ExplorerFrame.dll,-41479"), mut text, 260, 0)
+    win.narrow(text)
+}
+
+@derive(Copy)
+priv struct Letter { first: u16, after: bool, digit: bool }
+
+priv struct Ranges {
+    labels: Vec<str> = []
+    letters: Vec<Letter> = []
+    minimums: Vec<u64> = []
+}
+
+fn enum_label(item: u64) -> str needs { Props, Shell, win.Sys } {
+    let text: u64 = 0
+    let _ = Props.label(method(item, 7), item, mut text)
+    shell_string(text)
+}
+
+priv fn Ranges.add(mut r: Ranges, item: u64, group: u32) needs { Categories, Props, Shell, win.Sys } fails { Problem } {
+    r.labels.push(enum_label(item))
+    let value: [u64; 3] = [0; 3]
+    defer { let _ = win.Sys.clear_variant(mut value) }
+    if Categories.value(method(item, 5), item, mut value) != 0 { return }
+    if group == 1 {
+        // Alphanumeric ranges store a UTF-16 boundary, the relation to it and the class of character.
+        if value[0] != 65 || value[1] & 0xFFFFFFFF != 12 || value[2] == 0 { fail Problem { code: 13 } }
+        let words: [u64; 2] = [0; 2]
+        let _ = win.Sys.read(mut words, value[2], 12)
+        r.letters.push(Letter { first: (words[0] & 65535).to_u16(), after: words[0] >> 32 == 2, digit: words[1] == 2 })
+    } else if value[0] == 21 || value[0] == 64 { r.minimums.push(value[1]) }
+}
+
+priv fn initial(letters: [Letter], first: u16) -> u64 needs { Categories, win.Sys } {
+    let flags: [u16; 1] = [0]
+    let _ = win.Sys.letter_type(1, [first], 1, mut flags)
+    let other = letters.len - 1
+    let at = other
+    for i in 0..letters.len {
+        let boundary = letters[i]
+        if boundary.digit {
+            if flags[0] & 4 != 0 { return i }
+            continue
+        }
+        if boundary.first == 0 || flags[0] & 0x100 == 0 { continue }
+        let cmp = Categories.compare(0, 0x30003, [first], 1, [boundary.first], 1, 0, 0, 0)
+        if cmp == 3 || cmp == 2 && !boundary.after { at = i }
+    }
+    at
+}
+
+fn Property.enum_types(p: Property) -> (u64, u32) needs { Categories, Props, Shell, win.Sys, win.Ordinals } fails { Problem } {
+    let desc = description(p.key)?
+    defer release(desc)
+    let iid: [u64; 2] = [0x45573D84A99400F4, 0xA6C92CFB4212BA94]
+    let list: u64 = 0
+    check(Categories.ranges(method(desc, 20), desc, iid, mut list))?
+    errdefer release(list)
+    let n: u32 = 0
+    check(Props.number(method(list, 3), list, mut n))?
+    if n == 0 { fail Problem { code: 1168 } }
+    (list, n)
+}
+
+fn enum_type(list: u64, index: u32) -> u64 needs { Categories, Shell, win.Sys } fails { Problem } {
+    let item: u64 = 0
+    check(Categories.at(method(list, 4), list, index, [0x4A6B2D5611E1FBF9, 0xF271A493D17CB38D], mut item))?
+    item
+}
+
+priv fn Property.ranges(p: Property) -> (u64, Ranges) needs { Categories, Props, Shell, win.Sys, win.Ordinals } fails { Problem } {
+    let (list, n) = p.enum_types()?
+    errdefer release(list)
+    let ranges = Ranges {}
+    for i in 0..n {
+        let item = enum_type(list, i)?
+        defer release(item)
+        ranges.add(item, p.group)?
+    }
+    if p.group == 1 && ranges.letters.len() != ranges.labels.len() { fail Problem { code: 13 } }
+    (list, ranges)
+}
+
+priv fn Ranges.bucket(r: Ranges, list: u64, value: [u64; 3]) -> u64 needs { Categories, win.Sys } {
+    let n = r.labels.len()
+    if value[0] == 0 { return n }
+    // A folder's dates and sizes already have the units of the shell's lower bounds.
+    if r.minimums.len() == n && (value[0] == 21 || value[0] == 64) {
+        let i = n
+        while i > 0 {
+            i -= 1
+            if value[1] >= r.minimums[i] { return i }
+        }
+        return n
+    }
+    let i: u32 = 0
+    if Categories.find(method(list, 6), list, value, mut i) != 0 { return n }
+    std.num.min(i.to_u64(), n)
+}
+
+priv fn Item.bucket(item: Item, p: Property, list: u64, ranges: Ranges) -> u64 needs { Categories, Props, Shell, win.Sys, win.Ordinals } {
+    let n = ranges.labels.len()
+    let store = item.store() ?? { return n }
+    defer release(store)
+    let value: [u64; 3] = [0; 3]
+    defer { let _ = win.Sys.clear_variant(mut value) }
+    if Props.get(method(store, 5), store, p.key, mut value) != 0 { return n }
+    ranges.bucket(list, value)
+}
+
+priv fn Listing.initial(l: Listing, p: Property, i: u64) -> u16 needs { Props, Shell, win.Sys, win.Ordinals } {
+    if p.name == "System.ItemNameDisplay" && l.contents is .Files { data, .. } {
+        let e = data.entries[i]
+        if !e.localizable() { return data.units(i)[0] }
+    }
+    let cell = l.details(i, [p.clone()]) ?? { return 0 }
+    win.wide(cell[0])[0]
+}
+
+fn Listing.groups(l: Listing, p: Property) -> Groups needs { Categories, Props, Verbs, Shell, win.Sys, win.Ordinals } {
+    if l.names.is_empty() { return Groups {} }
+    let count = match l.contents {
+        .Hits(hits) => hits.len(),
+        .Files { path, data } => {
+            if p.name == "System.ItemType" || p.name == "System.ItemTypeText" { return data.types(path, l.names) }
+            data.entries.len()
+        },
+        .Shell(items) => {
+            if l.folder.categories(p, items) is .Some(groups) { return groups }
+            items.len()
+        },
+    }
+    let g = Groups { index: Vec.filled(count, 0u64) }
+    if p.group != 0 && (try p.ranges()) is .Ok(pair) {
+        let (list, ranges) = pair
+        defer release(list)
+        let n = ranges.labels.len()
+        let known: Map<u64, u64> = Map.new()
+        let finder = Finder {}
+        for i in l.names {
+            if !ranges.letters.is_empty() {
+                let first = l.initial(p, i)
+                if known.lookup(first.to_u32().to_u64()) is .Some(k) { g.index[i] = k; continue }
+                let id = initial(ranges.letters, first)
+                known.insert(first.to_u32().to_u64(), id)
+                g.index[i] = id
+            } else if l.contents is .Files { data, .. } && p.value(data.entries[i]) is .Some(value) {
+                g.index[i] = ranges.bucket(list, value)
+            } else if l.contents is .Hits(hits) && p.value(hits[i].file) is .Some(value) {
+                g.index[i] = ranges.bucket(list, value)
+            } else {
+                let source = l.source(i) ?? { g.index[i] = n; continue }
+                let item = try finder.find(move source)
+                g.index[i] = if item is .Ok(x) { x.bucket(p, list, ranges) } else { n }
+            }
+        }
+        g.labels = ranges.labels
+        if g.index.contains(n) { g.labels.push(unspecified()) }
+    } else {
+        let ids = win.Names.new()
+        let columns = [p.clone()]
+        for i in l.names {
+            let text = if (try l.details(i, columns)) is .Ok(row) { row[0].clone() } else { "" }
+            if ids.get(text) is .Some(k) { g.index[i] = k; continue }
+            g.index[i] = g.labels.len()
+            ids.insert(text.clone(), g.labels.len())
+            g.labels.push(text)
+        }
+        g.sort()
+        for label in mut g.labels { if label == "" { label = unspecified() } }
+    }
+    g
+}

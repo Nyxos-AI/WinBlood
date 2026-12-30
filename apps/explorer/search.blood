@@ -1,0 +1,385 @@
+/// The shell search folder evaluates AQS even on a volume without a running index.
+namespace explorer
+
+shareable extern service Query {
+    @indirect fn segments(f: u64, query: u64, value: u64, column: u64, mut segments: u64) -> i32;
+    @indirect fn catalog(f: u64, manager: u64, @ptr name: [u16], mut catalog: u64) -> u32;
+    @indirect fn includes(f: u64, manager: u64, @ptr url: [u16], mut included: i32) -> u32;
+    @indirect fn property(f: u64, parser: u64, option: u32, @ptr key: [u16], @ptr value: [u64]) -> u32;
+    @indirect fn combine(f: u64, factory: u64, kind: u32, @ptr parts: [u64], count: u32, options: u32, @ptr iid: [u64], mut out: u64) -> u32;
+    @indirect fn parser(f: u64, manager: u64, @ptr catalog: [u16], language: u16, @ptr iid: [u64], mut parser: u64) -> u32;
+    @indirect fn options(f: u64, manager: u64, natural: i32, wild: i32, parser: u64) -> u32;
+    @indirect fn parse(f: u64, parser: u64, @ptr text: [u16], custom: u64, mut solution: u64) -> u32;
+    @indirect fn node(f: u64, solution: u64, mut node: u64, type_id: u64) -> u32;
+    @indirect fn restate(f: u64, parser: u64, node: u64, english: i32, mut text: u64) -> u32;
+    @indirect fn resolved(f: u64, solution: u64, node: u64, flags: u32, @ptr at: [u16], mut result: u64) -> u32;
+    @indirect fn name(f: u64, factory: u64, @ptr label: [u16]) -> u32;
+    @indirect fn object(f: u64, factory: u64, value: u64) -> u32;
+    @indirect fn id(f: u64, folder: u64, mut id: u64) -> u32;
+}
+
+@derive(Copy, Eq, win.Json)
+struct SearchOptions {
+    deep: bool = true
+    system: bool = true
+    archives: bool = false
+    contents: bool = false
+}
+
+struct Search { scope: Item, query: str, options: SearchOptions = SearchOptions {} }
+
+/// Explorer includes indexed properties by default. Elsewhere only names match free text.
+priv fn Item.indexed(scope: Item) -> Option<bool> needs { Query, Shell, win.Sys, win.Ordinals } {
+    let index = catalog() ?? { return .None }
+    defer index.release()
+    let path = scope.path()
+    let (crawl, included) = (0u64, 0i32)
+    // Home and This PC search across indexed locations, including matches in file contents.
+    if path == "" {
+        let name = scope.parsing_name()
+        return .Some(name == HOME || name == THIS_PC || name == GALLERY || search_uri(scope.name(0x8004C000)))
+    }
+    if Query.id(index.method(28), index.at, mut crawl) != 0 { return .Some(false) }
+    defer release(crawl)
+    .Some(Query.includes(method(crawl, 13), crawl, win.wide("file:///$path"), mut included) == 0 && included != 0)
+}
+
+// SQMO_DEFAULT_PROPERTY binds bare terms without rewriting explicit AQS or quoted phrases.
+priv fn search_default(parser: u64, kind: str, property: str) needs { Query, win.Sys } fails { Problem } {
+    let name = win.wide(property)
+    defer win.keep(name)
+    check(Query.property(method(parser, 6), parser, 1, win.wide("System.StructuredQueryType.$kind"), [31, win.Sys.address(name, 0, 0), 0]))?
+}
+
+priv fn condition(parser: u64, text: str, property: str) -> u64 needs { Query, Shell, win.Sys, win.Ordinals } fails { Problem } {
+    if property != "" { search_default(parser, "String", property)? }
+    let (solution, node, result) = (0u64, 0u64, 0u64)
+    check(Query.parse(method(parser, 3), parser, win.wide(text), 0, mut solution))?
+    defer release(solution)
+    check(Query.node(method(solution, 7), solution, mut node, 0))?
+    if node == 0 { fail Problem { code: 87 } }
+    defer release(node)
+    let at: [u16; 8] = [0; 8]
+    // Keep virtual properties (such as Type) intact for the shell and the address bar.
+    win.Sys.local_time(mut at)
+    check(Query.resolved(method(solution, 6), solution, node, 0x248, at, mut result))?
+    if result == 0 { fail Problem { code: 87 } }
+    result
+}
+
+priv fn search_condition(parser: u64, text: str, indexed: bool, contents: bool) -> u64 needs { Query, Shell, win.Sys, win.Ordinals } fails { Problem } {
+    if indexed { return condition(parser, text, "")? }
+    let names = condition(parser, text, "System.ItemNameDisplay")?
+    if !contents { return names }
+    defer release(names)
+    let body = condition(parser, text, "System.Search.Contents")?
+    defer release(body)
+    let factory = win.Object.new([0x40007BE3E03E85B0, 0x86A49FDE136C98BA], [0x429E432F71D222E1, 0x7A07E5FDDAB6138C]) ?? { fail Problem { code: 1168 } }
+    defer factory.release()
+    let result = 0u64
+    check(Query.combine(factory.method(10), factory.at, 1, [names, body], 2, 0, [0x4B97C9350FC988D4, 0xC875A12E284673A9], mut result))?
+    result
+}
+
+priv fn search_folder(title: str, scope: [Item], condition: u64) -> Item needs { Query, Shell, Ops, win.Sys, win.Ordinals } fails { Problem } {
+    // ISearchFolderItemFactory owns the scope and condition once set.
+    let (factory, id) = (0u64, 0u64)
+    let scope_items = item_array(scope)?
+    defer release(scope_items)
+    check(Shell.create([0x41F0BBBD14010E02, 0x84652171A3EDE388], 0, 1, [0x43665482A0FFBC28, 0xC2068EE7813E27BE], mut factory))?
+    defer release(factory)
+    check(Query.name(method(factory, 3), factory, win.wide(title)))?
+    check(Query.object(method(factory, 11), factory, scope_items))?
+    check(Query.object(method(factory, 12), factory, condition))?
+    check(Query.id(method(factory, 14), factory, mut id))?
+    Item.take(id)?
+}
+
+priv fn Search.archives(s: Search, parser: u64, filter: u64, o: Options) -> Vec<Item> needs { Query, Shell, Ops, win.Sys, win.Ordinals } fails { Problem } {
+    // Adding the archives to their parent's scope makes the shell discard them as redundant.
+    let zip = condition(parser, "System.FileExtension:=.zip", "System.ItemNameDisplay")?
+    defer release(zip)
+    let files = search_folder(".zip", [s.scope.clone()], zip)?
+    let scopes: Vec<Item> = []
+    for entry in files.children(o)? {
+        let path = entry.path()
+        if path != "" && (try Item.parse(path)) is .Ok(item) { scopes.push(move item) }
+    }
+    if scopes.is_empty() { return [] }
+    let folder = search_folder(s.query, scopes, filter)?
+    folder.children(o)?
+}
+
+// Explorer spells out generic terms in the address, even when the search
+// itself is limited to names. Restate also supplies the localized operators.
+priv fn search_crumb(parser: u64, query: str) -> str needs { Query, Shell, win.Sys, win.Ordinals } fails { Problem } {
+    search_default(parser, "Integer", "System.Generic.Integer")?
+    let node = condition(parser, query, "System.Generic.String")?
+    defer release(node)
+    search_default(parser, "String", "System.ItemNameDisplay")?
+    let result: u64 = 0
+    check(Query.restate(method(parser, 8), parser, node, 0, mut result))?
+    shell_string(result)
+}
+
+priv fn escape_search(text: str) -> str {
+    text.replace("%", "%25").replace(" ", "%20").replace("&", "%26").replace("/", "%2F").replace(":", "%3A").replace("=", "%3D").replace("\\", "%5C")
+}
+
+// A search opened from an address is a folder in its own right. New terms
+// narrow its results and appear beside its existing filters, before all scopes.
+struct SearchUrl {
+    query: str = ""
+    filters: Vec<str> = []
+    locations: Vec<str> = []
+}
+
+fn SearchUrl.parse(address: str) -> SearchUrl {
+    if !search_uri(address) { return SearchUrl { locations: [address.clone()] } }
+    let url = SearchUrl {}
+    let params = address[10..address.len()].clone()
+    for field in std.text.split_views(params, "&") {
+        if !field.starts_with("query=") && !field.starts_with("crumb=") { continue }
+        let text = ""
+        if (try std.url.decode_segment(field[6..field.len()], mut text)).is_err() { continue }
+        if field.starts_with("query=") { url.query = move text }
+        else if text.lower().starts_with("location:") { url.locations.push(text[9..text.len()].clone()) }
+        else { url.filters.push(move text) }
+    }
+    url
+}
+
+fn SearchUrl.terms(url: SearchUrl) -> str {
+    let extra = std.text.join(url.filters, " ")
+    if url.query == "" { extra } else if extra == "" { url.query.clone() } else { "${url.query} $extra" }
+}
+
+fn SearchUrl.address(url: SearchUrl, title: str, next: str) -> str {
+    let out = "search-ms:displayname=${escape_search(title)}"
+    if url.query != "" { out.push("&crumb=${escape_search(url.query)}") }
+    for field in url.filters { out.push("&crumb=${escape_search(field)}") }
+    out.push("&crumb=${escape_search(next)}")
+    for path in url.locations { out.push("&crumb=location:${escape_search(path)}") }
+    out
+}
+
+fn Search.base_name(s: Search) -> str needs { Shell, win.Sys } {
+    let address = s.scope.name(0x8004C000)
+    if search_uri(address) { address } else { s.scope.parsing_name() }
+}
+
+priv fn Search.folder(s: Search, indexed: bool, label: str, address: str, mut parser: u64, mut filter: u64) -> (Item, str) needs { Query, Shell, Ops, win.Sys, win.Ordinals } fails { Problem } {
+    let title = if s.query == "" { "*" } else { s.query.clone() }
+    let manager = 0u64
+    // IQueryParserManager prepares a parser in the current UI language.
+    check(Shell.create([0x4D9D29B45088B39A, 0x662F2289E24E4582], 0, 1, [0x44FBAF77A879E3C4, 0x20F97C48D1EB378F], mut manager))?
+    defer release(manager)
+    check(Query.parser(method(manager, 3), manager, win.wide("SystemIndex"), win.Sys.ui_language(), [0x43F835052EBDEE67, 0xB0E5C8AB44EA4699], mut parser))?
+    check(Query.options(method(manager, 4), manager, 0, 1, parser))?
+    let path = s.scope.path()
+    let text = if !s.options.deep && path != "" { "($title) System.ItemFolderPathDisplay:=\"$path\"" } else { title.clone() }
+    filter = search_condition(parser, text, indexed, s.options.contents)?
+    let folder = search_folder(title, [s.scope.clone()], filter)?
+    let input = ""
+    if s.query != "" {
+        let url = SearchUrl.parse(address)
+        if url.query != "" { url.query = search_crumb(parser, url.query) ?? url.query.clone() }
+        input = url.address(label, search_crumb(parser, s.query) ?? s.query.clone())
+    }
+    (move folder, move input)
+}
+
+fn Search.read(move s: Search, o: Options, history: Option<u64>, filters: [Filter], folders: win.Worker<Read, Result<Arrival, Problem>>, batch: win.Batch, move typed: str = "") -> Arrival needs { Images, Query, Shell, Ops, win.Sys, win.Ordinals, Props, Files, Views, Categories, Verbs, index.Shell, index.Disk, index.Ipc, index.Sql, winrt.Runtime } fails { Problem } {
+    let address = s.base_name()
+    let link = search_uri(address)
+    let title = if link { s.scope.name() } else { win.system_text("ExplorerFrame.dll", 13833).replace("%1", s.scope.name()) }
+    let indexed = s.scope.indexed()
+    let direct = link && s.query == ""
+    let (parser, filter) = (0u64, 0u64)
+    defer { if filter != 0 { release(filter) }; if parser != 0 { release(parser) } }
+    let (folder, input) = if direct { (s.scope.clone(), address.clone()) }
+        else { s.folder(indexed ?? false, title, address, mut parser, mut filter)? }
+    let listing = Listing { folder, contents: .Shell([]), names: [], indexed: indexed ?? false }
+    let layout = listing.layout()?
+    if !layout.sorted && layout.sort.by != "System.Search.Rank" {
+        layout.choose(.Content)
+        layout.sort = Sort { by: "System.Search.Rank", down: true }
+    }
+    let now = win.now()
+    let query = MatchQuery { text: if direct { SearchUrl.parse(address).terms() } else { s.query.clone() }, since: now }
+    let warning: Option<IndexBar> = if indexed.is_none() { .Some(IndexBar { text: win.system_text("SearchFolder.dll", 38263), due: now + 1000 }) } else { .None }
+    let location = if s.query == "" {
+        let desktop = Location.of(Item.parse("shell:Desktop")?)
+        if direct { desktop.input = move input }
+        desktop
+    } else {
+        Location { parts: [Crumb { item: s.scope.clone(), name: title.clone() }], input, parent: title.clone() }
+    }
+    let name = if s.query == "" { title.clone() } else { "${s.query} - $title" }
+    // EnumObjects on This PC can block even before it supplies an enumerator.
+    // A refresh keeps its old results, a new search gets its own page immediately.
+    if history.is_none() {
+        let contents = Folder { listing: listing.clone(), layout: layout.clone(), rows: Rows.new([]), search: .Some(query.clone()), warning: warning.clone() }
+        let opened = Opened { contents, location: location.clone(), name: name.clone(), search: .Some(s.clone()), typed: typed.clone(), incomplete: true, history }
+        if !folders.reply(batch, .Ok(.Folder(move opened))) { return .Canceled }
+    }
+    let exclude = ""
+    if !direct && !s.options.system {
+        let windows = win.known_folder([0x42F21D43F38BF404, 0x23FC280BDE670593]).lower()
+        if windows != "" && !s.scope.path().lower().starts_with(windows) { exclude = "$windows\\" }
+    }
+    let matches = s.local(address, query.text, indexed, exclude, o) { hits =>
+        if folders.cancelled(batch) { return false }
+        if history.is_none() && !hits.is_empty() &&
+            (try indexed_page(listing.clone(), layout.clone(), filters, hits.to_vec(), query.clone(), o)) is .Ok(visible) {
+            return folders.reply(batch, .Ok(.Results(move visible, false)))
+        }
+        true
+    }
+    if folders.cancelled(batch) { return .Canceled }
+    if matches is .Some(hits) {
+        let contents = indexed_page(move listing, move layout, filters, move hits, move query, o)?
+        if history.is_none() { return .Results(move contents, true) }
+        return .Folder(Opened { contents, location, history, search: .Some(s), name, typed })
+    }
+    let items: Vec<Item> = []
+    let next = 0u64
+    listing.folder.each_child(o, .All) { move item =>
+        if folders.cancelled(batch) { return false }
+        if exclude != "" && item.path().lower().starts_with(exclude) { return true }
+        items.push(move item)
+        // A sparse disk walk can take seconds between two hits. Let the first one be usable.
+        if history.is_none() && win.now() >= next {
+            if (try search_page(listing.clone(), layout.clone(), filters, items.clone(), query.clone())) is .Ok(visible) {
+                if !folders.reply(batch, .Ok(.Results(move visible, false))) { return false }
+            }
+            next = win.now() + 500
+        }
+        true
+    }?
+    if folders.cancelled(batch) { return .Canceled }
+    if !direct && s.options.deep && s.options.archives {
+        if (try s.archives(parser, filter, o)) is .Ok(extra) {
+            for entry in move extra { if exclude == "" || !entry.path().lower().starts_with(exclude) { items.push(move entry) } }
+        }
+    }
+    let contents = search_page(move listing, move layout, filters, move items, move query)?
+    if history.is_none() { return .Results(move contents, true) }
+    contents.warning = move warning
+    .Folder(Opened { contents, location, history, search: .Some(s), name, typed })
+}
+
+priv fn search_page(move listing: Listing, move layout: Layout, filters: [Filter], move items: Vec<Item>, move query: MatchQuery) -> Folder needs { Files, Shell, Props, Categories, Verbs, win.Sys, win.Ordinals } fails { Problem } {
+    listing.names = listing.folder.rank(items, Sort {})?
+    listing.contents = .Shell(move items)
+    let contents = Folder.arrange(move listing, move layout, filters)?
+    contents.search = .Some(move query)
+    contents
+}
+
+struct HitOrder { folder: bool = false, rank: u64 = 0, name: str = "", modified: u64 = 0 }
+
+/// Shell CompareIDs puts folders first even at equal rank. Indexed hits share one name order.
+fn relevance(keys: [HitOrder], indexed: bool) -> Vec<u64> {
+    win.sorted(keys.len, { a, b =>
+        let by = if indexed { std.Ordering.Equal } else { keys[b].folder.cmp(keys[a].folder) }
+        if by == .Equal { by = keys[b].rank.cmp(keys[a].rank) }
+        if by == .Equal && indexed { by = keys[a].name.cmp(keys[b].name) }
+        if by == .Equal { by = keys[b].modified.cmp(keys[a].modified) }
+        if by == .Equal { a.cmp(b) } else { by }
+    })
+}
+
+fn Listing.results(l: Listing) -> Vec<u64> needs { Props, Shell, win.Sys, win.Ordinals } fails { Problem } {
+    if l.contents is .Hits(hits) {
+        let order = l.names.clone()
+        order.sort_by({ (a: u64, b: u64) -> std.Ordering =>
+            if l.indexed { return (hits[a].rank >> 20).cmp(hits[b].rank >> 20) }
+            let folders = hits[b].file.folder().cmp(hits[a].file.folder())
+            if folders != .Equal { folders } else { hits[b].file.modified.cmp(hits[a].file.modified) }
+        })
+        return order
+    }
+    let .Shell(items) = l.contents else { return l.names.clone() }
+    let rank = Property.named("System.Search.Rank")?
+    let modified = Property.named("System.DateModified")?
+    let attributes = Property.named("System.FileAttributes")?
+    let keys: Vec<HitOrder> = []
+    for i in l.names {
+        let name = if l.indexed { win.sort_key(items[i].name(), true) } else { "" }
+        let store = items[i].store(if l.indexed { 0x148 } else { 0x48 }) ?? { keys.push(HitOrder { name }); continue }
+        defer release(store)
+        keys.push(HitOrder { name, folder: !l.indexed && attributes.scalar(store) & 16 != 0, rank: rank.scalar(store), modified: modified.scalar(store) })
+    }
+    let order = relevance(keys, l.indexed)
+    [l.names[i] for i in order]
+}
+
+struct SearchTerm { title: str, text: str }
+
+/// A menu choice may be several words. Leave quoted file names and unrelated AQS clauses alone.
+fn term_in(text: str, terms: [SearchTerm]) -> Option<(u64, u64)> {
+    let quoted = false
+    for start in 0..text.len() {
+        if text.byte(start) == '"' { quoted = !quoted; continue }
+        if quoted || start != 0 && text.byte(start - 1) != ' ' { continue }
+        for i in 0..terms.len {
+            let end = start + terms[i].text.len()
+            if end > text.len() || end < text.len() && text.byte(end) != ' ' { continue }
+            if text[start..end].lower() == terms[i].text { return .Some((start, i)) }
+        }
+    }
+    .None
+}
+
+fn with_term(query: str, text: str, replace: Option<(u64, u64)>) -> str {
+    if replace is .Some((start, end)) { return "${query[0..start]}$text${query[end..query.len()]}" }
+    if query == "" { text.clone() } else { "$query $text" }
+}
+
+fn search_terms(field: str, name: str) -> Vec<SearchTerm> needs { Categories, Props, Shell, win.Sys, win.Ordinals } fails { Problem } {
+    let key = field.replace(" ", "").lower()
+    let terms: Vec<SearchTerm> = []
+    if name == "System.DateModified" {
+        let labels = win.Resources.open("propsys.dll")
+        for (id, value) in [(106u32, 39260u32), (105, 39261), (500, 39265), (104, 39266), (501, 39270), (502, 39271), (503, 39275), (504, 39276)] {
+            let words = labels.text(value)
+            let word = words[0..words.find("|") ?? words.len()].lower()
+            terms.push(SearchTerm { title: labels.text(id), text: "$key:$word" })
+        }
+        return terms
+    }
+    let column = Property.named(name)?
+    let (list, n) = column.enum_types()?
+    defer release(list)
+    for i in 0..n {
+        let item = enum_type(list, i)?
+        defer release(item)
+        let title = enum_label(item)
+        let word = title[0..title.find(" (") ?? title.len()].lower()
+        if name == "System.Kind" {
+            // AQS expects a canonical kind even in a localized query.
+            let value: [u64; 3] = [0; 3]
+            defer { let _ = win.Sys.clear_variant(mut value) }
+            check(Categories.value(method(item, 4), item, mut value))?
+            if value[0] != 31 || value[1] == 0 { continue }
+            let out: [u16; 128] = [0; 128]
+            let _ = win.Sys.copy_text(mut out, value[1], 128)
+            word = win.narrow(out)
+        }
+        terms.push(SearchTerm { title, text: "$key:$word" })
+    }
+    terms
+}
+
+test "a running index covers the Start menu but not the folder of Windows" {
+    provide { std.Unsafe } { provide { Query, Shell, win.Sys, win.Ordinals } {
+        let apartment = win.Apartment.new()
+        defer apartment.close()
+        let running = false
+        if catalog() is .Some(index) { index.release(); running = true }
+        for (path, covered) in [("shell:Common Programs", true), ("shell:Windows", false)] {
+            assert Item.parse(path)?.indexed() == (if running { .Some(covered) } else { .None })
+        }
+    } }
+}

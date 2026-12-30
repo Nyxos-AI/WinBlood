@@ -1,0 +1,631 @@
+/// The shell and its extensions own the commands. A menu ID is valid only for the menu that issued it.
+namespace explorer
+
+@repr(C) @derive(Copy)
+struct Invocation {
+    size: u32 = 56
+    flags: u32 = 0
+    owner: u64
+    verb: u64
+    parameters: u64 = 0
+    directory: u64 = 0
+    show: i32 = 1
+    key: u32 = 0
+    icon: u64 = 0
+}
+
+shareable extern service Verbs {
+    fn error(owner: u64, @ptr message: [u16], @ptr title: [u16], flags: u32) -> i32 = "MessageBoxW";
+    fn message_box(module: u64, owner: u64, text: u64, title: u64, flags: u32, @ptr first: [u16], @ptr second: [u16]) -> i32 = "ShellMessageBoxW";
+    fn drag(owner: u64, data: u64, source: u64, allowed: u32, mut effect: u32) -> u32 = "SHDoDragDrop";
+    fn properties(data: u64, flags: u32) -> u32 = "SHMultiFileProperties";
+    fn clsid(@ptr name: [u16], @ptr mut guid: [u64]) -> u32 = "CLSIDFromString";
+    @c_symbol("command_service") fn owner() -> std.ffi.CFn<fn(u64, std.ffi.Ptr<[u64; 2]>, std.ffi.Ptr<[u64; 2]>, std.ffi.MutPtr<u64>) -> u32>;
+    @c_symbol("command_window") fn window() -> std.ffi.CFn<fn(u64, std.ffi.MutPtr<u64>) -> u32>;
+    @c_symbol("command_help") fn help() -> std.ffi.CFn<fn(u64, i32) -> u32>;
+    @indirect fn xml_reader(f: u64, @ptr iid: [u64], mut reader: u64, allocator: u64) -> i32;
+    @indirect fn xml_text(f: u64, reader: u64, mut text: u64, length: u64) -> i32;
+    @indirect fn attribute(f: u64, reader: u64, @ptr name: [u16], ns: u64) -> i32;
+    @indirect fn initialize_command(f: u64, command: u64, @ptr name: [u16], properties: u64) -> u32;
+    @indirect fn describe(f: u64, command: u64, items: u64, mut text: u64) -> u32;
+    @indirect fn get(f: u64, object: u64, mut value: u64) -> u32;
+    @indirect fn state(f: u64, command: u64, items: u64, slow: i32, mut flags: u32) -> u32;
+    @indirect fn run(f: u64, command: u64, items: u64, context: u64) -> u32;
+    @indirect fn allowed(f: u64, items: u64, mode: u32, mask: u32, mut attributes: u32) -> u32;
+    @indirect fn drop(f: u64, target: u64, data: u64, keys: u32, move point: win.Point, mut effect: u32) -> u32;
+    @indirect fn over(f: u64, target: u64, keys: u32, move point: win.Point, mut effect: u32) -> u32;
+    @indirect fn leave(f: u64, target: u64) -> u32;
+    fn default_item(menu: u64, position: u32, flags: u32) -> u32 = "GetMenuDefaultItem";
+    @indirect fn tip(f: u64, query: u64, flags: u32, mut text: u64) -> u32;
+    @indirect fn handler(f: u64, items: u64, context: u64, @ptr handler: [u64], @ptr iid: [u64], mut out: u64) -> u32;
+    @indirect fn browser(f: u64, browser: u64, host: u64, @ptr bounds: [i32], @ptr settings: [u32]) -> u32;
+    @indirect fn add_result(f: u64, results: u64, @ptr id: [u8], mut child: u64) -> u32;
+    @indirect fn ui_object(f: u64, folder: u64, owner: u64, count: u32, @ptr children: [u64], @ptr iid: [u64], reserved: u64, mut out: u64) -> u32;
+    @indirect fn view(f: u64, folder: u64, owner: u64, @ptr iid: [u64], mut out: u64) -> u32;
+    @indirect fn object(f: u64, view: u64, kind: u32, @ptr iid: [u64], mut out: u64) -> u32;
+    @indirect fn fill(f: u64, context: u64, menu: u64, at: u32, first: u32, last: u32, flags: u32) -> u32;
+    @indirect fn prepare(f: u64, setup: u64, @ptr folder: [u8], files: u64, key: u64) -> u32;
+    @indirect fn verb(f: u64, context: u64, offset: u64, kind: u32, reserved: u64, @ptr mut text: [u16], n: u32) -> u32;
+    @indirect fn invoke(f: u64, context: u64, command: Invocation) -> u32;
+    fn thread_object(count: u64, mut object: u64) -> u32 = "SHCreateThreadRef";
+    fn lend_threads(object: u64) -> u32 = "SHSetThreadRef";
+    fn lent_threads(mut object: u64) -> u32 = "SHGetThreadRef";
+    @indirect fn message(f: u64, context: u64, message: u32, w: u64, l: i64) -> u32;
+    @indirect fn message_result(f: u64, context: u64, message: u32, w: u64, l: i64, mut result: i64) -> u32;
+}
+
+fn handler(source: u64, kind: [u64; 2], iid: [u64; 2]) -> u64 needs { Verbs, win.Sys, win.Ordinals } fails { Problem } {
+    // The clipboard and other programs can keep a data object for long. It would count as work of the [[Threads]] all that time.
+    let threads: u64 = 0
+    if Verbs.lent_threads(mut threads) == 0 { let _ = Verbs.lend_threads(0) }
+    defer { if threads != 0 { let _ = Verbs.lend_threads(threads); release(threads) } }
+    let out: u64 = 0
+    check(Verbs.handler(method(source, 3), source, 0, kind, iid, mut out))?
+    out
+}
+
+const UI_OBJECT: [u64; 2] = [0x11D3F5593981E225, 0xD537684FC0003A8E]
+
+/// IQueryInfo with QITIPF_USESLOWTIP can visit the contents of a folder.
+fn Source.info(move source: Source) -> str needs { Shell, Verbs, win.Sys, win.Ordinals } fails { Problem } {
+    let item = Source.resolve(move source)?
+    if !(item.storage() is .Local) { return item.name() }
+    let shell = item.open()?
+    defer release(shell)
+    let query = handler(shell, UI_OBJECT, [0x00021500, 0x46000000000000C0])?
+    defer release(query)
+    let text = 0u64
+    check(Verbs.tip(method(query, 3), query, 8, mut text))?
+    shell_string(text)
+}
+
+fn Item.view(item: Item, owner: u64, iid: [u64; 2]) -> u64 needs { Verbs, Shell, win.Sys, win.Ordinals } fails { Problem } {
+    let folder = item.folder()?
+    defer release(folder)
+    let out: u64 = 0
+    check(Verbs.view(method(folder, 8), folder, owner, iid, mut out))?
+    out
+}
+
+linear struct Context {
+    menu: u64
+    owner: u64
+    object: u64
+    version: u32
+    last: u32
+    view: u64
+}
+
+priv const MENU: [u64; 2] = [0x000214E4, 0x46000000000000C0]
+const DATA_OBJECT: [u64; 2] = [0x0000010E, 0x46000000000000C0]
+
+/// Number of consecutive siblings that can share a shell context menu.
+fn sibling_count(items: [Item]) -> u64 needs { Shell, win.Sys } {
+    if items.len < 2 { return items.len }
+    let .Some(folder) = items[0].parent() else { return 1 }
+    for i in 1..items.len { if Shell.holds(folder.id, items[i].id, 1) == 0 { return i } }
+    items.len
+}
+
+/// BHID_SFUIObject requires siblings. IExplorerBrowser supplies an empty
+/// IResultsFolder that can wrap just this selection without running a search.
+fn result_object(items: [Item], owner: u64, iid: [u64; 2]) -> u64 needs { Verbs, Shell, win.Sys, win.Ordinals } fails { Problem } {
+    if !items.all({ item => item.storage() is .Local }) { fail Problem { code: 50 } }
+    let browser = win.Object { at: 0 }
+    check(Shell.create([0x48D3DDD671F96385, 0xFB55B0E806AEC1A0], 0, 1, [0x4BE9C10CDFD3B6B5, 0xF602F46969A6F685], mut browser.at))?
+    defer browser.release()
+    // A message-only parent also works on the shell worker. No icons or saved view state.
+    let host = win.Sys.create_window(0, win.wide("Static"), 0, 0x40000000, 0, 0, 0, 0, std.u64.MAX - 2, 0, 0, 0)
+    if host == 0 { fail Problem { code: win.Sys.last_error() } }
+    defer { let _ = win.Sys.destroy_window(host) }
+    check(Verbs.browser(browser.method(3), browser.at, host, [0; 4], [3, 0x5000]))?
+    defer { let _ = browser.call(4) }
+    check(browser.call(11, 0x80).to_u32())?
+    check(browser.call(15, 0, 0x200).to_u32())? // FillFromObject, EBF_NODROPTARGET
+    let (view, results, out) = (0u64, 0u64, 0u64)
+    check(Shell.query(browser.method(17), browser.at, [0x4519CCC9CDE725B0, 0xCEB4FA725D327E91], mut view))?
+    defer release(view)
+    check(Shell.query(method(view, 5), view, [0x4B1C6AE196E5AE6D, 0x2888AA0E48C60C90], mut results))?
+    defer release(results)
+    let folder = query(results, [0x000214E6, 0x46000000000000C0])?
+    defer release(folder)
+    let children: Vec<u64> = []
+    defer { for i in 0..children.len() { win.Sys.task_free(children[i]) } }
+    for item in items {
+        let child = 0u64
+        check(Verbs.add_result(method(results, 4), results, item.id, mut child))?
+        if child == 0 { fail Problem { code: 87 } }
+        children.push(child)
+    }
+    check(Verbs.ui_object(method(folder, 10), folder, owner, children.len().to_u32(), children, iid, 0, mut out))?
+    if out == 0 { fail Problem { code: 1168 } }
+    out
+}
+
+fn selection_menu(items: [Item], owner: u64, flags: u32 = 0x94) -> Context needs { Verbs, Ops, Shell, win.Sys, win.Ordinals } fails { Problem } {
+    if sibling_count(items) < items.len { return Context.load(result_object(items, owner, MENU)?, owner, flags)? }
+    let source = item_array(items)?
+    defer release(source)
+    let context = handler(source, UI_OBJECT, MENU)?
+    Context.load(context, owner, flags)?
+}
+
+fn Item.background(item: Item, owner: u64, extended: bool = false) -> Context needs { Verbs, Shell, win.Sys, win.Ordinals } fails { Problem } {
+    let flags: u32 = if extended { 0x100 } else { 0 }
+    // The shell view contributes Paste and Undo to the folder's own commands.
+    let view = item.view(owner, [0x000214E3, 0x46000000000000C0]) ?? 0
+    if view != 0 {
+        let context: u64 = 0
+        if Verbs.object(method(view, 15), view, 0, MENU, mut context) == 0 && context != 0 {
+            errdefer release(view)
+            return Context.load(context, owner, flags, view)?
+        }
+        release(view)
+    }
+    Context.load(item.view(owner, MENU)?, owner, flags)?
+}
+
+const EXPLORER_COMMAND: [u64; 2] = [0x44ABFA25A08CE4D0, 0xB9E023C3B1C77CB5]
+
+fn initialize_command(command: u64, name: str) needs { Verbs, Shell, win.Sys, win.Ordinals } fails { Problem } {
+    if (try query(command, [0x40EA231F85075ACF, 0x38F6587B6BD21096])) is .Ok(setup) {
+        defer release(setup)
+        check(Verbs.initialize_command(method(setup, 3), setup, win.wide(name), 0))?
+    }
+}
+
+/// The verbs on an unhosted folder's background menu acknowledge Undo and Redo
+/// without doing anything. The installed IExplorerCommand works without a view.
+fn explorer_command(name: str) -> u64 needs { Verbs, Shell, win.Sys } fails { Problem } {
+    let key = "SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Explorer\\CommandStore\\shell\\Windows.$name"
+    let id = win.registry_text(key, "ExplorerCommandHandler")
+    if id == "" { fail Problem { code: 1168 } }
+    let class: [u64; 2] = [0; 2]
+    check(Verbs.clsid(win.wide(id), mut class))?
+    let command: u64 = 0
+    check(Shell.create(class, 0, 1, EXPLORER_COMMAND, mut command))?
+    command
+}
+
+/// ShellImagePreview supplies IExplorerCommandState for both rotation directions.
+fn can_rotate(items: [Item]) -> bool needs { Shell, Ops, Verbs, win.Sys, win.Ordinals } fails { Problem } {
+    let source = item_array(items)?
+    defer release(source)
+    let command = 0u64
+    check(Shell.create([0x4BF556B9FFE2A43C, 0x8A6085426DCC799A], 0, 1, [0x47AE7657BDDACB60, 0xAE82CF1A3ED24584], mut command))?
+    defer release(command)
+    initialize_command(command, "Windows.rotate90")?
+    let state: u32 = 0
+    check(Verbs.state(method(command, 3), command, source, 0, mut state))?
+    state & 3 == 0
+}
+
+/// The share picker asks the command's IServiceProvider for its owner through IOleWindow.
+@c_fn("command_service")
+pub fn command_service(at: u64, service_id: std.ffi.Ptr<[u64; 2]>, iid: std.ffi.Ptr<[u64; 2]>, out: std.ffi.MutPtr<u64>) -> u32 {
+    provide { std.Unsafe } { provide { win.Sys, Verbs } {
+        out.write(0)
+        if service_id.read() != [0x4CACC926C3852ED5, 0xD689D2C5AFB7C498] || iid.read() != [0x114, 0x46000000000000C0] { return 0x80004002 }
+        let window = win.handler(iid.read(), win.context(at), [Verbs.window().raw(), Verbs.help().raw()]) ?? { return 0x8007000E }
+        out.write(window.at)
+        0
+    } }
+}
+
+@c_fn("command_window")
+pub fn command_window(at: u64, out: std.ffi.MutPtr<u64>) -> u32 {
+    provide { std.Unsafe } { out.write(win.context(at)); 0 }
+}
+
+@c_fn("command_help")
+pub fn command_help(_at: u64, _enter: i32) -> u32 { 0x80004001 }
+
+fn explorer_action(name: str, run: bool, selection: u64 = 0, site: u64 = 0) -> bool needs { Verbs, Shell, win.Sys, win.Ordinals } fails { Problem } {
+    command_flags(name, run, selection, site)? & 3 == 0
+}
+
+fn command_flags(name: str, run: bool = false, selection: u64 = 0, site: u64 = 0) -> u32 needs { Verbs, Shell, win.Sys, win.Ordinals } fails { Problem } {
+    let c = explorer_command(name)?
+    defer release(c)
+    initialize_command(c, "Windows.$name")?
+    if site != 0 {
+        let host = query(c, [0x11CF2BA9FC4801A3, 0x52733D00AA0029A2])?
+        defer release(host)
+        check(win.Object { at: host }.call(3, site).to_u32())?
+    }
+    let flags: u32 = 0
+    check(Verbs.state(method(c, 7), c, selection, 1, mut flags))?
+    if run && flags & 3 == 0 { check(Verbs.run(method(c, 8), c, selection, 0))? }
+    flags
+}
+
+priv fn Context.load(raw: u64, owner: u64, flags: u32, view: u64 = 0) -> Context needs { Verbs, Shell, win.Sys, win.Ordinals } fails { Problem } {
+    errdefer release(raw)
+    let menu = win.Sys.new_menu()
+    if menu == 0 { fail Problem { code: 8 } }
+    errdefer { let _ = win.Sys.destroy_menu(menu) }
+    let count = Verbs.fill(method(raw, 3), raw, menu, 0, 1, 0x7FFF, flags)
+    check(count)?
+    // Some handlers finish with a separator, expecting another provider to follow.
+    let last = win.Sys.menu_len(menu) - 1
+    if last >= 0 && win.item_info(menu, last.to_u32()).kind & 0x800 != 0 { let _ = win.Sys.remove_menu(menu, last.to_u32(), 0x400) }
+    let query = method(raw, 0)
+    let object: u64 = 0
+    let version: u32 = 1
+    if Shell.query(query, raw, [0x11D0EC17BCFCE0A0u64, 0x19270FC9A000108D], mut object) == 0 { version = 3 }
+    else if Shell.query(query, raw, [0x000214F4u64, 0x46000000000000C0], mut object) == 0 { version = 2 }
+    if version == 1 { object = raw } else { release(raw) }
+    Context { menu, owner, object, version, view, last: count & 65535 }
+}
+
+fn Context.close(move c: Context) needs { win.Sys, win.Ordinals } {
+    let Context { menu, object, view, .. } = move c
+    let _ = win.Sys.destroy_menu(menu)
+    release(object)
+    if view != 0 { release(view) }
+}
+
+fn Context.verb(c: Context, id: u32) -> str needs { Verbs, win.Sys } {
+    if id == 0 || id > c.last { return "" }
+    let text: [u16; 260] = [0; 260]
+    if Verbs.verb(method(c.object, 5), c.object, id.to_u64() - 1, 4, 0, mut text, 260) == 0 { win.narrow(text) } else { "" }
+}
+
+fn Context.find(c: Context, verb: str) -> Option<u32> needs { Verbs, win.Sys } {
+    if verb == "" { return .None }
+    let name = verb.lower()
+    for i in 0..win.Sys.menu_len(c.menu) {
+        let id = win.Sys.menu_id(c.menu, i)
+        if c.verb(id).lower() == name && win.Sys.menu_state(c.menu, id, 0) & 3 == 0 { return .Some(id) }
+    }
+    .None
+}
+
+/// Lets the shell copy, move and delete on threads of its own, so that the window goes on.
+struct Threads { count: u64, object: u64 }
+
+fn Threads.new() -> Threads needs { Verbs, pane.Write } {
+    let t = Threads { count: pane.Write.alloc(0x40, 4), object: 0 }
+    let _ = Verbs.thread_object(t.count, mut t.object)
+    let _ = Verbs.lend_threads(t.object)
+    t
+}
+
+/// Waits until they are done. The last one wakes this one.
+fn Threads.close(t: Threads) needs { Verbs, win.Sys, win.Ordinals, std.Unsafe } {
+    let _ = Verbs.lend_threads(0)
+    release(t.object)
+    let m: [u64; 6] = [0; 6]
+    while std.ffi.Ptr.from_raw<i32>(t.count).read() > 0 {
+        if win.Sys.get_message(mut m, 0, 0, 0) < 0 { break }
+        let _ = win.Sys.dispatch(m)
+    }
+}
+
+fn Context.invoke(c: Context, id: u32, wait: bool = false) needs { Verbs, win.Sys } fails { Problem } {
+    if id == 0 || id > c.last { fail Problem { code: 87 } }
+    // CMIC_MASK_ASYNCOK lets an app start on another thread. With CMIC_MASK_SHIFT_DOWN files are deleted for good.
+    let command = Invocation { flags: (if wait { 0u32 } else { 0x100000 }) | (if win.Keys.now().shift { 0x10000000u32 } else { 0 }), owner: c.owner, verb: id.to_u64() - 1 }
+    check(Verbs.invoke(method(c.object, 4), c.object, command))?
+}
+
+/// Owner-drawn items, submenus and mnemonic keys go back to IContextMenu2 or IContextMenu3.
+fn menu_message(object: u64, version: u32, msg: u32, w: u64, l: i64) -> Option<i64> needs { Verbs, win.Sys } {
+    let owner = (msg == 0x2B || msg == 0x2C) && w == 0
+    if !owner && msg != 0x117 && msg != 0x120 { return .None }
+    let result: i64 = 0
+    let hr = if version == 3 { Verbs.message_result(method(object, 7), object, msg, w, l, mut result) }
+        else if version == 2 { Verbs.message(method(object, 6), object, msg, w, l) }
+        else { 1u32 }
+    if owner { .Some(if hr == 0 { 1 } else { 0 }) } else if hr == 0 { .Some(result) } else { .None }
+}
+
+@repr(C) @derive(Copy)
+struct MenuHost { object: u64, version: u32, popup: win.Popup }
+
+fn shell_message(at: u64, hwnd: u64, msg: u32, w: u64, l: i64) -> Option<i64> needs { Verbs, win.Sys, std.Unsafe } {
+    let ptr = std.ffi.MutPtr.from_raw<MenuHost>(at)
+    let host = ptr.read()
+    if (msg == 0x2B || msg == 0x2C) && w == 0 && host.popup.paint(hwnd, msg, l.to_u64()) { return .Some(1) }
+    if msg == 0x125 { host.popup.leave(w) }
+    let answer = menu_message(host.object, host.version, msg, w, l)
+    if msg == 0x117 { host.popup.open(w); ptr.write(host) }
+    answer
+}
+
+fn Context.pick(c: Context, point: win.Point) -> u32 needs { Changes, Ops, win.Sys, win.Ordinals, std.Unsafe } {
+    let at = Ops.allocate(std.mem.size_of<MenuHost>())
+    if at == 0 { return 0 }
+    defer win.Sys.task_free(at)
+    let popup = win.Popup.new()
+    defer popup.close()
+    std.ffi.MutPtr.from_raw<MenuHost>(at).write(MenuHost { object: c.object, version: c.version, popup })
+    if Changes.attach(c.owner, Changes.callback(), 4, at) == 0 { return 0 }
+    defer { let _ = Changes.detach(c.owner, Changes.callback(), 4) }
+    win.Sys.track_menu(c.menu, 0x102, point.x, point.y, c.owner, 0).to_u32()
+}
+
+/// Copy and Cut use the selection. Paste uses the destination folder as the selection.
+fn invoke(items: [Item], owner: u64, verb: str = "") needs { Verbs, Ops, Shell, win.Sys, win.Ordinals } fails { Problem } {
+    if (verb is "copy" | "cut") && sibling_count(items) == items.len {
+        // Folders know these by name, without a menu to which every extension adds.
+        let source = item_array(items)?
+        defer release(source)
+        let menu = handler(source, UI_OBJECT, MENU)?
+        defer release(menu)
+        let name = std.bytes.of_str("$verb\0")
+        defer win.keep(name)
+        if Verbs.invoke(method(menu, 4), menu, Invocation { owner, verb: Shell.address(name, 0, 0) }) == 0 { return }
+    }
+    // Open documents in selection order. Each parent supplies its own default verb.
+    let start = 0u64
+    while start < items.len {
+        let end = if verb == "" || verb == EDIT_TEXT { start + sibling_count(items[start..items.len]) } else { items.len }
+        // CMF_DEFAULTONLY leaves out the extensions, which take most of the time.
+        let c = selection_menu(items[start..end], owner, if verb == "" { 1 } else { 0x94 })?
+        defer Context.close(move c)
+        let id = if verb == "" { Verbs.default_item(c.menu, 0, 0) } else { c.find(verb) ?? { fail Problem { code: 1168 } } }
+        c.invoke(id)?
+        start = end
+    }
+}
+
+fn Item.add_network_place(folder: Item, owner: u64) needs { Verbs, Shell, win.Sys, win.Ordinals } fails { Problem } {
+    let c = folder.background(owner)?
+    defer Context.close(move c)
+    c.invoke(c.find("addnetworkplace") ?? { fail Problem { code: 1168 } })?
+}
+
+/// BHID_DataObject supplies every clipboard format the selected items support.
+fn data_object(source: u64) -> u64 needs { Verbs, win.Sys, win.Ordinals } fails { Problem } {
+    handler(source, [0x455CED24B8C0BD9F, 0xC4E84F0C39D5E683], DATA_OBJECT)?
+}
+
+fn drag_data(items: [Item]) -> (u64, u32) needs { Verbs, Ops, Shell, win.Sys, win.Ordinals } fails { Problem } {
+    let source = item_array(items)?
+    defer release(source)
+    // SFGAO_CANCOPY, CANMOVE and CANLINK share their bits with DROPEFFECT.
+    let allowed: u32 = 0
+    check(Verbs.allowed(method(source, 6), source, 1, 7, mut allowed))?
+    if allowed == 0 { return (0, 0) }
+    (data_object(source)?, allowed)
+}
+
+/// While the pointer is over a folder, its IDropTarget chooses what a drop will do.
+linear struct Drop { target: u64 }
+
+fn Drop.enter(target: u64, data: u64, keys: u32, move point: win.Point, allowed: u32) -> (Drop, u32) needs { Verbs, win.Sys, win.Ordinals } fails { Problem } {
+    errdefer release(target)
+    let effect = allowed
+    check(Verbs.drop(method(target, 3), target, data, keys, move point, mut effect))?
+    (Drop { target }, effect)
+}
+
+fn Drop.leave(move d: Drop) needs { Verbs, win.Sys, win.Ordinals } {
+    let Drop { target } = move d
+    let _ = Verbs.leave(method(target, 5), target)
+    release(target)
+}
+
+fn Drop.finish(move d: Drop, data: u64, keys: u32, point: win.Point, allowed: u32) -> u32 needs { Verbs, win.Sys, win.Ordinals } fails { Problem } {
+    let Drop { target } = move d
+    defer release(target)
+    let effect = allowed
+    check(Verbs.drop(method(target, 6), target, data, keys, move point, mut effect))?
+    effect
+}
+
+/// Use the installed Send To handler. Only COPY is offered to the compressed folder.
+fn compress(items: [Item]) needs { Verbs, Ops, Shell, win.Sys, win.Ordinals } fails { Problem } {
+    let send_to = Item.parse("shell:SendTo")?
+    for entry in send_to.children(Options { hidden: true, protected: true })? {
+        if !win.extension(entry.path()).eq_ignore_ascii_case(".ZFSendToTarget") { continue }
+        let source = item_array(items)?
+        defer release(source)
+        let data = data_object(source)?
+        defer release(data)
+        let shell = entry.open()?
+        defer release(shell)
+        let target = handler(shell, UI_OBJECT, [0x00000122, 0x46000000000000C0])?
+        let point = win.Point { x: 0, y: 0 }
+        let (drop, effect) = Drop.enter(target, data, 9, point, 1)?
+        if effect != 1 { Drop.leave(move drop); fail Problem { code: 50 } }
+        let _ = Drop.finish(move drop, data, 8, point, 1)?
+        return
+    }
+    fail Problem { code: 1168 }
+}
+
+/// Only the label, verb and pixels cross apartments. The provider and its handles stay together.
+/// The label can have a & before the letter that chooses it.
+struct ShellLine { label: str, verb: str, usable: bool = true, image: Option<win.Image> = .None }
+
+/// The New submenu is populated on WM_INITMENUPOPUP.
+fn Context.templates(c: Context) -> u64 needs { Verbs, win.Sys } {
+    let count = win.Sys.menu_len(c.menu)
+    for j in 0..count {
+        let i = count - 1 - j
+        let child = win.Sys.sub_menu(c.menu, i)
+        if child == 0 { continue }
+        let _ = menu_message(c.object, c.version, 0x117, child, i.to_i64())
+        if c.verb(win.item_info(c.menu, i.to_u32()).id) == "New" || c.verb(win.Sys.menu_id(child, 0)) == "NewFolder" { return child }
+    }
+    0
+}
+
+/// The menu with nothing but New. Loading the background menu with all its extensions can take a second.
+fn Item.new_menu(folder: Item, owner: u64) -> Context needs { Shell, Verbs, win.Sys, win.Ordinals } fails { Problem } {
+    // Archives and places that aren't on a drive have a New of their own.
+    if folder.attributes(0x60400000)? & 0x60400000 != 0x60000000 { return folder.background(owner)? }
+    let menu = 0u64
+    check(Shell.create([0x11D0E7FFD969A300, 0x19270FC9A0003BA9], 0, 1, MENU, mut menu))?
+    let setup = try query(menu, [0x000214E8, 0x46000000000000C0])
+    let code = if setup is .Ok(s) { defer release(s); Verbs.prepare(method(s, 3), s, folder.id, 0, 0) } else { 1u32 }
+    if code != 0 { release(menu); return folder.background(owner)? }
+    Context.load(menu, owner, 0)?
+}
+
+fn Item.templates(folder: Item) -> Vec<ShellLine> needs { Shell, Verbs, win.Sys, win.Ordinals } fails { Problem } {
+    let c = folder.new_menu(0)?
+    defer Context.close(move c)
+    c.entries(c.templates(), true)
+}
+
+/// The text at a place in a menu, with the & before the letter that chooses it.
+fn menu_label(menu: u64, i: u32, by_position: bool = true) -> str needs { win.Sys } {
+    let text: [u16; 512] = [0; 512]
+    let _ = win.Sys.menu_text(menu, i, mut text, 512, if by_position { 0x400 } else { 0 })
+    win.narrow(text)
+}
+
+fn Context.entries(c: Context, menu: u64, pictures: bool = false, unusable: bool = false) -> Vec<ShellLine> needs { Verbs, win.Sys } {
+    if menu == 0 { return [] }
+    let out: Vec<ShellLine> = []
+    for i in 0..win.Sys.menu_len(menu) {
+        let info = win.item_info(menu, i.to_u32())
+        let usable = info.state & 3 == 0
+        if info.kind & 0x800 != 0 || !usable && !unusable { continue }
+        let verb = c.verb(info.id)
+        if verb == "" { continue }
+        let label = menu_label(menu, i.to_u32())
+        if label == "" { continue }
+        let image: Option<win.Image> = if pictures && info.bitmap != 0 { win.bitmap_pixels(info.bitmap) } else { .None }
+        out.push(ShellLine { label, verb, usable, image })
+    }
+    out
+}
+
+fn Item.create(folder: Item, owner: u64, verb: str) needs { Shell, Verbs, win.Sys, win.Ordinals } fails { Problem } {
+    let c = folder.new_menu(owner)?
+    defer Context.close(move c)
+    let menu = c.templates()
+    if menu != 0 && verb != "" {
+        for i in 0..win.Sys.menu_len(menu) {
+            let id = win.Sys.menu_id(menu, i)
+            if c.verb(id) == verb && win.Sys.menu_state(menu, id, 0) & 3 == 0 { return c.invoke(id, true)? }
+        }
+    }
+    fail Problem { code: 1168 }
+}
+
+/// Menu strings contain mnemonic markers, literal && and sometimes a key after a tab.
+fn plain_label(text: str) -> str {
+    let end = text.find("\t") ?? text.len()
+    text[0..end].clone().replace("&&", "\t").replace("&", "").replace("\t", "&")
+}
+
+/// The key of the letter that chooses a label.
+fn access_key(label: str) -> u32 needs { win.Sys } {
+    let text = label.replace("&&", "")
+    let at = text.find("&") ?? { return 0 }
+    let letter = text[at + 1..text.len()].clone().upper()
+    for code in 0x30u32..0xE0 {
+        let name = win.key_name(code)
+        if name != "" && letter.starts_with(name) { return code }
+    }
+    0
+}
+
+/// The label of command `id` in the menu resource `menu`.
+fn menu_text(r: win.Resources, menu: u64, id: u32) -> str needs { win.Sys } {
+    let handle = win.Sys.load_menu(r.module, menu)
+    defer { let _ = win.Sys.destroy_menu(handle) }
+    plain_label(menu_label(handle, id, false))
+}
+
+fn command_text(command: u64, items: u64, index: u64) -> str needs { Verbs, Shell, win.Sys } {
+    let p: u64 = 0
+    if Verbs.describe(method(command, index), command, items, mut p) == 0 { shell_string(p) } else { "" }
+}
+
+/// Some command store handlers need IInitializeCommand even to answer GetState.
+fn selection_command(name: str, source: u64) -> u64 needs { Verbs, Shell, win.Sys, win.Ordinals } fails { Problem } {
+    let command = explorer_command(name)?
+    errdefer release(command)
+    initialize_command(command, "Windows.$name")?
+    let state: u32 = 0
+    check(Verbs.state(method(command, 7), command, source, 1, mut state))?
+    if state & 3 != 0 { fail Problem { code: 1168 } }
+    command
+}
+
+/// Match the chosen name again in case providers changed since the menu opened.
+fn subcommands(items: [Item], name: str, pick: str = "") -> Vec<ShellLine> needs { Verbs, Ops, Shell, win.Sys, win.Ordinals } fails { Problem } {
+    let source = item_array(items)?
+    defer release(source)
+    let command = selection_command(name, source)?
+    defer release(command)
+    command_children(command, source, name, pick)?
+}
+
+fn command_children(command: u64, source: u64, name: str, pick: str) -> Vec<ShellLine> needs { Verbs, Shell, win.Sys, win.Ordinals } fails { Problem } {
+    let list: u64 = 0
+    check(Verbs.get(method(command, 10), command, mut list))?
+    if list == 0 { fail Problem { code: 1168 } }
+    defer release(list)
+    let out: Vec<ShellLine> = [ShellLine { label: command_text(command, source, 3), verb: name.clone() }]
+    let state: u32 = 0
+    while true {
+        let child: u64 = 0
+        if Shell.next(method(list, 3), list, 1, mut child, 0) != 0 || child == 0 { break }
+        defer release(child)
+        if Verbs.state(method(child, 7), child, source, 1, mut state) != 0 || state & 3 != 0 { continue }
+        let verb = command_text(child, source, 3)
+        if verb == "" { continue }
+        if pick == verb {
+            check(Verbs.run(method(child, 8), child, source, 0))?
+            return []
+        }
+        if pick == "" { out.push(ShellLine { label: plain_label(verb), verb, image: win.command_icon(command_text(child, source, 4)) }) }
+    }
+    if pick != "" { fail Problem { code: 1168 } }
+    out
+}
+
+/// The default app can be anywhere among the Open With choices or absent from them.
+fn Item.open_icon(item: Item, folder: bool) -> Option<win.Image> needs { Shell, Images, win.Sys, win.Ordinals } {
+    if folder { return win.file_icon("C:\\Windows\\explorer.exe") }
+    let size = win.small_icon().to_u32()
+    let suffix = win.extension(item.name(0x80018001))
+    if suffix != "" {
+        let path = win.association(suffix, 2)
+        // Programs open themselves: the path is the placeholder %1.
+        if path == "%1" { return item.image(size, .Icon) }
+        if path != "" {
+            if win.in_cloud(win.Sys.attributes(win.wide(path))) { return win.type_icon(path, true) }
+            return win.file_icon(path)
+        }
+        // Packaged apps can have an AppUserModelID without an executable path.
+        let id = win.association(suffix, 21)
+        if id != "" && (try Item.parse("shell:AppsFolder\\$id")) is .Ok(app) {
+            return app.image(size, .Icon)
+        }
+    }
+    item.image(size, .Icon)
+}
+
+/// IAssocHandler opens a data object without changing the default application.
+fn open_with(items: [Item], pick: str = "") -> Vec<ShellLine> needs { Shell, Verbs, Ops, win.Sys, win.Ordinals } fails { Problem } {
+    if items.len != 1 { fail Problem { code: 87 } }
+    let suffix = win.extension(items[0].name(0x80018001))
+    if suffix == "" { return [] }
+    if pick != "" {
+        let source = item_array(items)?
+        defer release(source)
+        check(win.open_with(win.Object { at: source }, suffix, pick))?
+        return []
+    }
+    let out: Vec<ShellLine> = []
+    let apps = win.programs(suffix)
+    for app in move apps {
+        let win.Program { name, label, icon } = move app
+        out.push(ShellLine { label, verb: name, image: icon })
+    }
+    out
+}
+
+test "a shell caption keeps literal ampersands and leaves the shortcut out" {
+    assert plain_label("Save && &Close\tCtrl+W") == "Save & Close"
+    provide { win.Sys } { assert access_key("Save && &close\tCtrl+W") == 0x43 && access_key("Save && Close") == 0 }
+    assert plain_label("&Öffnen") == "Öffnen"
+}

@@ -1,0 +1,547 @@
+/// OLE calls the window's IDropTarget even while SHDoDragDrop runs its own message loop.
+namespace explorer
+
+priv const DRAG_HELPER: [u64; 2] = [0x11D2411B4657278A, 0xD018D94FC0009A83]
+const BEGIN_DRAG: u32 = 0x8221
+
+shareable extern service Dragging {
+    fn copy(to: u64, @ptr from: [Destination], n: u64) -> u64 = "memmove";
+    fn copy_ids(to: u64, @ptr from: [u8], n: u64) -> u64 = "memmove";
+    @c_symbol("drop_free") fn free_site() -> std.ffi.CFn<fn(u64) -> ()>;
+    @c_symbol("drop_enter") fn enter() -> std.ffi.CFn<fn(u64, u64, u32, u64, std.ffi.MutPtr<u32>) -> u32>;
+    @c_symbol("drop_over") fn over() -> std.ffi.CFn<fn(u64, u32, u64, std.ffi.MutPtr<u32>) -> u32>;
+    @c_symbol("drop_leave") fn leave() -> std.ffi.CFn<fn(u64) -> u32>;
+    @c_symbol("drop_finish") fn finish() -> std.ffi.CFn<fn(u64, u64, u32, u64, std.ffi.MutPtr<u32>) -> u32>;
+    @indirect fn retain(f: u64, object: u64) -> u32;
+    @indirect fn show(f: u64, helper: u64, hwnd: u64, data: u64, point: win.Point, effect: u32) -> u32;
+    @indirect fn move_image(f: u64, helper: u64, point: win.Point, effect: u32) -> u32;
+    @indirect fn hide(f: u64, helper: u64, data: u64, point: win.Point, effect: u32) -> u32;
+}
+
+/// A zero length identifies a PIDL. Paths are still UTF-16 until the pointer reaches one.
+@repr(C) @derive(Copy)
+struct Destination {
+    left: i32, top: i32, right: i32, bottom: i32
+    kind: u32, selected: u32 = 0, index: u64
+    offset: u64, units: u64 = 0
+}
+
+const DROP_BACKGROUND: u32 = 1
+const DROP_MEMBER: u32 = 2
+priv const DROP_BRANCH: u32 = 3
+priv const HOME_MEMBER: u32 = 4
+
+@repr(C) @derive(Copy)
+struct Site {
+    target: u64, hwnd: u64
+    buffer: u64 = 0, capacity: u64 = 0, count: u64 = 0
+    names: u64 = 0, ids: u64 = 0
+}
+
+@repr(C) @derive(Copy)
+struct Gesture {
+    source: u32 = 0, allowed: u32 = 0, payload: u64 = 0
+    background: u32 = 0, landing: u32 = 0, effect: u32 = 0, over: u32 = 0
+    data: u64 = 0, helper: u64 = 0, target: u64 = 0, position: u64 = 0
+    /// What fell into the open folder.
+    dropped: u64 = 0
+}
+
+priv fn site(at: u64) -> std.ffi.MutPtr<Site> needs { std.Unsafe } { std.ffi.MutPtr.from_raw<Site>(at) }
+
+priv fn gesture(at: u64) -> std.ffi.MutPtr<Gesture> needs { std.Unsafe } {
+    std.ffi.MutPtr.from_raw<Gesture>(at + std.mem.size_of<Site>())
+}
+
+@c_fn("drop_free")
+pub fn drop_free(at: u64) {
+    provide { std.Unsafe } { provide { win.Sys, win.Ordinals, Verbs } {
+        let g = gesture(at).read()
+        g.leave()
+        if g.helper != 0 { release(g.helper) }
+        if g.payload != 0 { release(g.payload) }
+        if g.dropped != 0 { release(g.dropped) }
+        win.Sys.task_free(site(at).read().buffer)
+        win.Sys.task_free(at)
+    } }
+}
+
+/// The target and the window both run on the same STA.
+linear struct Drops { at: u64, scroll: DragScroll = DragScroll {} }
+
+@derive(Copy)
+struct DragScroll {
+    sample: u64 = 0, time: u64 = 0, due: u64 = 0
+    elapsed: u64 = 0, distance: f32 = 0.0, shifted: bool = false
+}
+
+fn Drops.new(w: win.Window) -> Drops needs { Dragging, Changes, Ops, std.Unsafe, win.Sys, win.Ordinals } {
+    let hwnd = w.hwnd
+    let at = Ops.allocate(std.mem.size_of<Site>() + std.mem.size_of<Gesture>())
+    if at == 0 { return Drops { at: 0 } }
+    let methods = [Dragging.enter().raw(), Dragging.over().raw(), Dragging.leave().raw(), Dragging.finish().raw()]
+    let target = win.handler(win.DROP_TARGET, at, methods, Dragging.free_site().raw(), false) ?? {
+        win.Sys.task_free(at)
+        return Drops { at: 0 }
+    }
+    site(at).write(Site { target: target.at, hwnd })
+    gesture(at).write(Gesture {})
+    if Changes.attach(hwnd, Changes.callback(), 5, at) == 0 { target.release(); return Drops { at: 0 } }
+    if !w.drop_target(target) {
+        let _ = Changes.detach(hwnd, Changes.callback(), 5)
+        target.release()
+        return Drops { at: 0 }
+    }
+    Drops { at }
+}
+
+fn Drops.close(move drops: Drops) needs { Changes, std.Unsafe, win.Sys, win.Ordinals } {
+    let Drops { at, .. } = move drops
+    if at == 0 { return }
+    let d = site(at).read()
+    let _ = Changes.detach(d.hwnd, Changes.callback(), 5)
+    release(d.target)
+}
+
+priv struct Regions {
+    spots: Vec<Destination> = []
+    ids: Vec<u8> = []
+    names: Vec<u16> = []
+}
+
+priv fn Regions.add(mut r: Regions, b: pane.Box, kind: u32, i: u64, item: Item) {
+    r.spots.push(Destination { left: b.l, top: b.t, right: b.r, bottom: b.b, kind, index: i, offset: r.ids.len() })
+    r.ids.append_copy(item.id)
+}
+
+priv fn Regions.member(mut r: Regions, b: pane.Box, i: u64, page: Folder, prefix: Vec<u16>) {
+    let dest = Destination {
+        left: b.l, top: b.t, right: b.r, bottom: b.b, kind: DROP_MEMBER, index: i
+        selected: if page.rows.selection.chosen[i] { 1 } else { 0 }, offset: r.ids.len()
+    }
+    let raw = page.rows.order[i]
+    match page.listing.contents {
+        .Hits(hits) => {
+            let path = win.wide(hits[raw].path)
+            dest.offset = 2 * r.names.len()
+            dest.units = path.len()
+            r.names.append_copy(path)
+        }
+        .Shell(items) => {
+            if page.home.is_some() { dest.kind = HOME_MEMBER }
+            r.ids.append_copy(items[raw].id)
+        }
+        .Files { data, .. } => {
+            let name = data.units(raw)
+            if prefix.len() == 0 || name.len == 0 || name[name.len - 1] == 46 || name[name.len - 1] == 32 {
+                // A failed child lookup must never redirect a drop to the parent.
+                dest.kind = 0
+            } else {
+                dest.offset = 2 * r.names.len()
+                dest.units = prefix.len() + name.len + 1
+                r.names.append_copy(prefix)
+                for unit in name { r.names.push(unit) }
+                r.names.push(0)
+            }
+        }
+    }
+    r.spots.push(dest)
+}
+
+fn Drops.map(mut drops: Drops, s: State, p: pane.Pane<Spot>) needs { Dragging, Ops, std.Unsafe, win.Sys } {
+    if drops.at == 0 { return }
+    let d = site(drops.at).read()
+    let g = gesture(drops.at).read()
+    if g.data != 0 {
+        if !drops.scroll.shifted { return }
+        // The same slot can now name a different item. Rebind before the next over or drop.
+        g.over = std.u32.MAX
+        g.landing = 0
+        drops.scroll.shifted = false
+        gesture(drops.at).write(g)
+    }
+    let tab = s.tabs.tabs[s.tabs.active]
+    let r = Regions {}
+    if tab.page is .Some(page) {
+        let prefix: Vec<u16> = []
+        if page.listing.contents is .Files { path, .. } && path != "" {
+            prefix = std.utf16.utf8_to_utf16(path)
+            if !path.ends_with("\\") { prefix.push(92) }
+        }
+        let folder = page.home.is_none() && tab.current().query() == ""
+        if folder {
+            // The address bar, commands and tabs all drop into the active folder.
+            let body = pane.Box { l: 0, t: win.px(40.0, p.scale), r: win.px(p.w, p.scale), b: win.px(p.h, p.scale) }
+            if p.place(.Tree) is .Some(at) {
+                let tree = p.box(at)
+                r.add(pane.Box { b: tree.t, ..body }, DROP_BACKGROUND, 0, page.listing.folder)
+                body.l = tree.r
+                body.t = tree.t
+            }
+            r.add(body, DROP_BACKGROUND, 0, page.listing.folder)
+        }
+        for spot in p.hits() {
+            if spot.floats { continue }
+            match spot.id {
+                .Tab(_) | .Add | .Scroll(_) if folder => r.add(spot.at, DROP_BACKGROUND, 0, page.listing.folder)
+                .Row(i) if i < page.rows.order.len() => r.member(spot.at, i, page, prefix)
+                .Place(i) if i < s.tree.rows.len() => r.add(spot.at, DROP_BRANCH, i, s.tree.rows[i].item)
+                _ => {}
+            }
+        }
+    }
+    let list = std.mem.size_of<Destination>() * r.spots.len()
+    let bytes = list + r.names.len() * 2 + r.ids.len()
+    if bytes > d.capacity {
+        let memory = Ops.allocate(bytes * 2)
+        if memory == 0 { d.count = 0; site(drops.at).write(d); return }
+        win.Sys.task_free(d.buffer)
+        d.buffer = memory
+        d.capacity = bytes * 2
+    }
+    d.count = r.spots.len()
+    d.names = d.buffer + list
+    d.ids = d.names + r.names.len() * 2
+    if list > 0 { let _ = Dragging.copy(d.buffer, r.spots, list) }
+    if !r.names.is_empty() { let _ = win.Sys.copy(d.names, r.names, r.names.len() * 2) }
+    if !r.ids.is_empty() { let _ = Dragging.copy_ids(d.ids, r.ids, r.ids.len()) }
+    site(drops.at).write(d)
+}
+
+priv fn Site.spot(d: Site, n: u64) -> Destination needs { std.Unsafe } {
+    std.ffi.Ptr.from_raw<Destination>(d.buffer).read_at(n - 1)
+}
+
+priv fn Site.item(d: Site, dest: Destination) -> Item needs { win.Sys, Shell } fails { Problem } {
+    if dest.kind == 0 { fail Problem { code: 123 } }
+    if dest.units == 0 {
+        let item = Item.from_id(d.ids + dest.offset)
+        if dest.kind == HOME_MEMBER { return Item.parse(item.parsing_name())? }
+        return item
+    }
+    let path: Vec<u16> = Vec.filled(dest.units, 0u16)
+    let _ = win.Sys.copy_text(mut path, d.names + dest.offset, dest.units.to_i32())
+    let id: u64 = 0
+    check(Shell.parse(path, 0, mut id, 0, 0))?
+    Item.take(id)?
+}
+
+priv fn Site.bind(d: Site, dest: Destination) -> u64 needs { win.Sys, win.Ordinals, Shell, Verbs, Ops } fails { Problem } {
+    let item = d.item(dest)?
+    if dest.kind == DROP_MEMBER || dest.kind == HOME_MEMBER {
+        let flags = item.attributes(0x20000100)?
+        if flags & 0x20000000 == 0 {
+            if flags & 0x100 == 0 { return 0 }
+            let source = item_array([item])?
+            defer release(source)
+            return handler(source, UI_OBJECT, win.DROP_TARGET)?
+        }
+    }
+    item.view(d.hwnd, win.DROP_TARGET)?
+}
+
+priv fn Gesture.leave(mut d: Gesture) needs { win.Sys, win.Ordinals, Verbs } {
+    if d.target != 0 { Drop.leave(Drop { target: d.target }); d.target = 0 }
+    if d.data != 0 { release(d.data); d.data = 0 }
+    d.over = 0
+    d.landing = 0
+    d.effect = 0
+}
+
+fn Destination.hit(d: Destination, p: win.Point, source: u32, keys: u32) -> bool {
+    if p.x < d.left || p.y < d.top || p.x >= d.right || p.y >= d.bottom { return false }
+    if source != DROP_MEMBER { return true }
+    // Moving onto the originating folder is a no-op. Ctrl still makes a copy.
+    if d.kind == DROP_BACKGROUND { return keys & 8 != 0 }
+    d.selected == 0
+}
+
+/// A hit on an ordinary file falls through to the folder. Never redirect a refused
+/// drop on a folder: its own handler alone decides whether it can accept the data.
+priv fn Site.hover(s: Site, mut d: Gesture, keys: u32, point: win.Point, allowed: u32) -> u32 needs { win.Sys, win.Ordinals, Shell, Verbs, Ops, std.Unsafe } {
+    if d.data == 0 { return 0 }
+    let client = point
+    if win.Sys.screen_to_client(s.hwnd, mut client) == 0 { return 0 }
+    let hit = 0u64
+    let background = 0u64
+    for i in 1..s.count + 1 {
+        let dest = s.spot(i)
+        if !dest.hit(client, d.source, keys) { continue }
+        if dest.kind == DROP_BACKGROUND { background = i }
+        hit = i
+    }
+    if d.over.to_u64() == hit && d.background.to_u64() == background {
+        if d.target == 0 { return 0 }
+        let effect = allowed
+        if Verbs.over(method(d.target, 4), d.target, keys, move point, mut effect) != 0 { return 0 }
+        return effect
+    }
+    if d.target != 0 { Drop.leave(Drop { target: d.target }); d.target = 0 }
+    d.over = hit.to_u32()
+    d.landing = 0
+    d.background = background.to_u32()
+    if hit == 0 { return 0 }
+    let dest = s.spot(hit)
+    let landing = hit
+    let target = s.bind(dest) ?? { return 0 }
+    if target == 0 {
+        if background == 0 { return 0 }
+        landing = background
+        target = s.bind(s.spot(background)) ?? { return 0 }
+    }
+    let (drop, effect) = Drop.enter(target, d.data, keys, move point, allowed) ?? { return 0 }
+    let Drop { target: saved } = move drop
+    d.target = saved
+    d.landing = landing.to_u32()
+    effect
+}
+
+// POINTL travels in a single register on Win64, including negative screen coordinates.
+@overflow(wrap)
+priv fn screen(value: u64) -> win.Point { win.Point { x: value.to_i32(), y: (value >> 32).to_i32() } }
+
+@c_fn("drop_enter")
+pub fn drop_enter(object: u64, data: u64, keys: u32, position: u64, result: std.ffi.MutPtr<u32>) -> u32 {
+    provide { std.Unsafe } { provide { win.Sys, win.Ordinals, Shell, Verbs, Ops, Dragging } {
+        let at = win.context(object)
+        let d = gesture(at).read()
+        if data == 0 { result.write(0); return 0x80070057 }
+        if d.data != 0 { d.leave() }
+        let _ = Dragging.retain(method(data, 1), data)
+        d.data = data
+        d.position = position
+        let point = screen(position)
+        let effect = site(at).read().hover(mut d, keys, point, result.read())
+        if d.helper == 0 {
+            let helper: u64 = 0
+            if Shell.create(DRAG_HELPER, 0, 1, [0x11D2411B4657278B, 0xD018D94FC0009A83], mut helper) == 0 { d.helper = helper }
+        }
+        if d.helper != 0 { let _ = Dragging.show(method(d.helper, 3), d.helper, site(at).read().hwnd, data, point, effect) }
+        d.effect = effect
+        gesture(at).write(d)
+        win.wake(site(at).read().hwnd)
+        result.write(effect)
+        0
+    } }
+}
+
+@c_fn("drop_over")
+pub fn drop_over(object: u64, keys: u32, position: u64, result: std.ffi.MutPtr<u32>) -> u32 {
+    provide { std.Unsafe } { provide { win.Sys, win.Ordinals, Shell, Verbs, Ops, Dragging } {
+        let at = win.context(object)
+        let d = gesture(at).read()
+        let point = screen(position)
+        let effect = site(at).read().hover(mut d, keys, point, result.read())
+        if d.helper != 0 { let _ = Dragging.move_image(method(d.helper, 5), d.helper, point, effect) }
+        if gesture(at).read().over != d.over || d.effect != effect || d.position != position { win.wake(site(at).read().hwnd) }
+        d.position = position
+        d.effect = effect
+        gesture(at).write(d)
+        result.write(effect)
+        0
+    } }
+}
+
+@c_fn("drop_leave")
+pub fn drop_leave(object: u64) -> u32 {
+    provide { std.Unsafe } { provide { win.Sys, win.Ordinals, Verbs } {
+        let at = win.context(object)
+        let d = gesture(at).read()
+        if d.helper != 0 { let _ = Verbs.leave(method(d.helper, 4), d.helper) }
+        d.leave()
+        gesture(at).write(d)
+        win.wake(site(at).read().hwnd)
+        0
+    } }
+}
+
+@c_fn("drop_finish")
+pub fn drop_finish(object: u64, data: u64, keys: u32, position: u64, result: std.ffi.MutPtr<u32>) -> u32 {
+    provide { std.Unsafe } { provide { win.Sys, win.Ordinals, Shell, Verbs, Ops, Dragging } {
+        let at = win.context(object)
+        let d = gesture(at).read()
+        let point = screen(position)
+        let allowed = result.read()
+        let effect = site(at).read().hover(mut d, keys, point, allowed)
+        if d.helper != 0 { let _ = Dragging.hide(method(d.helper, 6), d.helper, data, point, effect) }
+        if d.target != 0 && effect & 7 != 0 && data != 0 {
+            let target = d.target
+            d.target = 0
+            if d.dropped == 0 && site(at).read().spot(d.landing.to_u64()).kind == DROP_BACKGROUND { d.dropped = dropped_items(data) }
+            effect = Drop.finish(Drop { target }, data, keys, point, allowed) ?? 0
+        } else { effect = 0 }
+        d.leave()
+        gesture(at).write(d)
+        win.wake(site(at).read().hwnd)
+        result.write(effect)
+        0
+    } }
+}
+
+fn State.drag_files(mut s: State, e: win.Event, touch: Option<pane.Touch<Spot>>, mut p: pane.Pane<Spot>, drops: Drops, hwnd: u64) -> bool needs { win.Sys, win.Ordinals, Shell, Verbs, Ops, std.Unsafe } {
+    if e is .Down { button: .Right, x, y, .. } && touch is .Some(t) { s.right = .Some((t.id, x, y)) }
+    if e is .Up { button: .Right, .. } { s.right = .None }
+    let (id, dx, dy) = if e is .Move { x, y } && s.right is .Some((id, left, top)) {
+        if win.Sys.key_state(2) >= 0 { s.right = .None; return false }
+        (id, (x - left).to_f32() / p.scale, (y - top).to_f32() / p.scale)
+    } else {
+        let .Some(t) = touch else { return false }
+        let .Drag { dx, dy } = t.kind else { return false }
+        (t.id, dx, dy)
+    }
+    let source = match id {
+        .Row(_) if s.table.band.is_none() => DROP_MEMBER
+        .Place(_) => DROP_BRANCH
+        _ => return false
+    }
+    let dpi = win.Sys.dpi(hwnd)
+    if std.f32.abs(dx) * p.scale < win.Sys.metric(68, dpi).to_f32() && std.f32.abs(dy) * p.scale < win.Sys.metric(69, dpi).to_f32() { return false }
+    if drops.at == 0 || s.dragging { return false }
+    let target = s.target(id) ?? { return false }
+    if target is .Folder { return false }
+    let items = s.targets(target) ?? { return false }
+    if items.is_empty() { return false }
+    let (data, allowed) = drag_data(items) ?? { return false }
+    if data == 0 { return false }
+    s.table.pending = .None
+    s.right = .None
+    s.naming.click = .None
+    p.held = .None
+    let _ = win.Sys.release_capture()
+    let d = gesture(drops.at).read()
+    d.source = source
+    d.payload = data
+    d.allowed = allowed
+    gesture(drops.at).write(d)
+    // For a finger the loop only ends if it starts in a message of its own, which is the next move.
+    if !p.finger && win.Sys.post(hwnd, BEGIN_DRAG, 0, 0) == 0 { start_drag(drops.at) }
+    true
+}
+
+/// The finger was lifted before the drag has started.
+fn drop_payload(at: u64) needs { std.Unsafe, win.Sys, win.Ordinals } {
+    let d = gesture(at).read()
+    if d.payload == 0 { return }
+    release(d.payload)
+    d.payload = 0
+    d.source = 0
+    gesture(at).write(d)
+}
+
+/// Run the modal loop on the message pump's fiber. The app can still paint each new destination.
+fn start_drag(at: u64) needs { std.Unsafe, Verbs, win.Sys, win.Ordinals } {
+    let d = gesture(at).read()
+    let data = d.payload
+    if data == 0 { return }
+    d.payload = 0
+    gesture(at).write(d)
+    let hwnd = site(at).read().hwnd
+    let effect: u32 = 0
+    let _ = Verbs.drag(hwnd, data, 0, d.allowed, mut effect)
+    release(data)
+    d = gesture(at).read()
+    d.source = 0
+    gesture(at).write(d)
+    win.wake(hwnd)
+}
+
+/// DragOver also runs for changes of modifiers. Only motion slow enough to
+/// aim at a row should scroll the view.
+fn DragScroll.delay(mut g: DragScroll, position: u64, now: u64, scale: f32) -> Option<u64> {
+    if g.time == 0 { g.time = now; g.sample = position; g.due = now + 125 }
+    if position == g.sample { return .None }
+    let from = screen(g.sample)
+    let to = screen(position)
+    let distance = std.num.max(std.f32.abs(to.x.to_f32() - from.x.to_f32()), std.f32.abs(to.y.to_f32() - from.y.to_f32()))
+    let elapsed = std.num.min(125u64, now.saturating_sub(g.time))
+    let interval = (elapsed + g.elapsed).to_f32() * scale
+    let travel = distance + g.distance
+    let ready = now >= g.due && g.elapsed > 0 && 4.0 * travel <= interval
+    g.sample = position
+    g.time = now
+    g.elapsed = elapsed
+    g.distance = distance
+    if !ready { return .None }
+    .Some(if 40.0 * travel <= interval { 175 } else { 625 })
+}
+
+priv fn direction(point: i32, start: i32, end: i32, pad: i32) -> f32 {
+    if point < start - pad || point >= end + pad { return 0.0 }
+    if point < start + pad && point < (start + end) / 2 { -1.0 }
+    else if point >= end - pad { 1.0 } else { 0.0 }
+}
+
+fn Table.drag_step(t: Table, offset: f32, by: f32) -> f32 {
+    if by == 0.0 { return offset }
+    if t.start.is_some() || t.wall.is_some() { return t.clamp(offset + by * 48.0) }
+    if t.grid.view != .Details || !t.grid.sections.is_empty() { return t.turn(offset, by) }
+    // Leave the two pixels above a row that selection and keyboard focus use.
+    let row = std.num.max(0.0, offset - 4.0) / t.pitch
+    let next = if by > 0.0 { std.f32.floor(row) + 1.0 } else { std.f32.ceil(row) - 1.0 }
+    if next < 1.0 { 0.0 } else { t.clamp(next * t.pitch + 4.0) }
+}
+
+priv fn State.scroll_drop(mut s: State, p: pane.Pane<Spot>, point: win.Point) -> bool {
+    let edge = win.px(32.0, p.scale)
+    if p.place(.Tree) is .Some(at) {
+        let tree = p.box(at)
+        if point.x >= tree.l && point.x < tree.r {
+            let before = s.tree.scroll
+            s.tree.shift(direction(point.y, tree.t, tree.b, edge))
+            return s.tree.scroll != before
+        }
+    }
+    let list = p.box(p.place(.Body) ?? { return false })
+    if s.table.grid.view == .List && s.table.start.is_none() {
+        if point.y < list.t || point.y >= list.b { return false }
+        let before = s.table.left
+        s.table.left = s.table.column(direction(point.x, list.l, list.r, edge))
+        return s.table.left != before
+    }
+    if point.x < list.l || point.x >= list.r { return false }
+    let i = s.tabs.active
+    let before = s.tabs.tabs[i].scroll
+    s.tabs.tabs[i].scroll = s.table.drag_step(before, direction(point.y, list.t, list.b, edge))
+    s.tabs.tabs[i].scroll != before
+}
+
+fn State.drag_feedback(mut s: State, mut drops: Drops, mut p: pane.Pane<Spot>) needs { std.Unsafe, win.Sys, win.Ordinals, pane.Gdi } {
+    if drops.at == 0 { return }
+    let g = gesture(drops.at).read()
+    let row: Option<u64> = .None
+    let tree: Option<u64> = .None
+    if g.dropped != 0 {
+        s.tabs.tabs[s.tabs.active].arrivals = Arrivals.of(g.dropped)
+        g.dropped = 0
+        gesture(drops.at).write(g)
+    }
+    let was = s.dragging
+    s.dragging = g.source != 0 || g.data != 0
+    if was && !s.dragging {
+        let point = win.Point { x: 0, y: 0 }
+        if win.Sys.cursor(mut point) != 0 && win.Sys.screen_to_client(site(drops.at).read().hwnd, mut point) != 0 {
+            let _ = p.on(.Move { x: point.x, y: point.y })
+        }
+    }
+    if g.data == 0 { drops.scroll = DragScroll {} }
+    else {
+        let now = win.now()
+        if drops.scroll.delay(g.position, now, p.scale) is .Some(delay) {
+            let point = screen(g.position)
+            if win.Sys.screen_to_client(site(drops.at).read().hwnd, mut point) != 0 && s.scroll_drop(p, point) {
+                drops.scroll.due = now + delay
+                drops.scroll.shifted = true
+                g.landing = 0
+                p.stale = true
+            }
+        }
+    }
+    if g.landing != 0 && g.effect & 7 != 0 {
+        let over = site(drops.at).read().spot(g.landing.to_u64())
+        if over.kind == DROP_MEMBER || over.kind == HOME_MEMBER { row = .Some(over.index) }
+        if over.kind == DROP_BRANCH { tree = .Some(over.index) }
+    }
+    if s.table.target != row || s.tree.target != tree { p.stale = true }
+    s.table.target = row
+    s.tree.target = tree
+}

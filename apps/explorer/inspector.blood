@@ -1,0 +1,385 @@
+/// The pane to the right of the file list. Its labels and pictures share the column worker.
+namespace explorer
+
+enum LabelRequest { Row(CellRequest), Info(u64, Source), Inspect(Inspection), Total(u64, Property, Vec<Item>) }
+enum Labels { Row(Cells), Info(u64, str), Card(Card), Total(u64, Option<u64>) }
+
+fn LabelRequest.read(move request: LabelRequest, mut matcher: Matcher, mut finder: Finder) -> Labels needs { Ops, Shell, Props, Images, Previewing, Verbs, win.Sys, win.Ordinals, winrt.Runtime, Query } {
+    match move request {
+        .Row(row) => .Row(row.read(mut matcher, mut finder))
+        .Info(ticket, source) => .Info(ticket, Source.info(move source) ?? "")
+        .Inspect(job) => .Card(job.read())
+        .Total(revision, size, items) => .Total(revision, size.total(items))
+    }
+}
+
+@derive(Copy, Eq)
+struct InspectKey { revision: u64, generation: u64, scale: f32, side: Command, fonts: u64 = 0 }
+
+struct Inspection {
+    source: Source
+    fonts: Vec<Source> = []
+    selected: u64
+    count: u64
+    key: InspectKey
+    home: bool
+    search: bool
+    extensions: bool
+}
+
+struct Card {
+    key: InspectKey
+    document: Document = .Message(38246)
+    title: str = ""
+    summary: bool = false
+    facts: Vec<(str, str)> = []
+    badge: Option<win.Image> = .None
+    cover: Option<win.Image> = .None
+    photo: bool = false
+}
+
+fn Inspection.read(job: Inspection) -> Card needs { Ops, Shell, Props, Images, Previewing, Verbs, win.Sys, win.Ordinals } {
+    let c = Card { key: job.key, summary: job.selected != 1 }
+    let scale = job.key.scale
+    if job.key.fonts > 0 {
+        let fonts = [Source.resolve(font.clone()) ?? { continue } for font in job.fonts]
+        if fonts.len() == 1 { c.title = fonts[0].name() }
+        c.cover = stacked(fonts, win.px(51.0, scale).to_u32())
+        if job.selected > 0 && job.selected <= job.key.fonts { c.list(shared_store(fonts) ?? { return c }, []) }
+        return c
+    }
+    if job.key.side == .Preview && job.selected == 0 { c.document = .Message(38245); return c }
+    if job.key.side == .Details && job.selected > 1 {
+        c.title = explorer_text("MultiSelectSelectedItemCountText").replace("%1", win.Numbers.load().whole(job.selected))
+        return c
+    }
+    let item = Source.resolve(job.source.clone()) ?? { return c }
+    // Home still knows files that are gone.
+    if job.home && job.selected > 0 && (try Item.parse(item.parsing_name())) is .Ok(found) { item = found }
+    if job.key.side == .Preview { c.preview(move item); return c }
+    let folder = (item.attributes(0x20000000) ?? 0) != 0
+    // Of a deleted file this is where it was.
+    c.title = item.name()
+    if c.summary {
+        let template = explorer_text(if job.count == 1 { "SingleLocItemCountText" } else { "MultiLocItemCountText" })
+        c.title = template.replace("%1", c.title).replace("%2", win.Numbers.load().whole(job.count))
+        // The intermediate folder thumbnail cache can lose all alpha on a warm read.
+        if !job.search { c.cover = item.image(512, .Cover) }
+        return c
+    }
+    if !folder {
+        c.badge = item.image(win.px(28.0, scale).to_u32(), .Icon)
+        if job.extensions {
+            let path = item.path()
+            if path != "" && !item.deleted() { c.title = win.file_name(path) }
+        }
+        c.cover = item.image(win.px(512.0, scale).to_u32(), .Preview)
+        c.photo = c.cover.is_some()
+    }
+    if !c.photo { c.cover = item.image(512, .Cover) }
+    c.list(item.store() ?? { return c }, ["System.ItemTypeText", "System.Size", "System.ItemFolderPathDisplay", "System.DateModified"])
+    c
+}
+
+/// The type of the item in `store` says which properties follow the ones given.
+priv fn Card.list(mut c: Card, store: u64, move names: Vec<str>) needs { Props, Shell, win.Sys, win.Ordinals } {
+    defer release(store)
+    if (try Property.named("System.PropList.PreviewDetails")) is .Ok(list) {
+        // Windows leaves out this one.
+        for name in property_list(list.text(store, false)) { if name != "System.DateCreated" && !names.contains(name) { names.push(name.clone()) } }
+    }
+    for name in names {
+        let column = Property.named(name) ?? { continue }
+        let value = column.text(store, false)
+        if value != "" { c.facts.push((column.title, value)) }
+    }
+}
+
+const COVER: u32 = 0x30000010
+priv const BADGE: u32 = COVER + 1
+priv const STACK: u32 = COVER + 2
+priv const TITLE_LINE: f32 = 21.28
+
+struct InspectorStyle {
+    thumbnail: str
+    badge: str
+    notice: str
+    share: str
+    properties: str
+    icon: pane.Symbol
+}
+
+priv fn InspectorStyle.load(mut p: pane.Pane<Spot>, t: fluent.Theme, texts: Texts) -> InspectorStyle needs { win.Sys } {
+    let stack = win.Sys.load_image(texts.images.module, 148, 1, 256, 256, 0)
+    if stack != 0 {
+        defer { let _ = win.Sys.destroy_icon(stack) }
+        if win.icon_pixels(stack) is .Some(image) { p.keep(STACK, move image) }
+    }
+    InspectorStyle {
+        thumbnail: explorer_text("DetailsPaneCurrentSelectionThumbnail")
+        badge: explorer_text("DetailsPaneCurrentSelectionIcon")
+        notice: explorer_text("NullMultiSelectMessageText")
+        share: win.system_text("Windows.UI.Xaml.dll", 5533)
+        properties: texts.shell.text(33555)
+        icon: symbol("windows.properties", t.dark)
+    }
+}
+
+@derive(Copy)
+struct CardBounds { height: f32, share: f32 = 0.0, properties: f32 = 0.0 }
+
+fn CardBounds.first(b: CardBounds) -> Spot {
+    if b.share > 0.0 { .Inspect(.Share) } else if b.properties > 0.0 { .Inspect(.Properties) } else { .Inspector }
+}
+
+struct Inspector {
+    width: f32 = 299.0
+    start: f32 = 0.0
+    view: f32 = 0.0
+    bounds: CardBounds = CardBounds { height: 0.0 }
+    scroll: fluent.Scroll = fluent.Scroll {}
+    style: Option<InspectorStyle> = .None
+    reader: Reader = Reader {}
+    frame: win.Rect = win.NO_RECT
+    requested: Option<InspectKey> = .None
+    card: Option<Card> = .None
+}
+
+fn Inspector.room(mut d: Inspector, free: f32, side: Command = .Details) -> f32 {
+    if side == .Details { d.width = std.num.max(299.0, d.width) }
+    if free < std.num.min(d.width, 299.0) + 208.0 { return 0.0 }
+    std.num.min(d.width + 3.0, free - 205.0)
+}
+
+fn Inspector.reveal(mut d: Inspector, command: Command) {
+    let top = if command == .Share { d.bounds.share } else { d.bounds.properties }
+    d.scroll.show(top - 20.0, 69.0, d.view, d.bounds.height)
+}
+
+fn Inspector.accept(mut d: Inspector, move c: Card, mut p: pane.Pane<Spot>) {
+    if d.requested != .Some(c.key) { return }
+    let _ = p.take(COVER)
+    let _ = p.take(BADGE)
+    if c.cover.take() is .Some(image) { p.keep(COVER, move image) }
+    if c.badge.take() is .Some(image) { p.keep(BADGE, move image) }
+    d.card = .Some(move c)
+}
+
+fn Inspector.hide(mut d: Inspector, mut p: pane.Pane<Spot>) {
+    d.frame = win.NO_RECT
+    if d.requested.is_none() { return }
+    d.requested = .None
+    d.card = .None
+    let _ = p.take(COVER)
+    let _ = p.take(BADGE)
+}
+
+fn Inspector.request(mut d: Inspector, page: Folder, key: InspectKey, extensions: bool, worker: win.Worker<LabelRequest, Labels>) -> bool {
+    if d.requested == .Some(key) { return d.card.is_some() }
+    // Let an in-flight lookup finish before queuing the latest selection.
+    if d.card.is_none() && d.requested is .Some(prior) && prior.generation == key.generation { return false }
+    let selected = page.rows.selection.count
+    let count = if page.home is .Some(home) { home.count } else { page.rows.order.len() }
+    let source = if selected == 1 || selected > 1 && key.side == .Preview {
+        let row = page.rows.selection.preview() ?? { return false }
+        page.listing.source(page.rows.order[row]) ?? { return false }
+    } else { Source.Shell(page.listing.folder.clone()) }
+    let fonts: Vec<Source> = []
+    if key.fonts > 0 {
+        for row in page.rows.selection.rows() { if (try page.listing.source(page.rows.order[row])) is .Ok(font) { fonts.push(font) } }
+        if selected == 0 { fonts.push(source.clone()) }
+        if selected > key.fonts { fonts.truncate(7) }
+    }
+    let job = Inspection { source, fonts, count, selected, home: page.home.is_some(), search: page.search.is_some(), key, extensions }
+    if worker.ask(.Inspect(move job)) {
+        d.requested = .Some(key)
+        d.card = .None
+        d.scroll = fluent.Scroll {}
+    }
+    false
+}
+
+priv fn inspector_button(mut p: pane.Pane<Spot>, t: fluent.Theme, command: Command, text: str, icon: pane.Symbol, y: f32) needs { pane.Ink } {
+    let width = std.f32.ceil(p.width(text, fluent.CAPTION))
+    let at = pane.rect(21.0, y, 48.0 + width, 29.0)
+    let lit = p.spot(at, .Inspect(command), false)
+    let label = pane.rect(57.0, y + 6.0, width, 16.0)
+    if p.reading {
+        let control = win.Control { role: .Button, class_name: "Button", automation_id: if command == .Share { "shareButton" } else { "" }, name: text.clone() }
+        if p.place(.Inspect(command)).is_none() {
+            p.element(at, move control, .Some(.Inspect(command)), true)
+        } else {
+            let button = p.node(at, move control, 0, .Some(.Inspect(command)))
+            let _ = p.node(pane.rect(33.0, y + 6.0, 16.0, 16.0), win.Control { role: .Image, class_name: "Image" }, button)
+            let _ = p.node(label, win.Control { role: .Text, class_name: "TextBlock", name: text.clone() }, button)
+        }
+    }
+    t.control(mut p, at, lit)
+    icon.draw(mut p, 33.0, y + 6.0, if lit.down { 160 } else { 255 })
+    p.text(text, fluent.CAPTION, t.text_of(lit), label)
+    t.stop(mut p, at, .Inspect(command))
+}
+
+priv fn detail_text(mut p: pane.Pane<Spot>, at: pane.Rect, text: str) {
+    if p.reading { p.element(at, win.Control { role: .Text, class_name: "TextBlock", name: text.clone() }) }
+}
+
+priv fn detail_cell(mut p: pane.Pane<Spot>, t: fluent.Theme, at: pane.Rect, id: Spot, text: str, align: pane.Align) needs { pane.Ink } {
+    detail_text(mut p, at, text)
+    p.text(text, fluent.CAPTION, t.text_secondary(), at, align)
+    let _ = p.spot(at, id, false)
+    if p.explains(id) is .Some(near) { t.tip(mut p, id, near, .Above, text) }
+}
+
+priv fn Card.banner(c: Card, mut p: pane.Pane<Spot>, t: fluent.Theme, style: InspectorStyle, w: f32) {
+    p.fill(pane.rect(0.0, 0.0, w, 220.0), t.pick(0xFFF9F9F9, 0xFF222222))
+    let id = if c.summary && p.kept(COVER).is_none() { STACK } else { COVER }
+    let .Some(image) = p.kept(id) else { return }
+    let scale = if c.photo { std.num.min(w / image.w.to_f32(), 220.0 / image.h.to_f32()) } else { 96.0 / image.w.to_f32() }
+    let (width, height) = (image.w.to_f32() * scale, image.h.to_f32() * scale)
+    let at = pane.rect((w - width) / 2.0, (220.0 - height) / 2.0, width, height)
+    if p.reading { p.element(at, win.Control { role: .Image, class_name: "Image", automation_id: if c.photo { "Image" } else { "Icon" }, name: style.thumbnail.clone() }) }
+    p.image(id, pane.Rect { x: std.f32.round(at.x), y: std.f32.round(at.y), ..at })
+}
+
+priv fn Card.draw(c: Card, mut p: pane.Pane<Spot>, t: fluent.Theme, style: InspectorStyle, commands: Commands, w: f32) -> CardBounds needs { pane.Ink } {
+    c.banner(mut p, t, style, w)
+    let badge = p.kept(BADGE).is_some()
+    let width = w - 42.0
+    let x = if badge { 62.0f32 } else { 21.0 }
+    let title = pane.Font { size: 16.0, ..fluent.BODY_STRONG }
+    let lines = p.lines(c.title, title, w - x - 21.0, std.u64.MAX)
+    let h = std.num.max(if badge { 28.0f32 } else { 24.0 }, 2.0 + std.f32.ceil(TITLE_LINE * lines.len().to_f32()))
+    if badge {
+        let at = pane.rect(21.0, 244.0 + std.f32.floor((h - 28.0) / 2.0), 28.0, 28.0)
+        if p.reading { p.element(at, win.Control { role: .Image, class_name: "Image", name: style.badge.clone() }) }
+        p.image(BADGE, at)
+    }
+    detail_text(mut p, pane.rect(x, 244.0, w - x - 21.0, h), c.title)
+    for i in 0..lines.len() {
+        let start = x - std.num.max(p.letters.lead(lines[i], title), 0.0)
+        p.text(lines[i], title, t.text(), pane.rect(start, 247.0 + std.f32.round(TITLE_LINE * i.to_f32()), w - start - 21.0, 21.0), .Left, true)
+    }
+    let y = 244.0 + h + 16.0
+    if c.summary {
+        let message = p.lines(style.notice, fluent.BODY, width - 54.0, 12)
+        let height = 26.0 + std.f32.ceil(message.len().to_f32() * fluent.BODY_LINE)
+        p.ring(pane.rect(21.0, y, width, height), 4.0, t.pick(0x0F000000, 0x12FFFFFF))
+        p.text("\u{F167}", fluent.glyphs(16.0), t.text_secondary(), pane.rect(34.0, y + (height - 16.0) / 2.0, 16.0, 16.0))
+        detail_text(mut p, pane.rect(62.0, y + 13.0, width - 54.0, height - 26.0), style.notice)
+        for i in 0..message.len() { p.text(message[i], fluent.BODY, t.text(), pane.rect(62.0, y + 13.5 + fluent.BODY_LINE * i.to_f32(), width - 54.0, 20.0)) }
+        return CardBounds { height: y + height + 24.0 }
+    }
+    let share = if commands.share { y } else { 0.0 }
+    if commands.share {
+        for b in commands.actions {
+            if b.command == .Share { inspector_button(mut p, t, .Share, style.share, b.icon, y); break }
+        }
+        y += 61.0
+    }
+    let heading = pane.rect(21.0, y, width, 16.0)
+    if p.reading {
+        let group = pane.Rect { h: 70.0 + 22.0 * c.facts.len().to_f32(), ..heading }
+        if p.marks(.Inspect(.Properties)) { group.x -= 3.0; group.w += 3.0; group.h += 3.0 }
+        p.element(group, win.Control { role: .Group, class_name: "NamedContainerAutomationPeer", automation_id: "DetailsViewProperties", name: commands.details.label.clone() })
+        detail_text(mut p, heading, commands.details.label)
+    }
+    p.text(commands.details.label, pane.Font { size: 12.0, ..fluent.BODY_STRONG }, t.text(), heading)
+    y += 28.0
+    let label = std.f32.round(width / 3.0)
+    for i in 0..c.facts.len() {
+        let (name, value) = c.facts[i]
+        let right = std.num.min(std.f32.ceil(p.width(value, fluent.CAPTION)), width - label - 4.0)
+        detail_cell(mut p, t, pane.rect(21.0, y, label, 20.0), .Fact(i, false), name, .Left)
+        detail_cell(mut p, t, pane.rect(w - 21.0 - right, y, right, 20.0), .Fact(i, true), value, .Right)
+        y += 22.0
+    }
+    inspector_button(mut p, t, .Properties, style.properties, style.icon, y + 13.0)
+    CardBounds { height: y + 58.0, share, properties: y + 13.0 }
+}
+
+fn Inspector.draw(mut d: Inspector, mut p: pane.Pane<Spot>, t: fluent.Theme, at: pane.Rect, page: Folder, commands: Commands, texts: Texts, extensions: bool, worker: win.Worker<LabelRequest, Labels>) needs { pane.Ink } {
+    if at.w <= 0.0 { d.hide(mut p); return }
+    let split = pane.rect(at.x - 3.0, at.y, 3.0, at.h)
+    let _ = p.spot(split, .SideSplit, false)
+    p.fill(split, t.pick(0xFFFFFFFF, 0xFF202020))
+    p.fill(pane.rect(at.x - 2.0, at.y, 1.0, at.h), t.pick(0xFFF7F7F7, 0xFF2B2B2B))
+    d.frame = win.NO_RECT
+    if commands.side == .Preview { p.fill(at, t.pick(0xFFFFFFFF, 0xFF202020)) }
+    let key = InspectKey { revision: commands.revision, generation: worker.generation.load(.Acquire), scale: p.scale, side: commands.side }
+    if !d.request(page, key, extensions, worker) { return }
+    if commands.side == .Preview { d.reading(mut p, t, at, texts.shell); return }
+    let .Some(card) = d.card else { return }
+    let style = d.style.take() ?? InspectorStyle.load(mut p, t, texts)
+    d.view = at.h
+    let position = d.scroll.place(win.now())
+    if position != d.scroll.to { p.moves = true }
+    let y = std.f32.round(position)
+    let bounds = CardBounds { height: 0.0 }
+    let _ = p.spot(at, .Inspector, false)
+    p.wheel(at, .Inspector)
+    if p.reading {
+        p.element(at, win.Control { role: .Pane, class_name: "DetailsPaneHwndHostClass", name: texts.shell.text(38227) })
+        p.element(at, win.Control { role: .Pane, class_name: "Microsoft.UI.Content.DesktopChildSiteBridge" })
+        p.element(at, win.Control { role: .Pane, class_name: "InputSiteWindowClass" }, .Some(.Inspector))
+        p.element(at, win.Control { role: .Group, class_name: "NamedContainerAutomationPeer", automation_id: "DetailsViewControlRootGrid", name: card.title.clone() })
+        p.element(at, win.Control { role: .Pane, class_name: "ScrollViewer" })
+    }
+    p.within(at, { mut p =>
+        p.shift(at.x, at.y - y, { mut p => bounds = card.draw(mut p, t, style, commands, at.w) })
+        if bounds.height > at.h { t.scroll_bar(mut p, at.within(1.0), bounds.height - 2.0, position, { part => .InspectBar(part) }, .Right, .Long, true) }
+    })
+    d.bounds = bounds
+    if d.scroll.to > std.num.max(0.0, bounds.height - at.h) { d.scroll.jump(d.scroll.to, at.h, bounds.height); p.stale = true }
+    d.style = .Some(move style)
+}
+
+fn State.inspector_touch(mut s: State, t: pane.Touch<Spot>, mut p: pane.Pane<Spot>, hwnd: u64) -> bool needs { Shell, Ops, Verbs, win.Sys, win.Ordinals } {
+    match (t.id, t.kind) {
+        (.SideSplit, .Press) | (.SideSplit, .Twice) => s.inspector.start = s.inspector.room(p.w - s.table.body.x, s.commands.side) - 3.0
+        (.SideSplit, .Drag { dx, .. }) => {
+            let least = if s.commands.side == .Details { 299.0f32 } else { 274.0 }
+            s.inspector.width = std.num.clamp(s.inspector.start - dx, least, std.num.max(least, p.w - s.table.body.x - 208.0))
+        }
+        (.SideSplit, .Click) | (.SideSplit, .Drop) if s.inspector.start != s.inspector.width => s.save_pane(.Inspector, hwnd)
+        (.Inspector, .Wheel { .. }) | (.InspectBar(_), _) => {
+            let part: fluent.BarPart = if t.id is .InspectBar(b) { b } else { .Thumb }
+            s.inspector.scroll.touch(part, t.kind, s.inspector.view, s.inspector.bounds.height, win.now())
+        }
+        (.Inspector, .Click) | (.Fact(_, _), .Click) => s.focus_at(s.inspector.bounds.first(), mut p)
+        (.Inspect(command), .Click) => {
+            s.focus_at(.Inspect(command), mut p)
+            s.command(command, hwnd)
+        }
+        _ => return false
+    }
+    true
+}
+
+test "moving through the Details buttons leaves room around the focus ring" {
+    let d = Inspector { view: 319.0, bounds: CardBounds { height: 523.0, share: 288.0, properties: 478.0 } }
+    d.reveal(.Share)
+    assert d.scroll.to == 18.0
+    d.reveal(.Properties)
+    assert d.scroll.to == 204.0
+    d.reveal(.Share)
+    assert d.scroll.to == 204.0
+    d.view = 159.0
+    d.reveal(.Properties)
+    assert d.scroll.to == 364.0
+    d.reveal(.Share)
+    assert d.scroll.to == 268.0
+}
+
+test "the side pane yields space to the file list and comes back at the chosen width" {
+    let d = Inspector { width: 484.0 }
+    assert d.room(506.0) == 0.0
+    assert d.room(507.0) == 302.0
+    assert d.room(580.0) == 375.0
+    assert d.room(938.0) == 487.0
+    d.width = 274.0
+    assert d.room(481.0, .Preview) == 0.0
+    assert d.room(482.0, .Preview) == 277.0
+    assert d.room(938.0, .Details) == 302.0
+    assert d.room(938.0, .Preview) == 302.0
+}

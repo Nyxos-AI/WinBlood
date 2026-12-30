@@ -1,0 +1,86 @@
+/// Selects what was pasted or dropped into the open folder as soon as the list shows it. The shell copies on its own and tells nobody what it has made.
+namespace explorer
+
+/// The names on the way, and the items that a notice has told of.
+struct Arrivals { names: Vec<str>, known: win.Names, found: Vec<Item> = [], begun: bool = false }
+
+/// An IShellItemArray of what an IDataObject holds. It outlives the program that the files come from.
+fn dropped_items(data: u64) -> u64 needs { Ops } {
+    let array: u64 = 0
+    let _ = Ops.array_of(data, [0x456F1F85B63EA76D, 0x8B85FA9E15489CA1], mut array)
+    array
+}
+
+fn Arrivals.of(array: u64) -> Option<Arrivals> needs { win.Sys, win.Ordinals } {
+    if array == 0 { return .None }
+    let items = win.Object { at: array }
+    defer items.release()
+    let a = Arrivals { names: [], known: win.Names.new() }
+    let count: u64 = 0
+    let _ = items.get(7, mut count)
+    for i in 0..count & 0xFFFFFFFF {
+        let at: u64 = 0
+        let text: u64 = 0
+        if items.ask(8, i, mut at) != 0 { continue }
+        let item = win.Object { at }
+        defer item.release()
+        if item.ask(5, 0x80018001, mut text) != 0 { continue }
+        let name = shell_string(text)
+        a.known.insert(name.lower())
+        a.known.insert(name[0..win.extension_start(name)].lower())
+        a.names.push(move name)
+    }
+    .Some(move a)
+}
+
+fn Tab.await_clipboard(mut tab: Tab) needs { Ops, win.Sys, win.Ordinals } {
+    let data: u64 = 0
+    if Ops.clipboard(mut data) != 0 || data == 0 { return }
+    defer release(data)
+    tab.arrivals = Arrivals.of(dropped_items(data))
+}
+
+/// Copies beside the original get an ending such as " - Copy (2)".
+priv fn Arrivals.expects(a: Arrivals, name: str) -> bool {
+    let rest = name.lower()
+    while !a.known.contains(rest) {
+        let end = std.num.max((try rest.rfind(" - ")).ok() ?? 0, (try rest.rfind(" (")).ok() ?? 0)
+        if end == 0 { return false }
+        rest = rest[0..end].clone()
+    }
+    true
+}
+
+fn Tab.hear(mut tab: Tab, change: Change) needs { Shell, win.Sys } {
+    let .Some(a) = tab.arrivals.take() else { return }
+    if change is .Added(item) | .Updated(item) | .Renamed { after: item, .. } && a.expects(item.name(0x80018001)) { a.found.push(item.clone()) }
+    tab.arrivals = .Some(move a)
+}
+
+/// Too many notices at once: every name may have arrived.
+fn Tab.hear_all(mut tab: Tab) needs { Shell, win.Sys } {
+    let .Some(a) = tab.arrivals.take() else { return }
+    let folder = tab.current().folder.path()
+    a.found = [move item for name in a.names if (try Item.parse("$folder\\$name")) is .Ok(item)]
+    tab.arrivals = .Some(move a)
+}
+
+fn State.select_arrivals(mut s: State) needs { Shell, Ops, Verbs, Categories, win.Sys, win.Ordinals } {
+    let i = s.tabs.active
+    let .Some(a) = s.tabs.tabs[i].arrivals.take() else { return }
+    let .Some(page) = s.tabs.tabs[i].page.take() else { return }
+    let later = !s.tabs.tabs[i].changes.is_empty()
+    let any = false
+    let found = std.mem.replace(mut a.found, [])
+    for item in move found {
+        if page.rows.index(page.listing, item, s.options) is .Some(at) {
+            page.rows.selection.pick(at, if a.begun { .Add } else { .Only })
+            a.begun = true
+            any = true
+            s.table.seek = .Some(at)
+        } else if later { a.found.push(move item) }
+    }
+    s.tabs.tabs[i].page = .Some(move page)
+    s.tabs.tabs[i].arrivals = .Some(move a)
+    if any { s.commands.selection(s.tabs.tabs[i]) }
+}

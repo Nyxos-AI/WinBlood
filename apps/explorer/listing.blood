@@ -1,0 +1,328 @@
+/// Keep file system rows compact. Resolve only the items that need a shell command.
+namespace explorer
+
+/// A known folder like Downloads is in its place on the drive and once more right below the desktop.
+/// Paths lead to the first one, Windows' shortcuts to the second.
+@derive(bind.Pack)
+enum Source { Path(str), Known(str), Shell(Item) }
+
+fn Source.place(source: Source) -> str needs { Shell, win.Sys } {
+    match source { .Path(path) | .Known(path) => path.clone(), .Shell(item) => item.parsing_name() }
+}
+
+/// The folder above in the file system.
+fn Source.above(source: Source) -> Option<Item> needs { Shell, win.Sys, win.Ordinals } {
+    let up = (try Source.resolve(source.clone())).ok()?.parent()?
+    if up.path() == "" { .None } else { .Some(up) }
+}
+
+fn Source.resolve(move source: Source) -> Item needs { Shell, win.Sys, win.Ordinals } fails { Problem } {
+    match move source {
+        .Path(path) => Item.at(path)?,
+        .Known(path) => Item.parse(path)?,
+        .Shell(item) => item,
+    }
+}
+
+/// Remembers the folder of the last file: from This PC the way to each file would take ten times as long.
+struct Finder { place: str = "", known: bool = false, folder: Item = Item { id: [] } }
+
+fn Finder.find(mut f: Finder, move source: Source) -> Item needs { Shell, win.Sys, win.Ordinals } fails { Problem } {
+    if source is .Path(path) | .Known(path) && std.bytes.rfind_byte(path, '\\') is .Some(i) && i > 2 && i + 1 < path.len() {
+        let (place, name) = (path[..i].clone(), path[i + 1..].clone())
+        let known = source is .Known(_)
+        if f.known != known || f.place != place {
+            f.folder = Source.resolve(if known { .Known(place.clone()) } else { .Path(place.clone()) })?
+            f.known = known
+            f.place = move place
+        }
+        return f.folder.below(name)?
+    }
+    Source.resolve(move source)?
+}
+
+enum Contents {
+    Files { path: str, data: Directory }
+    Hits(Vec<FileMatch>)
+    Shell(Vec<Item>)
+}
+
+/// Like a directory entry, but with its own parent and search rank.
+struct FileMatch { path: str, file: Entry, rank: u32 }
+
+/// The class of folders whose content is what the drive holds. Fonts has another one.
+priv const FILE_SYSTEM: [u64; 2] = [0x11CE65B9F3364BA0, 0x37E84A00AA00BAA9]
+
+/// Members have no file-system path. Extract All always acts on the enclosing archive.
+struct Archive { file: Item, zip: bool, nested: bool }
+
+fn Item.archive(item: Item) -> Option<Archive> needs { Shell, win.Sys } {
+    let file = item.clone()
+    let nested = false
+    while file.id.len() > 2 {
+        let path = file.path()
+        if path != "" {
+            let extension = win.extension(path)
+            if FileTools.of(extension) != .Archive { return .None }
+            return .Some(Archive { file, zip: extension.eq_ignore_ascii_case(".zip"), nested })
+        }
+        file = file.parent() ?? { return .None }
+        nested = true
+    }
+    .None
+}
+
+struct Listing {
+    folder: Item
+    archive: Option<Archive> = .None
+    indexed: bool = false
+    contents: Contents
+    /// Visible entries in ascending name order, also used to break ties in other columns.
+    names: Vec<u64>
+}
+
+/// `known` are the items of a folder that takes long to tell them.
+fn Listing.read(move folder: Item, o: Options, move known: Option<Vec<Item>> = .None) -> Listing needs { std.tasks.Tasks, Files, Shell, Props, win.Sys, win.Ordinals } fails { Problem } {
+    let path = folder.path()
+    // Desktop has a path, but includes virtual items. A ZIP has a path, but is a file.
+    if folder.id.len() > 2 && path != "" {
+        let attributes = win.Sys.attributes(win.wide(path))
+        if attributes != std.u32.MAX && attributes & 16 != 0 && (attributes & 5 == 0 || folder.class()? == FILE_SYSTEM) {
+            let (data, names) = directory(path, o)?
+            return Listing { folder, contents: .Files { path, data }, names }
+        }
+    }
+    if folder.parsing_name() == GALLERY {
+        // The Pictures library with its last location removed reports ERROR_EMPTY.
+        let items: Vec<Item> = []
+        let found = try folder.each_child(o, .All, { move item => items.push(move item); true })
+        if found is .Err(e) && e.code != 4306 { fail e }
+        // Gallery has its own date order. Comparing every pair by name can open the property handlers.
+        let names = [i for i in 0..items.len()]
+        return Listing { folder, contents: .Shell(items), names }
+    }
+    let items = known ?? folder.children(o)?
+    let names = folder.rank(items, Sort {})?
+    let archive = folder.archive()
+    Listing { folder, contents: .Shell(items), names, archive }
+}
+
+/// Windows takes 65 ms for its first answer, and claims folders for every drive, archive and library.
+fn Listing.has_folders(l: Listing, kind: FolderKind) -> bool needs { Shell, win.Sys, win.Ordinals } {
+    match l.contents {
+        .Hits(hits) => return hits.any({ h => h.file.folder() })
+        .Files { path, data } => {
+            if data.entries.any({ e => e.folder() }) { return true }
+            if path.len() == 3 { return false }
+        }
+        .Shell(items) => if l.archive.is_some() || kind == .Library { return items.any({ i => (i.attributes(0x20000000) ?? 0) != 0 }) }
+    }
+    (l.folder.attributes(0x80000000) ?? 0) & 0x80000000 != 0
+}
+
+fn Listing.source(l: Listing, i: u64) -> Source fails { Problem } {
+    match l.contents {
+        .Hits(hits) => .Path(hits[i].path.clone()),
+        .Files { path, data } => if l.folder.on_drive() { .Path(data.path(path, i)?) } else { .Known(data.path(path, i)?) },
+        .Shell(items) => .Shell(items[i].clone()),
+    }
+}
+
+fn Listing.items(l: Listing, rows: [u64]) -> Vec<Item> needs { Shell, win.Sys, win.Ordinals } fails { Problem } {
+    if rows.len > 100 && l.contents is .Files { path, data } { return data.items(path, l.folder, rows)? }
+    let items: Vec<Item> = Vec.with_capacity(rows.len)
+    let finder = Finder {}
+    for i in rows { items.push(finder.find(l.source(i)?)?) }
+    items
+}
+
+/// An IFileSystemBindData around a WIN32_FIND_DATAW.
+@c_fn("listing_source")
+pub fn listing_source(found: u64) -> u64 {
+    provide { std.Unsafe } { provide { win.Sys, Shell } {
+        let source = win.handler([0x11D24D8B01E18D10, 0x6793050860005D85], found, [Shell.ignore().raw(), Shell.found().raw()], 0, false) ?? { return 0 }
+        source.at
+    } }
+}
+
+@c_fn("listing_ignore")
+pub fn listing_ignore(_at: u64, _found: u64) -> u32 { 0 }
+
+@c_fn("listing_found")
+pub fn listing_found(at: u64, out: std.ffi.MutPtr<[u16; 296]>) -> u32 {
+    provide { std.Unsafe } { out.write(std.ffi.Ptr.from_raw<[u16; 296]>(win.context(at)).read()) }
+    0
+}
+
+/// A bind context with a WIN32_FIND_DATAW, for which the shell doesn't look at the drive. That must stay in its place.
+fn bind_found(found: [u16]) -> u64 needs { Shell, win.Sys, win.Ordinals } fails { Problem } {
+    let source = Shell.source(win.Sys.address(found, 0, 0))
+    if source == 0 { fail Problem { code: 14 } }
+    defer release(source)
+    let context = 0u64
+    check(Shell.context(0, mut context))?
+    errdefer release(context)
+    check(Shell.register(method(context, 9), context, win.wide("File System Bind Data"), source))?
+    context
+}
+
+/// Tells the shell what the folder said about each file, or it would look for every one on the drive again.
+priv fn Directory.items(d: Directory, path: str, folder: Item, rows: [u64]) -> Vec<Item> needs { Shell, win.Sys, win.Ordinals } fails { Problem } {
+    let base = folder.folder()?
+    defer release(base)
+    let found: Vec<u16> = Vec.filled(296, 0u16)
+    defer win.keep(found)
+    let context = bind_found(found)?
+    defer release(context)
+    let items: Vec<Item> = Vec.with_capacity(rows.len)
+    for i in rows {
+        let _ = d.path(path, i)?
+        let e = d.entries[i]
+        let name = d.units(i)
+        for (at, value) in [(0u64, e.attributes.to_u64()), (2, e.created), (6, e.accessed), (10, e.modified), (14, e.bytes >> 32 | e.bytes << 32)] {
+            for k in 0..4u64 { found[at + k] = (value >> 16 * k & 0xFFFF).to_u16() }
+        }
+        for k in 0..name.len { found[22 + k] = name[k] }
+        found[22 + name.len] = 0
+        // A link and a folder with a look of its own say more on the drive.
+        let known = e.attributes & 0x400 == 0 && !e.localizable()
+        items.push(folder.inside(base, d.name(i), if known { context } else { 0 })?)
+    }
+    items
+}
+
+fn Listing.details(l: Listing, i: u64, columns: [Property], details: bool = true) -> Vec<str> needs { Props, Shell, win.Sys, win.Ordinals } fails { Problem } {
+    match l.contents {
+        .Hits(hits) => hits[i].file.details(win.file_name(hits[i].path), hits[i].path, columns, CellFormat { details })?,
+        .Files { path, data } => data.entries[i].details(data.name(i), data.path(path, i)?, columns, CellFormat { details })?,
+        .Shell(items) => items[i].details(columns, details)?,
+    }
+}
+
+/// Filter values are captions. A new file type can change the numeric category of every other type.
+struct Filter {
+    by: str
+    checked: Vec<str>
+}
+
+struct Folder {
+    listing: Listing
+    rows: Rows
+    layout: Layout = Layout {}
+    columns: Vec<Property> = []
+    groups: Vec<Group> = []
+    /// A folder can override the file type's Content property list.
+    content: str = ""
+    home: Option<Home> = .None
+    gallery: Option<Gallery> = .None
+    search: Option<MatchQuery> = .None
+    warning: Option<IndexBar> = .None
+    /// The clipboard's stamp for the files with the mark CUT.
+    cut: u32 = 0
+}
+
+/// Not a file attribute of Windows. It lasts until the folder is read again, as long as Windows shows what waits to be moved.
+priv const CUT: u32 = 0x80000000
+
+fn Contents.entry(c: Contents, i: u64) -> Option<Entry> {
+    match c {
+        .Hits(hits) => .Some(hits[i].file)
+        .Files { data, .. } => .Some(data.entries[i])
+        .Shell(_) => .None
+    }
+}
+
+/// Whether the icon of an item is half transparent.
+fn Folder.faint(page: Folder, i: u64) -> bool needs { win.Sys } {
+    let .Some(file) = page.listing.contents.entry(i) else { return false }
+    let attributes = file.attributes
+    attributes & 2 != 0 || attributes & CUT != 0 && page.cut == win.Sys.clipboard_stamp()
+}
+
+fn Folder.mark_cut(mut page: Folder) needs { win.Sys } {
+    match std.mem.replace(mut page.listing.contents, .Shell([])) {
+        .Files { path, data } => {
+            for e in mut data.entries { e.attributes &= 0x7FFFFFFF }
+            for i in page.rows.selected() { data.entries[i].attributes |= CUT }
+            page.listing.contents = .Files { path, data }
+        }
+        .Hits(hits) => {
+            for h in mut hits { h.file.attributes &= 0x7FFFFFFF }
+            for i in page.rows.selected() { hits[i].file.attributes |= CUT }
+            page.listing.contents = .Hits(hits)
+        }
+        .Shell(items) => page.listing.contents = .Shell(items)
+    }
+    page.cut = win.Sys.clipboard_stamp()
+}
+
+fn Folder.read(move source: Source, o: Options, filters: [Filter], move known: Option<Vec<Item>> = .None) -> Folder needs { Images, std.tasks.Tasks, Files, Shell, Props, Views, Categories, Verbs, Sharing, index.Shell, win.Sys, win.Ordinals } fails { Problem } {
+    let l = Listing.read(Source.resolve(move source)?, o, move known)?
+    if l.contents is .Shell(items) && l.folder.parsing_name() == GALLERY {
+        let gallery = Gallery.read(items)?
+        let rows = gallery.rows(l.names)
+        let layout = l.folder.layout()
+        if !layout.view.icons() && layout.view != .Small { layout.choose(.Medium) }
+        return Folder { listing: l, rows, layout, gallery: .Some(gallery) }
+    }
+    if l.contents is .Shell(_) {
+        let name = l.folder.parsing_name()
+        if name == HOME || name == QUICK_ACCESS {
+            let classic = name == QUICK_ACCESS
+            let layout = l.folder.layout(.Tiles)
+            let home = l.home(classic)?
+            let rows = home.rows(HomeView {})
+            if classic && layout.view != .Tiles {
+                if layout.columns.is_empty() {
+                    for (field, width) in [("System.ItemNameDisplay", 272u32), ("System.DateModified", 144), ("System.ItemTypeText", 120), ("System.Size", 80)] {
+                        layout.columns.push(Field { name: field.clone(), width })
+                    }
+                }
+                let columns = layout.properties()
+                let (order, _) = l.restrict(move rows.order, .None, filters)?
+                let groups = home.access_groups(order)
+                // Quick access shows just the type, in the upper right slot.
+                return Folder { listing: l, rows: Rows.new(move order), layout, columns, groups, content: "prop:;;;System.ItemTypeText" }
+            }
+            if layout.view != .Content { layout.choose(.Tiles) }
+            if classic { rows.selection.pick(0, .Focus) }
+            return Folder { listing: l, rows, layout, home: .Some(home) }
+        }
+    }
+    let layout = l.layout()?
+    Folder.arrange(move l, move layout, filters)?
+}
+
+fn Folder.arrange(move listing: Listing, move layout: Layout, filters: [Filter]) -> Folder needs { Files, Shell, Props, Categories, Verbs, win.Sys, win.Ordinals } fails { Problem } {
+    let order = listing.ordered(layout.sort) ?? {
+        layout.sort = Sort {}
+        listing.names.clone()
+    }
+    let (order, groups) = listing.restrict(move order, layout.group, filters)?
+    let columns = listing.properties(mut layout)
+    Folder { listing, layout, columns, rows: Rows.new(move order), groups }
+}
+
+fn Listing.restrict(listing: Listing, move order: Vec<u64>, grouping: Option<Sort>, filters: [Filter]) -> (Vec<u64>, Vec<Group>) needs { Shell, Props, Categories, Verbs, win.Sys, win.Ordinals } fails { Problem } {
+    for filter in filters {
+        if filter.checked.is_empty() { continue }
+        let choices = listing.groups(Property.named(filter.by)?)
+        let chosen = [i for i in 0..choices.labels.len() if filter.checked.contains(choices.labels[i])]
+        if chosen.is_empty() { order.clear(); break }
+        order = choices.filter(order, chosen)
+    }
+    let groups: Vec<Group> = []
+    if grouping is .Some(sort) && (try Property.named(sort.by)) is .Ok(column) {
+        groups = listing.groups(column).split(order, sort.down)
+        order.clear()
+        for group in groups { order.append_copy(group.rows) }
+    }
+    (move order, move groups)
+}
+
+/// The Home item owns the pin and removal verbs. Opening it goes to the file it represents.
+fn Folder.target(page: Folder, index: u64) -> Source needs { Shell, win.Sys } fails { Problem } {
+    let raw = page.rows.order[index]
+    if page.home.is_some() && page.listing.contents is .Shell(items) { return .Known(items[raw].parsing_name()) }
+    page.listing.source(raw)?
+}

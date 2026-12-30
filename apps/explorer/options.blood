@@ -1,0 +1,121 @@
+/// Windows' own pages of the folder options, in a process of their own. They ask the browser that shows them to give all folders of a type
+/// the view of its folder, or Windows' view again.
+namespace explorer
+
+const OPTIONS: str = "/options"
+/// Comes with 1 to give the view of the folder to all of its type, with 0 to take theirs from them.
+const ALL_FOLDERS: u32 = 0x8222
+
+shareable extern service Pages {
+    @c_symbol("options_query") fn query() -> std.ffi.CFn<fn(u64, std.ffi.Ptr<[u64; 2]>, std.ffi.MutPtr<u64>) -> i32>;
+    @c_symbol("options_browser") fn browser() -> std.ffi.CFn<fn(u64, u64, std.ffi.Ptr<[u64; 2]>, std.ffi.MutPtr<u64>) -> i32>;
+    @c_symbol("options_folder") fn folder() -> std.ffi.CFn<fn(u64, std.ffi.MutPtr<u64>) -> i32>;
+    @c_symbol("options_apply") fn apply() -> std.ffi.CFn<fn(u64) -> u32>;
+    @c_symbol("options_reset") fn reset() -> std.ffi.CFn<fn(u64) -> u32>;
+    @c_symbol("options_page") fn page() -> std.ffi.CFn<fn(u64, u64) -> i32>;
+    @indirect fn site(f: u64, object: u64, site: u64) -> u32;
+    @indirect fn add(f: u64, object: u64, page: u64, pages: u64) -> u32;
+    @indirect fn sheet(f: u64, @ptr about: [u64]) -> i64;
+}
+
+priv const PROVIDER: [u64; 2] = [0x11CE74366D5140C1, 0xFA096000AA003480]
+/// IShellBrowserService, which only Windows' own programs know: https://geoffchappell.com/studies/windows/shell/shell32/interfaces/ishellbrowserservice.htm
+priv const BROWSER_SERVICE: [u64; 2] = [0x455FF9E5DFBC7E30, 0xCA94E4C198FAF888]
+/// IOleCommandTarget
+priv const COMMANDS: [u64; 2] = [0x101B4E68B722BCCB, 0x70474000AA00BCA2]
+
+/// An object that knows the window.
+priv fn options_object(hwnd: u64, interface: [u64; 2]) -> u64 needs { std.Unsafe, Shown, Pages, win.Sys } {
+    let methods = Vec.filled(19, Shown.nothing().raw())
+    if interface == PROVIDER { methods[0] = Pages.browser().raw() }
+    if interface == BROWSER_SERVICE {
+        methods[14 - 3] = Pages.folder().raw()
+        methods[20 - 3] = Pages.apply().raw()
+    }
+    if interface == COMMANDS { methods[4 - 3] = Pages.reset().raw() }
+    let object = shown_object(hwnd, interface, methods, 0)
+    if object != 0 { std.ffi.MutPtr.from_raw<u64>(std.ffi.Ptr.from_raw<u64>(object).read()).write(Pages.query().raw()) }
+    object
+}
+
+priv fn hand_over(object: u64, out: std.ffi.MutPtr<u64>) -> i32 needs { std.Unsafe } {
+    out.write(object)
+    if object != 0 { 0 } else { -2147467262 }
+}
+
+@c_fn("options_query")
+pub fn options_query(at: u64, iid: std.ffi.Ptr<[u64; 2]>, out: std.ffi.MutPtr<u64>) -> i32 {
+    provide { std.Unsafe } { provide { Shown, Pages, win.Sys } {
+        let id = iid.read()
+        if id == win.handler_id(at) || id == [0, 0x46000000000000C0] {
+            keep(at)
+            return hand_over(at, out)
+        }
+        hand_over(if id == COMMANDS { options_object(win.context(at), id) } else { 0 }, out)
+    } }
+}
+
+@c_fn("options_browser")
+pub fn options_browser(at: u64, _service: u64, iid: std.ffi.Ptr<[u64; 2]>, out: std.ffi.MutPtr<u64>) -> i32 {
+    provide { std.Unsafe } { provide { Shown, Pages, win.Sys } {
+        let id = iid.read()
+        hand_over(if id == BROWSER_SERVICE { options_object(win.context(at), id) } else { 0 }, out)
+    } }
+}
+
+/// The pages offer less for This PC.
+@c_fn("options_folder")
+pub fn options_folder(_at: u64, out: std.ffi.MutPtr<u64>) -> i32 {
+    provide { std.Unsafe } { provide { std.sys.Host, Shell, Changes, win.Sys } {
+        let folder = Item.parse(std.os.args()[2].trim()) ?? { return hand_over(0, out) }
+        defer win.keep(folder)
+        hand_over(Changes.copy(Shell.address(folder.id, 0, 0)), out)
+    } }
+}
+
+@c_fn("options_apply")
+pub fn options_apply(at: u64) -> u32 { provide { std.Unsafe } { provide { win.Sys } { let _ = win.Sys.post(win.context(at), ALL_FOLDERS, 1, 0); 0 } } }
+
+/// The only command is that for Windows' view.
+@c_fn("options_reset")
+pub fn options_reset(at: u64) -> u32 { provide { std.Unsafe } { provide { win.Sys } { let _ = win.Sys.post(win.context(at), ALL_FOLDERS, 0, 0); 0 } } }
+
+/// `pages` starts with their number.
+@c_fn("options_page")
+pub fn options_page(page: u64, pages: u64) -> i32 {
+    provide { std.Unsafe } {
+        let list = std.ffi.MutPtr.from_raw<u64>(pages)
+        let n = list.read() + 1
+        list.write_at(n, page)
+        list.write(n)
+        1
+    }
+}
+
+fn show_options(hwnd: u64) -> u8 needs { std.Unsafe, Shown, Pages, win.Sys, win.Ordinals } {
+    if win.Sys.start_ole(0) < 0 { return 1 }
+    defer win.Sys.end_ole()
+    // CLSID_ShellFldSetExt, IShellPropSheetExt, IObjectWithSite
+    let source = win.Object.new([0x11D18C626D5313C0, 0x118CDF976000CDB2], [0x214E9, 0x46000000000000C0]) ?? { return 1 }
+    defer source.release()
+    let sited = source.cast([0x11CF2BA9FC4801A3, 0x52733D00AA0029A2]) ?? { return 1 }
+    defer sited.release()
+    let _ = Pages.site(sited.method(3), sited.at, options_object(hwnd, PROVIDER))
+    // A number and room for 15 addresses.
+    let pages: [u16; 64] = [0; 64]
+    defer win.keep(pages)
+    let list = win.Sys.address(pages, 0, 0)
+    if Pages.add(source.method(3), source.at, Pages.page().raw(), list) >= 0x80000000 { return 1 }
+    let caption = win.wide(win.system_text("ExplorerFrame.dll", 1030))
+    defer win.keep(caption)
+    // The pages open at their parent, for which Windows takes the area with the files.
+    let scale = win.Sys.dpi(hwnd).to_f32() / 96.0
+    let area = win.Sys.create_window(0, win.wide("Static"), 0, 0x40000000, win.px(16.0, scale), win.px(152.0, scale), 0, 0, hwnd, 0, 0, 0)
+    defer win.Sys.destroy_window(area)
+    // PSH_NOCONTEXTHELP
+    let about: [u64; 12] = [96 | 0x02000000 << 32, area, 0, 0, win.Sys.address(caption, 0, 0), pages[0].to_u64(), 0, list + 8, 0, 0, 0, 0]
+    win.themed({ =>
+        let sheet = win.symbol(win.Sys.load_library(win.wide("comctl32.dll"), 0, 0x800), "PropertySheetW")
+        if sheet != 0 && Pages.sheet(sheet, about) >= 0 { 0u8 } else { 1 }
+    })
+}

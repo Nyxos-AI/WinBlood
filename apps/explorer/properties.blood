@@ -1,0 +1,289 @@
+/// The Windows property system supplies the columns, their captions and their formats.
+namespace explorer
+
+shareable extern service Props {
+    fn list(@ptr value: [u16], @ptr iid: [u64], mut list: u64) -> u32 = "PSGetPropertyDescriptionListFromString";
+    @indirect fn at(f: u64, list: u64, index: u32, @ptr iid: [u64], mut description: u64) -> u32;
+    fn describe(@ptr key: [u32], @ptr iid: [u64], mut description: u64) -> u32 = "PSGetPropertyDescription";
+    fn stored(@ptr bytes: [u8], size: u32, @ptr key: [u32], @ptr mut value: [u64]) -> u32 = "PSGetPropertyFromPropertyStorage";
+    fn store(@ptr id: [u8], flags: u32, @ptr iid: [u64], mut store: u64) -> u32 = "SHGetPropertyStoreFromIDList";
+    @indirect fn shared(f: u64, array: u64, flags: u32, @ptr iid: [u64], mut store: u64) -> u32;
+    @indirect fn column(f: u64, folder: u64, index: u32, @ptr mut key: [u32]) -> u32;
+    @indirect fn details(f: u64, folder: u64, item: u64, index: u32, @ptr mut details: [u64]) -> u32;
+    fn text(@ptr value: [u64], item: u64, mut text: u64) -> u32 = "StrRetToStrW";
+    @indirect fn state(f: u64, folder: u64, index: u32, mut flags: u32) -> u32;
+    @indirect fn label(f: u64, description: u64, mut text: u64) -> u32;
+    @indirect fn number(f: u64, description: u64, mut value: u32) -> u32;
+    @indirect fn get(f: u64, store: u64, @ptr key: [u32], @ptr mut value: [u64]) -> u32;
+}
+
+struct Property {
+    key: [u32; 5]
+    name: str
+    title: str
+    /// Default width in characters.
+    width: u32
+    flags: u32
+    display: u32
+    group: u32
+    shown: bool = false
+}
+
+priv fn label(description: u64, index: u64) -> str needs { Props, Shell, win.Sys } {
+    let text: u64 = 0
+    if Props.label(method(description, index), description, mut text) == 0 { shell_string(text) } else { "" }
+}
+
+priv fn number(description: u64, index: u64) -> u32 needs { Props, win.Sys } {
+    let out: u32 = 0
+    let _ = Props.number(method(description, index), description, mut out)
+    out
+}
+
+priv const DESCRIPTION: [u64; 2] = [0x45493E966F79D558, 0x148828D2757DD1A1]
+
+fn property_list(value: str) -> Vec<str> needs { Props, Shell, win.Sys, win.Ordinals } {
+    let list: u64 = 0
+    if value == "" || Props.list(win.wide(value), [0x4B26C39B1F9FC1D0, 0x0E44D36719017F81], mut list) != 0 { return [] }
+    defer release(list)
+    let names: Vec<str> = []
+    for i in 0..number(list, 3) {
+        let d: u64 = 0
+        if Props.at(method(list, 4), list, i, DESCRIPTION, mut d) != 0 { continue }
+        defer release(d)
+        names.push(label(d, 4))
+    }
+    names
+}
+
+fn description(key: [u32; 5]) -> u64 needs { Props } fails { Problem } {
+    let d: u64 = 0
+    check(Props.describe(key, DESCRIPTION, mut d))?
+    d
+}
+
+priv fn Property.open(key: [u32; 5]) -> Property needs { Props, Shell, win.Sys, win.Ordinals } fails { Problem } {
+    let d = description(key)?
+    defer release(d)
+    let name = label(d, 4)
+    Property { key, name, title: label(d, 6), width: number(d, 10), flags: number(d, 9), display: number(d, 11), group: number(d, 13) }
+}
+
+fn Property.named(name: str) -> Property needs { Props, Shell, win.Sys, win.Ordinals } fails { Problem } {
+    let key: [u32; 5] = [0; 5]
+    check(win.Sys.property_key(win.wide(name), mut key))?
+    Property.open(key)?
+}
+
+/// IShellFolder2
+priv const COLUMNS: [u64; 2] = [0x11D31D1B93F2F68C, 0xD1AB794FC0000EA3]
+
+/// A namespace may name and align its columns in its own way.
+fn Item.caption(item: Item, mut columns: Vec<Property>) needs { Props, Shell, win.Sys, win.Ordinals } {
+    let folder = item.folder(COLUMNS) ?? { return }
+    defer release(folder)
+    let left = columns.len()
+    let i = 0u32
+    let key: [u32; 5] = [0; 5]
+    while left > 0 && Props.column(method(folder, 19), folder, i, mut key) == 0 {
+        for column in mut columns {
+            if column.key != key { continue }
+            left -= 1
+            // SHELLDETAILS has the format and the width in characters in front of its text.
+            let details: [u64; 35] = [0; 35]
+            let text: u64 = 0
+            if Props.details(method(folder, 18), folder, 0, i, mut details) != 0 || Props.text(details[1..35], 0, mut text) != 0 { continue }
+            let title = shell_string(text)
+            if title != "" { column.title = title }
+            column.flags = column.flags - column.flags % 4 + match details[0] % 4 { 1 => 2, 2 => 1, _ => 0 }
+        }
+        i += 1
+    }
+}
+
+/// IShellFolder2 maps column numbers to keys. Each namespace has a different set.
+fn Item.columns(item: Item) -> Vec<Property> needs { Props, Shell, win.Sys, win.Ordinals } fails { Problem } {
+    let folder = item.folder(COLUMNS)?
+    defer release(folder)
+    let column = method(folder, 19)
+    let state = method(folder, 16)
+    let out: Vec<Property> = []
+    for i in 0..65536u32 {
+        let key: [u32; 5] = [0; 5]
+        if Props.column(column, folder, i, mut key) != 0 { break }
+        let flags: u32 = 0
+        let _ = Props.state(state, folder, i, mut flags)
+        if flags & 0x100 != 0 { continue }
+        let p = Property.open(key) ?? { continue }
+        p.shown = flags & 0x10 != 0
+        if p.title != "" && p.flags & 0x800 == 0 { out.push(p) }
+    }
+    item.caption(mut out)
+    out
+}
+
+/// The Details view uses whole KB and short dates and times, even for small files.
+fn Property.format(p: Property, value: [u64; 3], details: bool) -> str needs { win.Sys } {
+    let flags: u32 = if !details { 0 } else if p.name == "System.Capacity" || p.name == "System.FreeSpace" { 0x90 } else { 0x94 }
+    win.display_property(p.key, value, flags)
+}
+
+/// IPropertyStore
+priv const STORE: [u64; 2] = [0x44468CF2886D8EEB, 0x99CFBD1DBACD028D]
+
+fn Item.store(item: Item, flags: u32 = 0x40) -> u64 needs { Props, Shell, win.Sys, win.Ordinals } fails { Problem } {
+    // A handler may open the stream even if we only ask for its size.
+    let mode = if flags & 8 == 0 && !(item.storage() is .Local) { 0x148u32 } else { flags }
+    let store: u64 = 0
+    check(Props.store(item.id, mode, STORE, mut store))?
+    store
+}
+
+/// The properties several items share, with sums and spans where a property has them.
+fn shared_store(items: [Item]) -> u64 needs { Ops, Props, Shell, win.Sys, win.Ordinals } fails { Problem } {
+    let array = item_array(items)?
+    defer release(array)
+    let store: u64 = 0
+    let mode = if items.all({ item => item.storage() is .Local }) { 0x40u32 } else { 0x148u32 }
+    check(Props.shared(method(array, 4), array, mode, STORE, mut store))?
+    store
+}
+
+fn Property.scalar(p: Property, store: u64) -> u64 needs { Props, win.Sys } {
+    p.number(store) ?? 0
+}
+
+fn Property.number(p: Property, store: u64) -> Option<u64> needs { Props, win.Sys } {
+    let value: [u64; 3] = [0; 3]
+    defer { let _ = win.Sys.clear_variant(mut value) }
+    if Props.get(method(store, 5), store, p.key, mut value) != 0 { return .None }
+    match value[0] & 65535 {
+        11 | 18 => .Some(value[1] & 65535)
+        3 | 19 => .Some(value[1] & 0xFFFFFFFF)
+        21 | 64 => .Some(value[1])
+        _ => .None
+    }
+}
+
+fn Property.text(p: Property, store: u64, details: bool = true) -> str needs { Props, Shell, win.Sys } {
+    let value: [u64; 3] = [0; 3]
+    defer { let _ = win.Sys.clear_variant(mut value) }
+    let hr = Props.get(method(store, 5), store, p.key, mut value)
+    if hr == 0 && value[0] != 0 { p.format(value, details) } else { "" }
+}
+
+fn Item.details(item: Item, columns: [Property], details: bool = true) -> Vec<str> needs { Props, Shell, win.Sys, win.Ordinals } fails { Problem } {
+    let store = item.store()?
+    defer release(store)
+    let out: Vec<str> = []
+    for p in columns {
+        if p.name == "System.ItemNameDisplay" { out.push(item.name(0x80080001)); continue }
+        out.push(p.text(store, details))
+    }
+    out
+}
+
+/// Most cells need no property store. The directory already has the FILETIMEs and byte count.
+fn Property.value(p: Property, e: Entry) -> Option<[u64; 3]> {
+    if p.name == "System.Size" { return .Some(if e.folder() { [0, 0, 0] } else { [21, e.bytes, 0] }) }
+    let time = match p.name {
+        "System.DateModified" => e.modified,
+        "System.DateCreated" => e.created,
+        "System.DateAccessed" => e.accessed,
+        _ => { return .None },
+    }
+    .Some(if time == 0 { [0, 0, 0] } else { [64, time, 0] })
+}
+
+fn Property.cell(p: Property, e: Entry, details: bool = true) -> Option<str> needs { Props, Shell, win.Sys } {
+    let value = p.value(e) ?? { return .None }
+    .Some(if value[0] == 0 { "" } else { p.format(value, details) })
+}
+
+fn Directory.labels(d: Directory, folder: str, i: u64) -> (str, str) needs { win.Sys } {
+    let e = d.entries[i]
+    let path = if e.localizable() { d.path(folder, i) ?? "" } else { "" }
+    e.labels(d.name(i), path)
+}
+
+/// Asking the shell for the name costs up to a millisecond, looking for the file a fiftieth of that.
+fn Entry.localized(e: Entry, path: str) -> bool needs { win.Sys } {
+    e.localizable() && path != "" && win.Sys.attributes(win.wide("$path\\desktop.ini")) != std.u32.MAX
+}
+
+fn Entry.labels(e: Entry, name: str, path: str) -> (str, str) needs { win.Sys } {
+    let info = win.FileInfo {}
+    if e.localized(path) {
+        let _ = win.Sys.file_info(win.wide(path), 0, mut info, 696, 0x600)
+    }
+    if info.name[0] == 0 {
+        if name == "" || win.Sys.file_info(win.wide(name), e.attributes, mut info, 696, 0x610) == 0 { return (name.clone(), "") }
+    }
+    (win.narrow(info.name), win.narrow(info.kind))
+}
+
+fn file_columns() -> Vec<Property> needs { Props, Shell, win.Sys, win.Ordinals } fails { Problem } {
+    let columns: Vec<Property> = []
+    for name in ["System.ItemNameDisplay", "System.DateModified", "System.ItemTypeText", "System.Size"] {
+        columns.push(Property.named(name)?)
+    }
+    columns
+}
+
+@derive(Copy)
+struct CellFormat { details: bool = true, extensions: bool = false }
+
+fn Entry.details(e: Entry, name: str, path: str, columns: [Property], format: CellFormat) -> Vec<str> needs { Props, Shell, win.Sys, win.Ordinals } fails { Problem } {
+    let (title, kind) = e.labels(name, path)
+    if format.extensions && !e.folder() { title = name.clone() }
+    let out: Vec<str> = []
+    for p in columns {
+        if p.name == "System.ItemNameDisplay" { out.push(title.clone()) }
+        else if p.name == "System.ItemType" || p.name == "System.ItemTypeText" { out.push(kind.clone()) }
+        else if p.cell(e, format.details) is .Some(text) { out.push(text.clone()) }
+        else { return Item.parse(path)?.details(columns, format.details)? }
+    }
+    out
+}
+
+struct Fact {
+    key: str = ""
+    title: str = ""
+    label: str = ""
+    value: str = ""
+    percent: Option<u32> = .None
+}
+
+/// In Content, the shell's list assigns properties to slots, including explicit spacers.
+/// Tiles instead omit empty values and show the first two that fit.
+fn Item.facts(item: Item, view: View, search: bool, content: str, found: (u64, str, str) -> ()) -> Vec<Fact> needs { Props, Shell, win.Sys, win.Ordinals } {
+    let store = item.store(if search { 0x140 } else { 0x40 }) ?? { return [] }
+    defer release(store)
+    let raw = if view == .Content && content != "" { content.clone() } else {
+        let list = if view == .Tiles { "TileInfo" } else if search { "ContentViewModeForSearch" } else { "ContentViewModeForBrowse" }
+        let prop = Property.named("System.PropList.$list") ?? { return [] }
+        prop.text(store, false)
+    }
+    let facts: Vec<Fact> = []
+    let slots = view == .Content
+    if !raw.starts_with("prop:") { return facts }
+    for field in raw.split(";") {
+        let start = field.find("System.") ?? field.len()
+        let name = field[start..field.len()]
+        if slots && facts.is_empty() && name == "System.ItemNameDisplay" { continue }
+        let fact = Fact {}
+        if name != "" && name != "System.LayoutPattern.PlaceHolder" && (try Property.named(name)) is .Ok(column) {
+            if name == "System.PercentFull" { fact.percent = .Some(std.num.min(100u64, column.scalar(store)).to_u32()) }
+            else {
+                fact.value = column.text(store, false)
+                if search && column.display == 0 && fact.value != "" { found(facts.len() + 1, column.name, fact.value) }
+                if slots && !field[0..start].contains("~") && column.title != "" { fact.label = "${column.title}:" }
+                fact.key = move column.name
+                fact.title = move column.title
+            }
+        }
+        if slots || fact.percent.is_some() || fact.value != "" { facts.push(fact) }
+        if facts.len() == if slots { 5u64 } else { 2u64 } { break }
+    }
+    facts
+}

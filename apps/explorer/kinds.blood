@@ -1,0 +1,130 @@
+/// The view Windows starts with depends on the type of the folder, which it guesses from the files in it.
+namespace explorer
+
+const FOLDER_TYPES: str = "SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Explorer\\FolderTypes"
+priv const KIND_ITEMS: u64 = 100
+/// The arrangement of folders, and that of a library by its folders.
+priv const TOP_VIEWS: [str; 2] = ["{00000000-0000-0000-0000-000000000000}", "{82BA0782-5B7A-4569-B5D7-EC83085F08CC}"]
+
+fn template_id(kind: str) -> str {
+    match kind {
+        "Documents" => "{7D49D726-3C21-4F05-99AA-FDC2C9474656}",
+        "Pictures" => "{B3690E58-E961-423B-B687-386EBFD83239}",
+        "Music" => "{94D6DDCC-4A68-4175-A374-BD584A510B78}",
+        "Videos" => "{5FA96407-7E77-483C-AC93-691D05850DE8}",
+        "Downloads" => "{885A186E-A440-4ADA-812B-DB871B942259}",
+        _ => "{5C4F28B5-F869-4E84-8E60-F11DB97C5CC7}",
+    }
+}
+
+/// The FOLDERTYPEID of a library, or nothing for another item.
+fn Item.library_id(item: Item) -> str needs { Views, Shell, win.Sys, win.Ordinals } {
+    // Windows calls its own libraries ::{…}\Music.library-ms, others by the path of the file.
+    if !item.parsing_name().ends_with(".library-ms") { return "" }
+    let library: u64 = 0
+    // ShellLibrary, IShellLibrary
+    if Shell.create([0x4426E57FD9B3211D, 0x97D3AD06A830EFAA], 0, 1, [0x451A382E11A66EFA, 0x8530EF120E1E3492], mut library) != 0 { return "" }
+    defer release(library)
+    let object = item.open() ?? { return "" }
+    defer release(object)
+    let id: [u64; 2] = [0; 2]
+    if Views.library(method(library, 3), library, object, 0) != 0 || Views.kind(method(library, 13), library, mut id) != 0 { return "" }
+    match id[0] {
+        0x4F053C217D49D726 => "{FBB3477E-C9E4-4B3B-A2BA-D3F5D3CD46F9}"
+        0x423BE961B3690E58 => "{0B2BAAEB-0042-4DCA-AA4D-3EE8648D03E5}"
+        0x41754A6894D6DDCC => "{3F2A72A7-99FA-4DDB-A5A8-C604EDF61D6B}"
+        0x483C7E775FA96407 => "{631958A6-AD0F-4035-A745-28AC066DC6ED}"
+        _ => "{5F4EAB9A-6833-4F61-899D-31CF46979D49}"
+    }
+}
+
+/// The FOLDERTYPEID of a folder Windows has not visited, if it has one with a view.
+fn Listing.type_id(l: Listing) -> str needs { Views, Images, Shell, win.Sys, win.Ordinals } {
+    let .Files { path, data } = l.contents else {
+        return match l.folder.parsing_name() {
+            name if name == LIBRARIES => "{C4D98F09-6124-4FE0-9942-826416082DA9}"
+            name if name == APPS => "{7F2F5B96-FF74-41DA-AFD8-1C78A5F3AEA2}"
+            _ => l.folder.library_id()
+        }
+    }
+    let place = "$path\\".lower()
+    // Only below Documents do the files decide.
+    for (id, kind) in [
+        ([0x4565123F374DE290u64, 0x7B465E92C4396491], "Downloads")
+        ([0x46AF238FFDD39AD0, 0xC7690348856CB4AD], "Documents")
+        ([0x46764E1E33E28130, 0xBBC33B5C39985A83], "Pictures")
+        ([0x48D36D194BD8D571, 0x430E0820224297BE], "Music")
+        ([0x455B99B518989B1D, 0xFCDDE4747CAB1C84], "Videos")
+    ] {
+        let root = "${win.known_folder(id)}\\".lower()
+        if place == root || kind != "Documents" && root != "\\" && place.starts_with(root) { return template_id(kind) }
+    }
+    template_id(data.kind())
+}
+
+/// More than 55 % of the first items, folders included, have to be of one perceived type. Up to four, half is enough.
+fn prevails(found: u64, total: u64) -> bool { if total < 5 { found != 0 && found * 2 >= total } else { found * 100 > total * 55 } }
+
+fn Directory.kind(d: Directory) -> str needs { Images, win.Sys } {
+    let total = std.num.min(d.entries.len(), KIND_ITEMS)
+    let types = win.Names.new()
+    let found: [u64; 7] = [0; 7]
+    for i in 0..total {
+        if d.entries[i].folder() { continue }
+        let suffix = win.extension(d.name(i)).lower()
+        if suffix == "" { continue }
+        let of = types.get(suffix) ?? {
+            let id = 0i32
+            let flags = 0u32
+            let known = Images.perceived(win.wide(suffix), mut id, mut flags, 0) == 0 && id > 1 && id < 7
+            let of = if known { id.to_u64() } else { 0 }
+            types.insert(move suffix, of)
+            of
+        }
+        found[of] += 1
+    }
+    for (of, kind) in [(2u64, "Pictures"), (3, "Music"), (4, "Videos"), (6, "Documents")] {
+        if prevails(found[of], total) { return kind.clone() }
+    }
+    ""
+}
+/// 0 leads what is shown, with the width in characters if it isn't the property's own: prop:0(34)System.ItemNameDisplay;0System.Size;1System.Title
+fn first_view(id: str) -> Option<Layout> needs { Props, Shell, win.Sys, win.Ordinals } {
+    for top in TOP_VIEWS {
+        let key = "$FOLDER_TYPES\\$id\\TopViews\\$top"
+        let size = win.registry_number(key, "IconSize").to_u32()
+        let view: View = match win.registry_number(key, "LogicalViewMode") {
+            1 => .Details
+            2 => .Tiles
+            3 => icons_at(size)
+            4 => .List
+            5 => .Content
+            _ => continue
+        }
+        let layout = Layout {}
+        layout.choose(view)
+        if size != 0 { layout.size = size }
+        for part in win.registry_text(key, "ColumnList").replace("prop:", "").split(";") {
+            if !part.starts_with("0") { continue }
+            let end = part.find(")") ?? 0
+            let name = part[end + 1..part.len()].clone()
+            let property = Property.named(name) ?? { continue }
+            let width = if end > 2 { std.num.parse_u64(part[2..end]) ?? 34 } else { property.width.to_u64() }
+            layout.columns.push(Field { name, width: std.num.clamp(width.to_u32(), 4u32, 8191u32) * 8 })
+        }
+        let order = win.registry_text(key, "SortByList").replace("prop:", "").split(";")
+        if !order.is_empty() && order[0] != "" {
+            let by = order[0].replace("-", "").replace("+", "")
+            let property = Property.named(by) ?? { return .Some(layout) }
+            layout.sorted = true
+            layout.sort = Sort { by, down: order[0].starts_with("-") || !order[0].starts_with("+") && property.flags & 16 != 0 }
+        }
+        let group = win.registry_text(key, "GroupBy")
+        // A library of one folder shows no groups for it.
+        if group != "" && group != "System.ItemSearchLocation" {
+            layout.group = .Some(Sort { by: group, down: win.registry_number(key, "GroupAscending") == 0 })
+        }
+        return .Some(layout)
+    }
+    .None
+}

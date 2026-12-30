@@ -1,0 +1,471 @@
+/// A real Edit keeps the user's input method, caret, word movement, clipboard and text undo.
+namespace explorer
+
+shareable extern service Editing {
+    fn focus(hwnd: u64) -> u64 = "SetFocus";
+    fn background(dc: u64, color: u32) -> u32 = "SetBkColor";
+}
+
+const ACCEPT: u32 = 1
+const DISCARD: u32 = 2
+const NEXT: u32 = 3
+const PREVIOUS: u32 = 4
+
+/// The edit can lose focus in a nested message loop. Finish the operation back on the main loop.
+fn edit_message(at: u64, hwnd: u64, child: bool, msg: u32, w: u64, l: i64) -> Option<i64> needs { std.Unsafe, win.Sys, Editing } {
+    let box = inbox(at).read()
+    if box.edit == 0 { return .None }
+    if child {
+        if msg == 0x100 && (w == 13 || w == 9 || w == 27) {
+            box.finish = if w == 27 { DISCARD } else if w == 13 { ACCEPT } else if win.Sys.key_state(0x10) < 0 { PREVIOUS } else { NEXT }
+            inbox(at).write(box)
+            win.wake(box.window)
+            return .Some(0)
+        }
+        if msg == 0x102 {
+            if w == 1 { let _ = win.Sys.send(hwnd, 0xB1, 0, std.u64.MAX); return .Some(0) }
+            if w == 27 || w == 13 || w == 9 { return .Some(0) }
+        }
+    } else if l.to_u64() == box.edit {
+        if msg == 0x133 {
+            let color: u32 = if box.dark != 0 { 0x212121 } else { 0xFFFFFF }
+            let _ = win.Sys.text_color(w, if box.dark != 0 { 0xFFFFFF } else { 0 })
+            let _ = Editing.background(w, color)
+            let _ = win.Sys.dc_brush_color(w, color)
+            return .Some(win.Sys.stock_object(18).to_i64())
+        }
+        if msg == 0x111 {
+            let event = w >> 16
+            if event == 0x200 && box.finish == 0 { box.finish = ACCEPT }
+            else if event == 0x300 { box.resized = 1 }
+            else { return .None }
+            inbox(at).write(box)
+            win.wake(box.window)
+        }
+    }
+    .None
+}
+
+struct Naming {
+    folder: bool = false
+    created: Option<Item> = .None
+    archive: Option<Item> = .None
+    /// Whether what was created gets another name, rather than just being shown.
+    edit: bool = false
+    ready: bool = false
+    /// The row of the tree that gets a name, rather than the selection.
+    branch: Option<u64> = .None
+    click: Option<(f32, f32)> = .None
+    due: u64 = 0
+    active: Option<NameBox> = .None
+}
+
+struct NameBox {
+    host: u64
+    edit: u64
+    font: u64
+    row: u64
+    branch: bool
+    column: f32
+    change: Rename
+    frame: pane.Rect
+}
+
+struct Rename {
+    before: str
+    suffix: str
+    folder: bool
+    items: Vec<Item>
+}
+
+fn Naming.cancel(mut n: Naming) { n.click = .None; n.due = 0; n.ready = false; n.branch = .None; n.created = .None; n.archive = .None }
+
+fn Naming.wait(n: Naming, now: u64, wait: u32) -> u32 {
+    if n.due == 0 { return wait }
+    let ms = std.num.max(1u64, n.due.saturating_sub(now)).to_u32()
+    if wait == 0 || wait > ms { ms } else { wait }
+}
+
+priv fn name_offset(page: Folder, checks: bool) -> f32 {
+    let index = page.layout.column("System.ItemNameDisplay") ?? 0
+    if index == 0 { return if checks { 39.0 } else { 24.0 } }
+    let x = -8.0f32
+    for i in 0..index { x += page.layout.columns[i].width.to_f32() }
+    x
+}
+
+fn State.rename_click(mut s: State, row: u64, mouse: (f32, f32)) {
+    if !s.table.focus { return }
+    let .Some(page) = s.tabs.tabs[s.tabs.active].page else { return }
+    if row >= page.rows.order.len() || !page.rows.selection.chosen[row] || page.rows.selection.count != 1 { return }
+    let slot = s.table.cached(row) ?? { return }
+    if s.table.rows[slot].label.contains(mouse.0, mouse.1) { s.naming.click = .Some(mouse) }
+}
+
+priv fn NameBox.read(b: NameBox) -> str needs { win.Sys } {
+    let text: [u16; 261] = [0; 261]
+    let _ = win.Sys.window_text(b.edit, mut text, 261)
+    win.narrow(text)
+}
+
+priv fn NameBox.fit(mut b: NameBox, t: Table, scroll: f32, mut p: pane.Pane<Spot>, initial: bool) needs { pane.Ink } {
+    let r = t.item(b.row)
+    let view = t.grid.view
+    let text = if initial { b.change.before.clone() } else { b.read() }
+    let big = view == .Content
+    let wrap = view.icons() || view == .Tiles
+    let font = if big { LARGE } else { fluent.classic(12.0) }
+    let width = std.f32.round(p.width(text, font)) + if big { 45.0 } else { 35.0 }
+    let wide = std.num.min(width + 2.0, if wrap { r.w } else { t.body.w })
+    let line = if big { t.grid.large } else { t.grid.line }
+    let x = r.x + t.body.x - t.left
+    let y = r.y + t.body.y - scroll
+    match view {
+        .Details => { x += b.column - 4.0; y += t.grid.top() }
+        .Small | .List => { x += 30.0 + t.grid.size; y += (r.h - line - 5.0) / 2.0 }
+        .Content => { x += 68.0; y += 3.0 }
+        _ => {
+            x += std.f32.floor((r.w - wide) / 2.0)
+            if view == .Tiles { y += if p.width(text, font) > 187.0 { 8.0 } else { 7.0 } }
+            else {
+                let h = t.grid.size
+                if !t.rows.is_empty() {
+                    let row = t.rows[t.grid.cache(b.row) % t.rows.len()]
+                    if row.index == b.row && row.height > 0.0 { h = row.height }
+                }
+                y += h
+            }
+        }
+    }
+    x = std.num.clamp(x, t.body.x, t.body.x + t.body.w - wide)
+    b.put(x, y, wide, line + 4.0, wrap, p.scale, initial)
+}
+
+priv fn NameBox.fit_branch(mut b: NameBox, t: Tree, top: f32, mut p: pane.Pane<Spot>, initial: bool) needs { pane.Ink } {
+    let row = t.rows[b.row]
+    let text = if initial { b.change.before.clone() } else { b.read() }
+    let x = 51.0 + row.level.to_f32() * 8.0
+    let wide = std.num.min(std.f32.round(p.width(text, fluent.classic(12.0))) + 41.0, 3.0 + t.width - x)
+    let y = top + 6.0 + if t.scroll == 0 { 6.0 } else { 0.0 } + 32.0 * (row.slot.to_f32() - t.scroll.to_f32())
+    b.put(x, y, wide, 19.0, false, p.scale, initial)
+}
+
+priv fn NameBox.put(mut b: NameBox, x: f32, y: f32, wide: f32, move h: f32, wrap: bool, scale: f32, initial: bool) needs { win.Sys } {
+    let left = win.px(x + 1.0, scale)
+    let top = win.px(y + 2.0, scale)
+    let w = win.px(std.num.max(1.0, wide - 2.0), scale)
+    if wrap {
+        let _ = win.Sys.place_window(b.edit, 0, 0, 0, w, win.px(h, scale), 0x14)
+        let lines = std.num.max(1i64, win.Sys.send(b.edit, 0xBA, 0, 0))
+        h += (lines - 1).to_f32() * (h - 4.0)
+    }
+    // The edit formats to the outer width but paints only inside the frame.
+    let pad: f32 = if initial { 0.0 } else { 2.0 }
+    let _ = win.Sys.place_window(b.host, 0, left, top, w, win.px(h - 3.0, scale), 0x14)
+    let _ = win.Sys.place_window(b.edit, 0, 0, 0, win.px(wide - pad, scale), win.px(h - pad, scale), 0x14)
+    b.frame = pane.rect(x, y, wide, h)
+}
+
+priv fn Rename.of(move items: Vec<Item>, extensions: bool) -> Rename needs { Shell, win.Sys, win.Ordinals } fails { Problem } {
+    let item = items[0]
+    let flags = item.attributes(0x20400010)?
+    if flags & 16 == 0 { fail Problem { code: 5 } }
+    let folder = flags & 0x20400000 == 0x20000000
+    let original = item.name(0x80018001)
+    let before = item.name(0x80031001)
+    if extensions && !folder && original != "" { before = original.clone() }
+    if before.is_empty() { fail Problem { code: 123 } }
+    let suffix = if folder { "" } else { hidden_extension(original, before) }
+    Rename { before, suffix, folder, items }
+}
+
+priv fn State.begin_name(mut s: State, mut p: pane.Pane<Spot>, hwnd: u64, at: u64) needs { std.Unsafe, Editing, Changes, Ops, Shell, Verbs, win.Ordinals, pane.Ink } fails { Problem } {
+    let i = s.tabs.active
+    let branch = s.naming.branch
+    if at == 0 || branch.is_none() && !s.commands.enabled(.Rename, s.tabs.tabs[i]) { return }
+    let .Some(page) = s.tabs.tabs[i].page else { return }
+    let selected: Vec<u64> = if branch is .Some(k) { [k] } else { page.rows.selection.rows(true) }
+    if selected.is_empty() || branch is .Some(k) && k >= s.tree.rows.len() { return }
+    let row = selected[0]
+    let items: Vec<Item> = if branch.is_some() { [s.tree.rows[row].item.clone()] } else { page.listing.items([page.rows.order[k] for k in selected])? }
+    let change = Rename.of(move items, s.options.extensions)?
+    let before = change.before
+    let stop = if change.folder || change.suffix != "" { before.len() } else { win.extension_start(before) }
+    let view: View = if branch.is_some() { .Details } else { s.table.grid.view }
+    let style: u32 = if view.icons() || view == .Tiles { 0x45 } else { 0x80 }
+    let host = win.Sys.create_window(0, win.wide("Static"), 0, 0x42000000, 0, 0, 0, 0, hwnd, 0, 0, 0)
+    if host == 0 { fail Problem { code: 8 } }
+    let field = win.Sys.create_titled(0, win.wide("Edit"), win.wide(before), 0x50000000 | style, 0, 0, 0, 0, host, 0, 0, 0)
+    if field == 0 || Changes.attach(host, Changes.callback(), 3, at) == 0 || Changes.attach(field, Changes.callback(), 2, at) == 0 {
+        let _ = win.Sys.destroy_window(host)
+        fail Problem { code: 8 }
+    }
+    let font = pane.Gdi.font(-win.px(if view == .Content { 15.0 } else { 12.0 }, p.scale), 0, 0, 0, 400, 0, 0, 0, 1, 0, 0, 0, 0, win.wide("Segoe UI"))
+    let _ = win.Sys.send(field, 0x30, font, 0)
+    let folder = if branch.is_some() { change.items[0].parent() ?? change.items[0].clone() } else { page.listing.folder.clone() }
+    let limit = 246u64.saturating_sub(std.utf16.utf8_to_utf16(folder.path()).len())
+    let _ = win.Sys.send(field, 0xC5, std.num.max(limit, std.utf16.utf8_to_utf16(before).len()), 0)
+    let end = std.utf16.utf8_to_utf16(before[0..if stop == 0 { before.len() } else { stop }]).len()
+    let column = name_offset(page, s.options.check_boxes)
+    let b = NameBox { host, edit: field, font, row, branch: branch.is_some(), column, change, frame: pane.rect(0.0, 0.0, 0.0, 0.0) }
+    if branch.is_some() { b.fit_branch(s.tree, s.list_top(win.now()), mut p, true) }
+    else {
+        let scroll = s.table.show_item(row, s.tabs.tabs[i].scroll)
+        s.tabs.tabs[i].scroll = scroll
+        b.fit(s.table, scroll, mut p, true)
+    }
+    let box = inbox(at).read()
+    box.edit = field
+    box.window = hwnd
+    box.dark = if s.theme.dark { 1 } else { 0 }
+    box.resized = 0
+    box.finish = 0
+    inbox(at).write(box)
+    let _ = win.Sys.show(host, 5)
+    let _ = Editing.focus(field)
+    if s.naming.click is .Some((x, y)) {
+        let dx = win.px(x - b.frame.x - 1.0, p.scale)
+        let dy = win.px(y - b.frame.y - 2.0, p.scale)
+        let offset = win.Sys.send(field, 0xD7, 0, ((dy.to_u32() << 16) | (dx.to_u32() & 65535)).to_u64()).to_u64() & 65535
+        let _ = win.Sys.send(field, 0xB1, offset, offset)
+    } else { let _ = win.Sys.send(field, 0xB1, 0, end) }
+    if branch.is_none() { s.table.editing = .Some(row) }
+    s.naming.active = .Some(move b)
+    p.stale = true
+}
+
+priv fn State.save_name(mut s: State, move b: Rename, hwnd: u64, move name: str, branch: bool = false) needs { Verbs, Ops, Shell, win.Sys, win.Ordinals } fails { Problem } {
+    if name.is_empty() || name == b.before { return }
+    check_name(name)?
+    if !b.folder && b.items.len() == 1 && b.suffix == "" {
+        let old = win.extension(b.before)
+        if old != "" && old != b.before && !old.eq_ignore_ascii_case(win.extension(name)) {
+            if win.themed({ => Verbs.message_box(s.texts.shell.module, hwnd, 4112, 4148, 0x34, [], []) }) != 6 { return }
+        }
+    }
+    if b.items.len() > 1 && !b.folder && b.suffix == "" { name = series_stem(name, b.before) }
+    let last = b.items[b.items.len() - 1].clone()
+    let single = b.items.len() == 1
+    let full = "$name${b.suffix}"
+    let action = Operation.Rename { items: move b.items, name: move name, suffix: move b.suffix }
+    let changed = action.perform(hwnd)?
+    if branch { return }
+    let i = s.tabs.active
+    // A notice from before may load the folder again before that about the new name arrives.
+    if changed && single && last.called(full) is .Some(after) { s.tabs.tabs[i].record(.Renamed { before: last, after }) }
+    if !s.tabs.tabs[i].watched { s.go = s.tabs.tabs[i].destination(.Refresh) }
+}
+
+priv fn Item.called(item: Item, name: str) -> Option<Item> needs { Shell, win.Sys } {
+    let path = item.parsing_name()
+    let old = item.name(0x80018001)
+    if !path.ends_with(old) { return .None }
+    (try Item.parse("${path[0..path.len() - old.len()]}$name")).ok()
+}
+
+/// ValuePattern addresses one item, even if the selection contains others.
+fn State.replace_name(mut s: State, ticket: u64, column: u64, w: win.Window) needs { std.Unsafe, Verbs, Ops, Shell, win.Sys, win.Ordinals } fails { Problem } {
+    if s.reading || s.go.is_some() || s.naming.active.is_some() { return }
+    let .Some(page) = s.tabs.tabs[s.tabs.active].page else { return }
+    let slot = s.table.slot(ticket) ?? { return }
+    let row = s.table.rows[slot]
+    if !row.rename || row.index >= page.rows.order.len() || column >= row.values.len() { return }
+    if page.layout.view == .Details {
+        if column >= page.columns.len() || page.columns[column].name != "System.ItemNameDisplay" { return }
+    } else if column != 0 { return }
+    let name = w.replacement()
+    if name.is_empty() || name == row.values[column] { return }
+    let selected = page.rows.selection
+    let rows: Vec<u64> = if selected.count > 1 { selected.rows(true) } else { [row.index] }
+    let change = Rename.of(page.listing.items([page.rows.order[k] for k in rows])?, s.options.extensions)?
+    if selected.count == 0 { s.select(row.index, .Only) }
+    s.save_name(move change, w.hwnd, move name)?
+}
+
+fn State.finish_name(mut s: State, mut p: pane.Pane<Spot>, hwnd: u64, at: u64, action: u32) needs { std.Unsafe, Changes, Editing, win.Sys, win.Ordinals, pane.Gdi, Ops, Shell, Verbs } {
+    let .Some(b) = s.naming.active.take() else { return }
+    let box = inbox(at).read()
+    box.edit = 0
+    inbox(at).write(box)
+    let name = b.read()
+    let _ = Changes.detach(b.edit, Changes.callback(), 2)
+    if win.Sys.active() == hwnd { let _ = Editing.focus(hwnd) }
+    let (host, font) = (b.host, b.font)
+    let _ = Changes.detach(host, Changes.callback(), 3)
+    // The new name stays there behind what the shell asks.
+    defer {
+        let _ = win.Sys.destroy_window(host)
+        let _ = pane.Gdi.delete(font)
+    }
+    s.table.editing = .None
+    p.stale = true
+    if action == DISCARD { return }
+    let i = s.tabs.active
+    let (row, branch) = (b.row, b.branch)
+    if (try s.save_name(move b.change, hwnd, move name, branch)) is .Err(e) { s.report(e, hwnd); return }
+    if branch { return }
+    if (action == PREVIOUS || action == NEXT) && s.tabs.tabs[i].page is .Some(page) {
+        let n = page.rows.order.len()
+        if n == 0 { return }
+        s.select((row + if action == NEXT { 1 } else { n - 1 }) % n, .Only)
+        s.naming.ready = true
+    }
+}
+
+/// The New menu names the endings of the files it makes, but doesn't tell what it made.
+fn Tab.expect(mut tab: Tab, verb: str) {
+    if verb.starts_with(".") { tab.expected = Expected { ending: verb.lower(), until: std.perf.now_ns() + 5000000000 } }
+}
+
+fn Tab.compressed(mut tab: Tab, verb: str) needs { Shell, win.Sys } {
+    let .Some(page) = tab.page else { return }
+    let row = page.rows.selection.preview() ?? { return }
+    let target = page.target(row) ?? { return }
+    let source = win.file_name(target.place()).lower()
+    if source == "" { return }
+    let title = verb.lower()
+    for kind in ["zip", "7z", "tar"] {
+        if title.contains(kind) {
+            tab.expected = Expected { source, ending: ".$kind", until: std.perf.now_ns() + 5000000000 }
+            return
+        }
+    }
+}
+
+fn Expected.matches(e: Expected, leaf: str) -> bool {
+    if !leaf.ends_with(e.ending) { return false }
+    if e.source == "" { return true }
+    let actual = win.stem(leaf)
+    for name in [e.source.clone(), win.stem(e.source)] {
+        if actual == name { return true }
+        if actual.starts_with("$name (") && actual.ends_with(")") && actual.len() > name.len() + 3 &&
+            (std.num.parse_u64(actual[name.len() + 2..actual.len() - 1]) ?? 0) > 0 { return true }
+    }
+    false
+}
+
+fn Tab.created(mut tab: Tab, item: Item) -> Option<(Item, bool)> needs { Shell, win.Sys } {
+    if std.perf.now_ns() > tab.expected.until { tab.expected = Expected {}; return .None }
+    if !tab.expected.matches(item.name(0x80018001).lower()) { return .None }
+    let archive = tab.expected.source != ""
+    tab.expected = Expected {}
+    .Some((item.clone(), archive))
+}
+
+fn State.create(mut s: State, folder: Item, verb: str, hwnd: u64) needs { Shell, Verbs, win.Sys, win.Ordinals } fails { Problem } {
+    let i = s.tabs.active
+    s.tabs.tabs[i].expect(verb)
+    folder.create(hwnd, verb)?
+    if !s.tabs.tabs[i].watched { s.go = s.tabs.tabs[i].destination(.Refresh) }
+}
+
+fn State.select_new(mut s: State, hwnd: u64) needs { Shell, win.Sys, win.Ordinals, Categories, Verbs, Ops } {
+    let i = s.tabs.active
+    if !s.tabs.tabs[i].changes.is_empty() {
+        win.wake(hwnd)
+        if s.naming.created.is_some() && s.tabs.tabs[i].changes[0] is .Refresh { return }
+    }
+    let .Some(item) = s.naming.created.take() else { return }
+    if s.point_at(item, .Only) {
+        s.naming.ready = s.naming.edit
+        win.wake(hwnd)
+    } else if !s.tabs.tabs[i].changes.is_empty() { s.naming.created = .Some(move item) }
+}
+
+/// Selects an item and scrolls to it. The answer is whether the folder shows it.
+priv fn State.point_at(mut s: State, item: Item, how: Pick) -> bool needs { Shell, win.Sys, win.Ordinals, Categories, Verbs, Ops } {
+    let i = s.tabs.active
+    let .Some(page) = s.tabs.tabs[i].page.take() else { return false }
+    let found = page.rows.index(page.listing, item, s.options)
+    if found is .Some(at) {
+        page.rows.selection.pick(at, how)
+        let first = 0u64
+        for group in mut page.groups {
+            if at < first + group.rows.len() { group.closed = false; break }
+            first += group.rows.len()
+        }
+        s.table.seek = .Some(at)
+        s.table.focus = true
+        s.table.group = .None
+        s.tree.focus = false
+    }
+    s.tabs.tabs[i].page = .Some(move page)
+    s.commands.selection(s.tabs.tabs[i])
+    found.is_some()
+}
+
+/// Does what other programs asked of a tab.
+fn State.answer(mut s: State, mut p: pane.Pane<Spot>, hwnd: u64) needs { Shell, win.Sys, win.Ordinals, Categories, Verbs, Ops } {
+    while !s.asks.is_empty() {
+        let tab = s.asks[0].tab
+        let i = s.tabs.index(tab) ?? { std.u64.MAX }
+        if i < s.tabs.tabs.len() && !s.asks[0].quit {
+            if s.tabs.active != i || s.current != tab { s.tabs.active = i; win.wake(hwnd); return }
+            if s.reading { return }
+        }
+        let ask = s.asks.remove(0) ?? { return }
+        p.stale = true
+        if i >= s.tabs.tabs.len() { continue }
+        if ask.quit { s.tabs.close(i); return }
+        win.show_window(hwnd)
+        if s.point_at(ask.item, ask.how) {
+            if ask.edit { s.naming.ready = true; win.wake(hwnd) }
+        } else {
+            // It may be so new that the notice about it is still on its way.
+            s.naming.edit = ask.edit
+            s.naming.created = .Some(ask.item.clone())
+            s.tabs.tabs[i].record(.Added(ask.item.clone()))
+        }
+    }
+}
+
+fn State.name_field(mut s: State, mut p: pane.Pane<Spot>, hwnd: u64, at: u64) needs { std.Unsafe, Editing, Changes, Ops, Shell, Verbs, Categories, win.Ordinals, pane.Ink } {
+    if s.naming.folder {
+        s.naming.folder = false
+        let i = s.tabs.active
+        match try s.tabs.tabs[i].current().folder.new_folder(hwnd, s.texts.shell.text(16859)) {
+            .Ok(.Some(item)) => {
+                s.tabs.tabs[i].record(.Added(item.clone()))
+                s.naming.edit = true
+                s.naming.created = .Some(move item)
+            }
+            .Ok(.None) => s.go = s.tabs.tabs[i].destination(.Refresh)
+            .Err(e) => s.report(e, hwnd)
+        }
+    }
+    if s.naming.active.is_some() {
+        let box = inbox(at).read()
+        if box.finish != 0 { s.finish_name(mut p, hwnd, at, box.finish) }
+        else if box.resized != 0 && s.naming.active.take() is .Some(b) {
+            box.resized = 0
+            inbox(at).write(box)
+            if b.branch { b.fit_branch(s.tree, s.list_top(win.now()), mut p, false) }
+            else { b.fit(s.table, s.tabs.tabs[s.tabs.active].scroll, mut p, false) }
+            s.naming.active = .Some(move b)
+            p.stale = true
+        }
+    }
+    if s.naming.due != 0 && win.now() >= s.naming.due && s.naming.archive.take() is .Some(item) {
+        // Check sharing without opening the stream or following a cloud reparse point.
+        let file = win.Sys.open_file(win.wide(item.path()), 0, 5, 0, 3, 0x200000, 0)
+        if file == std.u64.MAX {
+            if win.Sys.last_error() == 32 { s.naming.archive = .Some(move item); s.naming.due = win.now() + 250 }
+            else { s.naming.cancel() }
+            return
+        }
+        let _ = win.Sys.close_handle(file)
+        s.naming.due = 0
+        if win.Sys.active() == hwnd && s.point_at(item, .Only) {
+            s.naming.ready = true
+            p.stale = true
+            win.wake(hwnd)
+        }
+        return
+    }
+    if s.naming.ready || s.naming.due != 0 && win.now() >= s.naming.due {
+        if !s.reading && s.go.is_none() && s.naming.active.is_none() && win.Sys.active() == hwnd {
+            if (try s.begin_name(mut p, hwnd, at)) is .Err(e) { s.report(e, hwnd) }
+        }
+        s.naming.cancel()
+    }
+}

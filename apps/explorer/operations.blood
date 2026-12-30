@@ -1,0 +1,181 @@
+/// The shell owns the progress and conflict dialogs, the Recycle Bin and the undo stack.
+namespace explorer
+
+shareable extern service Ops {
+    fn allocate(bytes: u64) -> u64 = "CoTaskMemAlloc";
+    fn item(object: u64, mut id: u64) -> u32 = "SHGetIDListFromObject";
+    @c_symbol("created_free") fn free_created() -> std.ffi.CFn<fn(u64) -> ()>;
+    @c_symbol("created_skip") fn skip() -> std.ffi.CFn<fn(u64) -> u32>;
+    @c_symbol("created_item") fn made() -> std.ffi.CFn<fn(u64, u32, u64, u64, u64, u32, u32, u64) -> u32>;
+    fn array(n: u32, @ptr ids: [u64], mut items: u64) -> u32 = "SHCreateShellItemArrayFromIDLists";
+    fn array_of(data: u64, @ptr iid: [u64], mut items: u64) -> u32 = "SHCreateShellItemArrayFromDataObject";
+    fn clipboard(mut data: u64) -> u32 = "OleGetClipboard";
+    fn finish_clipboard() -> u32 = "OleFlushClipboard";
+    @indirect fn flags(f: u64, op: u64, flags: u32) -> u32;
+    @indirect fn owner(f: u64, op: u64, owner: u64) -> u32;
+    @indirect fn rename(f: u64, op: u64, item: u64, @ptr name: [u16], sink: u64) -> u32;
+    @indirect fn rename_many(f: u64, op: u64, items: u64, @ptr name: [u16]) -> u32;
+    @indirect fn delete_many(f: u64, op: u64, items: u64) -> u32;
+    @indirect fn make(f: u64, op: u64, folder: u64, attributes: u32, @ptr name: [u16], template: u64, sink: u64) -> u32;
+    @indirect fn perform(f: u64, op: u64) -> u32;
+    @indirect fn aborted(f: u64, op: u64, mut stopped: i32) -> u32;
+}
+
+enum Operation {
+    /// The focused item comes first. The name is what the user typed in the edit box.
+    Rename { items: Vec<Item>, name: str, suffix: str }
+    Delete { items: Vec<Item>, permanent: bool }
+    New { parent: Item, name: str, folder: bool }
+}
+
+fn item_array(items: [Item]) -> u64 needs { Ops, Shell } fails { Problem } {
+    if items.len == 0 { fail Problem { code: 87 } }
+    defer win.keep(items)
+    let ids = [Shell.address(items[i].id, 0, 0) for i in 0..items.len]
+    let array: u64 = 0
+    check(Ops.array(items.len.to_u32(), ids, mut array))?
+    array
+}
+
+fn check_name(name: str) fails { Problem } {
+    if !win.valid_name(name) { fail Problem { code: 123 } }
+}
+
+priv fn Operation.queue(action: Operation, op: u64, sink: u64) needs { Ops, Shell, win.Sys, win.Ordinals } fails { Problem } {
+    match action {
+        .Rename { items, name, suffix } => {
+            if items.is_empty() { fail Problem { code: 87 } }
+            check_name(name)?
+            if items.len() == 1 {
+                let item = items[0].open()?
+                defer release(item)
+                check(Ops.rename(method(op, 12), op, item, win.wide("$name$suffix"), 0))?
+            } else {
+                let source = item_array(items)?
+                defer release(source)
+                check(Ops.rename_many(method(op, 13), op, source, win.wide(series_name(name, items))))?
+            }
+        },
+        .Delete { items, .. } => {
+            let source = item_array(items)?
+            defer release(source)
+            check(Ops.delete_many(method(op, 19), op, source))?
+        },
+        .New { parent, name, folder } => {
+            check_name(name)?
+            let target = parent.open()?
+            defer release(target)
+            check(Ops.make(method(op, 20), op, target, if folder { 16 } else { 128 }, win.wide(name), 0, sink))?
+        },
+    }
+}
+
+priv fn Operation.flags(action: Operation) -> u32 {
+    // A progress window would take focus from the following edit on Tab, conflict dialogs stay.
+    match action {
+        .Rename { items, .. } => if items.len() > 1 { 0x20200008 } else { 0x20000004 }
+        // FOF_WANTNUKEWARNING even on Shift+Delete. Otherwise recycle and add one undo record.
+        .Delete { permanent, .. } => if permanent { 0x4000 } else { 0x20084000 }
+        .New { .. } => 0x2020000C
+    }
+}
+
+/// IFileOperation may return success after the user stopped it.
+fn Operation.perform(action: Operation, owner: u64, sink: u64 = 0) -> bool needs { Ops, Shell, win.Sys, win.Ordinals } fails { Problem } {
+    let clsid: [u64; 2] = [0x485088573AD05575, 0x098EDB5BB8117792]
+    let iid: [u64; 2] = [0x4C130A5C947AAB5F, 0xF8C96F83F74BD6B4]
+    let op: u64 = 0
+    check(Shell.create(clsid, 0, 1, iid, mut op))?
+    defer release(op)
+    check(Ops.flags(method(op, 5), op, action.flags()))?
+    if owner != 0 { check(Ops.owner(method(op, 9), op, owner))? }
+    action.queue(op, sink)?
+    let result = Ops.perform(method(op, 21), op)
+    let stopped: i32 = 0
+    check(Ops.aborted(method(op, 22), op, mut stopped))?
+    // A canceled shell dialog has already explained the failure.
+    if result == 0x80270000 || result == 0x800704C7 { return false }
+    check(result)?
+    stopped == 0
+}
+
+fn hidden_extension(name: str, edit: str) -> str {
+    if !edit.is_empty() && name.starts_with(edit) && name.len() > edit.len() && name.byte(edit.len()) == '.' {
+        return name[edit.len()..name.len()].clone()
+    }
+    ""
+}
+
+/// With a visible extension, F2 selects just the stem. The shell numbers each suffix separately.
+fn series_stem(name: str, before: str) -> str {
+    let suffix = win.extension(before)
+    if suffix != "" && name.len() > suffix.len() && name.ends_with(suffix) { return name[0..name.len() - suffix.len()].clone() }
+    name.clone()
+}
+
+/// Only a repeated, nonempty extension starts the whole batch at (1).
+/// RenameItems resolves collisions and keeps each file's original extension.
+priv fn series_name(name: str, items: [Item]) -> str needs { Shell, win.Sys } {
+    let seen: Vec<str> = []
+    for item in items {
+        let suffix = win.extension(item.name(0x80018001)).lower()
+        if suffix == "" { continue }
+        if seen.contains(suffix) { return first_name(name) }
+        seen.push(suffix)
+    }
+    name.clone()
+}
+
+fn first_name(name: str) -> str {
+    if name.ends_with(")") {
+        let i = name.len() - 1
+        while i > 0 && name.byte(i - 1) >= '0' && name.byte(i - 1) <= '9' { i -= 1 }
+        if i > 0 && i < name.len() - 1 && name.byte(i - 1) == '(' { return name.clone() }
+    }
+    "$name (1)"
+}
+
+@c_fn("created_free")
+pub fn created_free(context: u64) {
+    provide { std.Unsafe } { provide { win.Sys } {
+        win.Sys.task_free(std.ffi.Ptr.from_raw<u64>(context).read())
+        win.Sys.task_free(context)
+    } }
+}
+
+@c_fn("created_skip")
+pub fn created_skip(_at: u64) -> u32 { 0 }
+
+@c_fn("created_item")
+pub fn created_item(at: u64, _flags: u32, _folder: u64, _name: u64, _template: u64, _attributes: u32, result: u32, object: u64) -> u32 {
+    provide { std.Unsafe } { provide { Ops, win.Sys } {
+        if result >= 0x80000000 || object == 0 { return 0 }
+        let id: u64 = 0
+        if Ops.item(object, mut id) == 0 {
+            let saved = std.ffi.MutPtr.from_raw<u64>(win.context(at))
+            win.Sys.task_free(saved.read())
+            saved.write(id)
+        }
+        0
+    } }
+}
+
+/// The shell returns the actual new folder, even when a collision changed its name.
+fn Item.new_folder(folder: Item, hwnd: u64, name: str) -> Option<Item> needs { std.Unsafe, Shell, win.Sys, win.Ordinals, Ops } fails { Problem } {
+    let context = Ops.allocate(8)
+    if context == 0 { fail Problem { code: 8 } }
+    let saved = std.ffi.MutPtr.from_raw<u64>(context)
+    saved.write(0)
+    // IFileOperationProgressSink::PostNewItem is slot 14, including IUnknown.
+    let methods = [Ops.skip().raw(); 16]
+    methods[14 - 3] = Ops.made().raw()
+    let sink = win.handler([0x44BC949004B0F1A7, 0xE25212A39642E196], context, methods, Ops.free_created().raw(), false) ?? {
+        win.Sys.task_free(context)
+        fail Problem { code: 8 }
+    }
+    defer sink.release()
+    let action = Operation.New { parent: folder.clone(), name: name.clone(), folder: true }
+    if !action.perform(hwnd, sink.at)? { return .None }
+    let id = saved.read()
+    if id == 0 { .None } else { .Some(Item.from_id(id)) }
+}

@@ -1,0 +1,373 @@
+/// Preview providers run out of process. Only the window thread owns the provider and its site.
+namespace explorer
+
+shareable extern service Previewing {
+    @c_symbol("DefWindowProcW") fn procedure() -> std.ffi.CFn<fn(u64, u32, u64, i64) -> i64>;
+    fn focused() -> u64 = "GetFocus";
+    fn contains(window: u64, child: u64) -> i32 = "IsChild";
+    @c_symbol("preview_context") fn context() -> std.ffi.CFn<fn(u64, std.ffi.MutPtr<[u64; 2]>) -> u32>;
+    @c_symbol("preview_accelerator") fn accelerator() -> std.ffi.CFn<fn(u64, std.ffi.Ptr<[u64; 3]>) -> u32>;
+    fn system(color: i32) -> u32 = "GetSysColor";
+    @indirect fn zone(f: u64, manager: u64, @ptr path: [u16], mut value: u32, flags: u32) -> u32;
+    @indirect fn init(f: u64, handler: u64, source: u64, mode: u32) -> u32;
+    @indirect fn window(f: u64, handler: u64, hwnd: u64, at: win.Rect) -> u32;
+    @indirect fn rect(f: u64, handler: u64, at: win.Rect) -> u32;
+    @indirect fn color(f: u64, visuals: u64, color: u32) -> u32;
+}
+
+enum Document { Message(u32), Picture, Provider(Item, [u64; 2]) }
+
+priv fn trusted(path: str) -> bool needs { Previewing, Shell, win.Sys, win.Ordinals } {
+    if path == "" { return false }
+    let manager = 0u64
+    if Shell.create([0x11D10AC97B8A2D94, 0xC4BFB64FC0006C89], 0, 1, [0x11CEBAF979EAC9EE, 0x0BA94B00AA00828C], mut manager) != 0 { return false }
+    defer release(manager)
+    // Recheck the file's saved origin even on a share. Never preview an Internet or Restricted item.
+    let zone = 0xFFFFFFFFu32
+    Previewing.zone(method(manager, 5), manager, win.wide(path), mut zone, 0x1C02) == 0 && zone < 3
+}
+
+priv fn provider(path: str) -> Option<[u64; 2]> needs { Verbs, win.Sys } {
+    if !advanced("ShowPreviewHandlers", true) { return .None }
+    let category = win.wide("{8895B1C6-B41F-4C1C-A562-0D564250836F}")
+    defer win.keep(category)
+    let name: [u16; 40] = [0; 40]
+    let n = 40u32
+    if win.Sys.association(0, 16, win.wide(win.extension(path)), win.Sys.address(category, 0, 0), mut name, mut n) != 0 { return .None }
+    let id: [u64; 2] = [0; 2]
+    if Verbs.clsid(name, mut id) != 0 { return .None }
+    if blocked(name) { return .None }
+    for root in [win.MACHINE, win.USER] {
+        let data: [u8; 4] = [0; 4]
+        let bytes = 4u32
+        let found = win.Sys.reg_value(root, win.wide("Software\\Microsoft\\Windows\\CurrentVersion\\PreviewHandlers"), name, 2, 0, mut data, mut bytes)
+        if found == 0 || found == 234 { return .Some(id) }
+    }
+    .None
+}
+
+fn Card.preview(mut c: Card, move item: Item) needs { Previewing, Verbs, Images, Shell, win.Sys, win.Ordinals } {
+    if (item.attributes(0x20000000) ?? 0x20000000) != 0 { return }
+    if item.storage() is .Local {
+        let path = item.path()
+        if !trusted(path) { c.document = .Message(38250); return }
+        if provider(path) is .Some(id) { c.document = .Provider(move item, id); return }
+    }
+    if item.image(1024, .Preview) is .Some(photo) {
+        c.cover = .Some(move photo)
+        c.document = .Picture
+    }
+}
+
+/// The preview runs in another process. IPreviewHandlerFrame lets it give
+/// navigation keys back to this window. Leave editing keys to the document.
+const PREVIEW_NEW: u64 = 0xFFFFFFFFFFFFFFF8
+const PREVIEW_CLOSE: u64 = 0xFFFFFFFFFFFFFFF9
+const PREVIEW_ADDRESS: u64 = 0xFFFFFFFFFFFFFFFA
+const PREVIEW_SEARCH: u64 = 0xFFFFFFFFFFFFFFFB
+const PREVIEW_TAB: u64 = 0xFFFFFFFFFFFFFFFC
+const PREVIEW_HOST: str = "Shell Preview Extension Host"
+
+@c_fn("preview_context")
+pub fn preview_context(_at: u64, out: std.ffi.MutPtr<[u64; 2]>) -> u32 {
+    provide { std.Unsafe } { out.write([0; 2]); 0x80004001 }
+}
+
+priv fn preview_key(code: u32, keys: win.Keys) -> Option<u64> {
+    if (code == 9 || code == 0x75) && !keys.ctrl && !keys.alt {
+        return .Some(PREVIEW_TAB + (if code == 9 { 0u64 } else { 2u64 }) + if keys.shift { 1u64 } else { 0u64 })
+    }
+    if keys.shift || keys.ctrl && keys.alt { return .None }
+    if keys.ctrl && code == 0x54 { return .Some(PREVIEW_NEW) }
+    if keys.ctrl && (code == 0x57 || code == 0x73) { return .Some(PREVIEW_CLOSE) }
+    let kind = address_key(code, keys) ?? { return .None }
+    .Some(if kind == .Location { PREVIEW_ADDRESS } else { PREVIEW_SEARCH })
+}
+
+@c_fn("preview_accelerator")
+pub fn preview_accelerator(at: u64, message: std.ffi.Ptr<[u64; 3]>) -> u32 {
+    provide { std.Unsafe } { provide { win.Sys } {
+        let m = message.read()
+        let msg = m[1].to_u32()
+        if msg != 0x100 && msg != 0x104 { return 1 }
+        let key = preview_key(m[2].to_u32(), win.Keys.now()) ?? { return 1 }
+        let owner = win.Sys.parent(win.context(at))
+        if owner == 0 { return 1 }
+        win.signal(owner, key)
+        0
+    } }
+}
+
+fn State.preview_key(mut s: State, key: u64, hwnd: u64, mut p: pane.Pane<Spot>, images: win.Worker<ImageRequest, Picture>) needs { Editing, Previewing, Shell, Verbs, Ops, win.Sys, win.Ordinals } {
+    if !s.inspector.reader.focused() || win.Sys.active() != hwnd { return }
+    let _ = Editing.focus(hwnd)
+    p.lead()
+    if key < PREVIEW_TAB {
+        p.focus = .None
+        if key == PREVIEW_NEW { s.new_tab(images) }
+        else if key == PREVIEW_CLOSE { s.tabs.close(s.tabs.active) }
+        else { s.edit(if key == PREVIEW_ADDRESS { .Location } else { .Search }) }
+    } else {
+        p.focus = .Some(.Reading)
+        let _ = s.traverse(mut p, if key & 2 == 0 { 9 } else { 0x75 }, win.Keys { shift: key & 1 != 0, ..win.NO_KEYS })
+    }
+    p.stale = true
+}
+
+priv fn Reader.site(r: Reader, host: u64) -> bool needs { std.Unsafe, Previewing, win.Sys, win.Ordinals } {
+    let handler = win.Object { at: r.object }
+    let site = handler.cast([0x11CF2BA9FC4801A3, 0x52733D00AA0029A2]) ?? { return false }
+    defer site.release()
+    if host == 0 { return site.call(3, 0) >= 0 }
+    let calls = [Previewing.context().raw(), Previewing.accelerator().raw()]
+    let frame = win.handler([0x447A35F9FEC87AAF, 0x1A4091442320B7AD], host, calls, 0, false) ?? { return false }
+    defer frame.release()
+    site.call(3, frame.at) >= 0
+}
+
+fn Reader.focused(r: Reader) -> bool needs { Previewing } {
+    r.host != 0 && Previewing.contains(r.host, Previewing.focused()) != 0
+}
+
+fn Reader.focus(r: Reader) -> bool needs { Verbs, win.Sys } {
+    r.sited && Verbs.leave(method(r.object, 7), r.object) == 0
+}
+
+struct Reader {
+    host: u64 = 0
+    sited: bool = false
+    object: u64 = 0
+    id: [u64; 2] = [0; 2]
+    idle: Vec<([u64; 2], u64)> = []
+    until: u64 = 0
+    key: Option<InspectKey> = .None
+    frame: win.Rect = win.NO_RECT
+    error: u32 = 0
+}
+
+priv fn Reader.unload(mut r: Reader) needs { std.Unsafe, Previewing, Verbs, win.Sys, win.Ordinals } {
+    if r.host != 0 {
+        if r.sited { let _ = r.site(0); r.sited = false }
+        // Unload the file immediately. Repeated COM launches while arrowing between
+        // two file types leave a new RPC port behind on every step.
+        if Verbs.leave(method(r.object, 6), r.object) == 0 {
+            r.idle.push((r.id, r.object))
+            r.until = win.now() + 3000
+            r.object = 0
+        }
+        let _ = win.Sys.destroy_window(r.host)
+    }
+    if r.object != 0 { release(r.object); r.object = 0 }
+    r.host = 0
+    r.frame = win.NO_RECT
+    r.key = .None
+    r.error = 0
+}
+
+priv fn Reader.expire(mut r: Reader) needs { win.Sys, win.Ordinals } {
+    for (_, object) in r.idle { release(object) }
+    r.idle.clear()
+}
+
+fn Reader.wait(mut r: Reader, now: u64, wait: u32) -> u32 needs { Previewing, win.Sys, win.Ordinals } {
+    if r.idle.is_empty() { return wait }
+    if r.until <= now && win.Sys.answering(0) & 9 != 1 { r.expire(); return wait }
+    let ms = std.num.max(1u64, r.until.saturating_sub(now)).to_u32()
+    if wait == 0 || wait > ms { ms } else { wait }
+}
+
+fn Reader.close(mut r: Reader) needs { std.Unsafe, Previewing, Verbs, win.Sys, win.Ordinals } {
+    r.unload()
+    r.expire()
+}
+
+priv fn initialize(object: u64, item: Item) needs { Previewing, Shell, Verbs, win.Sys, win.Ordinals } fails { Problem } {
+    let source = item.open()?
+    defer release(source)
+    // IInitializeWithStream takes precedence. Pass STGM_READ to every provider.
+    if (try query(object, [0x416122ACB824B49D, 0x7F3FFAE816998AAC])) is .Ok(init) {
+        defer release(init)
+        let stream = handler(source, [0x499A7C101CEBB3AB, 0x83CBC416CA9217A4], [12, 0x46000000000000C0])?
+        defer release(stream)
+        check(Previewing.init(method(init, 3), init, stream, 0))?
+    } else if (try query(object, [0x493CFB797F73BE3F, 0x4158244EE17EC7A6])) is .Ok(init) {
+        defer release(init)
+        check(Previewing.init(method(init, 3), init, source, 0))?
+    } else {
+        let init = query(object, [0x4CCE0509B7D14566, 0x9BBD3342550A1FA7])?
+        defer release(init)
+        let name = win.wide(item.path())
+        defer win.keep(name)
+        check(Previewing.init(method(init, 3), init, win.Sys.address(name, 0, 0), 0))?
+    }
+}
+
+priv fn Reader.display(mut r: Reader, owner: u64, at: win.Rect, item: Item, id: [u64; 2]) needs { std.Unsafe, Previewing, Shell, Verbs, win.Sys, win.Ordinals } fails { Problem } {
+    if at == r.frame { return }
+    let bounds = win.Rect { left: 0, top: 0, right: at.right - at.left, bottom: at.bottom - at.top }
+    if r.host == 0 {
+        r.id = id
+        for i in 0..r.idle.len() {
+            if r.idle[i].0 == id && (try r.idle.remove(i)) is .Ok((_, found)) { r.object = found; break }
+        }
+        if r.idle.len() > 1 && (try r.idle.remove(0)) is .Ok((_, oldest)) { release(oldest) }
+        if r.object == 0 {
+            check(Shell.create(id, 0, 4, [0x4C1CB41F8895B1C6, 0x6F835042560D62A5], mut r.object))?
+        }
+        initialize(r.object, item)?
+        let class = win.wide("$PREVIEW_HOST Previewer")
+        defer win.keep(class)
+        let _ = win.Sys.register_class(win.WindowClass {
+            size: 80, style: 0, proc: Previewing.procedure(), extra: 0, module: 0, icon: 0
+            cursor: win.Sys.load_cursor(0, 32512), brush: 6, menu: 0, name: win.Sys.address(class, 0, 0), small_icon: 0
+        })
+        r.host = win.Sys.create_window(0, class, 0, 0x46000000, at.left, at.top, bounds.right, bounds.bottom, owner, 0, 0, 0)
+        if r.host == 0 { fail Problem { code: 8 } }
+        r.sited = r.site(r.host)
+        // IPreviewHandlerVisuals. Without it the letters of fonts are black on black.
+        if (try query(r.object, [0x4EF0B346196BF9A5, 0xB16867B7CD5D1EAA])) is .Ok(look) {
+            defer release(look)
+            let _ = Previewing.color(method(look, 3), look, Previewing.system(5))
+            let _ = Previewing.color(method(look, 5), look, Previewing.system(8))
+        }
+        check(Previewing.window(method(r.object, 3), r.object, r.host, bounds))?
+        check(Verbs.leave(method(r.object, 5), r.object))?
+        let _ = win.Sys.show(r.host, 4)
+    } else {
+        let _ = win.Sys.place_window(r.host, 0, at.left, at.top, bounds.right, bounds.bottom, 0x14)
+        check(Previewing.rect(method(r.object, 4), r.object, bounds))?
+    }
+    r.frame = at
+}
+
+fn Inspector.sync(mut d: Inspector, owner: u64) -> bool needs { std.Unsafe, Previewing, Verbs, Shell, win.Sys, win.Ordinals } {
+    let preview = d.requested is .Some(k) && k.side == .Preview
+    if d.reader.key.is_none() && d.frame == win.NO_RECT && (preview || d.reader.idle.is_empty()) { return true }
+    if d.reader.key.is_some() && d.reader.key == d.requested && (d.reader.frame == d.frame || d.reader.error != 0) { return true }
+    // A resize sent by another process can reach the painter inside SendMessage.
+    // COM refuses outbound calls until the sender gets its reply.
+    if win.Sys.answering(0) & 9 == 1 { win.wake(owner); return true }
+    if !preview { d.reader.close(); return true }
+    if d.reader.key != d.requested { d.reader.unload() }
+    if d.frame == win.NO_RECT { return true }
+    let .Some(card) = d.card else { return true }
+    let .Provider(item, id) = card.document else { return true }
+    if (try d.reader.display(owner, d.frame, item, id)) is .Err(e) {
+        d.reader.close()
+        d.reader.key = d.requested
+        d.reader.error = if e.code == 32 { 38247 } else { 38249 }
+        return false
+    }
+    d.reader.key = d.requested
+    true
+}
+
+fn Inspector.reading(mut d: Inspector, mut p: pane.Pane<Spot>, t: fluent.Theme, at: pane.Rect, shell: win.Resources) needs { pane.Ink } {
+    let .Some(card) = d.card else { return }
+    if p.reading {
+        let area = pane.rect(at.x + 18.0, at.y + 4.0, at.w - 22.0, at.h - 8.0)
+        p.element(area, win.Control { role: .Image, class_name: "PreviewThumbnailInner", automation_id: "PreviewThumbnailInner", name: shell.text(38231) })
+    }
+    let message = match card.document {
+        .Picture => {
+            let .Some(image) = p.kept(COVER) else { return }
+            let target = preview_image(at, p.scale, image.w, image.h)
+            let step = 1.0 / p.scale
+            let shadow = [4u32, 12, 24, 41, 61, 78]
+            let box = pane.rect(target.x + 2.0 * step, target.y + 2.0 * step, target.w, target.h)
+            for i in 0..shadow.len() {
+                p.ring(box.within((i.to_f32() - 4.0) * step), 0.0, shadow[i] << 24, step)
+            }
+            p.image(COVER, target)
+            return
+        }
+        .Provider(_, _) => {
+            if p.reading {
+                p.element(at, win.Control { role: .Tree, class_name: "ReadingPaneModuleInner", automation_id: "ReadingPaneModuleInner", name: shell.text(38228) }, .Some(.Reading))
+                p.element(at, win.Control { role: .Pane, class_name: "CReadingPaneModuleHost", automation_id: "ReadingPaneModuleHost", name: PREVIEW_HOST })
+            }
+            d.frame = p.box(at).pixels()
+            if d.reader.key != d.requested || d.reader.error == 0 { return }
+            d.reader.error
+        }
+        .Message(code) => code
+    }
+    let font = fluent.classic(12.0)
+    let text = shell.text(message)
+    let lines = p.lines(text, font, at.w - 30.0, 4)
+    if p.reading {
+        let width = std.num.min(at.w - 30.0, p.width(text, font) + 44.0)
+        let height = lines.len().to_f32() * 16.0 + 11.0
+        let box = pane.rect(at.x + (at.w - width) / 2.0, at.y + (at.h - height) / 2.0, width, height)
+        p.element(box, win.Control { role: .Text, class_name: "Element", automation_id: "RPaneCoverSheet_NoSel", name: text.clone() })
+    }
+    let top = std.f32.floor(at.y + (at.h - lines.len().to_f32() * 16.0) / 2.0) + 7.0
+    for i in 0..lines.len() {
+        let line = pane.rect(at.x, top + i.to_f32() * 16.0, at.w, 16.0)
+        p.text(lines[i], font, t.pick(0xFF6D6D6D, 0xFFFFFFFF), line, .Middle)
+    }
+}
+
+// The preview control has 18 pixels before the image area and four on the other sides.
+// Scale the photograph inside its frame, leaving small originals at their natural size.
+priv fn preview_image(at: pane.Rect, dpi: f32, width: i32, height: i32) -> pane.Rect {
+    let (w, h) = (width.to_f32(), height.to_f32())
+    let (across, down) = ((at.w - 22.0) * dpi, (at.h - 8.0) * dpi)
+    let scale = std.num.min(across / w, down / h)
+    if scale < 1.0 {
+        let short = std.num.min(w, h)
+        let margin = std.num.min(12.0, 8.0 + std.f32.round(short * scale / 32.0))
+        if short * scale <= margin { scale = std.num.min((across - 12.0) / w, (down - 12.0) / h) }
+        else { scale = (std.f32.round(short * scale) - margin) / short }
+    } else { scale = 1.0 }
+    let sw = std.num.max(1.0, std.f32.round(w * scale))
+    let sh = std.num.max(1.0, std.f32.round(h * scale))
+    let x = at.x + 18.0 + std.f32.floor((across - sw - 4.0) / 2.0) / dpi
+    let y = at.y + 4.0 + std.f32.floor((down - sh - 4.0) / 2.0) / dpi
+    pane.rect(x, y, sw / dpi, sh / dpi)
+}
+
+fn Selection.preview(s: Selection) -> Option<u64> {
+    if s.count == 0 { return .None }
+    if s.focus is .Some(i) && s.chosen[i] { return .Some(i) }
+    .Some(s.chosen.index_of(true) ?? { return .None })
+}
+
+test "the preview hands back focus and address shortcuts, leaving editing to the document" {
+    let ctrl = win.Keys { ctrl: true, ..win.NO_KEYS }
+    let shift = win.Keys { shift: true, ..win.NO_KEYS }
+    assert preview_key(9, win.NO_KEYS) == .Some(PREVIEW_TAB)
+    assert preview_key(0x75, shift) == .Some(PREVIEW_TAB + 3)
+    assert preview_key(0x4C, ctrl) == .Some(PREVIEW_ADDRESS)
+    assert preview_key(0x46, ctrl) == .Some(PREVIEW_SEARCH)
+    assert preview_key(0x54, ctrl) == .Some(PREVIEW_NEW)
+    assert preview_key(0x57, ctrl) == .Some(PREVIEW_CLOSE)
+    assert preview_key(0x73, ctrl) == .Some(PREVIEW_CLOSE)
+    assert preview_key(9, ctrl).is_none()
+    assert preview_key(0x43, ctrl).is_none()
+    assert preview_key(0x71, win.NO_KEYS).is_none()
+    assert preview_key(0x74, win.NO_KEYS).is_none()
+}
+
+test "the preview follows the focused member of a selection" {
+    let s = Selection.new(8)
+    s.pick(2)
+    s.pick(6, .Extend)
+    assert s.preview() == .Some(6)
+    s.pick(4, .Focus)
+    assert s.preview() == .Some(4)
+    s.pick(7, .Focus)
+    assert s.preview() == .Some(2)
+    s.all(false)
+    assert s.preview().is_none()
+}
+
+test "the preview keeps natural pixels and fits tall pictures with room for their shadow" {
+    let at = pane.rect(800.0, 136.0, 299.0, 599.0)
+    let pic = preview_image(at, 1.0, 240, 150)
+    assert (pic.x, pic.y, pic.w, pic.h) == (834.0, 358.0, 240.0, 150.0)
+    let tall = preview_image(at, 1.0, 300, 480)
+    assert tall.w == 265.0 && tall.h == 424.0
+    let wide = preview_image(at, 1.0, 1024, 1)
+    assert wide.w == 265.0 && wide.h == 1.0
+}

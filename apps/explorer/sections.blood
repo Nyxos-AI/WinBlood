@@ -1,0 +1,187 @@
+/// The selection and sort order keep their indices when a group is collapsed.
+/// The grid omits those rows from both the page height and the visible item cache.
+namespace explorer
+
+@derive(Copy)
+struct Section {
+    first: u64 = 0
+    end: u64 = std.u64.MAX
+    skip: u64 = 0
+    line: u64 = 0
+    lines: u64 = 0
+    gap: f32 = 0.0
+    closed: bool = false
+}
+
+fn Section.indent(s: Section, g: Grid) -> f32 { if s.end == std.u64.MAX { 0.0 } else { s.gap + g.heading() + g.px(1.0) } }
+
+fn Grid.heading(g: Grid) -> f32 { g.large + g.px(5.0) + g.px(2.0) }
+
+fn Grid.divide(mut g: Grid, groups: [Group], count: u64) -> (u64, f32) {
+    let list = g.view == .List
+    let n = if list { g.down } else { g.across }
+    g.sections.clear()
+    if groups.is_empty() { return ((count + n - 1) / n, 0.0) }
+    let (tall, pitch) = g.heights()
+    let heading = g.heading() + g.px(1.0)
+    // Three points are free below the last item.
+    let space = heading + g.px(3.0) + tall - pitch
+    let (first, skip, line, gap) = (0u64, 0u64, 0u64, 0.0f32)
+    for group in groups {
+        let end = first + group.rows.len()
+        let closed = group.closed && !list
+        let lines = if closed { 0u64 } else { (end - first + n - 1) / n }
+        g.sections.push(Section { first, end, skip, line, lines, gap, closed })
+        line += lines
+        if !list { gap += if closed { heading + g.px(2.0) } else { space } }
+        if closed { skip += end - first }
+        first = end
+    }
+    (line, gap)
+}
+
+fn Grid.group_index(g: Grid, index: u64) -> u64 {
+    let (low, high) = (0u64, g.sections.len())
+    while low + 1 < high {
+        let mid = (low + high) / 2
+        if g.sections[mid].first <= index { low = mid } else { high = mid }
+    }
+    low
+}
+
+fn Grid.section(g: Grid, index: u64) -> Section {
+    if g.sections.is_empty() { Section {} } else { g.sections[g.group_index(index)] }
+}
+
+fn Grid.cache(g: Grid, i: u64) -> u64 { i - g.section(i).skip }
+
+fn Table.heading(t: Table, i: u64) -> pane.Rect {
+    let g = t.grid
+    let s = g.sections[i]
+    if g.view == .List {
+        let x = g.start(s.line, g.step)
+        return pane.rect(14.0 + x, 6.0, g.start(s.line + s.lines, g.step) - x - 1.0, g.heading())
+    }
+    pane.rect(0.0, 6.0 + s.gap + g.start(s.line, t.pitch), std.num.max(t.body.w, t.width), g.heading())
+}
+
+priv fn Table.section_at(t: Table, offset: f32) -> u64 {
+    let (low, high) = (0u64, t.grid.sections.len())
+    while low + 1 < high {
+        let mid = (low + high) / 2
+        let at = t.heading(mid)
+        let start = if t.grid.view == .List { at.x } else { at.y }
+        if start <= offset { low = mid } else { high = mid }
+    }
+    low
+}
+
+fn Table.headings(t: Table, area: pane.Rect) -> (u64, u64) {
+    if t.grid.sections.is_empty() { return (0, 0) }
+    let (from, length) = if t.grid.view == .List { (area.x, area.w) } else { (area.y, area.h) }
+    (t.section_at(from), t.section_at(from + length) + 1)
+}
+
+/// Grouped Details aligns the bottom of the next row with the viewport when scrolling down.
+fn Table.group_turn(t: Table, offset: f32, lines: f32) -> f32 {
+    let edge = if lines > 0.0 { t.body.h + 2.0 } else { 0.0 }
+    let top = t.heading(t.section_at(offset + edge)).y
+    let row = (offset + edge - top) / t.pitch
+    let current = if lines > 0.0 { std.f32.floor(row) } else { std.f32.ceil(row) }
+    t.clamp(top + (current + lines) * t.pitch - edge)
+}
+
+const FOLD: u32 = SORT_ARROW - 6
+
+fn Table.groups(t: Table, mut p: pane.Pane<Spot>, theme: fluent.Theme, page: Folder, area: pane.Rect, active: bool) needs { pane.Ink } {
+    let (first, end) = t.headings(area)
+    for i in first..end {
+        let place = t.heading(i)
+        if place.y + place.h <= area.y { continue }
+        let at = pane.Rect { x: place.x + t.body.x - area.x, y: place.y + t.body.y - area.y, ..place }
+        let s = t.grid.sections[i]
+        let selected = s.closed && page.rows.selection.focus is .Some(row) && row >= s.first && row < s.end && page.rows.selection.chosen[row]
+        Spot.Group(i).group_title(mut p, theme, at, page.groups[i].title, !s.closed, active, selected, t.focus && t.group == .Some(i), t.grid.view != .List, t.grid.large)
+    }
+}
+
+fn Spot.group_title(id: Spot, mut p: pane.Pane<Spot>, theme: fluent.Theme, at: pane.Rect, title: str, open: bool, active: bool, selected: bool = false, marked: bool = false, expandable: bool = true, large: f32 = 20.0) needs { pane.Ink } {
+    let heading = p.spot(at, id)
+    if p.reading {
+        p.describe(id, win.Control { role: .Group, class_name: "UIGroupHeader", automation_id: "UIGroupHeader", name: title.clone(), expandable, expanded: open })
+    }
+    let focus = active && (if id is .Group(_) { marked } else { p.marks(id) })
+    if selected { p.round(at, 2.0, if theme.contrast is .Some(c) { c.mark } else if active { theme.pick(0xFFCCE8FF, 0xFF505050) } else { theme.pick(0xFFD9D9D9, 0xFF333333) }) }
+    else if heading.over { if theme.contrast.is_some() { p.ring(at, 0.0, theme.text()) } else { p.round(at, 2.0, theme.pick(0xFFE5F3FF, 0xFF4D4D4D)) } }
+    if focus { p.ring(at, 1.0, theme.pick(0xFF000000, if selected { 0xFFC3C3C3 } else { 0xFFF3F3F3 })) }
+    let pad: f32 = if !expandable { 6.0 } else {
+        let arrow = pane.rect(at.x + 4.0, at.y + 2.0, 15.0, 21.0)
+        let point = if id is .Group(i) { p.spot(arrow, .Fold(i), false) } else { heading }
+        let state: u32 = if point.down { 2 } else if point.over { 1 } else { 0 }
+        p.image(FOLD + state + if open { 3 } else { 0 }, arrow)
+        21.0
+    }
+    p.text(title, LARGE, theme.pick(0xFF1E3287, 0xFFFFFFFF), pane.rect(at.x + pad, at.y + 2.0, at.w - pad - 3.0, large + 1.0))
+}
+
+/// Crossing a group boundary stops on its header before entering the first row.
+fn Table.group_step(t: Table, from: u64, to: u64, code: u32) -> Spot {
+    let g = t.grid
+    if g.sections.is_empty() || g.view == .List { return .Row(to) }
+    if code == 0x26 || code == 0x28 {
+        if t.group is .Some(i) && i < g.sections.len() {
+            let s = g.sections[i]
+            if code == 0x28 {
+                if !s.closed { return .Row(s.first) }
+                return .Group(std.num.min(i + 1, g.sections.len() - 1))
+            }
+            if i == 0 { return .Group(i) }
+            return if g.sections[i - 1].closed { .Group(i - 1) } else { .Row(s.first - 1) }
+        }
+        let i = g.group_index(from)
+        let s = g.sections[i]
+        if code == 0x26 && from - s.first < g.across { return .Group(i) }
+        if code == 0x28 && from + g.across >= s.end && i + 1 < g.sections.len() { return .Group(i + 1) }
+    }
+    if code == 0x21 && to == 0 { return .Group(0) }
+    let i = g.group_index(to)
+    if g.sections[i].closed { .Group(i) } else { .Row(to) }
+}
+
+fn State.fold(mut s: State, first: u64, end: u64, closed: bool) {
+    let i = s.tabs.active
+    if s.table.grid.view == .List { return }
+    let .Some(page) = s.tabs.tabs[i].page.take() else { return }
+    for k in first..std.num.min(end, page.groups.len()) { page.groups[k].closed = closed }
+    s.tabs.tabs[i].page = .Some(move page)
+    s.table.grid.ends.clear()
+    s.table.rows.clear()
+    s.table.fresh = true
+}
+
+fn State.group(mut s: State, index: u64, fold: bool, how: Pick = .Only) needs { Verbs, Ops, Shell, win.Sys, win.Ordinals } {
+    let i = s.tabs.active
+    if index >= s.table.grid.sections.len() { return }
+    let section = s.table.grid.sections[index]
+    let .Some(page) = s.tabs.tabs[i].page.take() else { return }
+    if index < page.groups.len() && section.end <= page.rows.order.len() {
+        s.table.group = .Some(index)
+        s.table.focus = true
+        if !fold {
+            let r = s.table.heading(index)
+            let scroll = s.tabs.tabs[i].scroll
+            if r.y < scroll { s.tabs.tabs[i].scroll = if index == 0 { 0.0 } else { r.y } }
+            else { s.tabs.tabs[i].scroll = s.table.clamp(std.num.max(scroll, r.y + r.h - s.table.body.h)) }
+            if how == .Only || how == .Toggle {
+                page.rows.selection.pick(section.first, if how == .Toggle { .Add } else { .Only })
+                page.rows.selection.pick(section.end - 1, if how == .Toggle { .Include } else { .Extend })
+            } else if how != .Focus {
+                let up = page.rows.selection.focus is .Some(at) && at >= section.end
+                page.rows.selection.pick(if up { section.first } else { section.end - 1 }, how)
+            }
+        }
+    }
+    s.tabs.tabs[i].page = .Some(move page)
+    if fold { s.fold(index, index + 1, !section.closed) }
+    s.commands.selection(s.tabs.tabs[i])
+}

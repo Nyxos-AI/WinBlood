@@ -1,0 +1,420 @@
+/// Other windows receive a tab's travel history through a pipe at startup and a message while open.
+namespace explorer
+
+const CABINET: str = "CabinetWClass"
+const WINDOW: str = "/window"
+const LIMIT_WINDOW: u64 = 16777216
+
+shareable extern service Child {
+    fn command_line() -> u64 = "GetCommandLineW";
+    fn restart(@ptr arguments: [u16], flags: u32) -> i32 = "RegisterApplicationRestart";
+    fn unregister() -> i32 = "UnregisterApplicationRestart";
+    fn pipe(mut input: u64, mut output: u64, security: u64, bytes: u32) -> i32 = "CreatePipe";
+    fn inherit(handle: u64, mask: u32, flags: u32) -> i32 = "SetHandleInformation";
+    fn attributes(list: u64, count: u32, flags: u32, mut bytes: u64) -> i32 = "InitializeProcThreadAttributeList";
+    fn handles(list: u64, flags: u32, key: u64, @ptr values: [u64], bytes: u64, old: u64, used: u64) -> i32 = "UpdateProcThreadAttribute";
+    fn free(list: u64) = "DeleteProcThreadAttributeList";
+    fn write(file: u64, @ptr bytes: [u8], count: u32, mut written: u32, overlapped: u64) -> i32 = "WriteFile";
+}
+
+/// The folder on Windows' own kind of command line, where commas separate and quotes only group: "C:\" is a drive.
+struct Request { folder: str = "", select: bool = false }
+
+priv fn bare(text: str) -> str { text.replace("\"", "").trim() }
+
+fn Request.of(line: str) -> Request {
+    let start = if line.starts_with("\"") { 1 + (line[1..line.len()].find("\"") ?? line.len() - 2) + 1 } else { line.find(" ") ?? line.len() }
+    let rest: str = line[start..line.len()].trim()
+    if rest.starts_with("\"/") { rest = rest.replace("\"", "") }
+    let r = Request {}
+    let from = 0u64
+    let quoted = false
+    for i in 0..rest.len() + 1 {
+        if i < rest.len() && rest.byte(i) == '"' { quoted = !quoted }
+        if i < rest.len() && (quoted || rest.byte(i) != ',') { continue }
+        let part = bare(rest[from..i])
+        from = i + 1
+        if part.lower() == "/select" { r.select = true }
+        else if part != "" && !part.starts_with("/") { r.folder = part }
+    }
+    r
+}
+
+/// Limit inheritance to the read end and NUL, even if a shell extension has inheritable handles.
+priv fn launch_window(input: u64) -> bool needs { Child, win.Sys } {
+    let sink = win.Sys.open_file(win.wide("NUL"), 0x40000000, 3, 0, 3, 0, 0)
+    if sink == std.u64.MAX { return false }
+    defer { let _ = win.Sys.close_handle(sink) }
+    if Child.inherit(input, 1, 1) == 0 || Child.inherit(sink, 1, 1) == 0 { return false }
+    let bytes = 0u64
+    let _ = Child.attributes(0, 1, 0, mut bytes)
+    let list = win.Sys.alloc(0, bytes)
+    if list == 0 { return false }
+    defer { let _ = win.Sys.global_free(list) }
+    let handles: Vec<u64> = [input, sink]
+    defer win.keep(handles)
+    if Child.attributes(list, 1, 0, mut bytes) == 0 { return false }
+    defer Child.free(list)
+    if Child.handles(list, 0, 0x20002, handles, 16, 0, 0) == 0 { return false }
+    // STARTUPINFOEXW with STARTF_USESTDHANDLES.
+    let startup: [u64; 14] = [112, 0, 0, 0, 0, 0, 0, 0x100u64 << 32, 0, 0, input, sink, sink, list]
+    let program = win.program()
+    let command = win.wide("\"$program\" $WINDOW")
+    let result: [u64; 3] = [0; 3]
+    if win.Sys.start(win.wide(program), mut command, 0, 0, 1, 0x80008, 0, 0, startup, mut result) == 0 { return false }
+    let _ = win.Sys.close_handle(result[1])
+    let _ = win.Sys.close_handle(result[0])
+    true
+}
+
+priv fn open_window(data: str) -> bool needs { Child, win.Sys } {
+    if data.len() > LIMIT_WINDOW { return false }
+    let count = data.len().to_u32()
+    let (input, output) = (0u64, 0u64)
+    if Child.pipe(mut input, mut output, 0, count) == 0 { return false }
+    defer { let _ = win.Sys.close_handle(output) }
+    let started = launch_window(input)
+    let _ = win.Sys.close_handle(input)
+    let written = 0u32
+    started && Child.write(output, std.bytes.of_str(data), count, mut written, 0) != 0 && written == count
+}
+
+@derive(win.Json)
+struct Stop {
+    folder: str
+    drive: bool = false
+    title: str
+    query: Option<str> = .None
+    options: SearchOptions = SearchOptions {}
+    selected: str = ""
+    scroll: f32 = 0.0
+}
+
+@derive(win.Json)
+struct CopyWindow {
+    history: Vec<Stop>
+    at: u64
+    left: i32
+    top: i32
+    right: i32
+    bottom: i32
+    zoomed: bool
+    sender: u64 = 0
+    receipt: u64 = 0
+    drop_x: i32 = 0
+}
+
+priv fn Visit.stop(v: Visit) -> Stop needs { Shell, win.Sys } {
+    let folder = if v.search is .Some(search) { search.base_name() } else { v.folder.parsing_name() }
+    let query: Option<str> = if v.search is .Some(search) { .Some(search.query.clone()) } else { .None }
+    let options = if v.search is .Some(search) { search.options } else { SearchOptions {} }
+    Stop { folder, drive: v.folder.on_drive(), title: v.title.clone(), query, options }
+}
+
+priv fn Stop.open(stop: Stop, name: str) -> Option<Item> needs { Shell, win.Sys, win.Ordinals } {
+    if stop.drive { (try Item.at(name)).ok() } else { (try Item.browse(name)).ok() }
+}
+
+priv fn Stop.visit(stop: Stop) -> Option<Visit> needs { Shell, win.Sys, win.Ordinals } {
+    let folder = stop.open(stop.folder) ?? { return .None }
+    let search: Option<Search> = if stop.query is .Some(query) { .Some(Search { scope: folder.clone(), query: query.clone(), options: stop.options }) } else { .None }
+    let selected = stop.open(stop.selected)
+    .Some(Visit { folder, title: stop.title.clone(), selected, scroll: stop.scroll, search })
+}
+
+fn Tab.stops(t: Tab) -> Vec<Stop> needs { Shell, win.Sys } {
+    let stops: Vec<Stop> = []
+    for i in 0..t.history.len() {
+        let v = t.history[i]
+        let stop = v.stop()
+        stop.scroll = if i == t.at { t.scroll } else { v.scroll }
+        if i != t.at && v.selected is .Some(item) { stop.selected = item.parsing_name() }
+        stops.push(move stop)
+    }
+    stops
+}
+
+const PLACE: str = "Software\\Classes\\Local Settings\\Software\\Microsoft\\Windows\\Shell\\Bags\\AllFolders\\Shell"
+
+/// Windows keeps a place for each arrangement of screens.
+priv fn place_name(side: str) -> str needs { win.Sys } {
+    let dpi = win.Sys.system_dpi()
+    // SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_CMONITORS
+    "WinPos${win.Sys.metric(78, dpi)}x${win.Sys.metric(79, dpi)}x$dpi(${win.Sys.metric(80, dpi)}).$side"
+}
+
+/// Shares the place of the last window with the original. A window that only closes gives it away if it fills the screen.
+fn save_place(hwnd: u64, moved: bool) needs { win.Sys } {
+    let zoomed = win.Sys.is_zoomed(hwnd) != 0
+    let _ = win.write_registry_number(PLACE, "ShowCmd", if zoomed { 3 } else { 1 })
+    let p = win.Placement {}
+    if !moved && !zoomed || win.Sys.placement(hwnd, mut p) == 0 { return }
+    for (side, edge) in [("left", p.normal.left), ("top", p.normal.top), ("right", p.normal.right), ("bottom", p.normal.bottom)] {
+        let _ = win.write_registry_number(PLACE, place_name(side), edge.to_u32())
+    }
+}
+
+priv fn last_edge(side: str) -> i32 needs { win.Sys } { win.registry_number(PLACE, place_name(side), win.USER).to_u32().to_i32() }
+
+/// Where the last window was, or beside one that is there already, but wholly on the screen.
+priv fn last_place() -> (win.Rect, bool) needs { win.Sys } {
+    let r = win.Rect { left: last_edge("left"), top: last_edge("top"), right: last_edge("right"), bottom: last_edge("bottom") }
+    if r.left >= r.right || r.top >= r.bottom { return (win.NO_RECT, false) }
+    let screen = win.Screen { size: 40, all: win.NO_RECT, free: win.NO_RECT, flags: 0 }
+    let _ = win.Sys.screen_info(win.Sys.screen_at(r, 2), mut screen)
+    let free = screen.free
+    let hwnd = win.Sys.next_window(0, 0, win.wide(CABINET), 0)
+    for _ in 0..64 {
+        let other = win.NO_RECT
+        if hwnd == 0 || win.Sys.window_rect(hwnd, mut other) == 0 { break }
+        if other.left == r.left && other.top == r.top {
+            let step = win.px(26.0, win.Sys.system_dpi().to_f32() / 96.0)
+            r = win.Rect { left: r.left + step, top: r.top + step, right: r.right + step, bottom: r.bottom + step }
+            break
+        }
+        hwnd = win.Sys.next_window(0, hwnd, win.wide(CABINET), 0)
+    }
+    let left = std.num.max(std.num.min(r.left, free.right - (r.right - r.left)), free.left)
+    let top = std.num.max(std.num.min(r.top, free.bottom - (r.bottom - r.top)), free.top)
+    let place = win.Rect { left, top, right: std.num.min(left + r.right - r.left, free.right), bottom: std.num.min(top + r.bottom - r.top, free.bottom) }
+    (place, win.registry_number(PLACE, "ShowCmd", win.USER) == 3)
+}
+
+fn State.new_window(mut s: State, w: win.Window, move history: Vec<Stop>, at: u64 = 0) needs { win.Sys, Child } {
+    let origin = w.restored()
+    let r = if s.cascade is .Some((from, last)) && from == origin { last } else { origin }
+    let free = w.screen().free
+    let step = win.px(26.0, w.scale())
+    let dx = if r.right + step <= free.right { step } else { free.left - r.left }
+    let dy = if r.bottom + step <= free.bottom { step } else { free.top - r.top }
+    let next = win.Rect { left: r.left + dx, top: r.top + dy, right: r.right + dx, bottom: r.bottom + dy }
+    let state = CopyWindow { history, at, left: next.left, top: next.top, right: next.right, bottom: next.bottom, zoomed: w.zoomed() }
+    if open_window(win.to_json(state)) { s.cascade = .Some((origin, next)) }
+}
+
+priv fn CopyWindow.journey(state: CopyWindow, receiver: u64) -> Option<Journey> needs { Shell, win.Sys, win.Ordinals } {
+    if state.at >= state.history.len() { return .None }
+    // At startup the receiving window is waiting for this worker and cannot answer WM_WHO.
+    if state.sender != 0 && !win.siblings(CABINET, receiver).contains(state.sender) { return .None }
+    let history: Vec<Visit> = []
+    let found: Option<u64> = .None
+    for i in 0..state.history.len() {
+        let visit = state.history[i].visit() ?? { continue }
+        if i == state.at { found = .Some(history.len()) }
+        history.push(move visit)
+    }
+    let at = found ?? { return .None }
+    if state.sender != 0 && (history[at].folder.attributes(0x20000000) ?? 0) == 0 { return .None }
+    .Some(Journey { history, at, transfer: if state.sender != 0 { .Receiving(state.sender, state.receipt) } else { .Here } })
+}
+
+const RESTORE: str = "/restore"
+const OWN: str = "Software\\WinBlood\\Explorer"
+const SESSIONS: str = "$OWN\\Windows"
+const SESSION_LIMIT: u32 = 1048576
+
+@derive(win.Json)
+struct SavedWindow { tabs: Vec<Stop>, active: u64, left: i32, top: i32, right: i32, bottom: i32, zoomed: bool }
+
+/// Register just the window number. Paths and queries stay in memory until a confirmed end of session.
+struct Restart {
+    enabled: bool = false
+    dirty: bool = true
+    active: u64 = 0
+    order: Vec<u64> = []
+    data: Vec<u8> = []
+}
+
+fn Watches.registration(mut watches: Watches) needs { std.Unsafe, Child, win.Sys } {
+    if watches.at == 0 { return }
+    let enabled = advanced("PersistBrowsers", false)
+    if watches.restart.enabled == enabled { return }
+    let key = if enabled { std.perf.now_ns() } else { 0u64 }
+    if enabled {
+        // Exclude crashes and hangs. This is the Folder Options setting for sign-in.
+        if Child.restart(win.wide("$RESTORE $key"), 3) < 0 { return }
+    } else { let _ = Child.unregister() }
+    let box = inbox(watches.at).read()
+    box.session = key
+    box.saved = 0
+    box.bytes = 0
+    inbox(watches.at).write(box)
+    watches.restart = Restart { enabled }
+}
+
+priv fn Restart.matches(r: Restart, tabs: Tabs) -> bool {
+    if r.dirty || r.active != tabs.active || r.order.len() != tabs.tabs.len() { return false }
+    for i in 0..r.order.len() { if r.order[i] != tabs.tabs[i].id { return false } }
+    true
+}
+
+fn Watches.snapshot(mut watches: Watches, tabs: Tabs, w: win.Window) needs { std.Unsafe, Shell, win.Sys } {
+    if !watches.restart.enabled || watches.restart.matches(tabs) { return }
+    let r = w.restored()
+    let saved = SavedWindow {
+        tabs: [tab.current().stop() for tab in tabs.tabs], active: tabs.active
+        left: r.left, top: r.top, right: r.right, bottom: r.bottom, zoomed: w.zoomed()
+    }
+    let bytes = std.bytes.of_str(win.to_json(saved))
+    let order = [tab.id for tab in tabs.tabs]
+    let box = inbox(watches.at).read()
+    box.saved = Shell.address(bytes, 0, 0)
+    box.bytes = bytes.len().to_u32()
+    inbox(watches.at).write(box)
+    watches.restart = Restart { enabled: true, dirty: false, active: tabs.active, order, data: bytes }
+}
+
+/// WM_ENDSESSION is synchronous, even inside a shell menu. Never call back into the shell here.
+fn save_window(box: Inbox) needs { Shell, win.Sys } {
+    if box.session == 0 || box.saved == 0 || box.bytes > SESSION_LIMIT || !advanced("PersistBrowsers", false) { return }
+    let bytes = Vec.filled(box.bytes.to_u64(), 0u8)
+    let _ = Shell.read(mut bytes, box.saved, box.bytes.to_u64())
+    let _ = win.write_registry_bytes(SESSIONS, "${box.session}", bytes)
+}
+
+/// A folder may have gone away or become a file since sign-out. Prefer the tab on its left.
+fn SavedWindow.visits(saved: SavedWindow) -> (Vec<Visit>, u64) needs { Shell, win.Sys, win.Ordinals } {
+    let visits: Vec<Visit> = []
+    let active = 0u64
+    if saved.active >= saved.tabs.len() { return (visits, active) }
+    for i in 0..saved.tabs.len() {
+        let v = saved.tabs[i].visit() ?? { continue }
+        if (v.folder.attributes(0x20000000) ?? 0) & 0x20000000 == 0 { continue }
+        if i <= saved.active { active = visits.len() }
+        visits.push(move v)
+    }
+    (visits, active)
+}
+
+priv fn SavedWindow.read(key: str) -> Option<SavedWindow> needs { win.Sys } {
+    let id = std.num.parse_u64(key) ?? { return .None }
+    if id == 0 || "$id" != key { return .None }
+    let bytes = win.registry_bytes(SESSIONS, key, win.USER, SESSION_LIMIT)
+    if bytes.is_empty() || win.Sys.reg_erase(win.USER, win.wide(SESSIONS), win.wide(key)) != 0 || !advanced("PersistBrowsers", false) { return .None }
+    win.from_json<SavedWindow>(std.text.from_utf8(bytes) ?? { return .None })
+}
+
+/// What a window begins with: a folder, a tab of another window, or the tabs from before signing out.
+enum First { Folder(Request), Copy(CopyWindow), Saved(SavedWindow) }
+
+fn First.of(args: [str]) -> Option<First> needs { std.sys.Stdio, Child, win.Sys } {
+    if args.len() == 1 && args[0] == WINDOW {
+        let data = std.sys.Stdio.read_all_bytes(LIMIT_WINDOW) ?? { return .None }
+        let text = std.bytes.Bytes.into_str(move data) ?? { return .None }
+        return .Some(.Copy(win.from_json<CopyWindow>(text) ?? { return .None }))
+    }
+    if args.len() == 2 && args[0] == RESTORE { return .Some(.Saved(SavedWindow.read(args[1]) ?? { return .None })) }
+    let request = Request.of(win.text_at(Child.command_line()))
+    if request.folder == "" { request = Request { folder: beginning() } }
+    .Some(.Folder(move request))
+}
+
+fn First.place(first: First) -> (win.Rect, bool) needs { win.Sys } {
+    match first {
+        .Folder(_) => last_place()
+        .Copy(c) => (win.Rect { left: c.left, top: c.top, right: c.right, bottom: c.bottom }, c.zoomed)
+        .Saved(saved) => {
+            let r = win.Rect { left: saved.left, top: saved.top, right: saved.right, bottom: saved.bottom }
+            let width = r.right.to_i64() - r.left.to_i64()
+            let height = r.bottom.to_i64() - r.top.to_i64()
+            if width < 320 || width > 65535 || height < 235 || height > 65535 || win.Sys.screen_at(r, 0) == 0 { return (win.NO_RECT, false) }
+            (r, saved.zoomed)
+        }
+    }
+}
+
+/// The first tabs and the active one. None are left when their folders are gone.
+fn First.open(first: First, options: Options, hwnd: u64) -> (Vec<Journey>, u64) needs { Shell, win.Sys, win.Ordinals } {
+    match first {
+        .Copy(copy) => (if copy.journey(hwnd) is .Some(journey) { [journey] } else { [] }, 0)
+        .Saved(saved) => {
+            let (visits, active) = saved.visits()
+            ([Journey { history: [visit.clone()] } for visit in visits], active)
+        }
+        .Folder(request) => {
+            // Windows opens Documents for what it can't find.
+            let item = Item.at(request.folder) ?? Item.at(win.full_path(request.folder)) ?? Item.parse("shell:Personal") ?? { return ([], 0) }
+            let folder = item.clone()
+            let chosen: Option<Item> = .None
+            if request.select && item.parent() is .Some(parent) { folder = parent; chosen = .Some(item.clone()) }
+            let title = folder.name()
+            let search: Option<Search> = if search_uri(request.folder) { .Some(Search { scope: item, query: "", options: options.search }) } else { .None }
+            ([Journey { history: [Visit { folder, title, selected: chosen, search }] }], 0)
+        }
+    }
+}
+
+fn State.accept_tab(mut s: State, data: str, images: win.Worker<ImageRequest, Picture>, w: win.Window) needs { Shell, win.Sys, win.Ordinals } {
+    s.guest = .None
+    s.hover = fluent.TabHover {}
+    if data.len() > LIMIT_WINDOW || !data.starts_with("$WINDOW ") { return }
+    let copy = win.from_json<CopyWindow>(data[WINDOW.len() + 1..data.len()].clone()) ?? { return }
+    let n = s.tabs.tabs.len()
+    let x = (copy.drop_x.to_f32() - w.corner().x.to_f32()) / w.scale()
+    let target = s.strip.insertion(x, n)
+    if copy.sender != 0 && copy.journey(w.hwnd) is .Some(journey) { s.begin(move journey, images); s.tabs.reorder(n, target) }
+}
+
+/// The pointer gives the outside corner, including the invisible resize border.
+priv fn released_at(point: win.Point, size: win.Rect, room: win.Rect) -> win.Rect {
+    let width = std.num.min(size.right - size.left, room.right - room.left)
+    let height = std.num.min(size.bottom - size.top, room.bottom - room.top)
+    let left = std.num.clamp(point.x, room.left, room.right - width)
+    let top = std.num.clamp(point.y, room.top, room.bottom - height)
+    win.Rect { left, top, right: left + width, bottom: top + height }
+}
+
+fn State.lower_tab(mut s: State, mut p: pane.Pane<Spot>, hwnd: u64) needs { win.Sys } {
+    let q = s.lifted.take() ?? { return }
+    if q.over != 0 && q.over != hwnd { win.hold_over(q.over, .None) }
+    s.hover = fluent.TabHover {}
+    s.peers.clear()
+    p.held = .None
+}
+
+fn State.release_tab(mut s: State, away: bool, mut p: pane.Pane<Spot>, w: win.Window) needs { win.Sys, Shell, Child } {
+    let q = s.lifted ?? { return }
+    let point = fluent.tab_pointer(p, w)
+    let over = if away { 0u64 } else { fluent.tab_window(point, w.hwnd, s.peers, 0.0, 40.0) }
+    s.lower_tab(mut p, w.hwnd)
+    let i = s.tabs.index(q.id) ?? { return }
+    let n = s.tabs.tabs.len()
+    if over == w.hwnd {
+        let r = s.strip.tabs(n)
+        let x = p.mouse().0
+        let to = if x >= r.x + r.n.to_f32() * r.pitch { n - 1 } else { r.place_at(x, q.gap) ?? q.gap }
+        s.tabs.reorder(i, to)
+        s.strip.active = 0
+        return
+    }
+    let pixel = win.Rect { left: point.x, top: point.y, right: point.x + 1, bottom: point.y + 1 }
+    let screen = w.screen()
+    let _ = win.Sys.screen_info(win.Sys.screen_at(pixel, 2), mut screen)
+    let r = released_at(point, w.restored(), screen.free)
+    if over == 0 && n == 1 {
+        if w.zoomed() { let _ = win.Sys.show(w.hwnd, 9) }
+        let _ = win.Sys.place_window(w.hwnd, 0, r.left, r.top, r.right - r.left, r.bottom - r.top, 0x14)
+        return
+    }
+    // Explorer opens the current location afresh when tearing off a tab.
+    let stop = s.tabs.tabs[i].current().stop()
+    let receipt = std.perf.now_ns()
+    let data = win.to_json(CopyWindow {
+        history: [stop], at: 0, left: r.left, top: r.top, right: r.right, bottom: r.bottom
+        zoomed: false, sender: w.hwnd, receipt, drop_x: point.x
+    })
+    if data.len() + WINDOW.len() + 1 > LIMIT_WINDOW { return }
+    if over == 0 {
+        if !open_window(data) { return }
+    } else { win.give(over, "$WINDOW $data") }
+    s.tabs.tabs[i].transfer = .Sending(receipt)
+}
+
+test "a detached window fits on the screen under the pointer" {
+    let size = win.Rect { left: 13, top: 20, right: 1127, bottom: 787 }
+    let room = win.Rect { left: 0, top: 0, right: 1920, bottom: 952 }
+    let r = released_at(win.Point { x: 1420, y: 482 }, size, room)
+    assert r == win.Rect { left: 806, top: 185, right: 1920, bottom: 952 }
+    let left = win.Rect { left: -1024, top: 100, right: 0, bottom: 868 }
+    assert released_at(win.Point { x: -720, y: 86 }, size, left) == win.Rect { left: -1024, top: 100, right: 0, bottom: 867 }
+}

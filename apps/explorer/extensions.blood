@@ -1,0 +1,381 @@
+/// Packaged context commands. Read the manifests and call the COM servers on their own worker.
+namespace explorer
+
+priv const CACHE: str = "SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\AppModel\\StateRepository\\Cache"
+priv const MENUS: str = "windows.fileExplorerContextMenus"
+
+struct Registration {
+    class: str
+    name: str
+    kinds: Vec<str> = []
+}
+
+struct Catalog {
+    keys: Vec<str> = []
+    verbs: Vec<Registration> = []
+}
+
+priv fn row_id(n: u64) -> str {
+    let digits = "0123456789abcdef"
+    let text = ""
+    for i in 0..16u64 {
+        let d = (n >> ((15 - i) * 4)) & 15
+        if d != 0 || text != "" { text.push(digits[d..d + 1]) }
+    }
+    text
+}
+
+/// XmlLite resolves prefixes, quoting and character references. Its strings expire at the next read.
+priv fn xml(reader: win.Object, slot: u64) -> str needs { Verbs, win.Sys } {
+    let p = 0u64
+    if Verbs.xml_text(reader.method(slot), reader.at, mut p, 0) == 0 { win.text_at(p) } else { "" }
+}
+
+priv fn attribute(reader: win.Object, name: str) -> str needs { Verbs, win.Sys, win.Ordinals } {
+    if Verbs.attribute(reader.method(10), reader.at, win.wide(name), 0) != 0 { return "" }
+    defer { let _ = reader.call(11) }
+    xml(reader, 16)
+}
+
+priv fn Catalog.add(mut c: Catalog, class: str, id: str, kind: str) {
+    if class.len() != 36 || id == "" || kind == "" { return }
+    let key = "{$class}"
+    for verb in mut c.verbs {
+        if verb.class == key && verb.name == id {
+            verb.kinds.push(kind.clone())
+            return
+        }
+    }
+    c.verbs.push(Registration { class: key, name: id.clone(), kinds: [kind.clone()] })
+}
+
+priv fn Catalog.manifest(mut c: Catalog, create: u64, path: str, app: str) needs { Verbs, win.Sys, win.Ordinals } {
+    let file = 0u64
+    if win.Sys.stream(win.wide(path), 64, 0, 0, 0, mut file) < 0 { return }
+    defer release(file)
+    let raw = 0u64
+    if Verbs.xml_reader(create, [0x4095709D7279FC81, 0x30900D4BFE693DB6], mut raw, 0) < 0 { return }
+    let reader = win.Object { at: raw }
+    defer reader.release()
+    if reader.call(3, file) < 0 { return }
+    let (active, menu, kind) = (false, false, "")
+    let node = 0u64
+    while reader.get(6, mut node) == 0 {
+        if node != 1 && node != 15 { continue }
+        let start = node == 1
+        match xml(reader, 14) {
+            "Application" => active = start && attribute(reader, "Id") == app
+            "Extension" if active => menu = start && attribute(reader, "Category") == MENUS
+            "ItemType" if menu => kind = if start { attribute(reader, "Type").lower() } else { "" }
+            "Verb" if menu && start && kind != "" => c.add(attribute(reader, "Clsid"), attribute(reader, "Id"), kind)
+            _ => {}
+        }
+    }
+}
+
+/// The category index avoids opening every installed manifest. Resolve packages for this user only.
+fn Catalog.refresh(mut c: Catalog) needs { Verbs, win.Sys, win.Ordinals } {
+    let keys = win.registry_keys("$CACHE\\ApplicationExtension\\Index\\Category\\$MENUS")
+    if keys == c.keys { return }
+    c.verbs.clear()
+    let module = win.Sys.load_library(win.wide("xmllite.dll"), 0, 0x800)
+    if module == 0 { return }
+    defer { let _ = win.Sys.unload(module) }
+    let create = win.symbol(module, "CreateXmlReader")
+    if create == 0 { return }
+    for key in keys {
+        let application = row_id(win.registry_number("$CACHE\\ApplicationExtension\\Data\\$key", "Application"))
+        if application == "" { continue }
+        let full = win.registry_text("$CACHE\\Application\\Data\\$application", "ApplicationUserModelId")
+        let i = full.find("!") ?? { continue }
+        let package = win.Package.find(full[0..i]) ?? { continue }
+        c.manifest(create, "${package.path}\\AppxManifest.xml", full[i + 1..full.len()])
+    }
+    c.keys = move keys
+}
+
+priv fn Registration.applies(r: Registration, kind: str) -> bool {
+    r.kinds.contains(kind) || (kind == "*" || kind.starts_with(".")) && r.kinds.contains("*")
+}
+
+priv fn item_kind(items: [Item], background: bool) -> str needs { Shell, win.Sys, win.Ordinals } {
+    if items.len == 0 { return "" }
+    // The first item picks the providers. Each provider sees the whole selection.
+    let path = items[0].path()
+    if path == "" || items[0].deleted() { return "" }
+    if background { return "directory\\background" }
+    if path.len() == 3 && path.ends_with(":\\") { return "drive" }
+    if (items[0].attributes(0x20400000) ?? 0) == 0x20000000 { return "directory" }
+    let suffix = win.extension(path).lower()
+    if suffix == "" { "*" } else { suffix }
+}
+
+priv fn listed(root: u64, list: str, class: [u16]) -> bool needs { win.Sys } {
+    let n = 4u32
+    let out: [u8; 4] = [0; 4]
+    let status = win.Sys.reg_value(root, win.wide("Software\\Microsoft\\Windows\\CurrentVersion\\Shell Extensions\\$list"), class, 65535, 0, mut out, mut n)
+    status == 0 || status == 234
+}
+
+fn blocked(class: [u16]) -> bool needs { win.Sys } {
+    listed(win.USER, "Blocked", class) || listed(win.MACHINE, "Blocked", class)
+}
+
+struct Extension {
+    class: str
+    verb: str
+    child: str = ""
+}
+
+enum ExtensionJob { List(Vec<Item>, bool), Invoke(Vec<Item>, bool, Extension) }
+enum Contribution { Slots(u64), Loaded(Vec<ShellLine>, Action), Finished(Option<Problem>) }
+
+@derive(Copy, Eq)
+enum Providers { Idle, Listing, Invoking }
+
+/// Activate only the registered local server. No extension DLL is loaded into the window.
+priv fn Registration.connect(r: Registration) -> u64 needs { Verbs, Shell, Files, win.Sys, win.Ordinals } fails { Problem } {
+    let class = win.wide(r.class)
+    if blocked(class) || Files.restricted(0x100000) != 0 && !listed(win.MACHINE, "Approved", class) { fail Problem { code: 5 } }
+    let guid: [u64; 2] = [0; 2]
+    check(Verbs.clsid(class, mut guid))?
+    let command = 0u64
+    check(Shell.create(guid, 0, 0x8004, EXPLORER_COMMAND, mut command))?
+    errdefer release(command)
+    initialize_command(command, r.name)?
+    command
+}
+
+/// Resolve the same verb and check its state again on invocation. A handler can
+/// disappear or become unavailable while the menu is open.
+priv fn Registration.run(r: Registration, source: u64, pick: Option<str> = .None) -> Vec<ShellLine> needs { Verbs, Shell, Files, win.Sys, win.Ordinals } fails { Problem } {
+    let command = r.connect()?
+    defer release(command)
+    let state = 0u32
+    let flags = 0u64
+    if Verbs.state(method(command, 7), command, source, 1, mut state) != 0 || state & 3 != 0 { fail Problem { code: 1168 } }
+    let _ = Verbs.get(method(command, 9), command, mut flags)
+    if flags & 8 != 0 { fail Problem { code: 1168 } }
+    if pick is .Some(child) {
+        if flags & 1 != 0 && child != "" { return command_children(command, source, r.name, child)? }
+        if flags & 1 != 0 || child != "" { fail Problem { code: 1168 } }
+        check(Verbs.run(method(command, 8), command, source, 0))?
+        return []
+    }
+    let rows: Vec<ShellLine> = if flags & 1 != 0 {
+        let group = command_children(command, source, r.name, "")?
+        if group.len() < 2 { return [] }
+        move group
+    } else { [ShellLine { label: command_text(command, source, 3), verb: r.name.clone() }] }
+    if rows[0].label == "" { return [] }
+    rows[0].image = win.command_icon(command_text(command, source, 4))
+    move rows
+}
+
+priv fn Catalog.invoke(c: Catalog, items: [Item], background: bool, pick: Extension) needs { Verbs, Shell, Files, Ops, win.Sys, win.Ordinals } fails { Problem } {
+    let kind = item_kind(items, background)
+    for r in c.verbs {
+        if r.class != pick.class || r.name != pick.verb || !r.applies(kind) { continue }
+        let source = item_array(items)?
+        defer release(source)
+        let _ = r.run(source, .Some(pick.child.clone()))?
+        return
+    }
+    fail Problem { code: 1168 }
+}
+
+/// Setup keeps these commands as shell verbs when the Store packages are gone.
+const EDIT_TEXT: str = "WinBlood.OpenInNotepad"
+priv const EDIT_IMAGE: str = "WinBlood.AShellEdit"
+enum Handler { Package(u64), Verb(ShellLine) }
+
+priv fn Item.document(item: Item) -> bool needs { Shell, win.Sys, win.Ordinals } {
+    (item.attributes(0x20000000) ?? 0x20000000) == 0
+}
+
+/// The Store command accepts mixed selections. A static verb instead acts on every item
+/// including folders, and disappears when its Player selection exceeds 100 items.
+fn edit_documents(items: [Item], owner: u64) needs { Verbs, Ops, Shell, win.Sys, win.Ordinals } fails { Problem } {
+    let files: Vec<Item> = []
+    for item in items {
+        let file = item.link_target() ?? item.clone()
+        if file.document() { files.push(move file) }
+    }
+    let start = 0u64
+    while start < files.len() {
+        let end = std.num.min(start + 100, files.len())
+        invoke(files[start..end], owner, EDIT_TEXT)?
+        start = end
+    }
+}
+
+priv fn installed(class: str, verb: str) -> Option<ShellLine> needs { win.Sys, win.Ordinals } {
+    let key = "Software\\Classes\\$class\\shell\\$verb"
+    let label = win.registry_text(key, "", win.USER)
+    if label == "" { return .None }
+    .Some(ShellLine { label, verb: verb.clone(), image: win.command_icon(win.registry_text(key, "Icon", win.USER)) })
+}
+
+priv fn Catalog.handlers(c: Catalog, items: [Item], kind: str) -> Vec<(str, Handler)> needs { Shell, win.Sys, win.Ordinals } {
+    let order: Vec<(str, Handler)> = []
+    if kind.starts_with(".") && installed("SystemFileAssociations\\$kind", EDIT_IMAGE) is .Some(photo) {
+        order.push(("AShellEdit", .Verb(move photo)))
+    }
+    if kind == "*" || kind.starts_with(".") || kind == "directory" && items.len > 1 {
+        if installed("*", EDIT_TEXT) is .Some(text) {
+            for item in items {
+                if item.document() { order.push(("OpenInNotepad", .Verb(move text))); break }
+            }
+        }
+    }
+    // A package can come back with a Windows update. Offer a command only once.
+    let local = order.len()
+    for i in 0..c.verbs.len() {
+        let r = c.verbs[i]
+        if !r.applies(kind) { continue }
+        let name = if kind == ".jxl" && r.name == "ShellEdit" { "AShellEdit" } else { r.name.clone() }
+        if order[0..local].any({ item => item.0 == name }) { continue }
+        order.push((name, .Package(i)))
+    }
+    order.sort_by({ (a: (str, Handler), b: (str, Handler)) -> std.Ordering => a.0.cmp(b.0) })
+    order
+}
+
+fn Catalog.work(mut c: Catalog, move job: ExtensionJob, batch: win.Batch, jobs: win.Worker<ExtensionJob, Contribution>) needs { Verbs, Shell, Files, Ops, win.Sys, win.Ordinals } {
+    c.refresh()
+    if job is .Invoke(items, background, pick) {
+        let error: Option<Problem> = match try c.invoke(items, background, pick) { .Err(e) => .Some(e), .Ok(_) => .None }
+        let _ = jobs.reply(batch, .Finished(error))
+        return
+    }
+    let .List(items, background) = move job else { return }
+    let kind = item_kind(items, background)
+    let order = c.handlers(items, kind)
+    if order.is_empty() { let _ = jobs.reply(batch, .Slots(0)); return }
+    let source = item_array(items) ?? { let _ = jobs.reply(batch, .Slots(0)); return }
+    defer release(source)
+    if !jobs.reply(batch, .Slots(order.len())) { return }
+    for (_, handler) in move order {
+        if jobs.cancelled(batch) { break }
+        let next = match move handler {
+            .Package(i) => {
+                let r = c.verbs[i]
+                let rows = r.run(source) ?? []
+                let key = Extension { class: r.class.clone(), verb: r.name.clone() }
+                Contribution.Loaded(move rows, .Package(move key))
+            }
+            .Verb(line) => {
+                let action = Action.Verb(line.verb.clone())
+                let hidden = line.verb == EDIT_IMAGE && items.len() > 1
+                Contribution.Loaded(if hidden { [] } else { [move line] }, move action)
+            }
+        }
+        if !jobs.reply(batch, move next) { break }
+    }
+}
+
+/// Reserve places above Show more options. Hidden commands give back their rows.
+struct Additions {
+    start: u64
+    next: u64
+    waiting: u64 = 0
+    dirty: bool = false
+    entries: Vec<fluent.Item<Choice>> = []
+}
+
+fn Subject.discover(on: Subject, jobs: win.Worker<ExtensionJob, Contribution>) -> Providers {
+    jobs.reset()
+    if jobs.ask(.List(on.items.clone(), on.target is .Folder)) { .Listing } else { .Idle }
+}
+
+priv fn Additions.include(mut a: Additions, mut p: pane.Pane<Spot>, move lines: Vec<ShellLine>, action: Action) needs { pane.Ink, win.Sys } {
+    let count = lines.len()
+    // Hidden commands still occupy a place in the menu’s automation IDs.
+    if count == 0 { a.next += 1 }
+    let root = true
+    for line in move lines {
+        let ShellLine { label, verb, image } = move line
+        let icon = 0u32
+        if image is .Some(pic) {
+            icon = PICTURE + (a.start + a.entries.len()).to_u32()
+            p.keep(icon, move pic)
+        }
+        let choice: Option<Choice> = if root && count > 1 { .None }
+        else if !root && action is .Package(key) {
+            .Some(.Shell(.Package(Extension { class: key.class.clone(), verb: key.verb.clone(), child: move verb })))
+        } else { .Some(.Shell(action.clone())) }
+        a.entries.push(fluent.Item { text: plain_label(label), access: if root { access_key(label) } else { 0 }, automation_id: "${a.next}", choice, icon, level: if root { 0 } else { 1 }, apart: a.entries.is_empty() })
+        a.next += 1
+        root = false
+    }
+    a.waiting = a.waiting.saturating_sub(1)
+    a.dirty = true
+}
+
+fn State.contribute(mut s: State, jobs: win.Worker<ExtensionJob, Contribution>, mut p: pane.Pane<Spot>, hwnd: u64) needs { pane.Ink, Verbs } {
+    // Dismissal cancels discovery, but never cancels a command the user chose.
+    if s.providers == .Invoking {
+        let .Some(.Finished(error)) = jobs.take() else { return }
+        s.providers = .Idle
+        if error is .Some(e) { s.report(e, hwnd) }
+    }
+    if s.fly.from != .Some(.Context) {
+        if s.providers == .Listing { jobs.reset(); s.providers = .Idle }
+        return
+    }
+    let .Some(a) = s.fly.additions.take() else { return }
+    if s.providers == .Idle && s.fly.subject is .Some(on) { s.providers = on.discover(jobs) }
+    while jobs.take() is .Some(reply) {
+        match move reply {
+            .Slots(0) => return
+            .Slots(n) => { a.waiting = n; a.dirty = true }
+            .Loaded(rows, key) => a.include(mut p, move rows, key)
+            .Finished(_) => {}
+        }
+    }
+    if a.dirty && p.held.is_none() {
+        let entries = a.entries.clone()
+        for _ in 0..a.waiting {
+            entries.push(fluent.Item { text: s.texts.files.text(51794), usable: false, apart: entries.is_empty() })
+        }
+        if s.fly.menus.replace(a.start, s.fly.menus.items.len() - 1, move entries) {
+            number_letters(mut s.fly.menus.items)
+            p.stale = true
+            a.dirty = false
+            if a.waiting == 0 { return }
+        }
+    }
+    s.fly.additions = .Some(move a)
+}
+
+test "a package can register one command for several suffixes and a different one for all files" {
+    let c = Catalog {}
+    let id = "00000000-0000-0000-0000-000000000001"
+    c.add(id, "Open", ".txt")
+    c.add(id, "Open", ".md")
+    c.add("00000000-0000-0000-0000-000000000002", "Choose", "*")
+    c.add("", "Bad", "*")
+    assert c.verbs.len() == 2
+    assert c.verbs[0].applies(".txt") && c.verbs[0].applies(".md") && !c.verbs[0].applies(".png")
+    assert c.verbs[1].applies(".png") && c.verbs[1].applies("*") && !c.verbs[1].applies("directory")
+    assert row_id(0x10A) == "10a" && row_id(0) == ""
+}
+
+test "packaged commands distinguish drives, backgrounds, files and virtual folders" {
+    provide { std.Unsafe } { provide { Shell, win.Sys, win.Ordinals } {
+        let apartment = win.Apartment.new()
+        defer apartment.close()
+        let root = win.windows()
+        let folder = Item.parse(root)?
+        let file = Item.parse("$root\\explorer.exe")?
+        let dll = Item.parse("$root\\System32\\shell32.dll")?
+        assert item_kind([Item.parse(THIS_PC)?], false) == ""
+        assert item_kind([Item.parse(root[0..3])?], false) == "drive"
+        assert !folder.document() && file.document()
+        assert item_kind([folder.clone()], false) == "directory"
+        assert item_kind([folder.clone()], true) == "directory\\background"
+        assert item_kind([file.clone()], false) == ".exe"
+        assert item_kind([file.clone(), dll.clone()], false) == ".exe"
+        assert item_kind([dll.clone(), file.clone()], false) == ".dll"
+    } }
+}

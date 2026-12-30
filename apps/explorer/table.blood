@@ -1,0 +1,964 @@
+/// Only visible rows ask the shell for text or pictures. They can arrive in either order.
+namespace explorer
+
+struct CellRequest {
+    ticket: u64
+    source: Source
+    file: Option<(Entry, str)> = .None
+    columns: Vec<Property>
+    content: str
+    format: CellFormat
+    view: View
+    search: Option<MatchQuery>
+}
+
+struct Cells { ticket: u64, values: Vec<str>, rename: bool = false, facts: Vec<Fact> = [], hits: Matches = Matches {} }
+
+fn CellRequest.read(request: CellRequest, mut matcher: Matcher, mut finder: Finder) -> Cells needs { Shell, Props, win.Sys, win.Ordinals, winrt.Runtime, Query } {
+    matcher.prepare(request.search)
+    let rename = match request.source {
+        .Path(_) | .Known(_) => true
+        .Shell(item) => (item.attributes(16) ?? 0) == 16
+    }
+    let hits = Matches { since: if request.search is .Some(q) { q.since } else { 0u64 } }
+    if request.view != .Details {
+        let name = match request.source {
+            .Shell(item) => item.name(0x80080001)
+            .Path(path) | .Known(path) => if request.file is .Some((entry, file)) {
+                if request.format.extensions && !entry.folder() { file.clone() } else { entry.labels(file, path).0 }
+            } else { "" }
+        }
+        hits.find(matcher, 0, "System.ItemNameDisplay", name)
+        let facts: Vec<Fact> = []
+        if (request.view == .Tiles || request.view == .Content) && (try finder.find(request.source.clone())) is .Ok(item) {
+            facts = item.facts(request.view, request.search.is_some(), request.content) { i, key, value => hits.find(matcher, i, key, value) }
+        }
+        return Cells { ticket: request.ticket, values: [name], rename, facts, hits }
+    }
+    let values = match request.source {
+        .Shell(item) => item.details(request.columns, request.format.details) ?? [item.name()]
+        .Path(path) | .Known(path) => if request.file is .Some((entry, name)) {
+            entry.details(name, path, request.columns, request.format) ?? [name.clone()]
+        } else { [] }
+    }
+    if matcher.query.is_some() {
+        for i in 0..std.num.min(request.columns.len(), values.len()) {
+            if request.columns[i].display == 0 { hits.find(matcher, i, request.columns[i].name, values[i]) }
+        }
+    }
+    Cells { ticket: request.ticket, values, rename, hits }
+}
+
+struct Row {
+    index: u64
+    ticket: u64
+    asked: bool = false
+    rename: bool = false
+    faint: bool = false
+    loading: bool = false
+    image: Option<(f32, f32)> = .None
+    facts: Vec<Fact> = []
+    hits: Matches = Matches {}
+    measured: bool = false
+    height: f32 = 0.0
+    width: f32 = 0.0
+    label: pane.Rect = pane.rect(0.0, 0.0, 0.0, 0.0)
+    lines: Vec<str> = []
+    values: Vec<str> = []
+}
+
+const FILE_ICON: u32 = 0x20000000
+const SORT_ARROW: u32 = FILE_ICON - 16
+const CHECK: u32 = SORT_ARROW + 4
+
+struct FileTip {
+    ticket: u64 = 0
+    since: u64 = 0
+    asked: bool = false
+    /// A press or a menu keeps it away until the pointer goes to another row, even if the list changes below it.
+    quiet: bool = false
+    mouse: Option<(f32, f32)> = .None
+    text: str = ""
+    delay: u32 = 1000
+}
+
+fn FileTip.hover(mut t: FileTip, mut p: pane.Pane<Spot>, row: Row, page: Folder, cells: win.Worker<LabelRequest, Labels>) {
+    let now = win.now()
+    if row.ticket != t.ticket { t = FileTip { ticket: row.ticket, since: now, quiet: t.quiet && t.mouse == .Some(p.mouse()) } }
+    t.mouse = .Some(p.mouse())
+    if t.asked || t.quiet { return }
+    // Let the pointer pass over other rows without opening any of them.
+    if now < t.since + 200 { p.later((t.since + 200 - now).to_u32()); return }
+    let source = page.listing.source(page.rows.order[row.index]) ?? { return }
+    t.asked = cells.ask(.Info(row.ticket, source))
+}
+
+fn FileTip.receive(mut t: FileTip, ticket: u64, move text: str) {
+    if ticket != t.ticket { return }
+    t.text = move text
+    t.delay = std.num.max(1u64, (t.since + 1000).saturating_sub(win.now())).to_u32()
+}
+
+fn FileTip.show(t: FileTip, mut p: pane.Pane<Spot>, at: pane.Rect, name: str) {
+    if t.quiet || t.text == "" && name == "" { return }
+    let text = if name == "" { t.text.clone() } else if t.text == "" { name.clone() } else { "$name\r\n${t.text}" }
+    p.tip(at, text, false, false, win.TipStyle { width: 400, delay: t.delay })
+}
+
+struct Table {
+    /// How many rows may have had a picture since the last `forget`.
+    slots: u64 = 0
+    filter_tips: Vec<str> = []
+    tip: FileTip = FileTip {}
+    target: Option<u64> = .None
+    pending: Option<Pick> = .None
+    hover: Option<u64> = .None
+    header_focus: Option<u64> = .None
+    cell: u64 = 0
+    filters: Option<FilterList> = .None
+    editing: Option<u64> = .None
+    start: Option<StartGrid> = .None
+    wall: Option<Wall> = .None
+    heading: Option<Spot> = .None
+    glide: fluent.Scroll = fluent.Scroll {}
+    keyboard: bool = false
+    grid: Grid = Grid {}
+    /// What an icon's cell has at least below the first line of its caption
+    slack: f32 = 0.0
+    group: Option<u64> = .None
+    rows: Vec<Row> = []
+    /// Where Details has rows out of sight, the first one in sight and the one after the last
+    first: u64 = 0
+    end: u64 = std.u64.MAX
+    next: u32 = 1
+    fresh: bool = true
+    focus: bool = false
+    seek: Option<u64> = .None
+    /// The row shown last and the scroll position it led to
+    sought: Option<(u64, f32)> = .None
+    left: f32 = 0.0
+    body: pane.Rect = pane.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+    width: f32 = 0.0
+    height: f32 = 0.0
+    /// The height of an item, and from one to the next
+    tall: f32 = 24.0
+    pitch: f32 = 28.0
+    held: f32 = 0.0
+    band: Option<Band> = .None
+    /// When a band held past an edge scrolls again
+    due: u64 = 0
+    drag: Option<ColumnDrag> = .None
+    /// What the wheel has turned beyond whole steps of the picture size.
+    zoomed: f32 = 0.0
+}
+
+fn Table.load(mut p: pane.Pane<Spot>, dark: bool, images: win.Resources) needs { pane.Ink } {
+    let style = if dark { "DarkMode_ItemsView::Header" } else { "ItemsView::Header" }
+    for i in 0..2u32 {
+        p.keep_part(SORT_ARROW + i, style, 4, i.to_i32() + 1)
+        p.keep_part(SORT_ARROW + 2 + i, style, 5, i.to_i32() + 2, .Some((15, 25)))
+    }
+    for i in 0..8u32 { p.keep_part(CHECK + i, "ItemsView::Button", 3, i.to_i32() + 1) }
+    p.keep_part(CHECKED_COLUMN, style, 6, 3, .Some((15, 25)))
+    if images.icon(148) is .Some(icon) { p.keep(BUCKET_ICON, move icon) }
+    let parts = if dark { "DarkMode_ItemsView::ListView" } else { "ItemsView::ListView" }
+    for i in 0..6u32 { p.keep_part(FOLD + i, parts, 8 + (i / 3).to_i32(), (i % 3).to_i32() + 1, .Some((15, 21))) }
+}
+
+fn Table.reset(mut t: Table) {
+    t.pending = .None
+    t.hover = .None
+    t.header_focus = .None
+    t.cell = 0
+    t.filters = .None
+    t.editing = .None
+    t.start = .None
+    t.wall = .None
+    t.heading = .None
+    t.glide = fluent.Scroll {}
+    t.keyboard = false
+    t.rows.clear()
+    t.first = 0
+    t.end = std.u64.MAX
+    t.fresh = true
+    t.grid = Grid {}
+    t.focus = false
+    t.group = .None
+    t.seek = .None
+    t.left = 0.0
+    t.band = .None
+    t.drag = .None
+}
+
+/// Keep the current picture under each caption until its replacement arrives.
+fn Table.zoom(mut t: Table, size: f32) {
+    t.grid = Grid {}
+    t.fresh = true
+    t.left = 0.0
+    t.band = .None
+    for row in mut t.rows {
+        if row.index == std.u64.MAX { continue }
+        row.ticket = t.next.to_u64() << 32 | row.ticket.to_u32().to_u64()
+        t.next += 1
+        row.measured = false
+        row.lines.clear()
+        row.loading = false
+        row.asked = !row.values.is_empty()
+        if row.image is .Some((w, h)) {
+            let ratio = size / std.num.max(w, h)
+            row.image = .Some((std.f32.round(w * ratio), std.f32.round(h * ratio)))
+        }
+    }
+}
+
+/// Nobody waits for the pictures of files that are gone. The same worker serves the tree and tabs.
+fn Table.recall(t: Table, images: win.Worker<ImageRequest, Picture>) {
+    images.recall({ request => request.row.to_u32() < FILE_ICON || request.row.to_u32() >= PIN || t.slot(request.row).is_some() })
+}
+
+fn Table.cached(t: Table, index: u64) -> Option<u64> {
+    if t.rows.is_empty() { return .None }
+    let i = t.grid.cache(index) % t.rows.len()
+    if t.rows[i].index == index { .Some(i) } else { .None }
+}
+
+fn Table.slot(t: Table, ticket: u64) -> Option<u64> {
+    let id = ticket.to_u32()
+    if id < FILE_ICON { return .None }
+    let i = (id - FILE_ICON).to_u64()
+    if i < t.rows.len() && t.rows[i].ticket == ticket { .Some(i) } else { .None }
+}
+
+fn Table.accept(mut t: Table, ticket: u64, w: f32 = 16.0, h: f32 = 16.0) -> bool {
+    let id = ticket.to_u32()
+    if id < FILE_ICON || id >= PIN { return true }
+    let i = t.slot(ticket) ?? { return false }
+    t.rows[i].image = .Some((w, h))
+    true
+}
+
+fn Table.receive(mut t: Table, move cells: Cells) -> bool {
+    let i = t.slot(cells.ticket) ?? { return false }
+    t.rows[i].rename = cells.rename
+    t.rows[i].facts = move cells.facts
+    t.rows[i].values = move cells.values
+    t.rows[i].hits = move cells.hits
+    true
+}
+
+fn Table.assign(mut t: Table, index: u64) -> u64 {
+    let i = t.grid.cache(index) % t.rows.len()
+    if t.rows[i].index != index {
+        let ticket = t.next.to_u64() << 32 | (FILE_ICON.to_u64() + i)
+        t.next += 1
+        t.rows[i] = Row { index, ticket }
+    }
+    i
+}
+
+/// Details has this many rows ready above and below what it shows, so that one frame is enough to scroll by a turn of the wheel or three.
+priv const AHEAD: u64 = 9
+
+/// Whether what came for a row can be seen.
+fn Table.sees(t: Table, ticket: u64) -> bool {
+    let i = t.slot(ticket) ?? { return true }
+    t.rows[i].index >= t.first && t.rows[i].index < t.end
+}
+
+priv fn Table.request(mut t: Table, page: Folder, index: u64, options: Options, scale: f32, images: win.Worker<ImageRequest, Picture>, cells: win.Worker<LabelRequest, Labels>) -> u64 needs { win.Sys } {
+    let i = t.assign(index)
+    if t.rows[i].asked && t.rows[i].loading { return i }
+    let raw = page.rows.order[index]
+    let source = page.listing.source(raw) ?? { return i }
+    let ticket = t.rows[i].ticket
+    if !t.rows[i].asked {
+        let columns: Vec<Property> = if t.grid.view == .Details { page.columns.clone() } else { [] }
+        let request = CellRequest {
+            ticket, source: source.clone(), columns, format: CellFormat { extensions: options.extensions }
+            view: t.grid.view, search: page.search.clone(), content: page.content.clone()
+        }
+        if page.listing.contents is .Files { data, .. } { request.file = .Some((data.entries[raw], data.name(raw))) }
+        if page.listing.contents is .Hits(hits) { request.file = .Some((hits[raw].file, win.file_name(hits[raw].path))) }
+        t.rows[i].asked = cells.ask(.Row(move request))
+    }
+    if !t.rows[i].loading {
+        let size = if t.grid.size <= 16.0 { win.small_icon().to_u32() } else { win.px(t.grid.size, scale).to_u32() }
+        let kind: ImageKind = if options.icons_only || t.grid.view == .Small || t.grid.size <= 16.0 { .Icon } else { .Thumbnail }
+        t.rows[i].loading = images.ask(ImageRequest { row: ticket, source, size, kind })
+    }
+    i
+}
+
+fn Table.fit(mut t: Table, mut p: pane.Pane<Spot>, at: pane.Rect, page: Folder, compact: bool, scroll: f32) -> f32 needs { pane.Ink } {
+    if page.layout.view != .Details || t.cell >= page.columns.len() { t.cell = 0 }
+    t.grid.view = page.layout.view
+    t.grid.compact = compact
+    t.grid.scale = p.scale
+    t.grid.line = p.letters.height(fluent.classic(12.0))
+    t.grid.large = p.letters.height(LARGE)
+    let n: u64 = if page.layout.view == .Details {
+        t.grid.size = t.grid.px(16.0)
+        let (tall, pitch) = t.grid.heights()
+        t.tall = tall
+        t.pitch = pitch
+        t.width = 10.0
+        for field in page.layout.columns { t.width += field.width.to_f32() }
+        let (lines, gap) = t.grid.divide(page.groups, page.rows.order.len())
+        t.height = lines.to_f32() * t.pitch + gap + if compact { 7.0 } else if page.groups.is_empty() { 2.0 } else { 6.0 }
+        t.body = pane.rect(at.x, at.y + t.grid.head(), at.w, std.num.max(0.0, at.h - t.grid.head()))
+        let across = t.width > t.body.w
+        if t.height > t.body.h - if across { 17.0 } else { 0.0 } { t.body.w -= 17.0 }
+        if t.width > t.body.w { t.body.h = std.num.max(0.0, t.body.h - 17.0) }
+        (t.body.h / t.pitch).to_u64() + 3 + 2 * AHEAD
+    } else { t.layout(mut p, at, page) }
+    // Small icons take 1 KB each. With those of some pages kept, going back shows them at once.
+    if page.layout.view is .Details | .List | .Small { n = std.num.max(n, 256) }
+    t.left = std.num.clamp(t.left, 0.0, std.num.max(0.0, t.width - t.body.w))
+    let near = (0u64, std.u64.MAX)
+    if t.grid.view.icons() {
+        let (a, b) = t.range(pane.rect(t.left, t.clamp(scroll), t.body.w, t.body.h), page.rows.order.len())
+        n = std.num.max(n, b - a)
+        near = (a.saturating_sub(n), b + n)
+    }
+    t.reserve(n)
+    t.forget(mut p, near)
+    let aim = t.seek.take()
+    // Captions that arrive afterwards make the rows of icons higher.
+    if aim.is_none() && t.grid.view.icons() && t.sought is .Some((i, prior)) && prior == scroll && page.rows.selection.focus == .Some(i) { aim = .Some(i) }
+    if aim is .Some(i) && i < page.rows.order.len() { return t.show_item(i, scroll) }
+    t.clamp(scroll)
+}
+
+fn Table.reserve(mut t: Table, n: u64) {
+    if t.rows.len() < n {
+        for j in 0..t.rows.len() {
+            if t.grid.cache(t.rows[j].index) % n != j { t.rows[j] = Row { index: std.u64.MAX, ticket: 0 } }
+        }
+        t.rows.reserve(n - t.rows.len())
+        while t.rows.len() < n { t.rows.push(Row { index: std.u64.MAX, ticket: 0 }) }
+    }
+}
+
+/// Give back the pictures of rows that are gone or not `near`; an extra large one takes 256 KB and more.
+fn Table.forget(mut t: Table, mut p: pane.Pane<Spot>, near: (u64, u64)) {
+    for i in 0..t.slots {
+        if i < t.rows.len() && t.rows[i].image.is_some() {
+            if near.0 <= t.rows[i].index && t.rows[i].index < near.1 { continue }
+            t.rows[i] = Row { index: std.u64.MAX, ticket: 0 }
+        }
+        let _ = p.take(FILE_ICON + i.to_u32())
+    }
+    t.slots = t.rows.len()
+}
+
+fn Table.show_column(mut t: Table, layout: Layout, column: u64) {
+    let x = 0.0f32
+    for i in 0..column { x += layout.columns[i].width.to_f32() }
+    let end = x + layout.columns[column].width.to_f32()
+    t.left = std.num.min(x, std.num.max(t.left, end - t.body.w))
+}
+
+fn Table.show_item(mut t: Table, at: u64, scroll: f32) -> f32 {
+    if t.grid.view != .List {
+        let to = t.reveal(at, scroll)
+        t.sought = .Some((at, to))
+        return to
+    }
+    let r = t.item(at)
+    if r.x < t.left { t.left = if r.x == 14.0 { 0.0 } else { r.x } }
+    else if r.x + r.w > t.left + t.body.w {
+        let line = t.grid.first_line(r.x + r.w - t.body.w - 14.0, t.grid.step)
+        t.left = std.num.min(r.x, 14.0 + t.grid.start(line, t.grid.step))
+    }
+    0.0
+}
+
+fn Table.clamp(t: Table, y: f32) -> f32 { std.num.clamp(std.f32.round(y), 0.0, std.num.max(0.0, t.height - t.body.h)) }
+
+fn Table.reveal(t: Table, i: u64, scroll: f32) -> f32 {
+    let r = t.item(i)
+    if t.wall.is_some() {
+        if r.y < scroll || r.h > t.body.h { return t.clamp(r.y) }
+        return t.clamp(std.num.max(scroll, r.y + r.h - t.body.h))
+    }
+    if t.keyboard && t.start is .Some(grid) && !grid.classic {
+        if i == 0 && t.heading == .Some(.Quick) && grid.group(.Quick).h > t.body.h { return t.clamp(r.y - 20.0) }
+        if r.y < scroll { return t.clamp(r.y - if t.heading is .Some(.Pivot(_)) && i < grid.quick { 40.0 } else { 20.0 }) }
+        return t.clamp(std.num.max(scroll, r.y + r.h + 20.0 - t.body.h))
+    }
+    let gap: f32 = if t.grid.view == .Details { 2.0 } else { 0.0 }
+    if i == 0 || r.y == 6.0 { return 0.0 }
+    if r.y - gap < scroll { return t.clamp(r.y - gap) }
+    let bottom: f32 = match t.grid.view { .Details => gap, .Content => 0.0, .Tiles => 4.0, _ => 1.0 }
+    t.clamp(std.num.max(scroll, r.y + r.h + bottom - t.body.h))
+}
+
+/// Page keys visit the near edge of a partly traversed page before scrolling it.
+fn Table.page_step(t: Table, i: u64, last: u64, scroll: f32, down: bool) -> u64 {
+    let grouped = !t.grid.sections.is_empty()
+    if t.grid.view != .Details && !grouped { return t.grid_step(i, last, scroll, down) }
+    if t.grid.view == .Details {
+        if down {
+            if scroll + t.body.h >= t.height { return last }
+            let end = t.edge(last, scroll, true)
+            if i < end { return end }
+        } else {
+            let start = t.edge(last, scroll, false)
+            if i > start { return start }
+        }
+        if grouped {
+            let r = t.item(i)
+            return if down { std.num.max(std.num.min(i + 1, last), t.edge(last, r.y - 2.0, true)) }
+                else { std.num.min(i.saturating_sub(1), t.edge(last, r.y + r.h + 2.0 - t.body.h, false)) }
+        }
+    }
+    let lines = std.num.max(1u64, (t.body.h / t.pitch).to_u64().saturating_sub(1))
+    let step = lines * t.grid.across
+    if down { std.num.min(i + step, last) } else { i.saturating_sub(step) }
+}
+
+/// The first or last row that is all in view.
+priv fn Table.edge(t: Table, last: u64, scroll: f32, down: bool) -> u64 {
+    let (low, high) = (0u64, last)
+    while low < high {
+        let mid = (low + high + if down { 1 } else { 0 }) / 2
+        let r = t.item(mid)
+        if down { if r.y + r.h + 2.0 <= scroll + t.body.h { low = mid } else { high = mid - 1 } }
+        else if r.y - 2.0 >= scroll { high = mid } else { low = mid + 1 }
+    }
+    low
+}
+
+fn check_box(mut p: pane.Pane<Spot>, id: Spot, x: f32, y: f32, checked: bool, name: str = "") {
+    let area = pane.rect(x, y, 13.0, 13.0)
+    let lit = p.spot(area.within(-1.0), id)
+    if p.reading { p.describe(id, win.Control { role: .CheckBox, selected: checked, name: name.clone() }) }
+    let state: u32 = if lit.down { 2 } else if lit.over { 1 } else { 0 }
+    p.image(CHECK + state + if checked { 4 } else { 0 }, area)
+}
+
+fn Row.property(row: Row, mut p: pane.Pane<Spot>, parent: u64, bounds: pane.Rect, i: u64, key: str, title: str, value: str, smart: bool = false) {
+    let name = key == "System.ItemNameDisplay"
+    let editable = row.rename && name
+    let _ = p.node(bounds, win.Control {
+        role: .Edit, class_name: if smart { "UISmartProperty" } else { "UIProperty" }
+        automation_id: key.clone(), name: title.clone(), value: value.clone(), read_only: !editable
+        replace: editable, focusable: !name
+    }, parent, .Some(.Cell(row.ticket, i)))
+}
+
+priv fn Row.draw(mut row: Row, mut p: pane.Pane<Spot>, t: fluent.Theme, page: Folder, at: pane.Rect, focused: bool, cue: Option<u64>, o: Options, grid: Grid, editing: bool, target: bool, tip: FileTip) needs { pane.Ink, win.Sys } {
+    let lit = p.spot(at, .Row(row.index), false)
+    row.faint = page.faint(page.rows.order[row.index])
+    let selected = page.rows.selection.chosen[row.index]
+    let name = if p.reading {
+        for i in 0..std.num.min(row.values.len(), page.columns.len()) {
+            if page.columns[i].name == "System.ItemNameDisplay" { break row.values[i].clone() }
+        } else { if row.values.is_empty() { "" } else { row.values[0].clone() } }
+    } else { "" }
+    let parent = if p.reading {
+        p.node(at, win.Control { role: .ListItem, class_name: "UIItem", automation_id: "${row.index}", selected, value: name.clone(), name: name.clone(), read_only: true }, 0, .Some(.Row(row.index)))
+    } else { 0u64 }
+    let chosen = target || selected
+    let active = focused || target
+    let hot = lit.over || p.hot == .Some(.Check(row.index))
+    let checks = o.check_boxes
+    let font = if o.single_click is .Some(style) && (hot || style.underline) { pane.Font { face: fluent.FACES, size: 12.0 } } else { fluent.classic(12.0) }
+    let cell = cue ?? 0
+    let focus = !target && !editing && active && cell == 0 && (chosen && hot || cue.is_some())
+    if chosen {
+        let color = if t.contrast is .Some(c) { c.mark } else if !active { t.pick(0xFFD9D9D9, 0xFF333333) } else if focus { t.pick(0xFFCCE8FF, 0xFF505050) } else { t.pick(0xFFCCE8FF, 0xFF626262) }
+        p.round(at, 2.0, color)
+        if !focus { p.ring(at, 2.0, if active { t.pick(0xFF0078D4, 0xFF60CDFF) } else { t.pick(0xFF949494, 0xFF2A2A2A) }) }
+    } else if hot && t.contrast.is_some() { p.ring(at, 0.0, t.text()) } else if hot {
+        // The rows of Content share a line, which belongs to the marked one.
+        let marks = page.rows.selection
+        let taken: f32 = if grid.view == .Content && row.index > 0 && (marks.chosen[row.index - 1] || focused && marks.focus == .Some(row.index - 1)) { 1.0 } else { 0.0 }
+        p.round(pane.rect(at.x, at.y + taken, at.w, at.h - taken), 2.0, t.pick(if focus { 0xFFD9EEFF } else { 0xFFE5F3FF }, 0xFF4D4D4D))
+    }
+    if focus { p.ring(at, 1.0, t.pick(0xFF000000, if chosen { 0xFFC3C3C3 } else { 0xFFF3F3F3 })) }
+    let second = if chosen { t.pick(if active { 0xFF232323 } else { 0xFF242424 }, 0xFFDEDEDE) } else { t.pick(0xFF6D6D6D, 0xFFDEDEDE) }
+    let explain = lit.over && !editing && !lit.down && tip.ticket == row.ticket
+    if grid.view != .Details {
+        if explain {
+            let clipped = !row.lines.is_empty() && p.width(row.lines[row.lines.len() - 1], fluent.classic(12.0)) > grid.label
+            tip.show(mut p, at, if clipped { row.values[0] } else { "" })
+        }
+        row.tile(mut p, t, grid, at, second, editing, font, page, parent)
+        if checks && (chosen || hot) { check_box(mut p, .Check(row.index), at.x + 4.0, at.y + 4.0, selected, name) }
+        return
+    }
+    let x = at.x - 14.0
+    let y = at.y + grid.top()
+    let shift: f32 = if checks { 15.0 } else { 0.0 }
+    if checks && (chosen || hot) { check_box(mut p, .Check(row.index), at.x + 4.0, y + 3.0, selected, name) }
+    row.picture(mut p, at.x + 4.0 + shift, y + grid.px(1.0), grid.size)
+    for i in 0..row.values.len() {
+        if i >= page.columns.len() { break }
+        let column = page.columns[i]
+        let w = page.layout.columns[i].width.to_f32()
+        let pad: f32 = if i == 0 { 38.0 + shift } else { 6.0 }
+        let color = if column.name == "System.ItemNameDisplay" { t.ink() } else { second }
+        let align: pane.Align = if column.flags & 2 != 0 { pane.Align.Right } else if column.flags & 1 != 0 { .Middle } else { .Left }
+        let box = pane.rect(x + pad, y + 2.0 / grid.scale, w - pad - 8.0, grid.line)
+        if p.reading || column.name == "System.ItemNameDisplay" || cell == i && i > 0 {
+            let inset: f32 = if i == 0 { 36.0 + shift } else { 0.0 }
+            let bounds = pane.rect(x + inset, y, w - inset, grid.line + 4.0 / grid.scale)
+            if column.name == "System.ItemNameDisplay" { row.label = bounds }
+            if p.reading { row.property(mut p, parent, bounds, i, column.name, column.title, row.values[i]) }
+            if cell == i && i > 0 && focused && !editing && !target {
+                p.within(at, { mut p => p.ring(bounds, 1.0, t.pick(0xFF000000, 0xFFF3F3F3)) })
+            }
+        }
+        if explain {
+            if column.name == "System.ItemNameDisplay" {
+                let clipped = p.width(row.values[i], fluent.classic(12.0)) > box.w
+                tip.show(mut p, at, if clipped { row.values[i] } else { "" })
+            } else if p.is_over(box) && p.width(row.values[i], fluent.classic(12.0)) > box.w {
+                p.tip(box, row.values[i], true, false, win.TipStyle { delay: 1000 })
+            }
+        }
+        if !editing || column.name != "System.ItemNameDisplay" { row.hits.label(mut p, i, row.values[i], font, color, box, align) }
+        x += w
+    }
+}
+
+fn Table.draw(mut t: Table, mut p: pane.Pane<Spot>, theme: fluent.Theme, at: pane.Rect, page: Folder, filters: [Filter], o: Options, scroll: f32, active: bool, images: win.Worker<ImageRequest, Picture>, cells: win.Worker<LabelRequest, Labels>) needs { pane.Ink, Shell } {
+    if t.fresh { t.recall(images); cells.reset(); t.fresh = false; t.tip = FileTip { quiet: t.tip.quiet, mouse: t.tip.mouse } }
+    if !(p.hot is .Some(.Row(_))) || !o.tips { t.tip = FileTip {} }
+    // A click silences the row until the pointer leaves it.
+    if p.held.is_some() { t.tip = FileTip { ticket: t.tip.ticket, quiet: true } }
+    p.wheel(at, .Body, if t.grid.view == .List { .Sideways } else { .Upright })
+    // What doesn't scroll is pressed and dragged by a finger like by the mouse.
+    if (if t.grid.view == .List { t.width <= t.body.w } else { t.height <= t.body.h }) { p.grip(at) }
+    p.classic(at)
+    let body = t.body
+    if p.reading && t.filter_tips.is_empty() { t.filter_tips = [win.system_text("ExplorerFrame.dll", id) for id in [41223u32, 41224]] }
+    if t.grid.view == .Details { p.within(pane.rect(at.x, at.y, body.w, t.grid.head()), { mut p => t.header(mut p, theme, page, filters, o) }) }
+    p.within(body, { mut p =>
+        let _ = p.spot(body, .Body)
+        let area = pane.rect(t.left, scroll, body.w, body.h)
+        t.groups(mut p, theme, page, area, active)
+        let visible = t.inside(area, page.rows.order.len())
+        let next = t.next
+        for i in visible { let _ = t.assign(i) }
+        if t.next != next {
+            t.recall(images)
+            cells.recall({ request => !(request is .Row(row)) || t.slot(row.ticket).is_some() })
+        }
+        // A screen reader asks for the new focus before the rest of the page.
+        if t.focus && page.rows.selection.focus is .Some(i) && visible.contains(i) {
+            let _ = t.request(page, i, o, p.scale, images, cells)
+        }
+        for i in visible {
+            let item = t.item(i)
+            let slot = t.request(page, i, o, p.scale, images, cells)
+            let row = pane.Rect { x: item.x + body.x - t.left, y: item.y + body.y - scroll, ..item }
+            if t.grid.view == .Content && i > t.grid.section(i).first {
+                let prior = page.rows.selection.chosen[i - 1] || t.focus && active && page.rows.selection.focus == .Some(i - 1) || p.hot == .Some(.Row(i - 1))
+                if !prior { p.fill(pane.rect(row.x + 4.0, row.y, row.w - 13.0, 1.0), theme.pick(0xFFE5E5E5, 0xFF2B2B2B)) }
+            }
+            if o.tips && p.hot == .Some(.Row(i)) && p.held.is_none() && t.editing.is_none() {
+                t.tip.hover(mut p, t.rows[slot], page, cells)
+            }
+            let cue: Option<u64> = if t.focus && t.group.is_none() && page.rows.selection.focus == .Some(i) { .Some(t.cell) } else { .None }
+            t.rows[slot].draw(mut p, theme, page, row, active, cue, o, t.grid, t.editing == .Some(i), t.target == .Some(i), t.tip)
+        }
+        let details = t.grid.view == .Details && !visible.is_empty()
+        t.first = if details { visible[0] } else { 0 }
+        t.end = if details { visible[visible.len() - 1] + 1 } else { std.u64.MAX }
+        if details {
+            let margin = AHEAD.to_f32() * t.pitch
+            for i in t.inside(pane.rect(area.x, area.y - margin, area.w, area.h + 2.0 * margin), page.rows.order.len()) { let _ = t.request(page, i, o, p.scale, images, cells) }
+        }
+        // A screen reader goes on telling which file is marked when it is scrolled out of view.
+        if p.reading && t.focus && page.rows.selection.focus is .Some(i) && !visible.contains(i) && (try page.listing.source(page.rows.order[i])) is .Ok(source) && (try Source.resolve(move source)) is .Ok(item) {
+            let (at, name) = (t.item(i), item.name())
+            let y = std.num.clamp(at.y - scroll, -at.h, body.h)
+            let _ = p.node(pane.Rect { x: at.x + body.x - t.left, y: body.y + y, ..at }, win.Control {
+                role: .ListItem, class_name: "UIItem", automation_id: "$i", selected: page.rows.selection.chosen[i], value: name.clone(), name, read_only: true
+            }, 0, .Some(.Row(i)), true)
+        }
+        t.frame(mut p, scroll)
+    })
+    t.bars(mut p, theme, scroll)
+}
+
+/// A right click in an empty part of an unselected Details row belongs to the folder.
+priv fn Table.over_cell(t: Table, mut p: pane.Pane<Spot>, page: Folder, index: u64, x: f32, checks: bool) -> bool needs { pane.Ink } {
+    let row = t.rows[t.cached(index) ?? { return true }]
+    if t.grid.view == .Tiles || row.values.is_empty() { return true }
+    if t.grid.view == .Content { return row.over_content(mut p, t.grid) }
+    if t.grid.view != .Details {
+        let (name, size) = (row.label, t.grid.size)
+        if t.grid.view.icons() { return p.is_over(name) || p.is_over(pane.rect(name.x + (name.w - size) / 2.0, name.y - row.height, size, row.height)) }
+        return p.is_over(pane.rect(name.x - size, name.y, size + std.num.min(name.w, p.width(row.values[0], fluent.classic(12.0)) + 4.0), name.h))
+    }
+    let offset = x + 14.0
+    for i in 0..std.num.min(row.values.len(), page.columns.len()) {
+        let w = page.layout.columns[i].width.to_f32()
+        if offset < w {
+            let text = p.width(row.values[i], fluent.classic(12.0))
+            if i == 0 { return offset < text + if checks { 57.0 } else { 42.0 } }
+            if text == 0.0 { return false }
+            let flags = page.columns[i].flags
+            if flags & 2 != 0 { return offset >= w - text - 12.0 }
+            if flags & 1 != 0 { return std.f32.abs(offset - w / 2.0) <= text / 2.0 + 4.0 }
+            return offset < text + 10.0
+        }
+        offset -= w
+    }
+    false
+}
+
+priv fn pick(ctrl: bool, shift: bool, keyboard: bool) -> Pick {
+    if shift { if ctrl { .Include } else { .Extend } }
+    else if !ctrl { .Only }
+    else if keyboard { .Focus } else { .Toggle }
+}
+
+fn State.select(mut s: State, at: u64, how: Pick) needs { Verbs, Shell, Ops, win.Sys, win.Ordinals } {
+    let i = s.tabs.active
+    let .Some(page) = s.tabs.tabs[i].page.take() else { return }
+    if at < page.rows.order.len() {
+        page.rows.selection.pick(at, how)
+        s.tabs.tabs[i].scroll = s.table.show_item(at, s.tabs.tabs[i].scroll)
+    }
+    s.table.focus = true
+    s.table.heading = .None
+    s.table.group = .None
+    s.tabs.tabs[i].page = .Some(move page)
+    s.commands.selection(s.tabs.tabs[i])
+}
+
+// The pointer can stay still while a single click opens a different grid below it.
+fn State.hover_row(mut s: State, mut p: pane.Pane<Spot>, focused: bool) needs { Verbs, Shell, Ops, win.Sys, win.Ordinals } {
+    let .Some(due) = s.table.hover else { return }
+    let now = win.now()
+    if now < due { p.later((due - now).to_u32()); return }
+    s.table.hover = .None
+    let .Some(.Row(row)) = p.hot else { return }
+    if !focused || p.held.is_some() || s.dragging || s.bar.edit.is_some() || s.fly.from.is_some() || s.naming.active.is_some() { return }
+    if win.Sys.key_state(0x11) < 0 || win.Sys.key_state(0x10) < 0 || win.Sys.key_state(0x12) < 0 { return }
+    s.table.cell = 0
+    s.table.keyboard = false
+    s.select(row, .Only)
+}
+
+fn State.open_row(mut s: State, at: u64) needs { Shell, win.Sys } {
+    let .Some(page) = s.tabs.tabs[s.tabs.active].page else { return }
+    if at >= page.rows.order.len() { return }
+    if (try page.target(at)) is .Ok(source) { s.go = .Some(Trip { source, separate: open_separately() }) }
+}
+
+fn State.open_selected(mut s: State, separate: bool, hwnd: u64) needs { Shell, Verbs, win.Sys } {
+    let .Some(page) = s.tabs.tabs[s.tabs.active].page else { return }
+    match try page.opening(separate || open_separately()) {
+        .Ok(trip) => s.go = move trip
+        .Err(e) => s.report(e, hwnd)
+    }
+}
+
+fn State.table_key(mut s: State, code: u32, keys: win.Keys, hwnd: u64) -> bool needs { Shell, Verbs, Ops, win.Sys, win.Ordinals } {
+    if keys.alt || s.tree.focus || s.bar.edit.is_some() { return false }
+    let .Some(page) = s.tabs.tabs[s.tabs.active].page else { return false }
+    if s.table.start is .Some(grid) && code >= 0x21 && code <= 0x28 {
+        let from = s.current_spot()
+        if s.home_fold(from, code) { return true }
+        let next = grid.step(from, code, s.tabs.tabs[s.tabs.active].scroll, s.table.body.h)
+        if next is .Row(i) {
+            if from == .Quick { s.table.heading = .Some(.Quick) }
+            s.table.keyboard = true
+            s.select(i, pick(keys.ctrl, keys.shift, true))
+        } else {
+            s.home_heading(next, keys.ctrl)
+        }
+        return true
+    }
+    if page.rows.order.is_empty() { return false }
+    if s.table.wall is .Some(wall) && code >= 0x21 && code <= 0x28 {
+        let next = wall.step(page.rows.selection.focus ?? 0, code, s.table.body.h)
+        s.table.keyboard = true
+        s.select(next, pick(keys.ctrl, keys.shift, true))
+        return true
+    }
+    if s.table.group is .Some(k) && k < s.table.grid.sections.len() {
+        let section = s.table.grid.sections[k]
+        if code == 0x25 || code == 0x27 || code == 13 {
+            if code == 13 || code == 0x27 && section.closed || code == 0x25 && !section.closed { s.group(k, true) }
+            return true
+        }
+    }
+    if code == 0x25 || code == 0x27 {
+        if s.table.grid.view == .Details && !page.columns.is_empty() {
+            let at = s.table.cell
+            s.table.cell = if code == 0x25 { at.saturating_sub(1) } else { std.num.min(at + 1, page.columns.len() - 1) }
+            s.table.show_column(page.layout, s.table.cell)
+            s.table.focus = true
+            s.table.keyboard = true
+            return true
+        }
+        if s.table.grid.view == .Content {
+            s.table.left += if code == 0x25 { -48.0 } else { 48.0 }
+            return true
+        }
+    }
+    if code >= 0x21 && code <= 0x24 { s.table.cell = 0 }
+    let i = page.rows.selection.focus ?? 0
+    let last = page.rows.order.len() - 1
+    let line = if s.table.grid.view == .List { 1u64 } else { s.table.grid.across }
+    let across = s.table.grid.down
+    let next = match code {
+        0x25u32 => i.saturating_sub(across)
+        0x27u32 => std.num.min(i + across, last)
+        0x26u32 => i.saturating_sub(line)
+        0x28u32 => std.num.min(i + line, last)
+        0x24u32 => 0u64
+        0x23u32 => last
+        0x21u32 | 0x22u32 => s.table.page_step(i, last, s.tabs.tabs[s.tabs.active].scroll, code == 0x22)
+        13u32 => { s.open_selected(keys.ctrl, hwnd); return true }
+        32u32 => i
+        _ => { return false }
+    }
+    let how: Pick = if code == 32 && !keys.ctrl && !keys.shift { .Add } else { pick(keys.ctrl, keys.shift, code != 32) }
+    s.table.keyboard = true
+    match s.table.group_step(i, next, code) {
+        .Group(k) => s.group(k, false, how)
+        .Row(row) => s.select(row, how)
+        _ => {}
+    }
+    true
+}
+
+fn State.table_touch(mut s: State, t: pane.Touch<Spot>, mut p: pane.Pane<Spot>, hwnd: u64) -> bool needs { Images, Shell, Views, Verbs, Ops, pane.Ink, win.Ordinals } {
+    let i = s.tabs.active
+    let .Some(page) = s.tabs.tabs[i].page else { return false }
+    let single = s.options.single_click.is_some() && page.home.is_none() && page.gallery.is_none()
+    if t.kind == .Press || t.kind == .Twice { s.table.keyboard = false; s.table.pending = .None; s.keyed = false }
+    if (t.kind == .Press || t.kind == .Right || t.kind == .Twice) && (t.id is .Body | .Row(_) | .Group(_) | .Check(_)) { s.table.cell = 0 }
+    match (t.id, t.kind) {
+        (.Body, .Wheel { dx, dy, finger: true, .. }) => {
+            s.tabs.tabs[i].scroll = s.table.clamp(s.tabs.tabs[i].scroll + dy)
+            s.table.left += dx
+        }
+        (.Body, .Wheel { dx, dy, ctrl, .. }) => {
+            if dy != 0.0 && ctrl {
+                let steps = pane.whole(mut s.table.zoomed, dy)
+                for _ in 0..std.f32.abs(steps).to_u32() { s.arrange(.Zoom(steps < 0.0), hwnd) }
+                return true
+            }
+            let lines: [u32; 1] = [3]
+            let _ = win.Sys.setting(0x68, 0, mut lines, 0)
+            let n = if lines[0] == std.u32.MAX { std.f32.floor(s.table.body.h / s.table.pitch) } else { lines[0].to_f32() }
+            if s.table.grid.view == .List { s.table.left = s.table.column(dy) }
+            else { s.tabs.tabs[i].scroll = s.table.turn(s.tabs.tabs[i].scroll, dy * n) }
+            s.table.left += dx * 48.0
+        }
+        (.Bar(across, part), kind) => {
+            let offset = s.table.scroll(across, part, kind, s.tabs.tabs[i].scroll)
+            if across { s.table.left = offset } else { s.tabs.tabs[i].scroll = offset }
+        }
+        (.Group(k), .Right) | (.Fold(k), .Right) => s.group(k, false)
+        (.Group(k), .Press) => s.group(k, false, pick(win.Sys.key_state(0x11) < 0, win.Sys.key_state(0x10) < 0, false))
+        (.Fold(k), .Click) | (.Group(k), .Twice) => s.group(k, true)
+        (.Body, .Press) | (.Body, .Twice) | (.Body, .Right) => {
+            s.table.focus = true
+            let how: Pick = if win.Sys.key_state(0x11) < 0 { .Toggle } else if win.Sys.key_state(0x10) < 0 { .Add } else { .Only }
+            if t.kind == .Right || page.gallery.is_some() { s.command(.SelectNone, hwnd) } else { s.start_band(p.mouse(), page.rows.selection.clone(), how) }
+        }
+        (.Body, .Drag { .. }) | (.Row(_), .Drag { .. }) if s.table.band.is_some() => s.stretch(p.mouse())
+        (.Body, .Click) | (.Body, .Drop) => if s.table.band.take() is .Some(band) {
+            if band.how == .Only && band.area().is_none() { s.command(.SelectNone, hwnd) }
+        }
+        (.CheckAll, .Click) => s.command(if page.rows.selection.count == page.rows.order.len() { .SelectNone } else { .SelectAll }, hwnd)
+        (.Check(at), .Press) | (.Check(at), .Twice) => s.select(at, .Toggle)
+        (.Row(at), .Press) => {
+            let how = pick(win.Sys.key_state(0x11) < 0, win.Sys.key_state(0x10) < 0, false)
+            // The empty part of a row is like the space around it, until the button is released there.
+            if !single && at < page.rows.order.len() && !page.rows.selection.chosen[at] && !s.table.over_cell(mut p, page, at, t.x, s.options.check_boxes) {
+                let before = page.rows.selection.clone()
+                if how is .Extend | .Include { before.pick(at, how) }
+                s.start_band(p.mouse(), move before, if how is .Only | .Toggle { how } else { .Add })
+                s.table.pending = .Some(how)
+                s.select(at, .Focus)
+                return true
+            }
+            if how == .Only && !single && page.gallery.is_none() { s.rename_click(at, p.mouse()) }
+            // Pressing a selected row might start a drag of the whole selection.
+            if (how == .Only || how == .Toggle) && at < page.rows.order.len() && page.rows.selection.chosen[at] {
+                s.table.pending = .Some(how)
+                s.select(at, .Focus)
+            } else { s.select(at, how) }
+            if single && how == .Only { s.table.pending = .Some(.Only) }
+        }
+        (.Row(at), .Click) => {
+            s.table.band = .None
+            let how = s.table.pending.take() ?? { return true }
+            if single && how == .Only { s.open_row(at) } else { s.select(at, how) }
+        }
+        (.Row(at), .Drop) => {
+            let how = s.table.pending.take()
+            if s.table.band.take() is .Some(band) && band.area().is_none() && how is .Some(how) { s.select(at, how) }
+        }
+        (.Row(at), .Right) if at < page.rows.order.len() => {
+            if page.rows.selection.chosen[at] { s.select(at, .Focus) }
+            else if s.table.over_cell(mut p, page, at, t.x, s.options.check_boxes) { s.select(at, .Only) }
+            else { s.command(.SelectNone, hwnd) }
+        }
+        (.Row(_), .Twice) => if !single {
+            if win.Sys.key_state(0x12) < 0 { s.command(.Properties, hwnd) }
+            else { s.open_selected(win.Sys.key_state(0x11) < 0, hwnd) }
+        }
+        (.Resize(j), .Press) if j < page.columns.len() => s.table.held = page.layout.columns[j].width.to_f32()
+        (.Resize(j), .Drag { dx, .. }) if j < page.columns.len() => {
+            let width = std.num.clamp(std.f32.round(s.table.held + dx), 80.0, 65535.0).to_u32()
+            if s.tabs.tabs[i].page.take() is .Some(folder) {
+                folder.layout.columns[j].width = width
+                s.tabs.tabs[i].page = .Some(move folder)
+            }
+        }
+        (.Resize(_), .Click) | (.Resize(_), .Drop) => s.save_columns(hwnd)
+        (.Resize(j), .Twice) => s.auto_size(mut p, .Some(j), hwnd)
+        (.Header(j), .Drag { dx, .. }) if j < page.columns.len() => s.table.drag_column(page.layout, j, dx)
+        (.Header(_), .Drop) | (.Header(_), .Click) if s.table.drag.is_some() => s.drop_column(hwnd)
+        (.Header(j), .Click) if j < page.columns.len() => {
+            let sort = page.layout.sort.clone()
+            sort.click(page.columns[j])
+            s.arrange(.Sort(sort), hwnd)
+        }
+        _ => { return false }
+    }
+    true
+}
+
+priv fn Table.track(t: Table, across: bool, y: f32) -> Track {
+    if across && t.grid.view == .List { Track.new(t.body.w, 1.0, t.grid.across.to_f32(), t.column_index()) }
+    else if across { Track.new(t.body.w, t.body.w, t.width, t.left) }
+    else { Track.new(t.body.h + t.grid.head(), t.body.h, t.height, y) }
+}
+
+fn Table.bars(t: Table, mut p: pane.Pane<Spot>, theme: fluent.Theme, scroll: f32) needs { pane.Ink } {
+    let at = t.body
+    if at.w < t.width {
+        let rect = pane.rect(at.x, at.y + at.h, at.w, 17.0)
+        t.track(true, scroll).draw(mut p, theme, rect, true, { part => .Bar(true, part) })
+    }
+    if at.h < t.height {
+        let h = t.grid.head()
+        let rect = pane.rect(at.x + at.w, at.y - h, 17.0, at.h + h)
+        t.track(false, scroll).draw(mut p, theme, rect, false, { part => .Bar(false, part) })
+    }
+}
+
+/// Scrolling down snaps the next row to the top edge, including the first short step.
+fn Table.turn(t: Table, offset: f32, lines: f32) -> f32 {
+    if lines == 0.0 { return offset }
+    if t.grid.view != .Details { return t.advance(offset, lines) }
+    if !t.grid.sections.is_empty() { return t.group_turn(offset, lines) }
+    let row = (offset - 7.0) / t.pitch
+    let current = if lines > 0.0 { std.f32.floor(row) } else { std.f32.ceil(row) }
+    t.clamp((current + lines) * t.pitch + 7.0)
+}
+
+priv fn Table.scroll(mut t: Table, across: bool, part: fluent.BarPart, kind: pane.TouchKind, y: f32) -> f32 {
+    let offset = if across { t.left } else { y }
+    if kind == .Press || kind == .Twice {
+        t.held = offset
+        let step = if part == .Back || part == .Before { -1.0f32 } else if part == .Thumb { 0.0f32 } else { 1.0f32 }
+        if across { return if t.grid.view == .List { t.column(step) } else { t.left + t.body.w * step } }
+        let line = part == .Back || part == .On
+        return t.turn(y, if line { step } else { std.f32.floor(t.body.h / t.pitch) * step })
+    }
+    if part == .Thumb && kind is .Drag { dx, dy } {
+        let change = std.f32.round(t.track(across, y).scale * if across { dx } else { dy })
+        if across && t.grid.view == .List { return t.column(change, .Some(t.held)) }
+        return if across { t.held + change } else { t.clamp(t.held + change) }
+    }
+    offset
+}
+
+/// The anchor is in folder coordinates, so the band stays attached while scrolling.
+struct Band {
+    before: Selection
+    how: Pick
+    x: f32, y: f32, to_x: f32, to_y: f32
+}
+
+fn Band.area(b: Band) -> Option<pane.Rect> {
+    let w = std.f32.abs(b.to_x - b.x)
+    let h = std.f32.abs(b.to_y - b.y)
+    if w < 4.0 && h < 4.0 { return .None }
+    .Some(pane.rect(std.num.min(b.x, b.to_x), std.num.min(b.y, b.to_y), w + 1.0, h + 1.0))
+}
+
+fn Table.frame(t: Table, mut p: pane.Pane<Spot>, scroll: f32) needs { pane.Ink } {
+    if t.band is .Some(band) && band.area() is .Some(rect) {
+        let box = pane.Rect { x: rect.x + t.body.x - t.left, y: rect.y + t.body.y - scroll, ..rect }
+        // Home's is one of WinUI.
+        p.fill(box, if t.start.is_some() { 0x260078D7 } else { 0x550066CC })
+        p.ring(box, 0.0, if t.start.is_some() { 0xFF0078D7 } else { 0xFF0078D4 })
+    }
+}
+
+fn Table.inside(t: Table, rect: pane.Rect, count: u64) -> Vec<u64> {
+    if t.start is .Some(grid) { return grid.inside(rect) }
+    let selected: Vec<u64> = []
+    let (a, b) = t.headings(rect)
+    for k in a..std.num.max(1u64, b) {
+        let section = if t.grid.sections.is_empty() { Section {} } else { t.grid.sections[k] }
+        if section.closed { continue }
+        let (first, end) = t.range(rect, count, section)
+        for i in first..end {
+            let at = t.item(i)
+            if rect.x < at.x + at.w && rect.x + rect.w > at.x && rect.y < at.y + at.h && rect.y + rect.h > at.y { selected.push(i) }
+        }
+    }
+    selected
+}
+
+/// Where the pointer is in the folder.
+priv fn State.point(s: State, mouse: (f32, f32)) -> (f32, f32) {
+    (mouse.0 - s.table.body.x + s.table.left, mouse.1 - s.table.body.y + s.tabs.tabs[s.tabs.active].scroll)
+}
+
+priv fn State.start_band(mut s: State, mouse: (f32, f32), move before: Selection, how: Pick) {
+    let (x, y) = s.point(mouse)
+    s.table.band = .Some(Band { x, y, to_x: x, to_y: y, before, how })
+}
+
+/// Held past an edge, the selection frame pulls the list along by that distance every 47 ms, List by a column every 94 ms.
+fn State.pull(mut s: State, mut p: pane.Pane<Spot>) needs { Verbs, Ops, Shell, win.Sys, win.Ordinals } {
+    if s.table.band.is_none() { return }
+    let (mouse, body, i) = (p.mouse(), s.table.body, s.tabs.active)
+    let (x, y) = (mouse.0 - std.num.clamp(mouse.0, body.x, body.x + body.w), mouse.1 - std.num.clamp(mouse.1, body.y, body.y + body.h))
+    if x == 0.0 && y == 0.0 { return }
+    let now = win.now()
+    if now < s.table.due { p.later((s.table.due - now).to_u32()); return }
+    let list = s.table.grid.view == .List
+    let pause: u32 = if list { 94 } else { 47 }
+    // A late picture doesn't slow the list down.
+    s.table.due = std.num.max(s.table.due, now.saturating_sub(pause.to_u64())) + pause.to_u64()
+    let left = if list { s.table.column(if x > 0.0 { 1.0 } else if x < 0.0 { -1.0 } else { 0.0 }) }
+        else { std.num.clamp(s.table.left + x, 0.0, std.num.max(0.0, s.table.width - body.w)) }
+    let scroll = s.table.clamp(s.tabs.tabs[i].scroll + y)
+    if left == s.table.left && scroll == s.tabs.tabs[i].scroll { return }
+    s.table.left = left
+    s.tabs.tabs[i].scroll = scroll
+    s.stretch(mouse)
+    p.later(s.table.due.saturating_sub(now).to_u32())
+}
+
+priv fn State.stretch(mut s: State, mouse: (f32, f32)) needs { Verbs, Ops, Shell, win.Sys, win.Ordinals } {
+    let i = s.tabs.active
+    let (x, y) = s.point(mouse)
+    let .Some(band) = s.table.band.take() else { return }
+    band.to_x = x
+    band.to_y = y
+    if band.area() is .Some(rect) && s.tabs.tabs[i].page.take() is .Some(page) {
+        let rows = s.table.inside(rect, page.rows.order.len())
+        page.rows.selection = Selection { focus: page.rows.selection.focus, ..band.before.band(rows, band.how) }
+        s.tabs.tabs[i].page = .Some(move page)
+        s.commands.selection(s.tabs.tabs[i])
+    }
+    s.table.band = .Some(move band)
+}

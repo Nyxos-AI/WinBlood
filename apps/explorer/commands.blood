@@ -1,0 +1,1135 @@
+/// Explorer keeps the pane switch on the right and moves commands that no longer fit into More.
+namespace explorer
+
+@derive(Copy, Eq)
+enum Command {
+    New, Cut, Copy, Paste, Rename, Share, Delete, Sort, View, Filter, Collection, AddPhone, Manage, Extract, Search, CloseSearch, More
+    Details, Preview, Undo, Redo, NewFolder, SelectAll, SelectNone, Invert, Properties, CopyPath
+    Pin, Unpin, Favorite, Unfavorite, Compress, Options
+    Background, RotateLeft, RotateRight, Mount, Burn
+    EmptyBin, RestoreAll, RestoreItems
+    Cleanup, Optimize, Format, MediaServer, NetworkPlace, MapDrive, Disconnect
+}
+
+/// A mixed selection keeps the commands common to all its members.
+@derive(Copy, Eq)
+enum FileTools { None, Archive, Disc(bool), Picture(bool) }
+
+fn FileTools.of(extension: str) -> FileTools needs { win.Sys } {
+    if extension == "" { return .None }
+    match win.registry_text(extension, "", win.CLASSES) {
+        "CompressedFolder" | "ArchiveFolder" => .Archive
+        "Windows.IsoFile" => .Disc(true)
+        "Windows.VhdFile" => .Disc(false)
+        _ => {
+            let key = "SystemFileAssociations\\$extension"
+            if win.registry_text("$key\\shell\\setdesktopwallpaper", "", win.CLASSES) != "" { return .Picture(true) }
+            if win.registry_text("$key\\ShellEx\\ContextMenuHandlers\\ShellImagePreview", "", win.CLASSES) != "" { return .Picture(false) }
+            .None
+        }
+    }
+}
+
+fn FileTools.common(a: FileTools, b: FileTools) -> FileTools {
+    match (a, b) {
+        (.Picture(x), .Picture(y)) => .Picture(x && y)
+        (.Disc(x), .Disc(y)) => .Disc(x && y)
+        (.Archive, .Archive) => .Archive
+        _ => .None
+    }
+}
+
+const VIEWS: [View; 8] = [.ExtraLarge, .Large, .Medium, .Small, .List, .Details, .Tiles, .Content]
+
+struct Button {
+    command: Command
+    label: str
+    tip: str
+    icon: pane.Symbol
+}
+
+struct Commands {
+    actions: Vec<Button>
+    views: Vec<pane.Symbol>
+    filter: FileKind = .All
+    filtered: pane.Symbol
+    details: Button
+    preview: Button
+    more: str
+    clipboard: u32
+    side: Command = .Details
+    open: bool = false
+    revision: u64 = 0
+    allowed: u32 = 0
+    share: bool = false
+    tools: FileTools = .None
+    rotate: bool = false
+    bytes: Option<u64> = .None
+}
+
+fn Command.square(c: Command) -> bool {
+    match c {
+        .Cut | .Copy | .Paste | .Rename | .Share | .Delete => true
+        _ => false
+    }
+}
+
+fn Command.arrow(c: Command) -> bool {
+    match c {
+        .New | .Sort | .View | .Filter | .Collection | .Search => true
+        _ => false
+    }
+}
+
+fn Button.width(b: Button, mut p: pane.Pane<Spot>) -> f32 needs { pane.Ink } {
+    if b.command.square() { return 40.0 }
+    std.f32.ceil(p.width(b.label, fluent.CAPTION)) + if b.command.arrow() { 61.0 } else { 48.0 }
+}
+
+fn Commands.load(texts: Texts, dark: bool) -> Commands needs { win.Sys, Verbs } {
+    let shell = texts.shell
+    let labels = [
+        (Command.New, shell.text(4151), "windows.newitem")
+        (.Cut, shell.text(33560), "windows.cut")
+        (.Copy, shell.text(33561), "windows.copy")
+        (.Paste, shell.text(33562), "windows.paste")
+        (.Rename, shell.text(4148), "windows.rename")
+        (.Share, shell.text(33011), "Windows.ModernShare")
+        (.Delete, shell.text(4147), "windows.recycle")
+        (.Sort, explorer_text("SortAndGroupButton/Label"), "windows.sortbycolumn")
+        (.View, explorer_text("LayoutAndViewsButton/Label"), "")
+        (.Filter, explorer_text("FilterButton/Label"), "windows.ribbonfiltercommand")
+        (.Collection, texts.files.text(51856), "windows.galleryfiltercommand")
+        (.AddPhone, explorer_text("GalleryAddPhonePhotosButtonCommandBar/Label"), "windows.addphone")
+        (.Extract, shell.text(37514), "windows.compressedfile.extract")
+        (.Background, texts.frame.text(14416), "windows.setdesktopwallpaper")
+        (.RotateLeft, shell.text(37610), "windows.rotate270")
+        (.RotateRight, shell.text(37612), "windows.rotate90")
+        (.Mount, shell.text(31472), "windows.mount")
+        (.Burn, shell.text(38304), "windows.discimage.burn")
+        (.Search, explorer_text("SearchOptionsButton/Label"), "SearchAdvancedOptions")
+        (.CloseSearch, shell.text(37565), "windows.searchclosetab")
+        (.EmptyBin, shell.text(31331), "windows.recyclebin.empty")
+        (.RestoreAll, shell.text(31333), "windows.recyclebin.restoreall")
+        (.RestoreItems, shell.text(31335), "windows.recyclebin.restoreitems")
+    ]
+    let actions: Vec<Button> = []
+    for (command, label, name) in labels {
+        let icon = if name == "" { pane.Symbol.empty() } else { symbol(name, dark) }
+        let tip = match command {
+            .New => shell.text(37401)
+            .Sort => explorer_text("SortAndGroupButton/ToolTipService/ToolTip")
+            .View => explorer_text("LayoutAndViewsButton/ToolTipService/ToolTip")
+            .Filter => explorer_text("FilterButton/ToolTipService/ToolTip")
+            .Collection => texts.files.text(51857)
+            .AddPhone => explorer_text("GalleryAddPhonePhotosButtonCommandBar/ToolTipService/ToolTip")
+            .Extract => shell.text(37515)
+            .Background => texts.frame.text(14417)
+            .RotateLeft => shell.text(37611)
+            .RotateRight => shell.text(37613)
+            .Mount => shell.text(31473)
+            .Burn => shell.text(38305)
+            .Search => explorer_text("SearchOptionsButton/ToolTipService/ToolTip")
+            .CloseSearch => shell.text(37566)
+            .EmptyBin => shell.text(31332)
+            .RestoreAll => shell.text(31337)
+            .RestoreItems => shell.text(31336)
+            _ => label.clone()
+        }
+        actions.push(Button { command, label: label.clone(), tip, icon })
+    }
+    let names = ["extralarge", "large", "medium", "smallicon", "list", "details", "tile", "content"]
+    Commands {
+        actions, views: [symbol("windows.iconsize.$name", dark) for name in names]
+        filtered: symbol("windows.ribbonselectedfiltercommand", dark)
+        details: Button { command: .Details, tip: shell.text(31416), label: explorer_text("DetailsPaneToggleLabel"), icon: symbol("windows.previewpane", dark) }
+        preview: Button { command: .Preview, tip: shell.text(31424), label: explorer_text("PreviewPaneToggleLabel"), icon: symbol("windows.readingpane", dark) }
+        more: win.system_text("Windows.UI.Xaml.dll", 5102)
+        clipboard: win.Sys.clipboard_format(win.wide("Shell IDList Array"))
+    }
+}
+
+fn Commands.toggle(c: Commands) -> view Button from { c } {
+    if c.side == .Details { c.details } else { c.preview }
+}
+
+fn Tab.mode(tab: Tab) -> View {
+    if tab.page is .Some(page) { page.layout.view } else { .Details }
+}
+
+fn Commands.applies(c: Commands, command: Command, tab: Tab) -> bool {
+    match command {
+        .Filter => tab.location.kind == .Home
+        .Collection => tab.location.kind == .Gallery
+        .AddPhone => tab.location.kind == .Gallery && tab.page is .Some(page) && page.rows.selection.count == 0
+        .EmptyBin | .RestoreAll => tab.location.kind == .Bin && tab.page is .Some(page) && !page.listing.names.is_empty()
+        .RestoreItems => tab.location.kind == .Bin && tab.page is .Some(page) && page.rows.selection.count != 0
+        .Extract => c.tools == .Archive || tab.page is .Some(page) && page.listing.archive.is_some()
+        .Background => c.tools == .Picture(true)
+        .RotateLeft | .RotateRight => c.rotate
+        .Mount => c.tools is .Disc(_)
+        .Burn => c.tools == .Disc(true)
+        .Search | .CloseSearch => tab.current().search.is_some()
+        _ => true
+    }
+}
+
+/// Whether the clipboard has something to paste into a folder.
+fn Commands.holds_files(c: Commands) -> bool needs { win.Sys } { win.Sys.has_format(15) != 0 || win.Sys.has_format(c.clipboard) != 0 }
+
+fn Commands.enabled(c: Commands, command: Command, tab: Tab) -> bool needs { win.Sys } {
+    match command {
+        .New if tab.location.kind == .Libraries => true
+        .New | .NewFolder => tab.location.kind == .Library || tab.page is .Some(page) && (page.listing.contents is .Files { .. } || page.listing.archive is .Some(archive) && archive.nested && archive.zip)
+        .Cut => c.allowed & 2 != 0
+        .Copy => c.allowed & 1 != 0
+        .CopyPath => c.allowed & 1 != 0 && !tab.location.kind.fonts() && !(tab.page is .Some(page) && page.listing.archive is .Some(archive) && archive.zip)
+        .Paste => (c.enabled(.NewFolder, tab) || tab.location.kind == .Gallery) && c.holds_files()
+        .Rename => tab.location.kind != .Gallery && c.allowed & 16 != 0
+        .Share => c.share
+        .Delete => c.allowed & 32 != 0
+        .EmptyBin | .RestoreAll | .RestoreItems | .Extract | .Background | .RotateLeft | .RotateRight | .Mount | .Burn => c.applies(command, tab)
+        .Cleanup | .Optimize | .Format => tab.location.kind == .Computer && tab.page is .Some(page) && page.rows.selection.count == 1
+        .MediaServer | .NetworkPlace | .MapDrive | .Disconnect => tab.location.kind == .Computer
+        .Properties => if tab.page is .Some(page) && page.rows.selection.count != 0 { c.allowed & 0x40 != 0 } else { tab.location.kind != .Gallery && tab.location.properties }
+        .Sort => !(tab.location.kind is .Home | .QuickAccess | .Gallery)
+        _ => true
+    }
+}
+
+priv fn Folder.file_tools(page: Folder) -> (FileTools, bool) needs { Verbs, Ops, Shell, win.Sys, win.Ordinals } {
+    let tools: FileTools = .None
+    let previous = ""
+    let first = 0u64
+    let remaining = page.rows.selection.count
+    for i in 0..page.rows.order.len() {
+        if !page.rows.selection.chosen[i] { continue }
+        let raw = page.rows.order[i]
+        let suffix = win.extension(match page.listing.contents {
+            .Hits(hits) => if hits[raw].file.folder() { return (.None, false) } else { hits[raw].path.clone() }
+            .Files { data, .. } => if data.entries[raw].folder() { return (.None, false) } else { data.name(raw) }
+            .Shell(items) => items[raw].parsing_name()
+        })
+        if previous == "" {
+            first = raw
+            tools = FileTools.of(suffix)
+        } else if !previous.eq_ignore_ascii_case(suffix) { tools = tools.common(FileTools.of(suffix)) }
+        if tools == .None { return (.None, false) }
+        previous = move suffix
+        remaining -= 1
+        if remaining == 0 { break }
+    }
+    let rotate = if tools is .Picture(_) && (try page.listing.items([first])) is .Ok(items) { can_rotate(items) ?? false } else { false }
+    (tools, rotate)
+}
+
+fn Commands.selection(mut c: Commands, tab: Tab) needs { Verbs, Ops, Shell, win.Sys, win.Ordinals } {
+    c.revision += 1
+    let filter = tab.current().home.filter
+    if c.filter != filter {
+        c.filter = filter
+        for action in mut c.actions {
+            if action.command == .Filter { action.label = if filter == .All { explorer_text("FilterButton/Label") } else { filter.label() } }
+        }
+    }
+    c.allowed = 0
+    c.share = false
+    c.bytes = .None
+    c.tools = .None
+    c.rotate = false
+    let .Some(page) = tab.page else { return }
+    if page.rows.selection.count == 0 { return }
+    if page.listing.archive.is_none() && tab.location.kind != .Bin {
+        let (tools, rotate) = page.file_tools()
+        c.tools = tools
+        c.rotate = rotate
+    }
+    if !(page.listing.contents is .Shell(_)) {
+        c.allowed = 0x73
+        c.share = true
+        let total = 0u64
+        let remaining = page.rows.selection.count
+        for i in 0..page.rows.order.len() {
+            if !page.rows.selection.chosen[i] { continue }
+            let item = page.listing.contents.entry(page.rows.order[i]) ?? { return }
+            if item.folder() { c.share = false; return }
+            total = total.saturating_add(item.bytes)
+            remaining -= 1
+            if remaining == 0 { break }
+        }
+        // Explorer stops reporting the total size at exactly 100 items.
+        if page.rows.selection.count < 100 { c.bytes = .Some(total) }
+        return
+    }
+    if page.home is .Some(home) && page.rows.selection.count < 100 {
+        let bytes = 0u64
+        let files = for i in page.rows.selection.rows() {
+            bytes = bytes.saturating_add(home.entry(i).bytes ?? { break false })
+        } else { true }
+        if files { c.bytes = .Some(bytes) }
+    }
+    let items = page.listing.items(page.rows.selected()) ?? { return }
+    let array = item_array(items) ?? { return }
+    defer release(array)
+    let flags: u32 = 0
+    let _ = Verbs.allowed(method(array, 6), array, 1, 0x40000073, mut flags)
+    c.allowed = flags
+    if page.listing.archive.is_some() || flags & 0x40000000 != 0 {
+        let _ = Verbs.allowed(method(array, 6), array, 2, 0x20000000, mut flags)
+        c.share = flags & 0x20000000 == 0
+    }
+}
+
+priv fn Commands.draw_button(c: Commands, mut p: pane.Pane<Spot>, t: fluent.Theme, tab: Tab, b: Button, x: f32, width: f32, expanded: bool = false) needs { pane.Ink, win.Sys } {
+    let command = b.command
+    let outset = if p.marks(.Command(command)) { 1.0f32 } else { 0.0f32 }
+    let at = pane.rect(x - outset, 89.0, width + 2.0 * outset, 46.0)
+    let enabled = c.enabled(command, tab)
+    let lit = p.spot(at, .Command(command))
+    if p.reading {
+        let id = match command {
+            .Sort => "SortAndGroupButton"
+            .Details => "DetailsPaneToggleButton"
+            .Preview => "PreviewPaneToggleButton"
+            _ => ""
+        }
+        p.describe(.Command(command), win.Control { class_name: "AppBarButton", name: b.label.clone(), automation_id: id, disabled: !enabled, expandable: command.arrow(), expanded })
+    }
+    if enabled {
+        let face = pane.rect(x + 2.0, 95.0, width - 4.0, 36.0)
+        t.subtle_button(mut p, face, lit)
+        t.stop(mut p, face, .Command(command))
+    }
+    if enabled && p.explains(.Command(command)) is .Some(seen) { t.tip(mut p, .Command(command), seen, .Above, b.tip) }
+    let alpha = if enabled { 255u32 } else { 92u32 }
+    if command == .View {
+        for i in 0..8u64 {
+            if VIEWS[i] == tab.mode() { c.views[i].draw(mut p, x + 12.0, 105.0) }
+        }
+    } else if command == .Filter && c.filter != .All { c.filtered.draw(mut p, x + 12.0, 105.0) }
+    else { b.icon.draw(mut p, x + 12.0, 105.0, alpha) }
+    if !command.square() {
+        let ink = if enabled { t.text_of(lit) } else { t.text_disabled() }
+        p.text(b.label, fluent.CAPTION, ink, pane.rect(x + 36.0, 105.0, width - 36.0, 16.0))
+        if command.arrow() {
+            p.text("\u{E70D}", fluent.glyphs(8.0), ink, pane.rect(x + width - 22.0, 109.0, 12.0, 10.0), .Middle)
+        }
+    }
+}
+
+fn State.draw_commands(s: State, mut p: pane.Pane<Spot>) needs { pane.Ink, win.Sys } {
+    let t = s.theme
+    let tab = s.tabs.tabs[s.tabs.active]
+    let c = s.commands
+    let side = c.toggle()
+    let width = if s.shows_fonts() { 0.0 } else { side.width(mut p) }
+    let right = p.w - width - 10.0
+    if p.reading {
+        p.element(pane.rect(0.0, 89.0, right - 7.0, 46.0), win.Control { role: .AppBar, automation_id: "FileExplorerCommandBar" })
+        p.element(pane.rect(right - 8.0, 89.0, p.w - right + 8.0, 46.0), win.Control { role: .AppBar, automation_id: "FileExplorerSecondaryCommandBar" })
+        if p.focus == .Some(.PaneSwitch) {
+            p.element(pane.rect(right, 89.0, width, 46.0), win.Control { role: .CheckBox, class_name: "Button3d", automation_id: "PreviewButton", name: s.texts.shell.text(31423), selected: c.open }, .Some(.PaneSwitch))
+        }
+    }
+    if width > 0.0 { c.draw_button(mut p, t, tab, side, right, width) }
+    let limit = right - 9.0
+    let x = 6.0f32
+    let first = true
+    for b in c.actions {
+        let command = b.command
+        if !c.applies(command, tab) { continue }
+        let w = b.width(mut p)
+        let space: f32 = if command is .New | .Sort | .View | .Filter | .Collection | .AddPhone { 2.0 } else { 4.0 }
+        let start = if first { x } else { x + space }
+        let end = start + w + space
+        if end + 48.0 > limit { break }
+        c.draw_button(mut p, t, tab, b, start, w, s.fly.from == .Some(.Command(command)))
+        first = false
+        let between = match command {
+            .New | .Delete | .Filter | .AddPhone | .Extract | .RotateRight | .Burn | .CloseSearch | .RestoreItems => true
+            .Collection => !c.applies(.AddPhone, tab)
+            .Background => !c.rotate
+            .Mount => !c.applies(.Burn, tab)
+            .RestoreAll => !c.applies(.RestoreItems, tab)
+            .View => !c.applies(.Filter, tab) && !c.applies(.Collection, tab)
+            _ => false
+        }
+        x = end
+        if between && x + 53.0 <= limit {
+            p.fill(pane.rect(x + 2.0, 97.0, 1.0, 32.0), t.divider())
+            x += 5.0
+        }
+    }
+    let lit = p.spot(pane.rect(x, 89.0, 48.0, 46.0), .Command(.More))
+    let at = pane.rect(x + 2.0, 95.0, 40.0, 36.0)
+    t.subtle_button(mut p, at, lit)
+    t.stop(mut p, at, .Command(.More))
+    if p.reading {
+        let name = s.texts.keys.text(if s.fly.from == .Some(.Command(.More)) { 5332 } else { 5305 })
+        p.identify(.Command(.More), "MoreButton", if name == "" { s.texts.shell.text(31153) } else { name })
+    }
+    p.text("\u{E712}", fluent.glyphs(20.0), t.text_of(lit), pane.rect(x + 12.0, 104.0, 20.0, 11.0))
+    if p.explains(.Command(.More)) is .Some(seen) { t.tip(mut p, .Command(.More), seen, .Above, c.more) }
+}
+
+fn State.mark_cut(mut s: State) needs { win.Sys } {
+    let i = s.tabs.active
+    let .Some(page) = s.tabs.tabs[i].page.take() else { return }
+    page.mark_cut()
+    s.tabs.tabs[i].page = .Some(move page)
+}
+
+/// Escape leaves the files that were cut where they are.
+priv fn State.keep_cut(s: State, hwnd: u64) needs { win.Sys } {
+    let .Some(page) = s.tabs.tabs[s.tabs.active].page else { return }
+    if page.cut == 0 || page.cut != win.Sys.clipboard_stamp() || !win.open_clipboard(hwnd) { return }
+    let _ = win.Sys.empty_clipboard()
+    let _ = win.Sys.close_clipboard()
+}
+
+priv fn shortcut(code: u32, keys: win.Keys) -> Option<Command> {
+    .Some(match code {
+        0x41u32 if keys.ctrl => Command.SelectAll
+        0x43u32 if keys.ctrl => if keys.shift { .CopyPath } else { .Copy }
+        0x58u32 if keys.ctrl => .Cut
+        0x56u32 if keys.ctrl => .Paste
+        0x5Au32 if keys.ctrl => .Undo
+        0x59u32 if keys.ctrl => .Redo
+        0x4Eu32 if keys.ctrl && keys.shift => .NewFolder
+        0x2Du32 if keys.ctrl => .Copy
+        0x2Du32 if keys.shift => .Paste
+        0x44u32 if keys.ctrl => .Delete
+        0x50u32 if keys.alt => if keys.shift { .Details } else { .Preview }
+        13u32 if keys.alt => .Properties
+        0x71u32 if !keys.ctrl => .Rename
+        0x2Eu32 if !keys.ctrl => .Delete
+        _ => { return .None }
+    })
+}
+
+fn State.command_key(mut s: State, code: u32, keys: win.Keys, mut p: pane.Pane<Spot>, hwnd: u64) -> bool needs { Images, Shell, Ops, Verbs, Views, win.Sys, win.Ordinals } {
+    if s.bar.edit.is_some() { return false }
+    if code == 27 { s.keep_cut(hwnd); return true }
+    if keys.ctrl && keys.shift && code >= 0x31 && code <= 0x38 {
+        s.arrange(.View(VIEWS[(code - 0x31).to_u64()]), hwnd)
+        return true
+    }
+    let command = shortcut(code, keys) ?? { return false }
+    if s.tree.focus && command is .Copy | .Cut | .Paste | .Rename | .Delete | .Properties {
+        if (try s.command_branch(command, hwnd)) is .Err(e) { s.report(e, hwnd) }
+    } else {
+        s.command(command, hwnd)
+        // The pane shortcuts focus the shell's switch behind the command bar.
+        if command is .Details | .Preview && !s.shows_fonts() { s.focus_at(.PaneSwitch, mut p) }
+    }
+    true
+}
+
+/// The keys mean the folder marked in the tree while that has the focus.
+priv fn State.command_branch(mut s: State, command: Command, hwnd: u64) needs { Shell, Ops, Verbs, win.Sys, win.Ordinals } fails { Problem } {
+    let i = s.tree.selected ?? { return }
+    if i >= s.tree.rows.len() { return }
+    let item = s.tree.rows[i].item.clone()
+    // SFGAO_CANCOPY, CANMOVE, CANRENAME, CANDELETE and HASPROPSHEET
+    let (verb, needed) = match command {
+        .Copy => ("copy", 1u32)
+        .Cut => ("cut", 2u32)
+        .Rename => ("rename", 16u32)
+        .Delete => ("delete", 32u32)
+        .Properties => ("properties", 64u32)
+        _ => ("paste", 0u32)
+    }
+    if needed != 0 && item.attributes(needed)? & needed == 0 { return }
+    if command == .Rename { s.naming.branch = .Some(i); s.naming.ready = true }
+    else { invoke([item], hwnd, verb)? }
+}
+
+fn State.arrange(mut s: State, move change: Arrangement, hwnd: u64) needs { Images, Views, Shell, win.Sys, win.Ordinals, Verbs } {
+    let i = s.tabs.active
+    let .Some(page) = s.tabs.tabs[i].page.take() else { return }
+    let reload = change is .Sort(_) || change is .Group(_) || s.tabs.tabs[i].location.kind == .QuickAccess
+    let layout = page.layout.clone()
+    if page.gallery.is_some() {
+        if change is .View(view) && (view.icons() || view == .Small) { layout.choose(view) }
+        else if change is .Zoom(larger) {
+            let at = match layout.view { .ExtraLarge => 0u64, .Large => 1, .Medium => 2, _ => 3 }
+            layout.choose(VIEWS[if larger { at.saturating_sub(1) } else { std.num.min(at + 1, 3u64) }])
+        }
+    } else { layout.apply(move change) }
+    if layout == page.layout || s.tabs.tabs[i].location.kind == .Home && layout.view != .Tiles && layout.view != .Content {
+        s.tabs.tabs[i].page = .Some(move page)
+        return
+    }
+    if (try page.listing.save_layout(layout)) is .Err(e) { s.report(e, hwnd) }
+    else if reload { s.go = s.tabs.tabs[i].destination(.Refresh) }
+    else {
+        if layout.view != page.layout.view || layout.size != page.layout.size {
+            let focused = s.table.focus
+            if page.gallery.is_some() { s.table.seek = .Some(page.rows.selection.focus ?? s.table.first) }
+            else if (layout.view.icons() || layout.view == .Small) && (page.layout.view.icons() || page.layout.view == .Small) {
+                s.table.zoom(layout.size.to_f32())
+            } else { s.table.reset() }
+            s.table.focus = focused
+            if focused && page.rows.selection.focus.is_none() { page.rows.selection.pick(0, .Focus) }
+            s.table.sought = .None
+            s.tabs.tabs[i].scroll = 0.0
+        }
+        page.layout = move layout
+    }
+    s.tabs.tabs[i].page = .Some(move page)
+}
+
+fn State.command(mut s: State, command: Command, hwnd: u64) needs { Shell, Ops, Verbs, win.Sys, win.Ordinals } {
+    let i = s.tabs.active
+    if !s.commands.enabled(command, s.tabs.tabs[i]) { return }
+    match command {
+        .Details if s.shows_fonts() => s.fonts.details = !s.fonts.details
+        .Details | .Preview => {
+            s.commands.open = command != s.commands.side || !s.commands.open
+            s.commands.side = command
+            s.save_pane(.Inspector, hwnd)
+        }
+        .Rename => s.naming.ready = true
+        .NewFolder => if !s.reading { s.naming.folder = true }
+        .Undo | .Redo => if (try explorer_action(if command == .Redo { "redo" } else { "undo" }, true)) is .Err(e) { s.report(e, hwnd) }
+        // The space keeps the backslash of a drive from the quote.
+        .Options => win.launch(win.program(), "$OPTIONS $hwnd \"${s.tabs.tabs[i].current().folder.parsing_name()} \"")
+        .CloseSearch => s.go = s.tabs.tabs[i].destination(.Back)
+        .AddPhone => win.launch("Explorer.CameraRoll.Import:")
+        .Manage => s.manage_gallery(hwnd)
+        .SelectAll | .SelectNone | .Invert => if s.tabs.tabs[i].page.take() is .Some(page) {
+            if command == .Invert { page.rows.selection.invert() }
+            else { page.rows.selection.all(command == .SelectAll) }
+            s.tabs.tabs[i].page = .Some(move page)
+            s.commands.selection(s.tabs.tabs[i])
+        }
+        .New | .Sort | .View | .Filter | .Collection | .Search | .More => {}
+        _ => {
+            if command == .Paste { s.tabs.tabs[i].await_clipboard() }
+            let .Some(page) = s.tabs.tabs[i].page else { return }
+            if (try page.run(command, hwnd, s.site)) is .Err(e) { s.report(e, hwnd) }
+            else if command == .Cut { s.mark_cut() }
+            else if command == .Compress && s.tabs.tabs[i].watched { s.tabs.tabs[i].compressed("ZIP") }
+            else if command is .Pin | .Unpin | .Favorite | .Unfavorite { s.home_changed(command is .Pin | .Unpin) }
+            else if !s.tabs.tabs[i].watched && (command is .Paste | .Delete | .Compress | .EmptyBin | .RestoreAll | .RestoreItems) {
+                s.go = s.tabs.tabs[i].destination(.Refresh)
+            }
+        }
+    }
+}
+
+priv fn Folder.run(page: Folder, command: Command, hwnd: u64, site: u64) needs { Shell, Ops, Verbs, win.Sys, win.Ordinals } fails { Problem } {
+    let folder = page.listing.folder
+    let selected = page.rows.selection.count != 0
+    if command == .RestoreAll {
+        if page.listing.contents is .Shell(items) && !items.is_empty() { invoke(items, hwnd, "undelete")? }
+        return
+    }
+    if command == .Extract && page.listing.archive is .Some(archive) { return invoke([archive.file.clone()], hwnd, "extract")? }
+    if command == .NetworkPlace { return folder.add_network_place(hwnd)? }
+    if command == .MediaServer { let _ = explorer_action("AddMediaServer", true)?; return }
+    let background = match command {
+        .MapDrive => "connectNetworkDrive"
+        .Disconnect => "disconnectNetworkDrive"
+        .EmptyBin => "empty"
+        .Paste => "paste"
+        .Properties if !selected => "properties"
+        _ => ""
+    }
+    if background != "" { invoke([folder.clone()], hwnd, background)?; return }
+    // A shell folder's Cut and Copy verbs require all children to have the same parent.
+    if page.listing.contents is .Hits(hits) && (command is .Copy | .Cut | .CopyPath) {
+        let paths = [hits[i].path.clone() for i in page.rows.selected(true)]
+        let ok = if command == .CopyPath {
+            win.try_copy(hwnd, std.text.join(["\"$path\"" for path in paths], "\r\n"))
+        } else { win.copy_files(hwnd, paths, command == .Cut) }
+        if !ok { fail Problem { code: 5 } }
+        return
+    }
+    let items: Vec<Item> = if !selected && (command == .Pin || command == .Favorite) { [folder.clone()] } else { page.listing.items(page.rows.selected(true))? }
+    if items.is_empty() { return }
+    if page.listing.contents is .Hits(_) && (command is .Delete | .Properties) && sibling_count(items) < items.len() {
+        if command == .Delete {
+            let action = Operation.Delete { items: move items, permanent: win.Keys.now().shift }
+            let _ = action.perform(hwnd)?
+        } else {
+            let array = item_array(items)?
+            defer release(array)
+            let data = data_object(array)?
+            defer release(data)
+            check(Verbs.properties(data, 0))?
+        }
+        return
+    }
+    if command == .Compress { compress(items)?; return }
+    let archive = page.listing.archive.is_some()
+    let action = match command {
+        .Cleanup => "Cleanup"
+        .Optimize => "Defragment"
+        .Share if archive || page.listing.contents is .Hits(_) => "ModernShare"
+        .Pin if archive => "PinToHome"
+        .Favorite if selected && (archive || page.listing.contents is .Hits(_)) => "PinToHomeFile"
+        _ => ""
+    }
+    if command == .CopyPath && archive {
+        let paths = ["\"${item.parsing_name()}\"" for item in items]
+        if !win.try_copy(hwnd, std.text.join(paths, "\r\n")) { fail Problem { code: 5 } }
+        return
+    }
+    if action != "" {
+        let array = item_array(items)?
+        defer release(array)
+        let _ = explorer_action(action, true, array, site)?
+        return
+    }
+    let verb = match command {
+        .Format => "format"
+        .Extract => "extract"
+        .Background => "setdesktopwallpaper"
+        .RotateLeft => "rotate270"
+        .RotateRight => "rotate90"
+        .Mount => "mount"
+        .Burn => "burn"
+        .RestoreItems => "undelete"
+        .Pin => "pintohome"
+        .Unpin => "unpinfromhome"
+        .Favorite => "pintohomefile"
+        .Unfavorite => "unpinfromhomefile"
+        .Cut => "cut"
+        .Copy => "copy"
+        .Delete => "delete"
+        .CopyPath => "copyaspath"
+        .Share => "Windows.ModernShare"
+        .Properties => "properties"
+        _ => { return }
+    }
+    invoke(items, hwnd, verb)?
+}
+
+@derive(Copy)
+enum Setting { Tree, Compact, Checks, Extensions, Hidden }
+
+fn State.toggle(mut s: State, setting: Setting, hwnd: u64) needs { Verbs, Shell, win.Sys, win.Ordinals } {
+    let name = match setting {
+        .Tree => {
+            s.options.tree = !s.options.tree
+            s.tree.focus = false
+            s.save_pane(.Navigation, hwnd)
+            return
+        }
+        .Compact => "CompactMode"
+        .Checks => "SelectionCheckboxes"
+        .Extensions => "ShowFileExtensions"
+        .Hidden => "ShowHiddenFiles"
+    }
+    match try explorer_action(name, true) {
+        .Err(e) => s.report(e, hwnd)
+        .Ok(true) if setting is .Compact => s.compact_change = .Some((!s.options.compact, win.now() + 1000))
+        _ => {}
+    }
+}
+
+enum Choice {
+    Collection(str)
+    Folder(Item), Visit(u64), Create(str), Home(HomeView), Kind(FileKind), Fold(u64, u64, bool)
+    Find(SearchOptions), Refine(str, Option<(u64, u64)>), Indexing
+    CopyAddress, CopyText, EditAddress, ClearHistory, Press(u32)
+    Close, Others, Right, Duplicate
+    Run(Command), Arrange(Arrangement), Show(Setting), Navigation(str), Shell(Action)
+}
+
+struct Flyout {
+    from: Option<Spot> = .None
+    folder: Option<Item> = .None
+    subject: Option<Subject> = .None
+    additions: Option<Additions> = .None
+    anchor: fluent.Anchor = fluent.Anchor { x: 0.0, below: 0.0, above: 0.0 }
+    menus: fluent.Menus<Choice> = fluent.Menus.new()
+    art: Vec<pane.Symbol> = []
+}
+
+fn Flyout.at(from: Spot, x: f32, y: f32, side: pane.Align = .Left, move folder: Option<Item> = .None) -> Flyout {
+    Flyout { from: .Some(from), folder, anchor: fluent.Anchor { x, below: y, above: y, side } }
+}
+
+fn Flyout.show(mut f: Flyout, move items: Vec<fluent.Item<Choice>>, keys: Option<f32> = .None, keyed: bool = false) {
+    if items.is_empty() { f.from = .None; return }
+    let id = f.from ?? { return }
+    let style: fluent.MenuStyle = match id { .Command(.More) => .Overflow, .StartMore(_) | .More => .List, _ => .Command }
+    let pitch: f32 = match id { .Tab(_) => 33.0, .More => 41.0, .StartMore(_) => 35.0, _ => 32.0 }
+    let height: f32 = match id { .More => 376.0, .Command(.More) => 466.0, .Command(.Search) => 1.0e9, .Command(_) => 570.0, _ => 314.0 }
+    let least: f32 = match id { .Command(.Filter) | .Quick | .Activity => 0.0, .Command(.New) if items.len() == 1 => 0.0, .StartMore(_) => 158.0, _ => 160.0 }
+    let from: Option<u64> = if style is .List | .Overflow || id is .Root | .Branch(_) { .None } else { .Some(0) }
+    f.menus.show(move items, f.anchor, least, pitch, keyed, fluent.MenuOptions { style, height, width: 480.0, keys, from, through_button: style == .Overflow })
+}
+
+/// Values below ART are glyphs. Above it are SVG commands, then pictures supplied by the shell.
+const ART: u32 = 0x10000
+const PICTURE: u32 = 0x80000000
+
+fn Flyout.icon(mut f: Flyout, move image: pane.Symbol) -> u32 {
+    let index = f.art.len().to_u32()
+    f.art.push(move image)
+    ART + index
+}
+
+fn Flyout.draw(mut f: Flyout, mut p: pane.Pane<Spot>, t: fluent.Theme) needs { pane.Ink, win.Sys } {
+    let art = f.art
+    f.menus.draw(mut p, t, { depth, part => .Menu(depth, part) }, { mut p, item, at, ink =>
+        let icon = item.icon
+        if icon >= PICTURE { p.image(icon, at) }
+        else if icon >= ART { art[(icon - ART).to_u64()].draw(mut p, at.x, at.y, if ink == t.text_disabled() { 92 } else { 255 }) }
+        else { p.text(win.narrow([icon.to_u16()]), fluent.glyphs(16.0), ink, pane.Rect { h: 18.0, ..at }, .Middle, true) }
+    })
+}
+
+fn State.edit_menu(mut s: State, mut p: pane.Pane<Spot>, keyed: bool) needs { pane.Ink } {
+    let kind = s.bar.edit ?? { return }
+    let id = Spot.Edit(kind)
+    let f = Flyout { from: .Some(id) }
+    f.menus.show_field(mut p, id, s.bar.field(), { code => .Press(code) }, keyed, 11.0, .Acrylic)
+    p.focus = .None
+    if f.menus.is_open() { s.fly = move f }
+}
+
+fn State.menu_touch(mut s: State, touch: pane.Touch<Spot>, mut p: pane.Pane<Spot>, images: win.Worker<ImageRequest, Picture>, hwnd: u64) -> bool needs { Images, Shell, Address, Verbs, Ops, win.Ordinals, pane.Ink, Views, Props, Categories } {
+    let (id, kind) = (touch.id, touch.kind)
+    if id is .Menu(depth, part) {
+        if s.fly.menus.touch(depth, part, kind, win.now()) is .Some(choice) { s.choose(move choice, mut p, images, hwnd) }
+        else if !s.fly.menus.is_open() { s.fly = Flyout {} }
+        return true
+    }
+    if s.fly.from.is_some() {
+        if kind == .Click && s.fly.from == .Some(id) { s.fly = Flyout {}; return true }
+        if kind == .Right || kind == .Press && s.fly.from != .Some(id) { s.fly = Flyout {} }
+    }
+    let (x, y) = p.mouse()
+    if kind == .Menu {
+        if id == .Tree { s.tree_menu(x, y); return true }
+        if id is .Tab(tab) { s.tab_menu(mut p, tab, .Some((x, y))); return true }
+        if id is .Quick | .Activity | .Pivot(_) { s.heading_menu(id, (x, y), false); return true }
+        // A finger that stays beside the address begins to edit it.
+        if id is .Edit(field) && (field == .Search || p.finger || s.bar.edit == .Some(.Location)) {
+            if s.bar.edit != .Some(field) { s.edit(field) }
+            s.edit_menu(mut p, false)
+            return true
+        }
+        let items = match id {
+            .Travel(.Back) | .Travel(.Forward) => s.tabs.tabs[s.tabs.active].history_menu(id == .Travel(.Forward))
+            .Edit(.Location) | .Crumb(_) | .Branch(_) | .More | .Root => address_menu()
+            _ => { return false }
+        }
+        let source = if id is .Travel(_) { id } else { Spot.Edit(.Location) }
+        if !items.is_empty() {
+            s.bar.leave()
+            s.fly = Flyout.at(source, x, y)
+            s.fly.show(move items)
+        }
+        return true
+    }
+    if kind != .Click { return false }
+    let location = s.tabs.tabs[s.tabs.active].location
+    let left = std.f32.round(x - touch.x)
+    match id {
+        .StartMore(visible) => if s.start is .Some(style) {
+            let items: Vec<fluent.Item<Choice>> = []
+            for i in 0..style.labels.len() {
+                if visible & (1u64 << i) != 0 { continue }
+                items.push(fluent.Item { text: style.labels[i].clone(), choice: .Some(.Home(HomeView { pivot: PIVOTS[i], files: true, ..s.tabs.tabs[s.tabs.active].current().home })), icon: win.wide(PIVOT_ICONS[i])[0].to_u32() })
+            }
+            s.fly = Flyout.at(id, left + 40.0, y - touch.y + 44.0, .Right)
+            s.fly.show(move items, .None, p.focus.is_some())
+        }
+        .Command(.New) => {
+            let tab = s.tabs.tabs[s.tabs.active]
+            if s.commands.enabled(.New, tab) {
+                s.bar.leave()
+                s.fly = Flyout.at(id, left, 141.0, .Left)
+                if tab.page is .Some(page) && page.listing.archive.is_some() {
+                    let icon = if s.texts.shell.icon(4) is .Some(folder) { p.keep(PICTURE, move folder); PICTURE } else { 0u32 }
+                    let item: fluent.Item<Choice> = fluent.Item { text: s.texts.shell.text(4131), icon, choice: .Some(.Run(.NewFolder)) }
+                    s.fly.show([item], .None, p.focus.is_some())
+                } else { s.fly.folder = .Some(tab.current().folder.clone()) }
+            }
+        }
+        .Command(.More) => s.open_more(p, left + 48.0)
+        .Command(.View) | .Command(.Sort) | .Command(.Filter) | .Command(.Collection) | .Command(.Search) => s.command_menu(id, left, mut p)
+        .Root => s.fly = Flyout.at(id, left + 25.0, 80.0, .Left, .Some(Item { id: [0, 0] }))
+        .Branch(i) if i < location.parts.len() => s.fly = Flyout.at(id, left, 80.0, .Left, .Some(location.parts[i].item.clone()))
+        .More => {
+            let first = location.first(mut p, Edit.Location.box(p.w), false)
+            let items: Vec<fluent.Item<Choice>> = []
+            for i in 0..first {
+                let part = location.parts[first - 1 - i]
+                items.push(fluent.Item { text: part.name.clone(), choice: .Some(.Folder(part.item.clone())) })
+            }
+            s.fly = Flyout.at(id, left + 15.5, 80.0, .Middle)
+            s.fly.show(move items, .None, p.focus.is_some())
+        }
+        _ => return false
+    }
+    true
+}
+
+priv fn State.open_more(mut s: State, p: pane.Pane<Spot>, right: f32) needs { win.Sys, win.Ordinals, Shell, Verbs, Views, Props, Categories, Ops } {
+    let f = Flyout.at(.Command(.More), right, 137.0, .Right)
+    let items = s.more_menu(mut f, p)
+    f.show(move items, .None, p.focus.is_some())
+    s.fly = move f
+}
+
+fn Command.from_verb(verb: str) -> Option<Command> {
+    .Some(match verb {
+        "cut" => Command.Cut, "copy" => .Copy, "paste" => .Paste, "rename" => .Rename, "delete" => .Delete
+        "copyaspath" => .CopyPath, "properties" => .Properties, "windows.modernshare" => .Share, "pintohomefile" => .Favorite
+        _ => { return .None }
+    })
+}
+
+priv fn Choice.runs(c: Choice, command: Command) -> bool {
+    match c {
+        .Run(own) => own == command
+        .Create(verb) => verb == "NewFolder" && command == .NewFolder
+        .Shell(.Verb(verb)) => Command.from_verb(verb) == .Some(command)
+        _ => false
+    }
+}
+
+/// An open menu takes all keys, also those it has nothing for.
+fn State.menu_key(mut s: State, code: u32, keys: win.Keys, mut p: pane.Pane<Spot>, images: win.Worker<ImageRequest, Picture>, hwnd: u64) -> bool needs { Images, win.Sys, Address, Shell, Verbs, Ops, win.Ordinals, Views, Props, Categories } {
+    if s.fly.from.is_none() { return false }
+    if s.fly.from == .Some(.Context) && (code == 9 || code == 0x10 || code == 0x79 || code == 0x5D) { return true }
+    // The letters only work if a key opened the menu, and until an arrow moves in it.
+    if code >= 0x23 && code <= 0x28 && s.fly.subject.take() is .Some(on) { s.fly.subject = .Some(Subject { keyed: false, ..on }) }
+    let letter = code >= 0x30 && s.fly.subject is .Some(on) && on.keyed
+    if s.fly.subject.is_none() && code is 9 | 0x79 { s.fly = Flyout {}; return false }
+    if shortcut(code, keys) is .Some(command) {
+        for i in 0..s.fly.menus.items.len() {
+            if !s.fly.menus.items[i].usable || !(s.fly.menus.items[i].choice is .Some(own) && own.runs(command)) { continue }
+            if s.fly.menus.items[i].choice.take() is .Some(choice) { s.choose(move choice, mut p, images, hwnd) }
+            break
+        }
+        return true
+    }
+    if !letter && !(code is 0x26 | 0x28 | 0x24 | 0x23 | 13 | 32 | 0x27 | 0x25 | 27) { return true }
+    if s.fly.menus.key(code) is .Some(choice) { s.choose(move choice, mut p, images, hwnd) }
+    else if !s.fly.menus.is_open() { s.fly = Flyout {} }
+    true
+}
+
+priv fn State.choose(mut s: State, move choice: Choice, mut p: pane.Pane<Spot>, images: win.Worker<ImageRequest, Picture>, hwnd: u64) needs { Images, win.Sys, Address, Shell, Verbs, Ops, win.Ordinals, Views } {
+    let source = s.fly.from
+    let subject = s.fly.subject.take()
+    s.fly = Flyout {}
+    if subject is .Some(on) && choice is .Shell(action) {
+        s.action = .Some((move on, action.clone()))
+        return
+    }
+    if source is .Some(.Tab(id)) {
+        let index = s.tabs.index(id) ?? { return }
+        match choice {
+            .Close => s.tabs.close(index)
+            .Right => { s.tabs.tabs.truncate(index + 1); s.tabs.active = std.num.min(index, s.tabs.active) }
+            .Others => { s.tabs.tabs.retain({ tab => tab.id == id }); s.tabs.active = 0 }
+            .Duplicate => {
+                let item = s.tabs.tabs[index].current().base().to_owned()
+                let trip: Option<Trip> = if s.tabs.tabs[index].current().search is .Some(search) {
+                    .Some(s.tabs.tabs[index].current().refine(search.query.clone()))
+                } else { .None }
+                s.add(move item, images)
+                let added = s.tabs.active
+                s.tabs.reorder(added, index + 1)
+                if trip.is_some() { s.go = move trip }
+            }
+            _ => {}
+        }
+        return
+    }
+    let tab = s.tabs.tabs[s.tabs.active]
+    match choice {
+        .Press(code) => { let _ = s.bar_key(code, win.Keys { ctrl: true, ..win.NO_KEYS }, hwnd) }
+        .Home(view) => {
+            s.home_view(view)
+            if source is .Some(.Quick) { s.home_heading(.Quick, false) } else if source is .Some(.Activity) { s.home_heading(.Activity, false) }
+        }
+        .Fold(first, end, closed) => s.fold(first, end, closed)
+        .Collection(root) => s.collection(root)
+        .Kind(filter) => {
+            s.home_view(HomeView { filter, ..tab.current().home })
+            p.focus = .Some(.Command(.More))
+            p.lead()
+        }
+        .Find(options) => if tab.current().search is .Some(search) && search.options != options {
+            let trip = tab.current().refine(search.query.clone())
+            trip.options = .Some(options)
+            s.options.search = SearchOptions { deep: true, ..options }
+            s.go = .Some(move trip)
+        }
+        .Refine(word, range) => if tab.current().search is .Some(search) {
+            let text = with_term(search.query, word, range)
+            if text != search.query { s.go = .Some(tab.current().refine(move text)) }
+        }
+        .Indexing => win.launch("C:\\Windows\\System32\\control.exe", "/name Microsoft.IndexingOptions")
+        .Run(command) => s.command(command, hwnd)
+        .Arrange(change) => s.arrange(change.clone(), hwnd)
+        .Navigation(name) => { s.focus_at(.Tree, mut p); s.tree_option(name, hwnd) }
+        .Show(setting) => {
+            if p.focus.is_none() { p.focus = .Some(.Tab(tab.id)) }
+            s.toggle(setting, hwnd)
+        }
+        .Create(verb) if verb == "NewFolder" => s.command(.NewFolder, hwnd)
+        .Create(verb) => {
+            let folder = tab.current().folder.clone()
+            if (try s.create(folder, verb, hwnd)) is .Err(e) { s.report(e, hwnd) }
+        }
+        .Folder(item) => s.go = .Some(Trip { source: .Shell(item.clone()) })
+        .Visit(at) if at < tab.history.len() => s.go = .Some(tab.history[at].trip(at))
+        .EditAddress => s.edit(.Location)
+        .CopyAddress => win.copy(hwnd, tab.current().folder.parsing_name())
+        .CopyText => win.copy(hwnd, tab.location.input)
+        .ClearHistory => s.bar.list.recent.clear()
+        _ => {}
+    }
+}
+
+priv fn radio(on: bool) -> fluent.Mark { if on { .Dot } else { .Off } }
+
+priv fn State.collection_menu(s: State, mut f: Flyout, mut entries: Vec<fluent.Item<Choice>>, level: u32) needs { win.Sys } {
+    let tab = s.tabs.tabs[s.tabs.active]
+    let .Some(page) = tab.page else { return }
+    let .Some(gallery) = page.gallery else { return }
+    let filter = tab.current().collection
+    let dark = s.theme.dark
+    let all = !gallery.folders.any({ folder => folder.0 == filter })
+    entries.push(fluent.Item { text: s.texts.files.text(51858), mark: radio(all), icon: f.icon(symbol("addressbar.gallery", dark)), level, choice: .Some(.Collection("")) })
+    let first = true
+    for (path, name) in gallery.folders {
+        entries.push(fluent.Item { text: name.clone(), apart: first, mark: radio(path == filter), icon: f.icon(symbol("windows.searchfilterkind.pictures", dark)), level, choice: .Some(.Collection(path.clone())) })
+        first = false
+    }
+    entries.push(fluent.Item { text: s.texts.files.text(51859), apart: true, icon: f.icon(symbol("windows.gallerymanagelocationscommand", dark)), level, choice: .Some(.Run(.Manage)) })
+}
+
+priv fn State.view_menu(s: State, mut f: Flyout, mut items: Vec<fluent.Item<Choice>>, level: u32) needs { win.Sys } {
+    let c = s.commands
+    let shell = s.texts.shell
+    let tab = s.tabs.tabs[s.tabs.active]
+    let mode = tab.mode()
+    for i in 0..8u64 {
+        let view = VIEWS[i]
+        if tab.location.kind == .Home && view != .Tiles && view != .Content { continue }
+        if tab.location.kind == .Gallery && i >= 4 { break }
+        items.push(fluent.Item { text: s.texts.frame.text(41728 + i.to_u32()), mark: radio(mode == view), icon: f.icon(c.views[i].clone()), choice: .Some(.Arrange(.View(view))), level })
+    }
+    items.push(fluent.Item { text: shell.text(31415), apart: true, mark: radio(if s.shows_fonts() { s.fonts.details } else { c.side == .Details }), icon: f.icon(c.details.icon.clone()), choice: .Some(.Run(.Details)), level })
+    if !s.shows_fonts() { items.push(fluent.Item { text: shell.text(31423), mark: radio(c.side == .Preview), icon: f.icon(c.preview.icon.clone()), choice: .Some(.Run(.Preview)), level }) }
+    items.push(fluent.Item { text: explorer_text("ShowHideSubMenuText"), apart: true, level })
+    let o = s.options
+    for (setting, text, name, checked, apart) in [
+        (Setting.Tree, shell.text(31421), "windows.navpane", o.tree, false)
+        (.Compact, s.texts.files.text(51808), "windows.compactmode", o.compact, true)
+        (.Checks, shell.text(37588), "windows.selectioncheckboxes", o.check_boxes, true)
+        (.Extensions, shell.text(37570), "windows.showfileextensions", o.extensions, false)
+        (.Hidden, shell.text(37572), "windows.showhiddenfiles", o.hidden, false)
+    ] {
+        if setting is .Tree && s.shows_fonts() { continue }
+        let mark: fluent.Mark = if checked { .Tick } else { .Off }
+        items.push(fluent.Item { text: text.clone(), mark, apart, icon: f.icon(symbol(name, s.theme.dark)), choice: .Some(.Show(setting)), level: level + 1 })
+    }
+}
+
+priv fn State.sort_menu(s: State, mut items: Vec<fluent.Item<Choice>>, level: u32) needs { Views, Shell, Props, win.Sys, win.Ordinals } {
+    let .Some(page) = s.tabs.tabs[s.tabs.active].page else { return }
+    let shell = s.texts.shell
+    let layout = page.layout
+    let fields = page.order_fields()
+    let more = items.len() + 3
+    for column in fields {
+        let current = layout.sorted && layout.sort.by == column.name
+        let sort = Sort { by: column.name.clone(), down: if current { layout.sort.down } else { column.flags & 16 != 0 } }
+        if items.len() == more { items.push(fluent.Item { text: explorer_text("MoreSortSubMenuText"), mark: .Off, level }) }
+        let child = items.len() > more
+        if child && current { items[more].mark = .Dot }
+        items.push(fluent.Item { text: column.title.clone(), mark: radio(current), choice: .Some(.Arrange(.Sort(sort))), level: if child { level + 1 } else { level } })
+    }
+    for down in [false, true] {
+        let sort = Sort { by: layout.sort.by.clone(), down }
+        items.push(fluent.Item { text: shell.text(if down { 37470 } else { 37468 }), mark: radio(layout.sort.down == down), apart: !down, choice: .Some(.Arrange(.Sort(sort))), level })
+    }
+    items.push(fluent.Item { text: shell.text(37462), apart: true, usable: !fields.is_empty(), level })
+    for column in fields {
+        let group = layout.group is .Some(g) && g.by == column.name
+        let order = Sort { by: column.name.clone(), down: if layout.sort.by == column.name { layout.sort.down } else { column.flags & 16 != 0 } }
+        items.push(fluent.Item { text: column.title.clone(), mark: radio(group), choice: .Some(.Arrange(.Group(.Some(order)))), level: level + 1 })
+    }
+    if layout.group.is_some() { items.push(fluent.Item { text: shell.text(4256), choice: .Some(.Arrange(.Group(.None))), level: level + 1 }) }
+}
+
+priv fn State.search_menu(s: State, mut f: Flyout, mut items: Vec<fluent.Item<Choice>>, level: u32) needs { win.Sys, win.Ordinals, Shell, Categories, Props } {
+    let .Some(search) = s.tabs.tabs[s.tabs.active].current().search else { return }
+    let o = search.options
+    let shell = s.texts.shell
+    let dark = s.theme.dark
+    for (id, icon, deep) in [(37539u32, "deep", true), (37541, "shallow", false)] {
+        let change = SearchOptions { deep, ..o }
+        items.push(fluent.Item {
+            text: shell.text(id), icon: f.icon(symbol("windows.searchoption$icon", dark))
+            mark: radio(o.deep == deep), choice: .Some(.Find(change)), level
+        })
+    }
+    for (id, icon, name) in [(37545u32, "date", "System.DateModified"), (37547, "kind", "System.Kind"), (37549, "size", "System.Size")] {
+        let label = shell.text(id)
+        let terms = search_terms(label, name) ?? []
+        let found = term_in(search.query, terms)
+        let replace: Option<(u64, u64)> = if found is .Some((at, i)) { .Some((at, at + terms[i].text.len())) } else { .None }
+        items.push(fluent.Item {
+            text: label, icon: f.icon(symbol("windows.searchfilter$icon", dark)), level
+            apart: id == 37545, mark: radio(found.is_some()), usable: !terms.is_empty()
+        })
+        for i in 0..terms.len() {
+            let chosen = found is .Some((_, j)) && j == i
+            let change = Choice.Refine(terms[i].text.clone(), replace)
+            items.push(fluent.Item { text: terms[i].title.clone(), mark: radio(chosen), choice: .Some(change), level: level + 1 })
+        }
+    }
+    for (id, icon, on, change) in [
+        (37559u32, "system", o.system, SearchOptions { system: !o.system, ..o })
+        (37561, "compressed", o.archives, SearchOptions { archives: !o.archives, ..o })
+        (37557, "contents", o.contents, SearchOptions { contents: !o.contents, ..o })
+    ] {
+        items.push(fluent.Item {
+            text: shell.text(id), icon: f.icon(symbol("windows.searchoption$icon", dark)), level
+            apart: id == 37559, mark: if on { .Tick } else { .Off }, choice: .Some(.Find(change))
+        })
+    }
+    items.push(fluent.Item {
+        text: shell.text(37535), icon: f.icon(symbol("windows.changeindexedlocations", dark)), level
+        apart: true, choice: .Some(.Indexing)
+    })
+}
+
+priv fn State.kind_menu(s: State, mut items: Vec<fluent.Item<Choice>>, level: u32) needs { win.Sys } {
+    for k in KINDS {
+        items.push(fluent.Item { text: k.label(), mark: radio(k == s.commands.filter), choice: .Some(.Kind(k)), level })
+    }
+}
+
+fn State.command_menu(mut s: State, id: Spot, left: f32, mut p: pane.Pane<Spot>) needs { Views, Shell, Props, Verbs, pane.Ink, win.Ordinals, Categories } {
+    let .Command(command) = id else { return }
+    if !s.commands.enabled(command, s.tabs.tabs[s.tabs.active]) { return }
+    let x = left
+    for b in s.commands.actions { if b.command == command { x += b.width(mut p) / 2.0; break } }
+    let f = Flyout.at(id, x + if command == .Filter { 0.5 } else { 0.0 }, 141.0, .Middle)
+    let items: Vec<fluent.Item<Choice>> = []
+    if command == .Sort { s.sort_menu(mut items, 0) }
+    else if command == .Filter { s.kind_menu(mut items, 0) }
+    else if command == .Collection { s.collection_menu(mut f, mut items, 0) }
+    else if command == .Search { s.search_menu(mut f, mut items, 0) }
+    else { s.view_menu(mut f, mut items, 0) }
+    f.show(move items, .None, p.focus.is_some())
+    s.fly = move f
+}
+
+priv fn Folder.pin_command(page: Folder, files: bool, kind: FolderKind) -> Option<Command> {
+    let rows = page.rows
+    if page.listing.archive is .Some(archive) {
+        let folder = if rows.selection.count == 0 { archive.nested } else { !files }
+        return .Some(if folder { .Pin } else { .Favorite })
+    }
+    if page.listing.contents is .Files { data, .. } {
+        for row in rows.selected() {
+            if !data.entries[row].folder() { return .Some(.Favorite) }
+        }
+        return .Some(.Pin)
+    }
+    if rows.selection.count == 0 { return if kind is .Home | .QuickAccess | .Gallery | .Computer | .Bin { .None } else { .Some(.Pin) } }
+    if page.home is .Some(home) {
+        let first = home.entry(rows.selection.rows()[0])
+        if first.section.is_none() { return .Some(if first.pinned { .Unpin } else { .Pin }) }
+        return .Some(if first.section == .Some(.Favorites) { .Unfavorite } else { .Favorite })
+    }
+    if kind == .Fonts { .Some(.Pin) } else if kind == .FontFamily { .Some(.Favorite) } else { .None }
+}
+
+fn State.more_menu(s: State, mut f: Flyout, p: pane.Pane<Spot>) -> Vec<fluent.Item<Choice>> needs { win.Sys, win.Ordinals, Shell, Verbs, Views, Props, Categories, Ops } {
+    let c = s.commands
+    let tab = s.tabs.tabs[s.tabs.active]
+    let lines: Vec<fluent.Item<Choice>> = []
+    for b in c.actions {
+        let command = b.command
+        if !c.applies(command, tab) || p.place(.Command(command)).is_some() { continue }
+        let art = if command == .Filter && c.filter != .All { c.filtered.clone() } else { b.icon.clone() }
+        if command == .View {
+            for i in 0..8u64 { if VIEWS[i] == tab.mode() { art = c.views[i].clone() } }
+        }
+        let id = if command == .Sort { "SortAndGroupButton" } else { "" }
+        lines.push(fluent.Item { text: b.label.clone(), automation_id: id, usable: c.enabled(command, tab), icon: f.icon(move art), choice: .Some(.Run(command)) })
+        if command == .Sort { s.sort_menu(mut lines, 1) }
+        if command == .View { s.view_menu(mut f, mut lines, 1) }
+        if command == .Filter { s.kind_menu(mut lines, 1) }
+        if command == .Collection { s.collection_menu(mut f, mut lines, 1) }
+        if command == .Search { s.search_menu(mut f, mut lines, 1) }
+    }
+    let prior = lines.len()
+    if explorer_action("undo", false) ?? false { lines.push(s.more_line(mut f, .Undo, 31261, "windows.undo", prior != 0)) }
+    if explorer_action("redo", false) ?? false { lines.push(s.more_line(mut f, .Redo, 31263, "windows.redo", prior != 0 && lines.len() == prior)) }
+    if tab.location.kind == .Computer && tab.page is .Some(page) {
+        s.computer_menu(page, mut f, mut lines)
+    } else if tab.page is .Some(page) {
+        let selected = page.rows.selection.count != 0
+        let paths = c.enabled(.CopyPath, tab)
+        let gap = !lines.is_empty()
+        if selected && paths && page.listing.contents is .Files { .. } {
+            lines.push(s.more_line(mut f, .Compress, 51793, "Windows.Zip.Action", gap))
+            gap = false
+        }
+        let command = page.pin_command(c.share, tab.location.kind)
+        match command {
+            .Some(.Pin) => lines.push(s.more_line(mut f, .Pin, 51377, "windows.pintohome", gap))
+            .Some(.Unpin) => lines.push(s.more_line(mut f, .Unpin, 51379, "windows.unpinfromstartscreen", gap))
+            .Some(.Favorite) => lines.push(s.more_line(mut f, .Favorite, 51389, "windows.pintohomefile", gap))
+            .Some(.Unfavorite) => lines.push(s.more_line(mut f, .Unfavorite, 51390, "windows.unpinfromhome", gap))
+            _ => {}
+        }
+        if selected && paths { lines.push(s.more_line(mut f, .CopyPath, 30329, "windows.copyaspath", gap && command.is_none())) }
+    }
+    lines.push(s.more_line(mut f, .SelectAll, 31276, "windows.selectall", !lines.is_empty()))
+    lines.push(s.more_line(mut f, .SelectNone, 37378, "windows.selectnone", false))
+    lines.push(s.more_line(mut f, .Invert, 37380, "windows.invertselection", false))
+    lines.push(s.more_line(mut f, .Properties, 16534, "windows.properties", true))
+    lines.push(s.more_line(mut f, .Options, 37459, "windows.folderoptions", false))
+    lines
+}
+
+priv fn State.computer_menu(s: State, page: Folder, mut f: Flyout, mut lines: Vec<fluent.Item<Choice>>) needs { win.Sys, win.Ordinals, Shell, Verbs, Ops } {
+    if page.rows.selection.count == 1 && page.listing.contents is .Shell(items) {
+        let item = items[page.rows.selected()[0]]
+        let path = item.path()
+        if path.len() == 3 && path.ends_with(":\\") {
+            let drive = [item.clone()]
+            let gap = !lines.is_empty()
+            if (try item_array(drive)) is .Ok(array) {
+                defer release(array)
+                for (command, name, id) in [(Command.Cleanup, "Cleanup", 37494u32), (.Optimize, "Defragment", 37490)] {
+                    if !(explorer_action(name, false, array) ?? false) { continue }
+                    lines.push(s.more_line(mut f, command, id, "windows.${name.lower()}", gap))
+                    gap = false
+                }
+            }
+            // Avoid loading drive extensions until invocation, when we check the verb itself.
+            if win.Sys.drive_type(win.wide(path)) is 2 | 3 | 6 {
+                lines.push(s.more_line(mut f, .Format, 37488, "windows.diskformat", gap))
+            }
+        }
+    }
+    lines.push(s.more_line(mut f, .MediaServer, 37600, "windows.addmediaserver", !lines.is_empty()))
+    lines.push(s.more_line(mut f, .NetworkPlace, 31302, "windows.addnetworklocation", false))
+    lines.push(s.more_line(mut f, .MapDrive, 31300, "windows.mapnetworkdrive", false))
+    lines.push(s.more_line(mut f, .Disconnect, 31304, "windows.disconnectnetworkdrive", false))
+}
+
+priv fn State.more_line(s: State, mut f: Flyout, command: Command, id: u32, name: str, separate: bool) -> fluent.Item<Choice> needs { win.Sys, Verbs } {
+    let label = if command == .Compress { s.texts.files.text(id) } else { s.texts.shell.text(id) }
+    let enabled = s.commands.enabled(command, s.tabs.tabs[s.tabs.active])
+    fluent.Item { text: label, choice: .Some(.Run(command)), usable: enabled, icon: f.icon(symbol(name, s.theme.dark)), apart: separate }
+}

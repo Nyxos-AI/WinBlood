@@ -1,0 +1,344 @@
+/// The columns can move independently of their contents until the pointer is released.
+namespace explorer
+
+@derive(Copy)
+struct ColumnDrag { index: u64, origin: f32, delta: f32, to: u64 }
+
+fn Table.header(t: Table, mut p: pane.Pane<Spot>, theme: fluent.Theme, page: Folder, filters: [Filter], o: Options) needs { pane.Ink } {
+    let h = t.grid.head()
+    let y = t.body.y - h
+    let x = t.body.x - t.left
+    let _ = p.spot(pane.rect(t.body.x, y, t.body.w, h), .Columns)
+    if t.drag is .Some(drag) && drag.index < page.columns.len() {
+        let w = page.layout.columns[drag.index].width.to_f32()
+        let from = x
+        for i in 0..page.columns.len() {
+            if i == drag.index { from = x; x += w; continue }
+            let shift: f32 = if i < drag.index && i >= drag.to { w } else if i > drag.index && i <= drag.to { -w } else { 0.0 }
+            t.column_heading(mut p, theme, x + shift, y, page, filters, o, i, false)
+            x += page.layout.columns[i].width.to_f32()
+        }
+        t.column_heading(mut p, theme, from + drag.delta, y, page, filters, o, drag.index, true)
+        return
+    }
+    for i in 0..page.columns.len() {
+        t.column_heading(mut p, theme, x, y, page, filters, o, i, false)
+        x += page.layout.columns[i].width.to_f32()
+    }
+    x = t.body.x - t.left
+    for i in 0..page.columns.len() {
+        x += page.layout.columns[i].width.to_f32()
+        let _ = p.spot(pane.rect(x - 3.0, y, 6.0, h), .Resize(i), false)
+    }
+}
+
+priv fn Table.column_heading(table: Table, mut p: pane.Pane<Spot>, t: fluent.Theme, x: f32, y: f32, page: Folder, filters: [Filter], o: Options, i: u64, drag: bool) needs { pane.Ink } {
+    let column = page.columns[i]
+    let w = page.layout.columns[i].width.to_f32()
+    let h = table.grid.head()
+    let at = pane.rect(x, y, w, h)
+    let lit = p.spot(at, .Header(i))
+    let filter = p.spot(pane.rect(x + w - 16.0, y, 15.0, h), .Filter(i))
+    let open = table.header_focus == .Some(i)
+    let checked = if table.filters is .Some(list) && list.column == i && list.buckets is .Some(b) {
+        b.before.contains(true)
+    } else { for f in filters { if f.by == column.name { break true } } else { false } }
+    if p.reading {
+        let expanded = table.filters is .Some(list) && list.column == i
+        p.describe(.Header(i), win.Control { role: .SplitButton, class_name: "UIColumnHeader", automation_id: column.name.clone(), name: column.title.clone(), expanded })
+        p.bounds(.Header(i), at)
+        p.identify(.Filter(i), "DropDown", table.filter_tips[if checked { 1u64 } else { 0u64 }])
+    }
+    let over = open || drag || lit.over || filter.over || p.held == .Some(.Resize(i)) || p.hot == .Some(.Resize(i)) || i == 0 && p.hot == .Some(.CheckAll)
+    if over {
+        let color = if open { t.pick(0xFFD9EBF9, 0xFF2C2C2C) } else if drag || lit.down { t.pick(0xFFBCDCF4, 0xFF838383) } else { t.pick(0xFFD9EBF9, 0xFF434343) }
+        p.round(at, 2.0, color)
+        if open { p.ring(at, 1.0, t.pick(0xFF000000, 0xFFACACAC)) }
+    } else { p.fill(pane.rect(x + w - 1.0, y, 1.0, h), t.pick(0xFFE5E5E5, 0xFF636363)) }
+    let pad: f32 = if i != 0 { 6.0 } else if o.compact { 17.0 } else { 30.0 }
+    let label = pad + if o.check_boxes && i == 0 { 17.0 } else { 0.0 }
+    p.text(column.title, fluent.classic(12.0), t.pick(0xFF4C607A, 0xFFDEDEDE), pane.rect(x + label, y + 5.0, w - label - if over || checked { 16.0 } else { 6.0 }, 17.0))
+    if column.name == page.layout.sort.by {
+        let arrow = SORT_ARROW + if page.layout.sort.down { 1 } else { 0 }
+        let center = x + w / 2.0 + if i != 0 { 0.0 } else if o.compact { 6.0 } else { 12.0 }
+        p.image(arrow, pane.rect(std.f32.floor(center - 6.5), y, 13.0, 5.0))
+    }
+    let icon = pane.rect(x + w - 16.0, y, 15.0, h)
+    if checked { p.image(CHECKED_COLUMN, icon) }
+    else if over { p.image(SORT_ARROW + if filter.over || open { 3 } else { 2 }, icon) }
+    if o.check_boxes && i == 0 { check_box(mut p, .CheckAll, x + pad - 6.0, y + 6.0, page.rows.selection.count > 0 && page.rows.selection.count == page.rows.order.len()) }
+}
+
+fn State.save_columns(s: State, hwnd: u64) needs { Images, Shell, Verbs, Views, win.Sys, win.Ordinals } {
+    let .Some(page) = s.tabs.tabs[s.tabs.active].page else { return }
+    if (try page.listing.save_layout(page.layout)) is .Err(e) { s.report(e, hwnd) }
+}
+
+fn State.auto_size(mut s: State, mut p: pane.Pane<Spot>, column: Option<u64>, hwnd: u64) needs { Images, Shell, Verbs, Views, pane.Ink, win.Ordinals } {
+    let index = s.tabs.active
+    let .Some(page) = s.tabs.tabs[index].page.take() else { return }
+    let font = fluent.classic(12.0)
+    for i in 0..page.columns.len() {
+        if column is .Some(j) && i != j { continue }
+        let pad: f32 = if i > 0 { 14.0 } else if s.options.check_boxes { 61.0 } else { 46.0 }
+        let width = p.width(page.columns[i].title, font) + if i == 0 { 52.0 } else { 28.0 }
+        for row in s.table.rows {
+            if i < row.values.len() { width = std.num.max(width, p.width(row.values[i], font) + pad) }
+        }
+        page.layout.columns[i].width = std.num.clamp(std.f32.ceil(width), 80.0, 65535.0).to_u32()
+    }
+    s.tabs.tabs[index].page = .Some(move page)
+    s.save_columns(hwnd)
+}
+
+fn Table.drag_column(mut t: Table, layout: Layout, i: u64, dx: f32) {
+    if t.drag.is_none() && std.f32.abs(dx) < 4.0 { return }
+    let drag = t.drag ?? ColumnDrag { index: i, origin: dx, delta: 0.0, to: i }
+    drag.delta = std.f32.round(dx - drag.origin)
+    let x = dx + layout.columns[i].width.to_f32() / 2.0
+    let at = 0.0f32
+    for j in 0..i { x += layout.columns[j].width.to_f32() }
+    let next = 0u64
+    for j in 0..layout.columns.len() {
+        let w = layout.columns[j].width.to_f32()
+        if i != j && x > at + w / 2.0 { next += 1 }
+        at += w
+    }
+    drag.to = next
+    t.drag = .Some(drag)
+}
+
+fn State.drop_column(mut s: State, hwnd: u64) needs { Images, Shell, Verbs, Views, win.Sys, win.Ordinals } {
+    let drag = s.table.drag.take() ?? { return }
+    if drag.index == drag.to { return }
+    let i = s.tabs.active
+    let .Some(page) = s.tabs.tabs[i].page.take() else { return }
+    let n = page.columns.len()
+    if drag.index < n && drag.to < n {
+        let j = drag.index
+        while j != drag.to {
+            let at = if j < drag.to { j + 1 } else { j - 1 }
+            page.layout.columns.swap(j, at)
+            page.columns.swap(j, at)
+            j = at
+        }
+        s.table.rows.clear()
+    }
+    s.tabs.tabs[i].page = .Some(move page)
+    s.save_columns(hwnd)
+}
+
+struct ColumnMenu { at: Option<u64>, columns: Vec<Property> }
+
+fn Layout.column(l: Layout, name: str) -> Option<u64> {
+    for i in 0..l.columns.len() { if l.columns[i].name == name { return .Some(i) } }
+    .None
+}
+
+fn State.column_menu(mut s: State, id: Spot, w: win.Window, point: Option<(i32, i32)> = .None) -> bool needs { win.Sys, win.Ordinals, std.Unsafe, Props, Views, Shell } {
+    let at: Option<u64> = match id {
+        .Header(j) | .Filter(j) | .Resize(j) => .Some(j),
+        .Columns => .None,
+        _ => { return false }
+    }
+    let .Some(page) = s.tabs.tabs[s.tabs.active].page else { return false }
+    if page.rows.selection.count == 0 { s.table.focus = false }
+    let columns = page.order_fields(true)
+    let m = win.Menu.new()
+    let shell = s.texts.shell
+    let end = std.u32.MAX
+    if at.is_some() { m.insert(end, 1, shell.text(37200)) }
+    m.insert(end, 2, shell.text(37201))
+    m.insert(end, 0, "")
+    for i in 0..columns.len() {
+        let c = columns[i]
+        let command = i.to_u32() + 4
+        m.insert(end, command, c.title.replace("&", "&&"))
+        m.check(command, page.layout.column(c.name).is_some())
+        if c.name == "System.ItemNameDisplay" { m.enable(command, false) }
+    }
+    m.insert(end, 0, "")
+    m.insert(end, 3, shell.text(4249))
+    s.choosing = .Some(ColumnMenu { at, columns: move columns })
+    w.pick(move m, point, true)
+    true
+}
+
+fn Property.field(p: Property, width: u32 = 0) -> Field {
+    Field { name: p.name.clone(), width: if width == 0 { std.num.clamp(p.width, 10u32, 8191u32) * 8 } else { std.num.clamp(width, 80u32, 65535u32) } }
+}
+
+fn Layout.toggle(mut layout: Layout, column: Property) {
+    if layout.column(column.name).is_none() { layout.columns.push(column.field()) }
+    else if column.name != "System.ItemNameDisplay" && layout.columns.len() > 1 {
+        layout.columns.retain({ field => field.name != column.name })
+    }
+}
+
+fn State.pick_column(mut s: State, id: u32, mut p: pane.Pane<Spot>, hwnd: u64) needs { Images, Verbs, Views, pane.Ink, win.Ordinals, Props, Shell, Details } {
+    let .Some(menu) = s.choosing.take() else { return }
+    if id == 0 { return }
+    if id == 1 || id == 2 { s.auto_size(mut p, if id == 1 { menu.at } else { .None }, hwnd); return }
+    if id == 3 { s.change_columns(.None, hwnd) }
+    else if (id - 4).to_u64() < menu.columns.len() { s.change_columns(.Some(menu.columns[(id - 4).to_u64()].clone()), hwnd) }
+}
+
+fn State.change_columns(mut s: State, column: Option<Property>, hwnd: u64) needs { Images, Verbs, Views, win.Sys, win.Ordinals, Props, Shell, Details } {
+    let i = s.tabs.active
+    let .Some(page) = s.tabs.tabs[i].page.take() else { return }
+    if column is .Some(field) { page.layout.toggle(field) }
+    else {
+        match try page.choose(s.texts.shell, hwnd) {
+            .Ok(.Some(columns)) => page.layout.columns = move columns
+            .Err(e) => { s.tabs.tabs[i].page = .Some(move page); s.report(e, hwnd); return }
+            .Ok(.None) => { s.tabs.tabs[i].page = .Some(move page); return }
+        }
+    }
+    page.columns = page.listing.properties(mut page.layout)
+    s.table.rows.clear()
+    s.tabs.tabs[i].page = .Some(move page)
+    s.save_columns(hwnd)
+}
+
+/// The list in shell32's Choose Details dialog contains every property the folder offers.
+/// A width of zero asks for the property's default when the user confirms.
+@repr(C) @derive(Copy)
+struct Detail { text: u64, index: u32 = 0, width: u32 = 0, shown: u32 = 0, required: u32 = 0 }
+
+shareable extern service Details {
+    @c_symbol("choose_details") fn callback() -> std.ffi.CFn<fn(u64, u32, u64, i64) -> i64>;
+    fn choose(module: u64, id: u64, owner: u64, proc: std.ffi.CFn<fn(u64, u32, u64, i64) -> i64>, @ptr mut columns: [Detail]) -> i64 = "DialogBoxParamW";
+    fn close(hwnd: u64, id: u64) -> i32 = "EndDialog";
+    fn read(hwnd: u64, id: i32, ok: u64, signed: i32) -> u32 = "GetDlgItemInt";
+    fn write(hwnd: u64, id: i32, n: u32, signed: i32) -> i32 = "SetDlgItemInt";
+}
+
+fn Folder.details(page: Folder) -> Vec<Property> needs { Props, Shell, win.Sys, win.Ordinals } fails { Problem } {
+    let extra = page.listing.folder.columns()?
+    extra.retain({ c => page.layout.column(c.name).is_none() })
+    let keys = [win.sort_key(c.title) for c in extra]
+    let columns = page.columns.clone()
+    for i in win.sorted(keys.len(), { a, b => keys[a].cmp(keys[b]) }) { columns.push(extra[i].clone()) }
+    columns
+}
+
+priv fn Folder.choose(page: Folder, shell: win.Resources, hwnd: u64) -> Option<Vec<Field>> needs { Props, Shell, win.Sys, win.Ordinals, Details } fails { Problem } {
+    let columns = page.details()?
+    if columns.is_empty() { return .None }
+    let labels = [win.wide(c.title) for c in columns]
+    defer win.keep(labels)
+    let rows: Vec<Detail> = []
+    for i in 0..columns.len() {
+        let row = Detail { text: win.Sys.address(labels[i], 0, 0), index: i.to_u32(), required: if columns[i].name == "System.ItemNameDisplay" { 1 } else { 0 } }
+        if i < page.layout.columns.len() { row.width = page.layout.columns[i].width; row.shown = 1 }
+        rows.push(row)
+    }
+    rows.push(Detail { text: 0 })
+    let result = win.themed({ => Details.choose(shell.module, 1096, hwnd, Details.callback(), mut rows) })
+    if result != 1 { return .None }
+    let fields = [columns[row.index.to_u64()].field(row.width) for row in rows if row.shown != 0]
+    if fields.is_empty() { .None } else { .Some(move fields) }
+}
+
+priv fn Detail.put(row: Detail, list: u64, i: u64, insert: bool) needs { win.Sys } {
+    // LVITEMW. Inserting a row always clears its check box, set the state afterwards.
+    let item: [u64; 11] = [0; 11]
+    item[0] = i << 32 | 1
+    item[3] = row.text
+    let _ = win.Sys.send_data(list, if insert { 0x104D } else { 0x104C }, 0, item)
+    let check = (1u64 + row.shown.to_u64()) << 12
+    item[1] = (check | if !insert || i == 0 { 3u64 } else { 0 }) << 32
+    item[2] = 0xF003
+    let _ = win.Sys.send_data(list, 0x102B, i, item)
+}
+
+priv fn Detail.select(row: Detail, hwnd: u64, i: u64, count: u64) needs { Details, win.Sys } {
+    for (id, on) in [(1003i32, i > 0), (1004, i + 1 < count), (1006, row.shown == 0), (1007, row.shown != 0 && row.required == 0)] {
+        let _ = win.Sys.enable(win.Sys.control(hwnd, id), if on { 1 } else { 0 })
+    }
+    let _ = Details.write(hwnd, 1005, row.width, 0)
+}
+
+priv fn setup_details(hwnd: u64, list: u64, data: u64) -> i64 needs { std.Unsafe, Details, win.Sys } {
+    let rows = std.ffi.Ptr.from_raw<Detail>(data)
+    let _ = win.Sys.send(win.Sys.control(hwnd, 1005), 0xC5, 5, 0)
+    let _ = win.Sys.send(list, 0x1036, 4, 4)
+    let column: [u64; 7] = [0; 7]
+    column[0] = 2
+    column[1] = 100
+    let _ = win.Sys.send_data(list, 0x1061, 0, column)
+    let count = 0u64
+    while rows.read_at(count).text != 0 {
+        rows.read_at(count).put(list, count, true)
+        count += 1
+    }
+    let _ = win.Sys.send(list, 0x101E, 0, std.u64.MAX)
+    rows.read().select(hwnd, 0, count)
+    let _ = win.Sys.set_style(hwnd, 16, data.to_i64())
+    1
+}
+
+@c_fn("choose_details")
+pub fn choose_details(hwnd: u64, msg: u32, w: u64, l: i64) -> i64 {
+    provide { std.Unsafe } { provide { win.Sys, Details, Editing } {
+        if msg != 0x110 && msg != 0x111 && msg != 0x4E { return 0 }
+        let list = win.Sys.control(hwnd, 1001)
+        if msg == 0x110 { return setup_details(hwnd, list, l.to_u64()) }
+        let data = win.Sys.style(hwnd, 16)
+        if data == 0 { return 0 }
+        let rows = std.ffi.MutPtr.from_raw<Detail>(data.to_u64())
+        let n = win.Sys.send(list, 0x1004, 0, 0).to_u64()
+        if msg == 0x4E {
+            if w != 1001 || l == 0 { return 0 }
+            let code = std.ffi.Ptr.from_raw<i32>(l.to_u64() + 16).read()
+            if code != -100 && code != -101 { return 0 }
+            let change = std.ffi.Ptr.from_raw<[u32; 4]>(l.to_u64() + 24).read()
+            let i = change[0].to_u64()
+            if i >= n { return 0 }
+            let row = rows.read_at(i)
+            let (after, before) = (change[2], change[3])
+            if code == -100 {
+                if row.required != 0 && after & 0xF000 == 0x1000 { let _ = win.Sys.set_style(hwnd, 0, 1); return 1 }
+            } else {
+                if (before ^ after) & 0xF000 != 0 {
+                    row.shown = if after & 0xF000 == 0x2000 { 1 } else { 0 }
+                    rows.write_at(i, row)
+                }
+                if after & 2 != 0 || (before ^ after) & 0xF000 != 0 && win.Sys.send(list, 0x100C, std.u64.MAX, 2) == i.to_i64() { row.select(hwnd, i, n) }
+            }
+            return 0
+        }
+        let id = w & 0xFFFF
+        if id == 1 || id == 2 { let _ = Details.close(hwnd, id); return 1 }
+        let selected = win.Sys.send(list, 0x100C, std.u64.MAX, 2)
+        if selected < 0 || selected.to_u64() >= n { return 0 }
+        let i = selected.to_u64()
+        let row = rows.read_at(i)
+        if id == 1005 && w >> 16 == 0x300 {
+            row.width = Details.read(hwnd, 1005, 0, 0)
+            rows.write_at(i, row)
+            return 1
+        }
+        if w >> 16 != 0 { return 0 }
+        let next = match id {
+            1003 if i > 0 => i - 1,
+            1004 if i + 1 < n => i + 1,
+            1006 | 1007 if row.required == 0 => { row.shown = if id == 1006 { 1 } else { 0 }; i },
+            _ => { return 0 }
+        }
+        // Ignore the notifications from putting the two rows back into the list.
+        let _ = win.Sys.set_style(hwnd, 16, 0)
+        if next != i {
+            let other = rows.read_at(next)
+            rows.write_at(i, other)
+            other.put(list, i, false)
+        }
+        rows.write_at(next, row)
+        row.put(list, next, false)
+        row.select(hwnd, next, n)
+        let _ = win.Sys.send(list, 0x1013, next, 0)
+        let _ = win.Sys.set_style(hwnd, 16, data)
+        let _ = Editing.focus(list)
+        1
+    } }
+}

@@ -1,0 +1,137 @@
+/// The status bar uses the shell's number formats, count templates and view-mode images.
+namespace explorer
+
+struct Status {
+    numbers: win.Numbers
+    size: Option<Property>
+    tips: [str; 4]
+    pending: Option<u64> = .None
+    measured: u64 = 0
+    last: Option<(u64, u64, Option<u64>)> = .None
+    total: str = ""
+    chosen: str = ""
+}
+
+fn Status.new(shell: win.Resources) -> Status needs { Shell, Props, win.Sys, win.Ordinals } {
+    let labels = win.Resources.open("propsys.dll")
+    Status {
+        numbers: win.Numbers.load(), size: (try Property.named("System.Size")).ok()
+        tips: [labels.text(41759), labels.text(41760), shell.text(36001), shell.text(36000)]
+    }
+}
+
+const DETAILS_ICON: u32 = 0x30000000
+
+fn Status.load(mut p: pane.Pane<Spot>, shell: win.Resources, dark: bool) needs { win.Sys } {
+    for (id, resource) in [(DETAILS_ICON, 62998u64), (DETAILS_ICON + 1, 63008u64)] {
+        let icon = shell.icon(resource) ?? { continue }
+        if !dark {
+            // In light mode the white halo disappears and the black lines become grey.
+            for pixel in mut icon.pixels {
+                if pixel == 0xFFFFFFFF { continue }
+                let alpha = pixel >> 24
+                let ink = alpha.saturating_sub((pixel & 255) * 255 / 242)
+                let level = ink / 3
+                pixel = ink << 24 | level * 0x10101
+            }
+        }
+        p.keep(id, move icon)
+    }
+}
+
+/// Shell folders can mix files with entries that have no size, including folders in a ZIP. That of a library's file doesn't count.
+fn Property.total(size: Property, items: [Item]) -> Option<u64> needs { Props, Shell, win.Sys, win.Ordinals } {
+    let total: Option<u64> = .None
+    for i in 0..items.len {
+        // SFGAO_FOLDER without SFGAO_STREAM
+        if (items[i].attributes(0x20400000) ?? 0) == 0x20000000 { continue }
+        let store = items[i].store() ?? { continue }
+        defer release(store)
+        if size.number(store) is .Some(bytes) { total = .Some((total ?? 0).saturating_add(bytes)) }
+    }
+    total
+}
+
+priv fn Status.measure(mut s: Status, page: Folder, revision: u64, worker: win.Worker<LabelRequest, Labels>) needs { Shell, win.Sys, win.Ordinals } {
+    if page.home.is_some() || page.listing.contents is .Files { .. } || revision == s.measured { return }
+    let count = page.rows.selection.count
+    if count == 0 || count >= 100 { return }
+    let generation = worker.generation.load(.Acquire)
+    if s.pending == .Some(generation) { return }
+    let .Some(size) = s.size else { return }
+    let items = page.listing.items(page.rows.selected()) ?? { return }
+    if worker.ask(.Total(revision, size.clone(), items)) { s.pending = .Some(generation) }
+}
+
+fn Status.update(mut s: Status, shell: win.Resources, count: u64, selected: u64, bytes: Option<u64>) needs { Props, Shell, win.Sys } {
+    let next = (count, selected, bytes)
+    if s.last == .Some(next) { return }
+    s.last = .Some(next)
+    s.total = shell.text(if count == 1 { 38208 } else { 38209 }).replace("%1!s!", s.numbers.whole(count))
+    if selected == 0 { s.chosen = ""; return }
+    s.chosen = shell.text(if selected == 1 { 38210 } else { 38211 }).replace("%1!s!", s.numbers.whole(selected))
+    if bytes is .Some(total) && s.size is .Some(size) {
+        let amount = size.format([21, total, 0], false)
+        if amount != "" { s.chosen = shell.text(38212).replace("%1!s!", s.chosen).replace("%2!s!", amount) }
+    }
+}
+
+fn State.draw_status(mut s: State, mut p: pane.Pane<Spot>, cells: win.Worker<LabelRequest, Labels>) needs { Props, Shell, pane.Ink } {
+    let t = s.theme
+    let tab = s.tabs.tabs[s.tabs.active]
+    let y = p.h - 24.0
+    let right = p.w - 52.0
+    let shell = s.texts.shell
+    if p.reading {
+        p.element(pane.rect(0.0, y, p.w, 24.0), win.Control { role: .StatusBar, class_name: "StatusBarModuleInner", automation_id: "StatusBarModuleInner", name: shell.text(31427) })
+    }
+    p.fill(pane.rect(0.0, y, p.w, 24.0), t.pick(0xFFFFFFFF, 0xFF1C1C1C))
+    if tab.page is .Some(page) {
+        let count = if page.home is .Some(h) { h.count } else { page.rows.order.len() }
+        s.status.measure(page, s.commands.revision, cells)
+        s.status.update(s.texts.shell, count, page.rows.selection.count, s.commands.bytes)
+        let x = 14.0f32
+        let font = fluent.classic(12.0)
+        for i in 0..2u64 {
+            let text = if i == 0 { s.status.total } else { s.status.chosen }
+            if text == "" || x >= right { break }
+            let w = std.num.min(p.width(text, font), right - x - 5.0)
+            if p.reading {
+                let id = if i == 0 { "System.StatusBarViewItemCount" } else { "System.StatusBarSelectedItemCount" }
+                p.element(pane.rect(x - 7.0, y, w + 14.0, 24.0), win.Control { role: .Group, class_name: "Element", automation_id: id, name: shell.text(38213) })
+                p.element(pane.rect(x - 2.0, y, w + 4.0, 24.0), win.Control { role: .Text, class_name: "MetadataLabel", automation_id: "PropertyValue", name: text.clone() })
+            }
+            p.text(text, font, t.pick(0xFF1E395B, 0xFFDEDEDE), pane.rect(x, y + 4.0, w, 16.0))
+            p.tip(pane.rect(x - 7.0, y, w + 14.0, 24.0), s.status.tips[i])
+            x += w + 10.0
+            if x < right { p.fill(pane.rect(x, y + 6.0, 1.0, 12.0), 0xFFF7F7F7) }
+            x += 11.0
+        }
+    }
+    if tab.location.kind is .Home | .Gallery { return }
+    if p.reading {
+        p.element(pane.rect(right, y, 48.0, 24.0), win.Control { role: .Group, class_name: "SelectorNoDefault", automation_id: "ViewButtonsGroup", name: shell.text(38214) })
+    }
+    let mode = tab.mode()
+    for i in 0..2u64 {
+        let at = pane.rect(right + 24.0 * i.to_f32(), y, 24.0, 24.0)
+        let view: View = if i == 0 { .Details } else { .Large }
+        let lit = p.spot(at, .Mode(view))
+        let chosen = mode == view
+        if p.reading {
+            let id = if i == 0 { "ViewMode_Details" } else { "ViewMode_LargeIcons" }
+            let name = shell.text(if i == 0 { 31433 } else { 31431 })
+            p.describe(.Mode(view), win.Control { role: .Radio, class_name: "SelectorButton", name, automation_id: id, selected: chosen })
+        }
+        let down = lit.down || p.focus == .Some(.Mode(view))
+        if down { p.fill(at, t.pick(0xFFCBE8F6, 0xFF666666)) }
+        else if chosen { p.fill(at, t.pick(0xFFE5F3FB, 0xFF4D4D4D)) }
+        if chosen || lit.over {
+            let color = if chosen && !down { t.pick(0xFF0078D4, 0xFF636363) } else { t.pick(0xFF02090D, 0xFFC3C3C3) }
+            p.ring(at, 0.0, color)
+        }
+        let offset: f32 = if chosen || down { 5.0 } else { 4.0 }
+        p.image(DETAILS_ICON + i.to_u32(), pane.rect(at.x + offset, y + offset, 16.0, 16.0))
+        p.tip(at, s.status.tips[2 + i])
+    }
+}

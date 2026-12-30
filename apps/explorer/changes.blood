@@ -1,0 +1,445 @@
+/// The shell reports moves between namespaces as well as local file system changes.
+namespace explorer
+
+shareable extern service Changes {
+    /// Every folder is a packed pointer and whether to include what is below it.
+    fn listen(window: u64, sources: u32, events: u32, message: u32, count: i32, @ptr folders: [u32]) -> u32 = "SHChangeNotifyRegister";
+    fn lock(change: u64, process: u32, mut items: u64, mut event: u32) -> u64 = "SHChangeNotification_Lock";
+    fn unlock(lock: u64) -> i32 = "SHChangeNotification_Unlock";
+    fn copy(id: u64) -> u64 = "ILClone";
+    @c_symbol("explorer_proc") fn callback() -> std.ffi.CFn<fn(u64, u32, u64, i64, u64, u64) -> i64>;
+    fn attach(hwnd: u64, proc: std.ffi.CFn<fn(u64, u32, u64, i64, u64, u64) -> i64>, id: u64, data: u64) -> i32 = "SetWindowSubclass";
+    fn detach(hwnd: u64, proc: std.ffi.CFn<fn(u64, u32, u64, i64, u64, u64) -> i64>, id: u64) -> i32 = "RemoveWindowSubclass";
+    fn next(hwnd: u64, msg: u32, w: u64, l: i64) -> i64 = "DefSubclassProc";
+}
+
+const EVENTS: u32 = 0x9000
+const END_EVENTS: u32 = 0xBF00 // The window kit takes the last 256 application messages.
+const LIMIT: u64 = 64
+/// SHCNE_RMDIR and SHCNE_RENAMEFOLDER
+priv const GONE: u32 = 0x20010
+
+/// What other programs ask of a tab comes with these messages, its number above the flags in `kind`.
+const SHOW_ITEM: u32 = 1
+const QUIT_TAB: u32 = 2
+
+/// The callback runs on the window thread, including inside shell menus. Copy the
+/// borrowed IDs before returning and leave file access to the folder worker.
+@repr(C) @derive(Copy)
+struct Notice { message: u32, kind: u32 = 0, first: u64 = 0, second: u64 = 0 }
+
+@repr(C) @derive(Copy)
+struct Inbox {
+    count: u64, window: u64, edit: u64, session: u64, saved: u64
+    overflow: u32, finish: u32, resized: u32, dark: u32, bytes: u32
+}
+
+fn inbox(at: u64) -> std.ffi.MutPtr<Inbox> needs { std.Unsafe } { std.ffi.MutPtr.from_raw<Inbox>(at) }
+priv fn notices(at: u64) -> std.ffi.MutPtr<Notice> needs { std.Unsafe } {
+    std.ffi.MutPtr.from_raw<Notice>(at + std.mem.size_of<Inbox>())
+}
+
+priv fn Notice.read(message: u32, w: u64, l: i64) -> Notice needs { Changes, win.Sys } {
+    let n = Notice { message }
+    if l < 0 || l > std.u32.MAX.to_i64() { return n }
+    let items: u64 = 0
+    let event: u32 = 0
+    let lock = Changes.lock(w, l.to_u32(), mut items, mut event)
+    if lock == 0 { return n }
+    defer { let _ = Changes.unlock(lock) }
+    if items == 0 { return n }
+    let ids: [u64; 2] = [0; 2]
+    let _ = win.Sys.read(mut ids, items, 16)
+    n.kind = event & 0x7FFFFFFF
+    if ids[0] != 0 { n.first = Changes.copy(ids[0]) }
+    if (n.kind == 1 || n.kind == 0x20000) && ids[1] != 0 { n.second = Changes.copy(ids[1]) }
+    n
+}
+
+fn Notice.deliver(n: Notice, at: u64, hwnd: u64) needs { std.Unsafe, win.Sys } {
+    let box = inbox(at).read()
+    if box.count < LIMIT {
+        notices(at).write_at(box.count, n)
+        box.count += 1
+    } else {
+        box.overflow = 1
+        win.Sys.task_free(n.first)
+        win.Sys.task_free(n.second)
+    }
+    inbox(at).write(box)
+    if box.count == 1 { win.wake(hwnd) }
+}
+
+@c_fn("explorer_proc")
+pub fn explorer_proc(hwnd: u64, msg: u32, w: u64, l: i64, id: u64, at: u64) -> i64 {
+    provide { std.Unsafe } { provide { Changes, Shell, win.Sys, win.Ordinals, Editing, Verbs } {
+        if id == 5 {
+            if msg == BEGIN_DRAG || msg == 0x0200 && gesture(at).read().payload != 0 { start_drag(at); return 0 }
+            if msg == 0x0202 { drop_payload(at) }
+            return Changes.next(hwnd, msg, w, l)
+        }
+        if id == 4 {
+            if shell_message(at, hwnd, msg, w, l) is .Some(result) { return result }
+            return Changes.next(hwnd, msg, w, l)
+        }
+        if id != 1 && edit_message(at, hwnd, id == 2, msg, w, l) is .Some(result) { return result }
+        // A click can give a preview handler the keyboard without passing through the list.
+        if id == 1 && msg == 8 && w != 0 { win.wake(hwnd) }
+        if id == 1 && msg == 0x16 && w != 0 { save_window(inbox(at).read()) }
+        if id == 1 && msg == 0x0232 { save_place(hwnd, true) }
+        if id == 1 && msg == ALL_FOLDERS { Notice { message: msg, kind: w.to_u32() }.deliver(at, hwnd) }
+        if id == 1 && msg >= EVENTS && msg < END_EVENTS {
+            Notice.read(msg, w, l).deliver(at, hwnd)
+            return 0
+        }
+        Changes.next(hwnd, msg, w, l)
+    } }
+}
+
+enum Change {
+    Added(Item)
+    Removed(Item)
+    Updated(Item)
+    Renamed { before: Item, after: Item }
+    /// More of the network is known.
+    Met
+    Refresh
+}
+
+priv fn Notice.change(n: Notice) -> Change needs { Shell, win.Sys } {
+    defer win.Sys.task_free(n.first)
+    defer win.Sys.task_free(n.second)
+    if n.first == 0 { return .Refresh }
+    match n.kind {
+        1 | 0x20000 => if n.second == 0 { .Refresh } else { .Renamed { before: Item.from_id(n.first), after: Item.from_id(n.second) } },
+        2 | 8 => .Added(Item.from_id(n.first)),
+        4 | 16 => .Removed(Item.from_id(n.first)),
+        0x800 | 0x2000 => .Updated(Item.from_id(n.first)),
+        _ => .Refresh,
+    }
+}
+
+/// `above` listens for what takes the folders around the open one away.
+struct Watch { message: u32, cookie: u32, tab: u64, folder: Item, recursive: bool, above: bool = false }
+
+struct Watches {
+    at: u64
+    window: u64
+    count: u64 = 0
+    next: u32 = EVENTS
+    open: Vec<Watch> = []
+    /// Home and Quick access tell when something is pinned.
+    homes: Vec<Item> = []
+    /// Message and cookie.
+    tree: [u32; 2] = [0; 2]
+    restart: Restart = Restart {}
+}
+
+fn Watches.new(window: u64) -> Watches needs { Changes, Shell, win.Sys, pane.Write } {
+    let at = pane.Write.alloc(0x40, std.mem.size_of<Inbox>() + LIMIT * std.mem.size_of<Notice>())
+    if at != 0 && Changes.attach(window, Changes.callback(), 1, at) == 0 {
+        let _ = pane.Write.free(at)
+        at = 0
+    }
+    let homes: Vec<Item> = []
+    for name in [HOME, QUICK_ACCESS] { if (try Item.parse(name)) is .Ok(item) { homes.push(item) } }
+    Watches { at, window, homes }
+}
+
+fn Watches.shut(move watches: Watches) needs { std.Unsafe, pane.Write, Changes, win.Sys } {
+    if watches.at == 0 { return }
+    for w in watches.open { let _ = win.Sys.stop_listening(w.cookie) }
+    let _ = win.Sys.stop_listening(watches.tree[1])
+    let _ = Changes.detach(watches.window, Changes.callback(), 1)
+    win.keep(watches.restart.data)
+    for i in 0..inbox(watches.at).read().count {
+        let n = notices(watches.at).read_at(i)
+        win.Sys.task_free(n.first)
+        win.Sys.task_free(n.second)
+    }
+    let _ = pane.Write.free(watches.at)
+}
+
+/// A message already in the queue may belong to a previous visit.
+priv fn Watches.message(mut watches: Watches) -> u32 {
+    let message = watches.next
+    watches.next = if message + 1 == END_EVENTS { EVENTS } else { message + 1 }
+    message
+}
+
+/// Awaits folders and drives coming and going where the tree is open.
+fn Watches.follow(mut watches: Watches, mut tree: Tree) needs { Changes, Shell, win.Sys } {
+    let open = [row.id for row in tree.rows if row.open]
+    if watches.at == 0 || tree.rows.is_empty() || open == tree.watched { return }
+    let _ = win.Sys.stop_listening(watches.tree[1])
+    let message = watches.message()
+    let ids = [Shell.address(home.id, 0, 0) for home in watches.homes]
+    for row in tree.rows { if row.open { ids.push(Shell.address(row.item.id, 0, 0)) } }
+    let where: Vec<u32> = []
+    for at in ids { for word in [at.to_u32(), (at >> 32).to_u32(), 0] { where.push(word) } }
+    watches.tree = [message, Changes.listen(watches.window, 0x8003, 0x317F8, message, ids.len().to_i32(), where)]
+    tree.watched = move open
+}
+
+fn Watches.visit(mut watches: Watches, mut tab: Tab) needs { Changes, Shell, win.Sys } {
+    if watches.at == 0 { return }
+    watches.restart.dirty = true
+    let folder = tab.current().base().to_owned()
+    let recursive = tab.current().search is .Some(search) && search.options.deep
+    for w in watches.open { if w.tab == tab.id && w.recursive == recursive && w.folder.same(folder) { return } }
+    for w in watches.open { if w.tab == tab.id { let _ = win.Sys.stop_listening(w.cookie) } }
+    watches.open.retain({ w => w.tab != tab.id })
+    tab.changes.clear()
+    let message = watches.message()
+    let at = Shell.address(folder.id, 0, 0)
+    let where = [at.to_u32(), (at >> 32).to_u32(), if recursive { 1 } else { 0 }]
+    let cookie = Changes.listen(watches.window, 0x8003, 0x33FFF, message, 1, where)
+    tab.watched = cookie != 0
+    if tab.watched { watches.open.push(Watch { message, cookie, tab: tab.id, folder: folder.clone(), recursive }) }
+    let around = tab.location.parts
+    if around.len() < 2 { return }
+    let listed: Vec<u32> = []
+    for part in around[0..around.len() - 1] {
+        let at = Shell.address(part.item.id, 0, 0)
+        for word in [at.to_u32(), (at >> 32).to_u32(), 0] { listed.push(word) }
+    }
+    let other = watches.message()
+    let heard = Changes.listen(watches.window, 0x8003, GONE, other, (around.len() - 1).to_i32(), listed)
+    if heard != 0 { watches.open.push(Watch { message: other, cookie: heard, tab: tab.id, folder: move folder, recursive, above: true }) }
+}
+
+/// Loading a folder again makes all needless but the new names, by which rows keep their places.
+fn Tab.record(mut tab: Tab, move change: Change) {
+    let again = !tab.changes.is_empty() && tab.changes[0] is .Refresh
+    if !again && (tab.changes.len() >= LIMIT || change is .Refresh) {
+        let all = std.mem.replace(mut tab.changes, [.Refresh])
+        for c in move all { if c is .Renamed { .. } { tab.changes.push(move c) } }
+        again = true
+    }
+    if !again || change is .Renamed { .. } { tab.changes.push(move change) }
+}
+
+struct Ask { tab: u64, quit: bool, item: Item, how: Pick, edit: bool = false }
+
+/// A compressed archive may still have an open writer when its creation is reported.
+/// `shared` comes from the folder options.
+struct Heard { made: Option<(Item, bool)> = .None, asks: Vec<Ask> = [], shared: Option<bool> = .None }
+
+fn Watches.collect(mut watches: Watches, mut tabs: Tabs, mut tree: Tree) -> Heard needs { std.Unsafe, Changes, Shell, win.Sys } {
+    let heard = Heard {}
+    if watches.at == 0 { return heard }
+    let i = if watches.count == tabs.tabs.len() { 0u64 } else { watches.open.len() }
+    watches.count = tabs.tabs.len()
+    while i > 0 {
+        i -= 1
+        if tabs.index(watches.open[i].tab).is_none() {
+            let _ = win.Sys.stop_listening(watches.open[i].cookie)
+            let _ = watches.open.remove(i) ?? { break }
+        }
+    }
+    let box = inbox(watches.at).read()
+    if box.count == 0 { return heard }
+    if box.overflow != 0 {
+        for tab in mut tabs.tabs { tab.record(.Refresh); tab.hear_all() }
+        tree.dirty = true
+    }
+    for k in 0..box.count {
+        let n = notices(watches.at).read_at(k)
+        if n.message == watches.tree[0] && n.first != 0 { tree.hear(Item.from_id(n.first), n.kind != 0x1000) }
+        if n.message == SHOW_ITEM || n.message == QUIT_TAB {
+            // SVSI_EDIT includes SVSI_SELECT. Rename only the item the shell names.
+            let edit = n.kind & 3 == 3
+            let how: Pick = if edit || n.kind & 4 != 0 { .Only } else { .Add }
+            let item = if n.first != 0 { Item.from_id(n.first) } else { Item { id: [] } }
+            win.Sys.task_free(n.first)
+            heard.asks.push(Ask { tab: (n.kind >> 8).to_u64(), quit: n.message == QUIT_TAB, item, how, edit })
+            continue
+        }
+        if n.message == ALL_FOLDERS { heard.shared = .Some(n.kind != 0); continue }
+        let change = n.change()
+        for w in watches.open {
+            if w.message == n.message && tabs.index(w.tab) is .Some(at) {
+                if change is .Renamed { before, after } && tabs.tabs[at].follow(before, after) { tabs.tabs[at].record(.Refresh); break }
+                if w.above {
+                    if change is .Removed(item) && Shell.holds(item.id, w.folder.id, 0) != 0 { tabs.tabs[at].record(.Refresh) }
+                    break
+                }
+                if at == tabs.active && tabs.tabs[at].expected.until != 0 {
+                    if change is .Added(item) { heard.made = tabs.tabs[at].created(item) }
+                    else if change is .Renamed { after, .. } && tabs.tabs[at].expected.source != "" { heard.made = tabs.tabs[at].created(after) }
+                }
+                tabs.tabs[at].hear(change)
+                tabs.tabs[at].record(move change)
+                break
+            }
+        }
+    }
+    box.count = 0
+    box.overflow = 0
+    inbox(watches.at).write(box)
+    heard
+}
+
+/// Resolve the new record off the window thread.
+struct Record { name: Vec<u16>, entry: Entry }
+struct Patch { old: Vec<u16>, next: Option<Record> = .None }
+
+fn Item.relative(item: Item, parent: Item) -> Vec<u16> needs { Shell, win.Sys } fails { Problem } {
+    if !(item.parent() is .Some(p) && p.same(parent)) { fail Problem { code: 3 } }
+    let name = item.name(0x80018001)
+    if name == "" || name.contains("\\") { fail Problem { code: 123 } }
+    std.utf16.utf8_to_utf16(name)
+}
+
+priv fn Item.record(item: Item, parent: Item) -> Record needs { Files, Shell, win.Sys } fails { Problem } {
+    let name = item.relative(parent)?
+    let found: [u16; 296] = [0; 296]
+    let h = win.Sys.find_first(win.wide(item.path()), mut found)
+    if h == std.u64.MAX { fail Problem { code: win.Sys.last_error() } }
+    let _ = win.Sys.find_close(h)
+    // Reject matches on a short alias or a different spelling of the name.
+    if name.len() > 259 || found[22 + name.len()] != 0 || !std.slice.eq(name, found[22..22 + name.len()]) { fail Problem { code: 2 } }
+    let entry = Entry {
+        start: 0, attributes: dword(found, 0), bytes: dword(found, 14).to_u64() << 32 | dword(found, 16).to_u64()
+        created: quad(found, 2), accessed: quad(found, 6), modified: quad(found, 10)
+    }
+    Record { name, entry }
+}
+
+fn Change.patch(c: Change, parent: Item) -> Patch needs { Files, Shell, win.Sys } fails { Problem } {
+    match c {
+        .Added(x) | .Updated(x) => {
+            let record = x.record(parent)?
+            Patch { old: record.name.clone(), next: .Some(record) }
+        },
+        .Removed(x) => Patch { old: x.relative(parent)? },
+        .Renamed { before, after } => Patch { old: before.relative(parent)?, next: .Some(after.record(parent)?) },
+        .Refresh | .Met => { fail Problem { code: 1237 } },
+    }
+}
+
+/// Keep the names packed and adjust offsets only after the changed name.
+priv fn Directory.rename(mut d: Directory, id: u64, name: [u16]) {
+    d.titles.retain({ t => t.0 != id })
+    let start = d.entries[id].start.to_u64()
+    let end = start + d.units(id).len
+    let tail = d.names.len() - end
+    let next = start + name.len
+    if next != end {
+        for _ in end..next { d.names.push(0) }
+        d.names.copy_within(next, end, tail)
+        d.names.truncate(next + tail)
+        for i in id + 1..d.entries.len() {
+            d.entries[i].start = (d.entries[i].start.to_u64() - end + next).to_u32()
+        }
+    }
+    for i in 0..name.len { d.names[start + i] = name[i] }
+}
+
+priv fn forget(mut order: Vec<u64>, id: u64) {
+    if (try order.index_of(id)) is .Ok(at) { let _ = order.remove_copy(at) ?? { return } }
+}
+
+priv fn renumber(mut order: Vec<u64>, id: u64) {
+    for i in mut order { if i > id { i -= 1 } }
+}
+
+/// New files appear at the end. An existing row keeps its place until the next sort or refresh.
+priv fn Directory.patch(mut d: Directory, mut names: Vec<u64>, mut rows: Rows, patch: Patch, o: Options) -> bool needs { Categories } {
+    let old = d.find(names, patch.old, o)
+    let .Some(record) = patch.next else {
+        if old is .Some(id) {
+            rows.remove(id)
+            forget(mut names, id)
+            d.rename(id, [])
+            let _ = d.entries.remove_copy(id) ?? { return false }
+            for title in mut d.titles { if title.0 > id { title.0 -= 1 } }
+            renumber(mut names, id)
+            renumber(mut rows.order, id)
+        }
+        return true
+    }
+    let rename = record.name != patch.old
+    if rename && d.find(names, record.name, o) is .Some(target) {
+        if old.is_some() { return false }
+        old = .Some(target)
+        rename = false
+    }
+    if d.names.len() + record.name.len() > std.u32.MAX.to_u64() { return false }
+    let entry = record.entry
+    let id = old ?? d.entries.len()
+    let visible = o.shows(entry.attributes)
+    if id == d.entries.len() {
+        entry.start = d.names.len().to_u32()
+        d.entries.push(entry)
+        d.names.append_copy(record.name)
+        if visible { rows.add(id) }
+    } else {
+        let before = d.entries[id]
+        entry.start = before.start
+        d.entries[id] = entry
+        if rename { d.rename(id, record.name) }
+        let shown = o.shows(before.attributes)
+        if !rename && visible == shown && entry.folder() == before.folder() { return true }
+        if shown { forget(mut names, id) }
+        if shown && !visible { rows.remove(id) }
+        if !shown && visible { rows.add(id) }
+    }
+    if visible {
+        let at = d.position(names, entry.folder(), record.name, o)
+        names.insert_copy(at, id) ?? { return false }
+    }
+    true
+}
+
+fn Listing.patch(mut l: Listing, mut rows: Rows, patch: Patch, o: Options) -> bool needs { Categories } {
+    if !(l.contents is .Files { .. }) { return false }
+    let .Files { path, data } = std.mem.replace(mut l.contents, .Shell([])) else { return false }
+    let ok = data.patch(mut l.names, mut rows, patch, o)
+    l.contents = .Files { path, data }
+    ok
+}
+
+fn updates(folder: Item, changes: [Change]) -> Arrival needs { Files, Shell, win.Sys } {
+    let patches: Vec<Patch> = []
+    for c in changes {
+        if c is .Updated(item) && item.same(folder) { continue }
+        match try c.patch(folder) {
+            .Ok(patch) => patches.push(move patch)
+            // While the name is being edited, the shell can queue a creation notice
+            // under the old name. The rename will follow with the new one.
+            .Err(e) => if e.code != 2 || !(c is .Added(_) || c is .Updated(_)) { return .Refresh }
+        }
+    }
+    .Changes(move patches)
+}
+
+fn Table.apply(mut t: Table, mut page: Folder, patches: [Patch], options: Options) -> bool needs { Categories } {
+    if patches.len == 0 { return true }
+    if !page.groups.is_empty() || page.layout.group.is_some() { return false }
+    for patch in patches {
+        let .Files { data, .. } = page.listing.contents else { return false }
+        if t.editing.is_some() {
+            let .Some(record) = patch.next else { return false }
+            // The notice about a name may come after the rename itself.
+            let was = data.find(page.listing.names, patch.old, options) ?? data.find(page.listing.names, record.name, options) ?? { return false }
+            if !options.shows(data.entries[was].attributes) || !options.shows(record.entry.attributes) { return false }
+        }
+        let count = page.rows.order.len()
+        for row in mut t.rows {
+            if row.index >= count { continue }
+            let name = data.units(page.rows.order[row.index])
+            if std.slice.eq(name, patch.old) || patch.next is .Some(record) && std.slice.eq(name, record.name) {
+                row.index = std.u64.MAX
+                row.ticket = 0
+            }
+        }
+        if !page.listing.patch(mut page.rows, patch, options) { return false }
+        if page.rows.order.len() < count {
+            t.rows.clear()
+            t.fresh = true
+        }
+    }
+    t.grid.ends.clear()
+    true
+}

@@ -1,0 +1,118 @@
+/// Keep the shell's search folder for navigation, commands and view settings.
+/// A local search needs a path and file information, not a PIDL per result.
+namespace explorer
+
+priv fn Search.local_scope(s: Search, address: str) -> Option<str> needs { Shell, win.Sys } {
+    if s.options.archives { return .None }
+    let path = s.scope.path()
+    if search_uri(address) {
+        let url = SearchUrl.parse(address)
+        if url.locations.len() != 1 || s.query != "" { return .None }
+        path = url.locations[0].clone()
+    } else if path == "" { path = s.scope.parsing_name() }
+    if path.eq_ignore_ascii_case(THIS_PC) && s.options.deep { return .Some("") }
+    if path.len() < 3 || path.byte(1) != ':' || path.byte(2) != '\\' { return .None }
+    if !(win.Sys.drive_type(win.wide(path[0..3])) is 2 | 3 | 6) { return .None }
+    if path.len() > 3 && path.ends_with("\\") { path = path[0..path.len() - 1].clone() }
+    // FindFirstFile distinguishes local cloud folders from links, except at a drive root.
+    let attributes = if path.len() == 3 { win.Sys.attributes(win.wide(path)) } else { win.Entry.at(path)?.attributes }
+    if attributes & 0x410 != 16 || win.in_cloud(attributes) { return .None }
+    .Some(move path)
+}
+
+struct LocalResults {
+    items: Vec<FileMatch> = [], seen: win.Names, next: u64 = 0, shown: u64 = 0
+}
+
+priv fn Matcher.filter(mut m: Matcher, mut hits: Vec<index.Hit>, q: index.Query) needs { winrt.Runtime, win.Sys, win.Ordinals } {
+    hits.retain({ h => m.matches(win.file_name(h.path), q) })
+}
+
+fn LocalResults.add(mut r: LocalResults, move page: Vec<index.Hit>, o: Options, exclude: str, unique: bool,
+    publish: ([FileMatch]) -> bool) -> bool {
+    for h in move page {
+        let info = h.info
+        if !o.shows(info.attributes) || exclude != "" && h.path.lower().starts_with(exclude) { continue }
+        if unique {
+            let key = h.path.lower()
+            if r.seen.get(key) is .Some(i) {
+                r.items[i].rank = std.num.min(r.items[i].rank, h.score)
+                continue
+            }
+            r.seen.insert(move key, r.items.len())
+        }
+        let file = Entry { start: 0, attributes: info.attributes, bytes: info.size, modified: info.modified,
+            created: info.created, accessed: info.accessed }
+        r.items.push(FileMatch { path: move h.path, file, rank: h.score })
+    }
+    // Check cancellation on every page, but bound the total work spent
+    // copying and sorting intermediate views of a large result set.
+    if r.items.is_empty() || r.items.len() < 2 * r.shown || win.now() < r.next { return publish([]) }
+    r.shown = r.items.len()
+    r.next = win.now() + 300
+    publish(r.items)
+}
+
+priv fn LocalResults.names(mut r: LocalResults, q: index.Query, path: str, deep: bool, check_names: bool, o: Options, exclude: str, unique: bool,
+    publish: ([FileMatch]) -> bool) -> bool needs { win.Sys, win.Ordinals, index.Disk, index.Ipc, winrt.Runtime } {
+    let matcher = Matcher {}
+    defer matcher.close()
+    let scopes: Vec<str> = if path != "" { [path.clone()] } else {
+        let drives: Vec<str> = []
+        for root in win.Drives.load().letters {
+            let folder = "$root\\"
+            let kind = win.Sys.drive_type(win.wide(folder))
+            if kind == 4 { return false }
+            if kind is 2 | 3 | 6 { drives.push(move folder) }
+        }
+        drives
+    }
+    if scopes.is_empty() { return false }
+    // A native walk of This PC can take minutes. Keep showing the local
+    // document matches while the service finishes loading its first table.
+    let wait = if path == "" { 15000u64 } else { 300u64 }
+    for scope in scopes {
+        if !q.scan(suite.INDEX, scope, deep, { move hits =>
+            if check_names { matcher.filter(mut hits, q) }
+            r.add(move hits, o, exclude, unique, publish)
+        }, wait) { return false }
+        if !publish([]) { return false }
+    }
+    true
+}
+
+fn Search.local(s: Search, address: str, text: str, indexed: Option<bool>, exclude: str, o: Options,
+    publish: ([FileMatch]) -> bool) -> Option<Vec<FileMatch>> needs { Shell, win.Sys, win.Ordinals, index.Shell, index.Sql, index.Disk, index.Ipc, winrt.Runtime } {
+    let path = s.local_scope(address)?
+    let parser = index.Parser.new()
+    defer parser.close()
+    let names = parser.parse(text, true)
+    let database = suite.documents()
+    let covered = database != "" && index.covered(database, path)
+    let documents: Option<index.WordQuery> = if covered || indexed == .Some(true) || s.options.contents || names.is_none() { parser.words(text) } else { .None }
+    if names.is_none() && documents.is_none() { return .None }
+    let unique = documents.is_some()
+    let results = LocalResults { seen: win.Names.new() }
+    if documents is .Some(words) {
+        if !covered { return .None }
+        let complete = words.scan(database, path, s.options.deep, 0, { move hits =>
+            results.add(move hits, o, exclude, true, publish)
+        })
+        if !complete { return .None }
+    }
+    if names is .Some(q) && !results.names(q, path, s.options.deep, indexed.is_some(), o, exclude, unique, publish) { return .None }
+    .Some(move results.items)
+}
+
+fn indexed_page(move listing: Listing, move layout: Layout, filters: [Filter], move items: Vec<FileMatch>,
+    move query: MatchQuery, o: Options) -> Folder needs { Files, Shell, Props, Categories, Verbs, win.Sys, win.Ordinals } fails { Problem } {
+    let names = [win.sort_key(win.file_name(h.path), o.numbers) for h in items]
+    listing.names = win.sorted(items.len(), { a, b =>
+        let by = names[a].cmp(names[b])
+        if by == .Equal { items[b].file.modified.cmp(items[a].file.modified) } else { by }
+    })
+    listing.contents = .Hits(move items)
+    let contents = Folder.arrange(move listing, move layout, filters)?
+    contents.search = .Some(move query)
+    contents
+}

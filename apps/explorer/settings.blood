@@ -1,0 +1,518 @@
+/// Start from Windows' view of the folder. Save changes in our own per-user, per-folder bag.
+namespace explorer
+
+@derive(Copy)
+struct Options {
+    search: SearchOptions = SearchOptions {}
+    tree: bool = true
+    compact: bool = false
+    hidden: bool = false
+    protected: bool = false
+    numbers: bool = true
+    extensions: bool = false
+    check_boxes: bool = false
+    icons_only: bool = false
+    overlays: bool = true
+    status: bool = true
+    tips: bool = true
+    single_click: Option<SingleClick> = .None
+    type_to_search: bool = false
+}
+
+@derive(Copy)
+struct SingleClick { delay: u32, underline: bool }
+
+priv fn SingleClick.load() -> SingleClick needs { win.Sys } {
+    let delay: [u32; 1] = [400]
+    let _ = win.Sys.setting(0x66, 0, mut delay, 0)
+    let style = win.registry_number("Software\\Microsoft\\Windows\\CurrentVersion\\Explorer", "IconUnderline", win.USER)
+    SingleClick { delay: delay[0], underline: style == 3 }
+}
+
+fn advanced(name: str, fallback: bool, key: str = "Advanced") -> bool needs { win.Sys } {
+    let value: [u8; 4] = [0; 4]
+    let size = 4u32
+    if win.Sys.reg_value(win.USER, win.wide("Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\$key"), win.wide(name), 16, 0, mut value, mut size) != 0 { return fallback }
+    value[0] != 0
+}
+
+/// Folder Options can change the cabinet state without sending WM_SETTINGCHANGE.
+fn open_separately() -> bool needs { Shell } {
+    let state: [u32; 3] = [0; 3]
+    Shell.cabinet(mut state, 12) != 0 && state[1] & 32 != 0
+}
+
+fn Options.load() -> Options needs { Files, win.Sys } {
+    let state: [u32; 8] = [0; 8]
+    Files.settings(mut state, 0x07842083, 0)
+    Options {
+        search: SearchOptions {
+            system: advanced("SystemFolders", true, "Search\\Preferences")
+            archives: advanced("ArchivedFiles", false, "Search\\Preferences")
+        }
+        compact: advanced("UseCompactMode", false), type_to_search: advanced("TypeAhead", false)
+        hidden: state[0] & 1 != 0, protected: state[0] & 0x8000 != 0, extensions: state[0] & 2 != 0
+        single_click: if state[0] & 32 == 0 { .Some(SingleClick.load()) } else { .None }
+        tips: state[0] & 0x800 != 0, numbers: Files.restricted(0x4000007E) == 0
+        check_boxes: state[7] & 8 != 0, icons_only: state[7] & 16 != 0, overlays: state[7] & 32 != 0, status: state[7] & 64 != 0
+        tree: !(panel_size("PageSpaceControlSizer", 70) is .Some((_, false)))
+    }
+}
+
+// Compact mode writes asynchronously and changes no SHELLSTATE bit. Notify the
+// other windows once the value is readable, as the shell won't broadcast it.
+fn State.read_compact(mut s: State, mut p: pane.Pane<Spot>, hwnd: u64) needs { win.Sys } {
+    let (wanted, until) = s.compact_change ?? { return }
+    let compact = advanced("UseCompactMode", false)
+    if compact != wanted && win.now() < until { return p.later(16) }
+    s.compact_change = .None
+    s.options.compact = compact
+    for other in win.siblings(CABINET, hwnd) { win.look_again(other) }
+}
+
+fn State.read_options(mut s: State) needs { Files, win.Sys } {
+    let old = s.options
+    let next = Options.load()
+    next.tree = old.tree
+    if next.hidden != old.hidden || next.protected != old.protected || next.numbers != old.numbers {
+        for tab in mut s.tabs.tabs { tab.record(.Refresh) }
+    }
+    if next.extensions != old.extensions || next.icons_only != old.icons_only || next.overlays != old.overlays {
+        s.table.rows.clear()
+        s.table.fresh = true
+    }
+    s.options = next
+}
+
+const GLOBAL_SETTINGS: str = "Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Modules\\GlobalSettings"
+
+priv fn panel_size(name: str, least: u32) -> Option<(f32, bool)> needs { win.Sys } {
+    let size: [u8; 16] = [0; 16]
+    let n = 16u32
+    if win.Sys.reg_value(win.USER, win.wide("$GLOBAL_SETTINGS\\Sizer"), win.wide(name), 8, 0, mut size, mut n) != 0 || n != 16 { return .None }
+    let width = std.bytes.load_u32_le(size, 0)
+    if width < least || width > 65535 { return .None }
+    .Some((width.to_f32(), size[4] == 1))
+}
+
+/// New windows start with the last pane sizes. Open windows keep their own.
+fn State.load_panes(mut s: State) needs { win.Sys } {
+    if panel_size("PageSpaceControlSizer", 70) is .Some((width, _)) { s.tree.width = width - 6.0 }
+    if panel_size("DetailsContainerSizer", 277) is .Some((width, open)) {
+        s.inspector.width = width - 3.0
+        let state = win.registry_number("$GLOBAL_SETTINGS\\DetailsContainer", "DetailsContainer", win.USER)
+        let (details, preview) = (state.to_u32() == 1, state >> 32 == 1)
+        s.commands.open = open && (preview || details)
+        if preview || !details && win.registry_number(OWN, "Preview", win.USER) == 1 { s.commands.side = .Preview }
+    }
+}
+
+@derive(Copy)
+enum Panel { Navigation, Inspector }
+
+fn State.save_pane(s: State, panel: Panel, hwnd: u64) needs { win.Sys } {
+    let client = win.NO_RECT
+    if win.Sys.client_rect(hwnd, mut client) == 0 { return }
+    let area = client.right.to_f32() * 96.0 / win.Sys.dpi(hwnd).to_f32()
+    let tree = s.tree.width + 6.0
+    let (name, width, open, span) = match panel {
+        .Navigation => ("PageSpaceControlSizer", tree, s.options.tree, area)
+        .Inspector => {
+            let modes = std.bytes.Bytes.new()
+            for side in [Command.Details, .Preview] { modes.push_u32_le(if s.commands.open && s.commands.side == side { 1 } else { 2 }) }
+            // Explorer keeps the last one used in memory while both are closed.
+            let _ = win.write_registry_number(OWN, "Preview", if s.commands.side == .Preview { 1 } else { 0 })
+            let _ = win.write_registry_bytes("$GLOBAL_SETTINGS\\DetailsContainer", "DetailsContainer", modes)
+            ("DetailsContainerSizer", s.inspector.width + 3.0, s.commands.open, area - 3.0 - if s.options.tree { tree } else { 0.0 })
+        }
+    }
+    let size = std.bytes.Bytes.new()
+    for word in [std.f32.round(width).to_u32(), if open { 1 } else { 0 }, 0, std.f32.round(std.num.max(span, 0.0)).to_u32()] { size.push_u32_le(word) }
+    let _ = win.write_registry_bytes("$GLOBAL_SETTINGS\\Sizer", name, size)
+}
+
+fn Options.shows(o: Options, attributes: u32) -> bool {
+    attributes & 2 == 0 || o.hidden && (attributes & 4 == 0 || o.protected)
+}
+
+@derive(Copy, Eq, win.Json)
+enum View { ExtraLarge, Large, Medium, Small, List, Details, Tiles, Content }
+
+@derive(Eq, win.Json)
+struct Field {
+    name: str
+    width: u32
+}
+
+@derive(Eq, win.Json)
+struct Layout {
+    view: View = .Details
+    size: u32 = 16
+    columns: Vec<Field> = []
+    sort: Sort = Sort {}
+    sorted: bool = false
+    group: Option<Sort> = .None
+}
+
+enum Arrangement { View(View), Zoom(bool), Sort(Sort), Group(Option<Sort>) }
+
+fn Layout.apply(mut l: Layout, move change: Arrangement) {
+    match move change {
+        .View(view) => l.choose(view)
+        .Zoom(larger) => l.zoom(larger)
+        .Sort(order) => {
+            if l.group is .Some(group) && group.by == order.by { l.group = .Some(order.clone()) }
+            l.sorted = true
+            l.sort = move order
+        }
+        .Group(group) => {
+            // Choosing a group changes the sort column. Removing it restores the default order.
+            l.sorted = group.is_some()
+            l.sort = group.clone() ?? Sort {}
+            l.group = move group
+        }
+    }
+}
+
+fn Layout.choose(mut l: Layout, view: View) {
+    l.view = view
+    l.size = match view {
+        .ExtraLarge => 256,
+        .Large => 96,
+        .Medium | .Tiles => 48,
+        .Content => 32,
+        _ => 16,
+    }
+}
+
+/// The wheel moves through layouts, then through the shell's icon sizes.
+/// A size chosen from the menu starts at the nearest step.
+fn Layout.zoom(mut l: Layout, larger: bool) {
+    match l.view {
+        .Content => { if larger { l.choose(.Tiles) }; return }
+        .Tiles => { l.choose(if larger { .Details } else { .Content }); return }
+        .Details => { l.choose(if larger { .List } else { .Tiles }); return }
+        .List => { l.choose(if larger { .Small } else { .Details }); return }
+        _ => {}
+    }
+    let sizes = [
+        16u32, 18, 20, 22, 23, 25, 27, 29, 31, 33, 35, 38, 41, 44, 47, 50, 54, 58, 62, 67
+        72, 77, 83, 89, 95, 102, 110, 118, 126, 136, 145, 156, 168, 180, 193, 207, 223, 239, 256
+    ]
+    let i = 0u64
+    while i + 1 < sizes.len && 2 * l.size > sizes[i] + sizes[i + 1] { i += 1 }
+    if i == 0 && !larger { l.choose(.List); return }
+    l.size = sizes[if larger { std.num.min(i + 1, sizes.len - 1) } else { i - 1 }]
+    l.view = icons_at(l.size)
+}
+
+fn icons_at(size: u32) -> View {
+    if size > 96 { .ExtraLarge } else if size > 48 { .Large } else if size > 32 { .Medium } else { .Small }
+}
+
+fn Layout.decode(text: str) -> Option<Layout> {
+    let l = win.from_json<Layout>(text) ?? { return .None }
+    if l.size < 16 || l.size > 256 || l.sort.by == "" || l.columns.len() > 1024 { return .None }
+    if l.group is .Some(group) && group.by == "" { return .None }
+    for i in 0..l.columns.len() {
+        let field = l.columns[i]
+        if field.name == "" || field.width == 0 || field.width > 65535 || l.columns[0..i].any({ c => c.name == field.name }) { return .None }
+    }
+    .Some(l)
+}
+
+shareable extern service Views {
+    fn open(@ptr id: [u8], @ptr name: [u16], flags: u32, @ptr iid: [u64], mut bag: u64) -> u32 = "SHGetViewStatePropertyBag";
+    fn number(bag: u64, @ptr name: [u16], mut value: u32) -> u32 = "PSPropertyBag_ReadDWORD";
+    fn text(bag: u64, @ptr name: [u16], mut value: u64) -> u32 = "PSPropertyBag_ReadStrAlloc";
+    fn write(bag: u64, @ptr name: [u16], @ptr value: [u16]) -> u32 = "PSPropertyBag_WriteStr";
+    fn key(bag: u64, @ptr name: [u16], @ptr mut out: [u32]) -> u32 = "PSPropertyBag_ReadPropertyKey";
+    fn stream(bag: u64, @ptr name: [u16], mut stream: u64) -> u32 = "PSPropertyBag_ReadStream";
+    fn canonical(@ptr key: [u32], mut name: u64) -> u32 = "PSGetNameFromPropertyKey";
+    fn store(@ptr iid: [u64], mut store: u64) -> u32 = "PSCreateMemoryPropertyStore";
+    @indirect fn read(f: u64, stream: u64, @ptr mut words: [u32], bytes: u32, mut copied: u32) -> u32;
+    @indirect fn library(f: u64, library: u64, item: u64, mode: u32) -> u32;
+    @indirect fn kind(f: u64, library: u64, @ptr mut id: [u64]) -> u32;
+}
+
+priv fn Item.bag(item: Item, name: str, flags: u32 = 5) -> u64 needs { Views } fails { Problem } {
+    let iid: [u64; 2] = [0x11CE42CB55272A00, 0x51B84B00AA003581]
+    let out: u64 = 0
+    check(Views.open(item.id, win.wide(name), flags, iid, mut out))?
+    out
+}
+
+priv fn read_text(bag: u64, name: str) -> str needs { Views, Shell, win.Sys } {
+    let value: u64 = 0
+    if Views.text(bag, win.wide(name), mut value) == 0 { shell_string(value) } else { "" }
+}
+
+/// Each entry in Explorer's ExpandedState is a PIDL followed by a serialized property store.
+/// Only compare IDs with the desktop's children. Never bind to IDs read from the registry.
+fn expanded_ids(data: [u8]) -> Vec<Vec<u8>> needs { Props, win.Sys } {
+    let ids: Vec<Vec<u8>> = []
+    if data.len < 4 { return ids }
+    let at = 4u64
+    for _ in 0..std.bytes.load_u32_le(data, 0) {
+        if at + 2 > data.len { return [] }
+        let count = std.bytes.load_u16_le(data, at).to_u64()
+        let start = at + 2
+        let end = start + count
+        if count < 2 || end + 8 > data.len || std.bytes.load_u32_le(data, end) != 1 { return [] }
+        let size = std.bytes.load_u32_le(data, end + 4)
+        at = end + 8 + size.to_u64()
+        if size == 0 || at > data.len { return [] }
+        let key: [u32; 5] = [0x77C77E35, 0x43501BE3, 0x63758CA4, 0x6D7727D7, 2]
+        let value: [u64; 3] = [0; 3]
+        if Props.stored(data[end + 8..at], size, key, mut value) != 0 { continue }
+        defer { let _ = win.Sys.clear_variant(mut value) }
+        if value[0] == 11 && value[1] & 0xFFFF != 0 { ids.push(data[start..end].to_vec()) }
+    }
+    ids
+}
+
+fn expanded_roots() -> Vec<Vec<u8>> needs { Props, win.Sys } {
+    let key = "Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Modules\\NavPane"
+    expanded_ids(win.registry_bytes(key, "ExpandedState", win.USER))
+}
+
+fn Item.expanded(item: Item, roots: Vec<Vec<u8>>) -> bool needs { Views, Shell, win.Sys, win.Ordinals } {
+    if (try item.bag("WinBlood.Explorer")) is .Ok(bag) {
+        defer release(bag)
+        let state = read_text(bag, "Expanded")
+        if state != "" { return state == "1" }
+    }
+    roots.contains(item.id)
+}
+
+fn Item.save_expansion(item: Item, open: bool) needs { Views, win.Sys, win.Ordinals } {
+    let bag = item.bag("WinBlood.Explorer") ?? { return }
+    defer release(bag)
+    let _ = Views.write(bag, win.wide("Expanded"), win.wide(if open { "1" } else { "0" }))
+}
+
+priv fn read_number(bag: u64, name: str) -> u32 needs { Views } {
+    let value: u32 = 0
+    let _ = Views.number(bag, win.wide(name), mut value)
+    value
+}
+
+priv fn stream(bag: u64, name: str) -> Vec<u32> needs { Views, win.Sys, win.Ordinals } {
+    let object: u64 = 0
+    if Views.stream(bag, win.wide(name), mut object) != 0 { return [] }
+    defer release(object)
+    let words: Vec<u32> = Vec.filled(6 * 1025, 0u32)
+    let copied: u32 = 0
+    let bytes = (words.len() * 4).to_u32()
+    let hr = Views.read(method(object, 3), object, mut words, bytes, mut copied)
+    if hr >= 0x80000000 || copied % 4 != 0 { return [] }
+    words.truncate(copied.to_u64() / 4)
+    words
+}
+
+priv fn canonical(key: [u32]) -> str needs { Views, Shell, win.Sys } {
+    let value: u64 = 0
+    if Views.canonical(key, mut value) == 0 { shell_string(value) } else { "" }
+}
+
+/// ColInfo has a versioned header, then pairs of PROPERTYKEY and width in pixels at 96 DPI.
+fn fields(words: [u32]) -> Vec<Field> needs { Views, Shell, win.Sys } {
+    if words.len < 6 || words[0] != 0xFDDFDFFD || words[1] != 16 || words[5] != 24 { return [] }
+    if words.len != 6 + words[4].to_u64() * 6 { return [] }
+    let out: Vec<Field> = []
+    for i in 0..words[4].to_u64() {
+        let start = 6 + i * 6
+        let width = words[start + 5]
+        let name = canonical(words[start..start + 5])
+        if name != "" && width > 0 && width <= 65535 { out.push(Field { name, width }) }
+    }
+    out
+}
+
+priv fn native_view(bag: u64) -> Option<Layout> needs { Views, Shell, win.Sys, win.Ordinals } {
+    let mode = read_number(bag, "Mode")
+    let size = read_number(bag, "IconSize")
+    let view: View = match mode {
+        1 | 5 => icons_at(size),
+        2 => .Small,
+        3 => .List,
+        4 => .Details,
+        6 => .Tiles,
+        8 => .Content,
+        _ => { return .None },
+    }
+    let layout = Layout { columns: fields(stream(bag, "ColInfo")) }
+    layout.choose(view)
+    if size >= 16 && size <= 256 { layout.size = size }
+    let order = stream(bag, "Sort")
+    if order.len() >= 7 && order.len() == 1 + order[0].to_u64() * 6 {
+        let by = canonical(order.items.slice(1, 6))
+        if by != "" { layout.sorted = true; layout.sort = Sort { by, down: order[6] == std.u32.MAX } }
+    }
+    let key: [u32; 5] = [0; 5]
+    if read_number(bag, "GroupView") != 0 && Views.key(bag, win.wide("GroupByKey"), mut key) == 0 {
+        let by = canonical(key)
+        if by != "" { layout.group = .Some(Sort { by, down: read_number(bag, "GroupByDirection") == std.u32.MAX }) }
+    }
+    .Some(layout)
+}
+
+fn Listing.save_layout(l: Listing, layout: Layout) needs { Images, Views, Shell, win.Sys, win.Ordinals } fails { Problem } {
+    let bag = l.folder.bag("WinBlood.Explorer")?
+    defer release(bag)
+    let kind = l.kind()
+    let (turn, _) = shared_view(kind)
+    write_view(bag, layout, turn)?
+    check(Views.write(bag, win.wide("Type"), win.wide(kind)))?
+}
+
+priv fn write_view(bag: u64, layout: Layout, turn: u64) needs { Views } fails { Problem } {
+    check(Views.write(bag, win.wide("Layout"), win.wide(win.to_json(layout))))?
+    check(Views.write(bag, win.wide("Turn"), win.wide("$turn")))?
+}
+
+priv fn read_view(bag: u64) -> (u64, Option<Layout>) needs { Views, Shell, win.Sys } {
+    (std.num.parse_u64(read_text(bag, "Turn")) ?? 0, Layout.decode(read_text(bag, "Layout")))
+}
+
+/// SHGVSPB_USERDEFAULTS
+priv fn type_bag(kind: str) -> u64 needs { Views } fails { Problem } { Item { id: [0, 0] }.bag("WinBlood.Explorer\\$kind", 9)? }
+
+/// The view that all folders of a type have got together, and how many times that happened. The views they had before no longer count.
+priv fn shared_view(kind: str) -> (u64, Option<Layout>) needs { Views, Shell, win.Sys, win.Ordinals } {
+    if kind == "" { return (0, .None) }
+    let bag = type_bag(kind) ?? { return (0, .None) }
+    defer release(bag)
+    read_view(bag)
+}
+
+/// Gives all folders of the type of this one its view, or Windows' view again.
+fn State.share_view(mut s: State, apply: bool, hwnd: u64) needs { Images, Verbs, Views, Shell, win.Sys, win.Ordinals } {
+    let i = s.tabs.active
+    let .Some(page) = s.tabs.tabs[i].page else { return }
+    // Without columns it is that of Windows.
+    let layout = if apply { page.layout.clone() } else { Layout {} }
+    if (try page.listing.share_view(layout)) is .Err(e) { s.report(e, hwnd) }
+    else if !apply { s.go = s.tabs.tabs[i].destination(.Refresh) }
+}
+
+priv fn Listing.share_view(l: Listing, layout: Layout) needs { Images, Views, Shell, win.Sys, win.Ordinals } fails { Problem } {
+    let kind = l.kind()
+    if kind == "" { return l.save_layout(layout)? }
+    let (turn, _) = shared_view(kind)
+    let bag = type_bag(kind)?
+    defer release(bag)
+    write_view(bag, layout, turn + 1)?
+}
+
+/// The FOLDERTYPEID. This PC and its like have none.
+fn Listing.kind(l: Listing) -> str needs { Images, Views, Shell, win.Sys, win.Ordinals } {
+    let known = l.folder.template()
+    if known != "" { template_id(known) } else { l.type_id() }
+}
+
+priv fn Item.template(item: Item) -> str needs { Views, Shell, win.Sys, win.Ordinals } {
+    let bag = item.bag("Shell") ?? { return "" }
+    defer release(bag)
+    let name = read_text(bag, "FolderType")
+    if name != "" { name } else { read_text(bag, "SniffedFolderType") }
+}
+
+priv fn Item.saved(item: Item) -> Option<Layout> needs { Views, Shell, win.Sys, win.Ordinals } {
+    let bag = item.bag("WinBlood.Explorer") ?? { return .None }
+    defer release(bag)
+    let (turn, layout) = read_view(bag)
+    let (last, _) = shared_view(read_text(bag, "Type"))
+    if turn == last { layout } else { .None }
+}
+
+/// The view that Windows gives all folders of a type since its own "Apply to Folders".
+priv fn windows_view(kind: str) -> Option<Layout> needs { Views, Shell, win.Sys, win.Ordinals } {
+    // A serialized property store behind 52 bytes about it.
+    let bytes = win.registry_bytes("Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Streams\\Defaults", kind, win.USER)
+    if kind == "" || bytes.len() <= 52 { return .None }
+    defer win.keep(bytes)
+    // IPersistSerializedPropStorage, IPropertyBag
+    let at: u64 = 0
+    if Views.store([0x450F0AA0E318AD57, 0x17D90371AB6FA5AC], mut at) != 0 { return .None }
+    let store = win.Object { at }
+    defer store.release()
+    if store.call(4, Shell.address(bytes, 0, 0) + 52, bytes.len() - 52) != 0 { return .None }
+    let bag = store.cast([0x11CE42CB55272A00, 0x51B84B00AA003581]) ?? { return .None }
+    defer bag.release()
+    native_view(bag.at)
+}
+
+fn Item.layout(item: Item, fallback: View = .Details) -> Layout needs { Views, Shell, win.Sys, win.Ordinals } {
+    item.saved() ?? item.native_layout() ?? { let initial = Layout {}; initial.choose(fallback); initial }
+}
+
+priv fn Item.native_layout(item: Item) -> Option<Layout> needs { Views, Shell, win.Sys, win.Ordinals } {
+    // Shell\<FOLDERTYPEID>. Virtual folders need not have a SniffedFolderType.
+    let kind = item.template()
+    let library = item.library_id()
+    let ids: Vec<str> = [if library != "" { library.clone() } else { template_id(kind) }]
+    if kind == "" && library == "" {
+        ids.push("{80213E82-BCFD-4C4F-8817-BB27601267A9}")
+        ids.push("{D6D9E004-CD87-442B-9D57-5E0AEB4F6F72}")
+        ids.push("{C4D98F09-6124-4FE0-9942-826416082DA9}")
+        ids.push("{25CC242B-9A7C-4F51-80E0-7A2928FEBE42}")
+    }
+    for id in ids {
+        let bag = item.bag("Shell\\$id") ?? { continue }
+        defer release(bag)
+        if native_view(bag) is .Some(layout) { return .Some(layout) }
+    }
+    .None
+}
+
+/// Folders Windows hasn't visited yet have no saved columns.
+fn Listing.layout(l: Listing) -> Layout needs { Images, Views, Shell, Props, win.Sys, win.Ordinals } fails { Problem } {
+    let kind = ""
+    let layout = l.folder.saved() ?? {
+        kind = l.kind()
+        let (_, shared) = shared_view(kind)
+        shared ?? l.folder.native_layout() ?? windows_view(kind) ?? Layout {}
+    }
+    if !layout.columns.is_empty() { return layout }
+    if first_view(kind) is .Some(first) { return first }
+    let files = l.contents is .Files { .. }
+    let columns = if files { file_columns()? } else { l.folder.columns()? }
+    for p in columns {
+        if !files && !p.shown { continue }
+        let width = if files && p.name == "System.ItemNameDisplay" { 272u32 } else { std.num.clamp(p.width, 4u32, 8191u32) * 8 }
+        layout.columns.push(Field { name: p.name.clone(), width })
+    }
+    layout
+}
+
+fn Layout.properties(mut layout: Layout) -> Vec<Property> needs { Props, Shell, win.Sys, win.Ordinals } {
+    let columns: Vec<Property> = []
+    layout.columns.retain({ field =>
+        if (try Property.named(field.name)) is .Ok(property) { columns.push(move property); true } else { false }
+    })
+    columns
+}
+
+fn Listing.properties(l: Listing, mut layout: Layout) -> Vec<Property> needs { Props, Shell, win.Sys, win.Ordinals } {
+    let columns = layout.properties()
+    if !(l.contents is .Files { .. }) { l.folder.caption(mut columns) }
+    columns
+}
+
+/// Sort and Group offer the columns in the view, then the remaining ones of the folder type.
+fn Folder.order_fields(page: Folder, template_first: bool = false) -> Vec<Property> needs { Views, Shell, Props, win.Sys, win.Ordinals } {
+    let visible = [c.name.clone() for c in page.layout.columns]
+    let id = template_id(page.listing.folder.template())
+    let key = "$FOLDER_TYPES\\$id\\TopViews\\{00000000-0000-0000-0000-000000000000}"
+    let list = win.registry_text(key, "ColumnList")
+    let defaults = property_list(list)
+    let (names, other) = if template_first { (move defaults, move visible) } else { (move visible, move defaults) }
+    for name in move other { if !names.contains(name) { names.push(move name) } }
+    let fields: Vec<Property> = []
+    for name in names {
+        if (try Property.named(name)) is .Ok(field) && field.title != "" { fields.push(field) }
+    }
+    if !(page.listing.contents is .Files { .. }) { page.listing.folder.caption(mut fields) }
+    fields
+}

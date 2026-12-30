@@ -1,0 +1,494 @@
+/// List fills columns downwards. Icon rows take the height of their longest caption.
+namespace explorer
+
+struct Grid {
+    sections: Vec<Section> = []
+    view: View = .Details
+    across: u64 = 1
+    down: u64 = 1
+    step: f32 = 0.0
+    size: f32 = 16.0
+    compact: bool = false
+    scale: f32 = 1.0
+    /// The heights of a line of text and of one in LARGE
+    line: f32 = 15.0
+    large: f32 = 20.0
+    width: f32 = 0.0
+    label: f32 = 0.0
+    ends: Vec<f32> = []
+}
+
+fn View.icons(v: View) -> bool { v == .ExtraLarge || v == .Large || v == .Medium }
+
+/// The type of names in Content and of group headings
+const LARGE: pane.Font = fluent.classic(44.0 / 3.0)
+
+/// Keep row steps on whole pixels so long lists stay aligned.
+fn Grid.px(g: Grid, points: f32) -> f32 { std.f32.round(points * g.scale) / g.scale }
+
+/// The height of a line with the space around it
+fn Grid.cell(g: Grid) -> f32 { g.line + g.px(1.0) }
+
+/// The height of the column headings
+fn Grid.head(g: Grid) -> f32 { if g.view == .Details { g.line + g.px(10.0) } else { 0.0 } }
+
+/// Where the frame around the texts of a row in Details starts
+fn Grid.top(g: Grid) -> f32 { g.px(if g.compact { 1.0 } else { 3.0 }) }
+
+/// Where the second line of an item in Content starts
+fn Grid.second(g: Grid) -> f32 { g.px(5.0) + g.large + 2.0 * g.px(1.0) }
+
+/// The height of an item with one line below its picture, and that with the space to the next.
+fn Grid.heights(g: Grid, search: bool = false) -> (f32, f32) {
+    // Round padding and borders separately. Even one pixel per row changes the visible range.
+    let edges = 2.0 * g.px(2.0)
+    let h = match g.view {
+        .Details => g.size + if g.compact { g.px(2.0) + g.px(4.0) } else { g.px(1.0) + g.px(3.0) + edges }
+        .List => g.px(32.0)
+        .Small => std.num.max(g.size + g.px(14.0), g.cell() + edges + 2.0 * g.px(5.0))
+        .Tiles => edges + if search { 3.0 * g.cell() + g.line } else { g.size }
+        .Content => g.second() + g.cell() + g.px(5.0) + g.px(1.0)
+        _ => g.size + g.cell() + edges
+    }
+    (h, h + match g.view {
+        .Details => if g.compact { g.px(3.0) - g.px(4.0) } else { edges }
+        .Tiles => g.px(4.0)
+        .Content => 2.0 * g.px(3.0) + g.px(1.0) - g.px(8.0)
+        _ => g.px(1.0)
+    })
+}
+
+fn Grid.start(g: Grid, i: u64, step: f32) -> f32 {
+    if i == 0 { return 0.0 }
+    let n = g.ends.len()
+    if i <= n { g.ends[i - 1] }
+    else if n == 0 { i.to_f32() * step }
+    else { g.ends[n - 1] + (i - n).to_f32() * step }
+}
+
+priv fn Grid.measure(mut g: Grid, i: u64, step: f32, length: f32) {
+    let extra = length - (g.start(i + 1, step) - g.start(i, step))
+    if extra == 0.0 || extra < 0.0 && g.view == .List { return }
+    while g.ends.len() <= i { g.ends.push(g.start(g.ends.len(), step) + step) }
+    for j in i..g.ends.len() { g.ends[j] += extra }
+}
+
+priv fn Grid.line(g: Grid, distance: f32, step: f32) -> u64 {
+    let n = g.ends.len()
+    let last = g.start(n, step)
+    if distance >= last { return n + ((distance - last) / step).to_u64() }
+    let low = 0u64
+    while low < n {
+        let middle = (low + n) / 2
+        if g.ends[middle] <= distance { low = middle + 1 } else { n = middle }
+    }
+    low
+}
+
+fn Grid.first_line(g: Grid, distance: f32, step: f32) -> u64 {
+    let i = g.line(std.num.max(0.0, distance), step)
+    if g.start(i, step) < distance { i + 1 } else { i }
+}
+
+priv fn Row.measure(mut row: Row, mut p: pane.Pane<Spot>, view: View, width: f32) needs { pane.Ink } {
+    if row.values.is_empty() || row.measured { return }
+    row.measured = true
+    let name = row.values[0]
+    let font = fluent.classic(12.0)
+    row.width = p.width(name, font)
+    if row.width <= width + if view == .Tiles { 4.0 } else { 0.0 } || !view.icons() && view != .Tiles { return }
+    row.lines = p.lines(name, font, width, if view == .Tiles { 2 } else { 4 }, false)
+    if view.icons() {
+        row.width = 0.0
+        let offset = 0u64
+        for line in row.lines {
+            offset += line.len()
+            let length = p.width(line, font)
+            // The space at a line break is also part of the name's hit area.
+            if offset < name.len() && name.byte(offset) == 32 {
+                length += p.width(" ", font)
+                offset += 1
+            }
+            row.width = std.num.max(row.width, length)
+        }
+        row.width = std.num.min(width, row.width)
+    }
+}
+
+/// The height of the texts beside the picture of a tile
+priv fn Row.depth(row: Row, g: Grid) -> f32 {
+    let h = g.cell() + row.extra(g.line)
+    for f in row.facts {
+        if h > 2.0 * g.cell() { break }
+        h += if f.percent.is_some() { g.line } else { g.cell() }
+    }
+    h
+}
+
+fn Row.extra(row: Row, line: f32) -> f32 { row.lines.len().saturating_sub(1).to_f32() * line }
+
+fn Table.layout(mut t: Table, mut p: pane.Pane<Spot>, at: pane.Rect, page: Folder) -> u64 needs { pane.Ink } {
+    let layout = page.layout
+    let groups = page.groups
+    let count = page.rows.order.len()
+    let v = layout.view
+    let scale = p.scale
+    t.grid.size = t.grid.px(match v {
+        .Small => std.num.min(32.0, layout.size.to_f32())
+        .List => 16.0
+        .Tiles => 48.0
+        .Content => 32.0
+        // Windows has no larger pictures.
+        _ => std.num.min(layout.size.to_f32(), 256.0 / scale)
+    })
+    t.grid.width = t.grid.px(match v {
+        .ExtraLarge | .Large | .Medium => std.num.max(74.0, t.grid.size + std.f32.floor(6.0 * scale + t.grid.size * scale / 27.0) / scale)
+        .Small => 308.0
+        .Tiles => 250.0
+        _ => 0.0
+    })
+    t.grid.label = match v {
+        .ExtraLarge | .Large | .Medium => t.grid.width - 2.0 * t.grid.px(5.0) - 3.0 * t.grid.px(1.0)
+        .Tiles => 191.0
+        _ => 0.0
+    }
+    if v != .Content {
+        let room = if v == .Tiles { 187.0 } else { t.grid.label }
+        for row in mut t.rows { row.measure(mut p, v, room) }
+    }
+    let (tall, pitch) = t.grid.heights(page.search.is_some())
+    t.tall = tall
+    t.pitch = pitch
+    t.body = at
+    t.height = 0.0
+    t.width = 0.0
+    let column = if v == .List && t.left > 0.0 { t.column_index().to_u64() } else { 0u64 }
+    let minimum: f32 = if groups.is_empty() { 66.0 } else { 57.0 }
+    for pass in 0..2u64 {
+        if v == .List {
+            let down = std.num.max(1u64, (std.num.max(0.0, t.body.h - if groups.is_empty() { 5.0 } else { 33.0 }) / t.pitch).to_u64())
+            // Avoid discarding measured columns for a layout that cannot fit without a scrollbar.
+            if pass == 0 && ((count + down - 1) / down).to_f32() * minimum + 4.0 > at.w {
+                t.body.h = std.num.max(0.0, at.h - 17.0)
+                continue
+            }
+            if down != t.grid.down { t.grid.ends.clear() }
+            t.grid.down = down
+            let (n, _) = t.grid.divide(groups, count)
+            for row in t.rows {
+                if row.index >= count { continue }
+                let s = t.grid.section(row.index)
+                let line = s.line + (row.index - s.first) / down
+                t.grid.measure(line, minimum, row.width + minimum)
+            }
+            for k in 0..t.grid.sections.len() {
+                let s = t.grid.sections[k]
+                let last = s.line + s.lines - 1
+                let pad = t.grid.start(last, minimum) - t.grid.start(s.line, minimum)
+                let min = p.width(groups[k].title, LARGE) + 27.0
+                t.grid.measure(last, minimum, min - pad)
+            }
+            t.grid.across = std.num.max(1u64, n)
+            // Page keys can reach beyond the captions returned so far. Anchor by column as widths arrive.
+            let known = t.grid.ends.len()
+            t.grid.step = if known == 0 { minimum } else { std.f32.ceil(t.grid.ends[known - 1] / known.to_f32()) }
+            if column != 0 { t.left = 14.0 + t.grid.start(column, t.grid.step) }
+            if t.grid.start(n, t.grid.step) + 4.0 <= at.w { break }
+            t.width = at.w + 14.0 + t.grid.start(n.saturating_sub(1), t.grid.step)
+            t.body.h = std.num.max(0.0, at.h - 17.0)
+            continue
+        }
+        let room = std.num.max(0.0, t.body.w - 14.0)
+        if v == .Content { t.grid.width = room }
+        let step = t.grid.width + t.grid.px(if v == .Tiles { 4.0 } else { 1.0 })
+        let across = std.num.max(1u64, (room / step).to_u64())
+        if across != t.grid.across { t.grid.ends.clear() }
+        t.grid.across = across
+        t.grid.step = if v.icons() { std.f32.floor(room * scale / across.to_f32()) / scale } else { step }
+        let (lines, gap) = t.grid.divide(groups, count)
+        if v.icons() || v == .Tiles && page.search.is_none() { t.measure_rows(count) }
+        t.height = t.grid.start(lines, t.pitch) + gap + if v == .Tiles { 2.0 } else if v == .Content { 7.0 } else { 5.0 }
+        if t.height <= at.h || pass == 1 { break }
+        t.body.w = std.num.max(0.0, at.w - 17.0)
+    }
+    if v == .List { ((t.body.w / minimum).to_u64() + 3) * t.grid.down }
+    else { ((t.body.h / t.pitch).to_u64() + 3) * t.grid.across }
+}
+
+priv fn Table.measure_rows(mut t: Table, count: u64) {
+    let tiles = t.grid.view == .Tiles
+    let n = t.rows.len()
+    let across = t.grid.across
+    for j in 0..n {
+        let start = t.rows[j].index
+        if start >= count { continue }
+        let s = t.grid.section(start)
+        if s.closed || (start - s.first) % across != 0 { continue }
+        let end = std.num.min(start + across, std.num.min(count, s.end))
+        let h = if tiles { t.grid.size } else { 0.0 }
+        let extra = t.slack
+        for i in start..end {
+            let row = t.rows[(i - s.skip) % n]
+            if tiles { if row.index == i { h = std.num.max(h, row.depth(t.grid)) }; continue }
+            if row.index != i { h = t.grid.size; continue }
+            extra = std.num.max(extra, row.extra(t.grid.line))
+            // A picture smaller than its place stands in it like an icon.
+            if row.image is .Some((width, height)) && std.num.max(width, height) >= t.grid.size { h = std.num.max(h, height) }
+            else { h = t.grid.size }
+        }
+        for i in start..end { if t.rows[(i - s.skip) % n].index == i { t.rows[(i - s.skip) % n].height = h } }
+        t.grid.measure(s.line + (start - s.first) / across, t.pitch, h + t.pitch - t.grid.size + extra)
+    }
+}
+
+fn Table.range(t: Table, area: pane.Rect, count: u64, s: Section = Section {}) -> (u64, u64) {
+    let g = t.grid
+    let list = g.view == .List
+    let step = if list { g.step } else { t.pitch }
+    let n = if list { g.down } else { g.across }
+    let start = if list { area.x - 14.0 } else { area.y - 6.0 - s.indent(g) }
+    let end = start + if list { area.w } else { area.h }
+    let first = g.line(std.num.max(0.0, start - 1.0), step).saturating_sub(s.line) * n
+    let last = (g.line(std.num.max(0.0, end), step) + 1).saturating_sub(s.line) * n
+    let limit = std.num.min(count, s.end)
+    (std.num.min(s.first + first, limit), std.num.min(s.first + last, limit))
+}
+
+fn Table.item(t: Table, i: u64) -> pane.Rect {
+    if t.start is .Some(start) { return start.item(i) }
+    if t.wall is .Some(wall) && i < wall.tiles.len() { return wall.tiles[i] }
+    let g = t.grid
+    let s = g.section(i)
+    let local = i - s.first
+    if g.view == .List {
+        let line = s.line + local / g.down
+        let x = g.start(line, g.step)
+        let pad: f32 = if g.sections.is_empty() { 10.0 } else { 1.0 }
+        return pane.rect(14.0 + x, 6.0 + s.indent(g) + (local % g.down).to_f32() * t.pitch, g.start(line + 1, g.step) - x - pad, t.tall)
+    }
+    let x = 14.0 + (local % g.across).to_f32() * g.step
+    let y = 6.0 + s.indent(g) + g.start(s.line + local / g.across, t.pitch)
+    let h = t.tall
+    if (g.view.icons() || g.view == .Tiles) && !t.rows.is_empty() {
+        let row = t.rows[(i - s.skip) % t.rows.len()]
+        if row.index == i {
+            if row.height > 0.0 { h += row.height - g.size }
+            if g.view.icons() { h += std.num.max(t.slack, row.extra(g.line)) }
+        }
+    }
+    pane.rect(x, y, if g.view == .Details { t.width - 28.0 } else { g.width }, h)
+}
+
+fn Table.column(t: Table, by: f32, from: Option<f32> = .None) -> f32 {
+    let origin = from ?? t.left
+    if by == 0.0 { return origin }
+    let g = t.grid
+    let i = g.line(std.num.max(0.0, origin - 14.0), g.step).to_f32() + by
+    if i < 1.0 { return 0.0 }
+    std.num.min(std.num.max(0.0, t.width - t.body.w), g.start(i.to_u64(), g.step) + 14.0)
+}
+
+fn Table.column_index(t: Table) -> f32 { t.grid.line(std.num.max(0.0, t.left - 14.0), t.grid.step).to_f32() }
+
+/// Keep the column when paging vertically and the row when paging across List.
+fn Table.grid_step(t: Table, i: u64, last: u64, scroll: f32, down: bool) -> u64 {
+    let g = t.grid
+    let list = g.view == .List
+    let n = if list { g.down } else { g.across }
+    let line = i / n
+    let limit = last / n
+    if down && line == limit { return last }
+    if !down && line == 0 { return 0 }
+    let offset = if list { t.left - 14.0 } else { scroll - 6.0 }
+    let pitch = if list { g.step } else { t.pitch }
+    let span = if list { t.body.w + 10.0 } else { t.body.h - if g.view == .Content { 1.0 } else { 0.0 } }
+    let edge = if down { g.line(std.num.max(0.0, offset + span), pitch).saturating_sub(1) } else { g.first_line(offset, pitch) }
+    if down && edge <= line || !down && edge >= line {
+        if list {
+            if down { edge = std.num.max(line + 1, g.line(g.start(line, pitch) + span, pitch).saturating_sub(1)) }
+            else { edge = std.num.min(line - 1, g.first_line(g.start(line + 1, pitch) - span, pitch)) }
+        } else {
+            let rows = t.body.h / pitch
+            let step = std.num.max(1u64, (if g.view == .Small { rows } else { std.f32.round(rows) }).to_u64().saturating_sub(1))
+            edge = if down { line + step } else { line.saturating_sub(step) }
+        }
+    }
+    std.num.min(last, std.num.min(edge, limit) * n + i % n)
+}
+
+/// Wheel down aligns the last visible row with the bottom. Wheel up aligns the first with the top.
+fn Table.advance(t: Table, offset: f32, lines: f32) -> f32 {
+    let g = t.grid
+    let n = if std.f32.abs(lines) * t.pitch > t.body.h { 1u64 } else { std.f32.ceil(std.f32.abs(lines)).to_u64() }
+    if lines > 0.0 {
+        let bottom = t.body.h - 6.0 - if g.view == .Content { 1.0 } else { 0.0 }
+        let i = g.line(std.num.max(0.0, offset + bottom), t.pitch)
+        return t.clamp(g.start(i + n, t.pitch) - bottom)
+    }
+    let top = g.first_line(offset - 6.0, t.pitch)
+    if top <= n { 0.0 } else { t.clamp(g.start(top - n, t.pitch) + 6.0) }
+}
+
+fn Row.picture(row: Row, mut p: pane.Pane<Spot>, x: f32, y: f32, size: f32, fit: bool = false) {
+    let .Some((w, h)) = row.image else { return }
+    let drop = if fit { row.height - h } else { std.f32.floor((size - h) / 2.0) }
+    p.image(row.ticket.to_u32(), pane.rect(x + std.f32.floor((size - w) / 2.0), y + drop, w, h), if row.faint { 128 } else { 255 })
+}
+
+priv fn Row.line(row: Row, mut p: pane.Pane<Spot>, line: str, t: fluent.Theme, mut offset: u64, at: pane.Rect, font: pane.Font) needs { pane.Ink } {
+    if !row.hits.spans.is_empty() {
+        let name = row.values[0]
+        if (try name[offset..name.len()].find(line)) is .Ok(gap) {
+            let from = offset + gap
+            offset = from + line.len()
+            row.hits.label(mut p, 0, line, font, t.ink(), at, .Left, from)
+            return
+        }
+    }
+    p.text(line, font, t.ink(), at)
+}
+
+/// The same name rectangle receives a delayed click and identifies the editable property.
+priv fn Row.caption(row: Row, mut p: pane.Pane<Spot>, page: Folder, parent: u64) {
+    if !p.reading || row.values.is_empty() { return }
+    let i = page.layout.column("System.ItemNameDisplay") ?? { return }
+    if i < page.columns.len() {
+        row.property(mut p, parent, row.label, 0, page.columns[i].name, page.columns[i].title, row.values[0], page.layout.view == .Content)
+    }
+}
+
+fn Row.tile(mut row: Row, mut p: pane.Pane<Spot>, t: fluent.Theme, g: Grid, at: pane.Rect, second: u32, editing: bool, font: pane.Font, page: Folder, parent: u64) needs { pane.Ink } {
+    let x = at.x
+    let y = at.y
+    let offset = 0u64
+    let name = if editing || row.values.is_empty() { "" } else { row.values[0] }
+    let cell = g.cell()
+    if g.view.icons() {
+        row.picture(mut p, x + std.f32.floor((at.w - g.size) / 2.0), y + 2.0, g.size, true)
+        if editing { return }
+        let top = y + row.height + 2.0
+        let w = row.width + 4.0
+        row.label = pane.rect(x + std.f32.ceil((at.w - w) / 2.0), top, w, cell + row.extra(g.line))
+        row.caption(mut p, page, parent)
+        if row.lines.is_empty() { row.hits.label(mut p, 0, name, font, t.ink(), pane.rect(x, top, at.w, cell), .Middle) }
+        for line in row.lines {
+            let room = row.width * p.scale
+            let run = p.letters.run(line, font, room.to_i32())
+            let gap = std.f32.floor((room - p.letters.runs[run.to_u64()].w) / 2.0) / p.scale
+            row.line(mut p, line, t, mut offset, pane.rect(row.label.x + 2.0 + gap, top, row.width - gap, cell), font)
+            top += g.line
+        }
+    } else if g.view == .Small || g.view == .List {
+        let top = y + (at.h - cell) / 2.0
+        row.picture(mut p, x + 32.0, y + (at.h - g.size) / 2.0, g.size)
+        let room = at.w - g.size - if g.view == .Small { 43.0 } else { 36.0 }
+        let w = std.num.min(room, std.num.max(row.width, if g.view == .Small { 198.0 } else { 0.0 }))
+        row.label = pane.rect(x + 32.0 + g.size, y + g.px(5.0), w + 4.0, at.h - 2.0 * g.px(5.0))
+        row.caption(mut p, page, parent)
+        row.hits.label(mut p, 0, name, font, t.ink(), pane.rect(x + 34.0 + g.size, top, room, cell))
+    } else if g.view == .Tiles {
+        row.picture(mut p, x + 4.0, y + (at.h - g.size) / 2.0, g.size)
+        if editing { return }
+        let top = y + if row.facts.len() > 1 || !row.lines.is_empty() && !row.facts.is_empty() { 2.0 } else { at.h / 2.0 - cell }
+        row.label = pane.rect(x + 55.0, top, g.label, cell + row.extra(g.line))
+        row.caption(mut p, page, parent)
+        if row.lines.is_empty() {
+            row.hits.label(mut p, 0, name, font, t.ink(), pane.rect(x + 57.0, top, 187.0, cell))
+            top += cell
+        } else {
+            for line in row.lines {
+                row.line(mut p, line, t, mut offset, pane.rect(x + 57.0, top, 187.0, cell), font)
+                top += g.line
+            }
+            top += g.px(1.0)
+        }
+        top = std.num.max(top, y + at.h - 2.0 * cell - 2.0)
+        for i in 0..row.facts.len() {
+            let f = row.facts[i]
+            if top > y + at.h - cell - 2.0 { break }
+            row.fact(mut p, parent, i, pane.rect(x + 57.0, top, 187.0, cell), second, second, font, true)
+            top += if f.percent.is_some() { g.line } else { cell }
+        }
+    } else {
+        row.picture(mut p, x + 34.0, y + g.px(7.0), g.size)
+        row.content(mut p, t, g, at, second, font, page, parent, editing)
+    }
+}
+
+priv fn Row.fact(row: Row, mut p: pane.Pane<Spot>, parent: u64, i: u64, at: pane.Rect, text: u32, label: u32, font: pane.Font, tile: bool) needs { pane.Ink } {
+    let f = row.facts[i]
+    if f.percent is .Some(percent) {
+        let bar = pane.rect(at.x - 1.0, at.y + 1.0, at.w + 2.0, 13.0)
+        p.fill(bar, 0xFFE6E6E6)
+        p.ring(bar, 0.0, 0xFFBCBCBC)
+        let used = std.f32.ceil(bar.w * percent.to_f32() / 100.0)
+        p.fill(pane.rect(bar.x, bar.y + 1.0, used, bar.h - 2.0), if percent >= 90 { 0xFFCA0000 } else { 0xFF0070CB })
+        return
+    }
+    if f.value == "" { return }
+    let pad = 0.0f32
+    if f.label != "" {
+        pad = p.width(f.label, font) + if p.width(f.label, font) < 24.0 { 5.0 } else { 4.0 }
+        if pad + 16.0 > at.w { return }
+        p.text(f.label, font, label, at)
+    }
+    let box = pane.Rect { x: at.x + pad, w: at.w - pad, ..at }
+    if p.reading {
+        let w = if tile { box.w } else { std.num.min(box.w, std.f32.ceil(p.width(f.value, font))) }
+        let bounds = pane.rect(box.x - 2.0, box.y, w + 4.0, box.h)
+        row.property(mut p, parent, bounds, i + 1, f.key, f.title, f.value)
+    }
+    row.hits.label(mut p, i + 1, f.value, font, text, box)
+}
+
+priv fn content_column(width: f32) -> f32 {
+    let split = width * 3.0 / 5.0
+    let x = if width > 700.0 { std.f32.ceil(split) } else { std.f32.floor(split) }
+    std.num.min(673.0, std.num.max(width - 297.0, x + 31.0))
+}
+
+/// Where the properties are, and where the name has to end.
+priv fn Row.content_cells(row: Row, mut p: pane.Pane<Spot>, g: Grid, at: pane.Rect, font: pane.Font) -> ([pane.Rect; 5], f32) needs { pane.Ink } {
+    let right = content_column(at.w)
+    let middle = 373.0f32
+    let end = at.w + 3.0
+    let cells = [pane.rect(0.0, 0.0, 0.0, 0.0); 5]
+    for i in 0..row.facts.len() {
+        let f = row.facts[i]
+        if f.value == "" && f.percent.is_none() { continue }
+        let x = if i == 0 { 73.0 } else if i <= 2 { middle } else { right }
+        let w = if i == 0 { std.num.min(middle, right) - x - 12.0 } else if i <= 2 { right - x - 12.0 } else { at.w - x - 11.0 }
+        let top = i % 2 == 1
+        let shorten = f.label == "" && (i == 0 || row.hits.since != 0 && i <= 2)
+        if w < 1.0 || !shorten && p.width(f.label, font) + p.width(f.value, font) + 4.0 > w { continue }
+        if top { end = std.num.min(x, end) }
+        cells[i] = pane.rect(at.x + x, at.y + g.second() - if top { g.cell() + g.px(1.0) } else { 0.0 }, w, g.cell())
+    }
+    (cells, end)
+}
+
+/// Whether the pointer is over the picture or a text, not beside them.
+fn Row.over_content(row: Row, mut p: pane.Pane<Spot>, g: Grid) -> bool needs { pane.Ink } {
+    let at = pane.rect(row.label.x - 66.0, row.label.y - g.px(5.0), g.width, g.heights().0)
+    let font = fluent.classic(12.0)
+    if p.is_over(pane.rect(at.x + 34.0, at.y + 7.0, 32.0, 32.0)) { return true }
+    if !row.values.is_empty() && p.is_over(pane.Rect { w: std.num.min(row.label.w, p.width(row.values[0], LARGE) + 14.0), ..row.label }) { return true }
+    let (cells, _) = row.content_cells(mut p, g, at, font)
+    for i in 0..row.facts.len() {
+        let f = row.facts[i]
+        if cells[i].w > 0.0 && p.is_over(pane.Rect { w: std.num.min(cells[i].w, p.width("${f.label} ${f.value}", font)), ..cells[i] }) { return true }
+    }
+    false
+}
+
+priv fn Row.content(mut row: Row, mut p: pane.Pane<Spot>, t: fluent.Theme, g: Grid, at: pane.Rect, second: u32, font: pane.Font, page: Folder, parent: u64, editing: bool) needs { pane.Ink } {
+    let (cells, end) = row.content_cells(mut p, g, at, font)
+    row.label = pane.rect(at.x + 66.0, at.y + g.px(5.0), end - 73.0, g.second() - g.px(5.0))
+    row.caption(mut p, page, parent)
+    if !editing && !row.values.is_empty() {
+        row.hits.label(mut p, 0, row.values[0], LARGE, t.ink(), pane.Rect { x: at.x + 73.0, w: end - 88.0, ..row.label })
+    }
+    for i in 0..row.facts.len() {
+        if cells[i].w > 0.0 { row.fact(mut p, parent, i, cells[i], t.ink(), second, font, false) }
+    }
+}

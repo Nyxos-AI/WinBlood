@@ -1,0 +1,233 @@
+/// Paths in the address bar are relative to the tab, never to the process.
+namespace explorer
+
+shareable extern service Address {
+    fn key_name(scan: i32, @ptr mut out: [u16], n: i32) -> i32 = "GetKeyNameTextW";
+    fn expand(@ptr input: [u16], @ptr mut out: [u16], n: u32) -> u32 = "ExpandEnvironmentStringsW";
+    fn join(@ptr mut out: [u16], n: u64, @ptr base: [u16], @ptr name: [u16], flags: u32) -> u32 = "PathCchCombineEx";
+    fn compare(@ptr a: [u16], n: i32, @ptr b: [u16], m: i32, ignore_case: i32) -> i32 = "CompareStringOrdinal";
+    @indirect fn options(f: u64, list: u64, flags: u32) -> u32;
+    @indirect fn set(f: u64, list: u64, @ptr path: [u16]) -> u32;
+    @indirect fn reset(f: u64, words: u64) -> u32;
+}
+
+fn Item.crumbs(item: Item) -> Vec<Item> needs { Shell, win.Sys } {
+    let parts = [item.clone()]
+    while parts[parts.len() - 1].parent() is .Some(parent) {
+        if parent.id.len() == 2 { break }
+        parts.push(parent)
+    }
+    parts.reverse()
+    parts
+}
+
+priv fn expand(text: str) -> str needs { Address } fails { Problem } {
+    if !text.contains("%") { return text.clone() }
+    let out: Vec<u16> = Vec.filled(32768, 0u16)
+    let n = Address.expand(win.wide(text), mut out, 32768)
+    if n == 0 || n > 32768 { fail Problem { code: 206 } }
+    win.narrow(out)
+}
+
+priv fn absolute(base: str, name: str) -> str needs { Address } fails { Problem } {
+    if name.starts_with("\\\\") || name.len() >= 3 && name.byte(1) == ':' && name.byte(2) == '\\' { return name.clone() }
+    if name.len() == 2 && name.byte(1) == ':' { return "$name\\" }
+    if base == "" { fail Problem { code: 3 } }
+    if name == "" { return base.clone() }
+    let out: Vec<u16> = Vec.filled(32768, 0u16)
+    check(Address.join(mut out, 32768, win.wide(base), win.wide(name), 1))?
+    win.narrow(out)
+}
+
+fn unquote(typed: str) -> str {
+    let input = typed.trim()
+    if input.len() >= 2 && input.starts_with("\"") && input.ends_with("\"") { input[1..input.len() - 1].clone() } else { input.clone() }
+}
+
+/// The name of a program and what follows it.
+priv fn command(typed: str) -> (str, str) {
+    let text = typed.trim()
+    let (from, stop) = if text.starts_with("\"") { (1u64, "\"") } else { (0u64, " ") }
+    let end = from + (text[from..text.len()].find(stop) ?? { text.len() - from })
+    (text[from..end].clone(), text[std.num.min(end + 1, text.len())..text.len()].trim().clone())
+}
+
+/// Starts a program by its name, like "cmd" or "notepad notes.txt", in this folder. A server that wasn't found would only be waited for again.
+/// What is no program either is a page or words to search the web for. An address the shell `knows` opens in the background, as its app may take seconds.
+fn Item.run(folder: Item, typed: str, knows: bool = false) -> bool needs { Address, Shell, win.Sys } {
+    let text = expand(typed) ?? { return false }
+    let (program, rest) = command(text)
+    if program == "" || program.starts_with("\\\\") { return false }
+    let (file, arguments, here) = (win.wide(program), win.wide(rest), win.wide(folder.path()))
+    defer { win.keep(file); win.keep(arguments); win.keep(here) }
+    // SEE_MASK_ASYNCOK, SEE_MASK_FLAG_NO_UI.
+    let how: u64 = if knows { 0x100000 } else { 0x400 }
+    let info: [u64; 14] = [112 | how << 32, 0, 0, win.Sys.address(file, 0, 0), win.Sys.address(arguments, 0, 0), if here.len() > 1 { win.Sys.address(here, 0, 0) } else { 0 }, 1, 0, 0, 0, 0, 0, 0, 0]
+    if win.Sys.execute_item(mut info) != 0 { return true }
+    let page = web(text.trim()) ?? { return false }
+    win.try_launch(page)
+}
+
+priv fn web(text: str) -> Option<str> needs { win.Sys } {
+    if text.contains(":") { return .None }
+    if !text.contains(" ") { return .Some("http://${text.replace("\\", "/")}") }
+    let scopes = "SOFTWARE\\Microsoft\\Internet Explorer\\SearchScopes"
+    let search = win.registry_text("$scopes\\${win.registry_text(scopes, "DefaultScope")}", "URL")
+    if !search.contains("{searchTerms}") { return .None }
+    .Some(search.replace("{searchTerms}", win.query_value(text)))
+}
+
+fn search_uri(text: str) -> bool { text.lower().starts_with("search-ms:") }
+
+/// A search URL ordinarily parses as a link that launches another window.
+/// STR_PARSE_PREFER_FOLDER_BROWSING asks the shell for the search folder itself.
+fn Item.browse(text: str) -> Item needs { Shell, win.Sys, win.Ordinals } fails { Problem } {
+    if !search_uri(text) { return Item.parse(text)? }
+    let context = 0u64
+    check(Shell.context(0, mut context))?
+    defer release(context)
+    let key = win.wide("Parse Prefer Folder Browsing")
+    check(Shell.register(method(context, 9), context, key, context))?
+    // The marker is the bind context itself. Remove its self-reference before release.
+    defer { let _ = Shell.revoke(method(context, 12), context, key) }
+    Item.parse(text, context)?
+}
+
+fn Item.resolve(folder: Item, typed: str) -> Item needs { Address, Shell, win.Sys, win.Ordinals } fails { Problem } {
+    let unquoted = unquote(typed)
+    if unquoted == "" || unquoted.contains("\0") { fail Problem { code: 123 } }
+    if search_uri(unquoted) { return Item.browse(unquoted)? }
+    let name = expand(unquoted)?.replace("/", "\\")
+    if name == "." { return folder.clone() }
+    if name == ".." { return folder.parent() ?? folder.clone() }
+    if name.starts_with("::") || name.contains(":") && !(name.len() >= 2 && name.byte(1) == ':') { return Item.parse(name)? }
+    let candidate = try folder.child(name)
+    if candidate.is_ok() || name.contains(":") || name.starts_with("\\") { return candidate? }
+    // Localized shell names such as This PC can be typed like ordinary folders.
+    let first = name.find("\\") ?? name.len()
+    let prefix = std.utf16.utf8_to_utf16(name[0..first])
+    let desktop = Item.parse("shell:Desktop")?
+    for entry in desktop.children(Options {}, .Folders)? {
+        let title = std.utf16.utf8_to_utf16(entry.name())
+        if title.len() != prefix.len() || !matches(title, prefix) { continue }
+        if first + 1 >= name.len() { return entry.clone() }
+        return entry.child(name[first + 1..name.len()])?
+    }
+    candidate?
+}
+
+priv fn Item.child(folder: Item, name: str) -> Item needs { Address, Shell, win.Sys, win.Ordinals } fails { Problem } {
+    if (try absolute(folder.path(), name)) is .Ok(path) { return Item.place(path)? }
+    folder.below(name)?
+}
+
+/// Windows reaches the folders of the profile in three ways once their path is typed.
+priv fn Item.place(path: str) -> Item needs { Address, Shell, win.Sys, win.Ordinals } fails { Problem } {
+    for name in ["My Pictures", "Personal", "My Music"] {
+        let .Ok(known) = try Item.parse("shell:$name") else { continue }
+        let rest = beneath(path, known.path()) ?? { continue }
+        return if rest == "" { known } else { known.below(rest)? }
+    }
+    let rest = beneath(path, win.known_folder([0x47600E225E6C858F, 0x7371B61733EAFE9A])) ?? ""
+    match rest[0..rest.find("\\") ?? rest.len()].lower() {
+        "appdata" | "contacts" | "saved games" | "searches" => Item.at(path)?
+        "desktop" | "downloads" | "videos" => Item.parse("shell:UsersFilesFolder")?.below(rest)?
+        _ => Item.parse(path)?
+    }
+}
+
+/// The part of a path below `root`, empty for the root itself.
+priv fn beneath(path: str, root: str) -> Option<str> needs { Address } {
+    let (text, start) = (std.utf16.utf8_to_utf16(path), std.utf16.utf8_to_utf16(root))
+    if start.is_empty() || !matches(text, start) { return .None }
+    let rest = win.narrow(text[start.len()..text.len()])
+    if rest == "" { return .Some("") }
+    if !rest.starts_with("\\") { return .None }
+    let end = if rest.ends_with("\\") { rest.len() - 1 } else { rest.len() }
+    .Some(if end > 1 { rest[1..end].clone() } else { "" })
+}
+
+fn Item.on_drive(item: Item) -> bool { item.id.len() > 22 && std.slice.eq(item.id.items.slice(4, 8), [0xE0u8, 0x4F, 0xD0, 0x20]) }
+
+fn Item.at(path: str) -> Item needs { Shell, win.Sys, win.Ordinals } fails { Problem } {
+    if path.len() < 3 || path.byte(1) != ':' || path.byte(0) == ':' { return Item.browse(path)? }
+    Item.parse(THIS_PC)?.below(path)?
+}
+
+fn Item.below(folder: Item, name: str) -> Item needs { Shell, win.Sys, win.Ordinals } fails { Problem } {
+    let base = folder.folder()?
+    defer release(base)
+    folder.inside(base, name)?
+}
+
+/// `base` is the open folder.
+fn Item.inside(folder: Item, base: u64, name: str, context: u64 = 0) -> Item needs { Shell, win.Sys } fails { Problem } {
+    let child: u64 = 0
+    check(Shell.parse_name(method(base, 3), base, 0, context, win.wide(name), 0, mut child, 0))?
+    if child == 0 { fail Problem { code: 2 } }
+    defer win.Sys.task_free(child)
+    Item.take(Shell.combine(folder.id, child))?
+}
+
+fn matches(text: [u16], prefix: [u16]) -> bool needs { Address } {
+    let n = prefix.len.to_i32()
+    prefix.len == 0 || text.len >= prefix.len && Address.compare(text, n, prefix, n, 1) == 2
+}
+
+/// Ask the file system to seek to the prefix. Some matches are only on an 8.3 alias.
+priv fn files(mut out: Vec<str>, root: str, lead: str, tail: str, o: Options, limit: u64) -> bool needs { Address, Files, win.Sys } {
+    let found: [u16; 296] = [0; 296]
+    let path = if root.ends_with("\\") { root.clone() } else { "$root\\" }
+    let h = win.Sys.find_first(win.wide("$path$tail*"), mut found)
+    if h == std.u64.MAX { return win.Sys.last_error() == 2 }
+    defer { let _ = win.Sys.find_close(h) }
+    let prefix = std.utf16.utf8_to_utf16(tail)
+    while true {
+        let name = found[22..282]
+        if o.shows(found[0].to_u32()) && matches(name, prefix) {
+            let text = win.narrow(name)
+            if text != "" && text != "." && text != ".." { out.push("$lead$text") }
+        }
+        if out.len() == limit || win.Sys.find_next(h, mut found) == 0 { break }
+    }
+    true
+}
+
+/// IACList2 supplies drives, Desktop and folders inside the shell namespace.
+fn Item.suggest(folder: Item, text: str, o: Options, limit: u64) -> Vec<str> needs { Address, Files, Shell, win.Sys, win.Ordinals } fails { Problem } {
+    if limit == 0 || text == "" || text.contains("\0") || text.contains("*") || text.contains("?") { return [] }
+    let input = text.replace("/", "\\")
+    let lead = win.folder_of(input)
+    let at = lead.len()
+    let out: Vec<str> = []
+    let local = false
+    if (try absolute(folder.path(), expand(lead)?)) is .Ok(path) {
+        local = files(mut out, path, lead, input[at..input.len()], o, limit)
+        if out.len() == limit || local && at > 0 { return out }
+    }
+    let clsid: [u64; 2] = [0x11D0A18603C036F1, 0x83435B00AA004A82]
+    let iid: [u64; 2] = [0x11D25186470141A0, 0x4C467B976000B6BB]
+    let list: u64 = 0
+    check(Shell.create(clsid, 0, 1, iid, mut list))?
+    defer release(list)
+    let options: u32 = if at > 0 { 0 } else if local { 6 } else { 7 }
+    check(Address.options(method(list, 4), list, options))?
+    if !local {
+        let base = query(list, [0x11D1927691956D21, 0xD45BDF9760001A92])?
+        defer release(base)
+        check(Address.set(method(base, 4), base, win.wide(folder.parsing_name())))?
+    }
+    let words = query(list, [0x00000101, 0x46000000000000C0])?
+    defer release(words)
+    check(Address.reset(method(words, 5), words))?
+    if at > 0 { check(Address.set(method(list, 3), list, win.wide(lead)))? }
+    let prefix = std.utf16.utf8_to_utf16(input)
+    let next = method(words, 3)
+    while out.len() < limit {
+        let raw: u64 = 0
+        if Shell.next(next, words, 1, mut raw, 0) != 0 { break }
+        let word = shell_string(raw)
+        if matches(std.utf16.utf8_to_utf16(word), prefix) && !out.contains(word) { out.push(word) }
+    }
+    out
+}

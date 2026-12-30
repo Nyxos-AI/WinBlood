@@ -1,0 +1,209 @@
+/// A shell item can be a file, an entry in an archive, or have no path at all.
+/// Keep its absolute ID list. The COM objects stay in the apartment that made them.
+namespace explorer
+
+shareable extern service Shell {
+    fn cabinet(@ptr mut state: [u32], bytes: i32) -> i32 = "ReadCabinetState";
+    fn create(@ptr clsid: [u64], outer: u64, context: u32, @ptr iid: [u64], mut object: u64) -> u32 = "CoCreateInstance";
+    fn open(@ptr id: [u8], @ptr iid: [u64], mut object: u64) -> u32 = "SHCreateItemFromIDList";
+    fn manage(library: u64, owner: u64, @ptr title: [u16], @ptr instruction: [u16], options: u32) -> u32 = "SHShowManageLibraryUI";
+    fn context(reserved: u32, mut out: u64) -> u32 = "CreateBindCtx";
+    @indirect fn register(f: u64, context: u64, @ptr key: [u16], value: u64) -> u32;
+    fn source(found: u64) -> u64 = "listing_source";
+    @c_symbol("listing_ignore") fn ignore() -> std.ffi.CFn<fn(u64, u64) -> u32>;
+    @c_symbol("listing_found") fn found() -> std.ffi.CFn<fn(u64, std.ffi.MutPtr<[u16; 296]>) -> u32>;
+    @indirect fn revoke(f: u64, context: u64, @ptr key: [u16]) -> u32;
+    fn parse(@ptr name: [u16], context: u64, mut id: u64, mask: u32, attributes: u64) -> u32 = "SHParseDisplayName";
+    @indirect fn parse_name(f: u64, folder: u64, owner: u64, context: u64, @ptr name: [u16], eaten: u64, mut id: u64, attributes: u64) -> u32;
+    fn name(@ptr id: [u8], kind: u32, mut text: u64) -> u32 = "SHGetNameFromIDList";
+    fn bind(parent: u64, @ptr id: [u8], context: u64, @ptr iid: [u64], mut folder: u64) -> u32 = "SHBindToObject";
+    fn combine(@ptr parent: [u8], child: u64) -> u64 = "ILCombine";
+    fn last(@ptr id: [u8]) -> u64 = "ILFindLastID";
+    fn remove_last(@ptr mut id: [u8]) -> i32 = "ILRemoveLastID";
+    fn equal(@ptr a: [u8], @ptr b: [u8]) -> i32 = "ILIsEqual";
+    fn below(@ptr folder: [u8], @ptr id: [u8]) -> u64 = "ILFindChild";
+    fn holds(@ptr folder: [u8], @ptr id: [u8], directly: i32) -> i32 = "ILIsParent";
+    fn read(@ptr mut out: [u8], source: u64, bytes: u64) -> u64 = "memmove";
+    fn address(@ptr data: [u8], source: u64, bytes: u64) -> u64 = "memmove";
+
+    @indirect fn query(f: u64, object: u64, @ptr iid: [u64], mut out: u64) -> u32;
+    @indirect fn attributes(f: u64, item: u64, mask: u32, mut attributes: u32) -> u32;
+    @indirect fn class(f: u64, object: u64, @ptr mut id: [u64]) -> u32;
+    @indirect fn compare(f: u64, folder: u64, column: u64, left: u64, right: u64) -> u32;
+    @indirect fn enumerate(f: u64, folder: u64, owner: u64, flags: u32, mut list: u64) -> u32;
+    @indirect fn next(f: u64, list: u64, count: u32, mut child: u64, fetched: u64) -> u32;
+}
+
+fn check(hr: u32) fails { Problem } {
+    if hr >= 0x80000000 { fail Problem { code: if hr >> 16 == 0x8007 { hr & 65535 } else { hr } } }
+}
+
+fn method(object: u64, index: u64) -> u64 needs { win.Sys } {
+    win.Object { at: object }.method(index)
+}
+
+fn query(object: u64, iid: [u64; 2]) -> u64 needs { Shell, win.Sys } fails { Problem } {
+    let out: u64 = 0
+    check(Shell.query(method(object, 0), object, iid, mut out))?
+    out
+}
+
+fn release(object: u64) needs { win.Sys, win.Ordinals } {
+    win.Object { at: object }.release()
+}
+
+fn shell_string(text: u64) -> str needs { win.Sys } {
+    defer win.Sys.task_free(text)
+    win.text_at(text)
+}
+
+@derive(bind.Pack)
+struct Item { id: Vec<u8> }
+
+fn Item.take(id: u64) -> Item needs { Shell, win.Sys } fails { Problem } {
+    if id == 0 { fail Problem { code: 8 } }
+    defer win.Sys.task_free(id)
+    Item.from_id(id)
+}
+
+/// The item after itself or a folder around it got another name.
+fn Item.moved(item: Item, before: Item, after: Item) -> Option<Item> needs { Shell, win.Sys } {
+    let rest = Shell.below(before.id, item.id)
+    if rest == 0 { return .None }
+    (try Item.take(Shell.combine(after.id, rest))).ok()
+}
+
+fn Item.from_id(id: u64) -> Item needs { Shell, win.Sys } {
+    let n = win.Sys.id_size(id).to_u64()
+    let bytes: Vec<u8> = Vec.filled(n, 0u8)
+    let _ = Shell.read(mut bytes, id, n)
+    Item { id: bytes }
+}
+
+fn Item.parse(text: str, context: u64 = 0) -> Item needs { Shell, win.Sys } fails { Problem } {
+    if text == "" || text.contains("\0") { fail Problem { code: 123 } }
+    let id: u64 = 0
+    check(Shell.parse(win.wide(text), context, mut id, 0, 0))?
+    Item.take(id)?
+}
+
+fn Item.name(item: Item, kind: u32 = 0) -> str needs { Shell, win.Sys } {
+    let text: u64 = 0
+    if Shell.name(item.id, kind, mut text) == 0 { shell_string(text) } else { "" }
+}
+
+fn Item.path(item: Item) -> str needs { Shell, win.Sys } { item.name(0x80058000) }
+fn Item.parsing_name(item: Item) -> str needs { Shell, win.Sys } { item.name(0x80028000) }
+
+/// A local shortcut can still fetch an online file when the shell draws its icon.
+enum Storage { Local, Placeholder(str), CloudLink(str) }
+
+fn Item.storage(item: Item) -> Storage needs { Shell, win.Sys, win.Ordinals } {
+    let path = item.path()
+    if path == "" { path = item.parsing_name() }
+    if path == "" || path.starts_with("::") { return .Local }
+    let attributes = win.Sys.attributes(win.wide(path))
+    if win.in_cloud(attributes) { return .Placeholder(move path) }
+    if win.cloud_target(path, attributes) is .Some(target) { return .CloudLink(move target) }
+    .Local
+}
+
+fn Item.same(item: Item, other: Item) -> bool needs { Shell } {
+    item.id == other.id || Shell.equal(item.id, other.id) != 0
+}
+
+fn Item.parent(item: Item) -> Option<Item> needs { Shell, win.Sys } {
+    let id = item.id.clone()
+    if Shell.remove_last(mut id) == 0 { return .None }
+    let n = win.Sys.id_size(Shell.address(id, 0, 0))
+    id.truncate(n.to_u64())
+    .Some(Item { id })
+}
+
+fn Item.folder(item: Item, iid: [u64; 2] = [0x000214E6, 0x46000000000000C0]) -> u64 needs { Shell } fails { Problem } {
+    let out: u64 = 0
+    check(Shell.bind(0, item.id, 0, iid, mut out))?
+    out
+}
+
+/// The class behind a folder. A folder on the drive can have another one than the file system's.
+fn Item.class(item: Item) -> [u64; 2] needs { Shell, win.Sys, win.Ordinals } fails { Problem } {
+    let object = item.folder([0x10C, 0x46000000000000C0])?
+    defer release(object)
+    let id: [u64; 2] = [0; 2]
+    check(Shell.class(method(object, 3), object, mut id))?
+    id
+}
+
+@derive(Copy)
+enum Children { All, Folders, Navigation }
+
+fn Item.children(item: Item, o: Options, which: Children = .All) -> Vec<Item> needs { Shell, win.Sys, win.Ordinals } fails { Problem } {
+    let items: Vec<Item> = []
+    item.each_child(o, which) { move child => items.push(move child); true }?
+    items
+}
+
+const BIN: str = "::{645FF040-5081-101B-9F08-00AA002F954E}"
+
+/// A deleted file is still one on the drive, but isn't used as such.
+fn Item.deleted(item: Item) -> bool needs { Shell, win.Sys } { item.parent() is .Some(up) && up.parsing_name() == BIN }
+
+/// Goes on for as long as `found` answers with true. On the network a child can take seconds to come.
+fn Item.each_child(item: Item, o: Options, which: Children, found: (move Item) -> bool) needs { Shell, win.Sys, win.Ordinals } fails { Problem } {
+    let folder = item.folder()?
+    defer release(folder)
+    let flags: u32 = match which { .All => 0x60, .Folders => 0x20, .Navigation => 0x1020 }
+    if o.hidden { flags |= 0x80 }
+    if o.hidden && o.protected { flags |= 0x10000 }
+    let list: u64 = 0
+    check(Shell.enumerate(method(folder, 4), folder, 0, flags, mut list))?
+    if list == 0 { return }
+    defer release(list)
+    let next = method(list, 3)
+    while true {
+        let child: u64 = 0
+        let hr = Shell.next(next, list, 1, mut child, 0)
+        check(hr)?
+        if hr == 1 || child == 0 { break }
+        let id = Shell.combine(item.id, child)
+        win.Sys.task_free(child)
+        if !found(Item.take(id)?) { break }
+    }
+}
+
+/// Lets the shell tell what keeps a folder shut, and ask for rights or a password.
+fn Item.admits(item: Item, hwnd: u64) -> bool needs { Shell, win.Sys, win.Ordinals } fails { Problem } {
+    let folder = item.folder()?
+    defer release(folder)
+    let list: u64 = 0
+    let open = Shell.enumerate(method(folder, 4), folder, hwnd, 0x60, mut list) == 0
+    if list != 0 { release(list) }
+    open
+}
+
+/// Lets the shell ask for the password of a share, or tell what is wrong with the network.
+fn Item.reach(path: str, hwnd: u64) -> Item needs { Shell, win.Sys, win.Ordinals } fails { Problem } {
+    let found: Vec<u16> = Vec.filled(296, 0u16)
+    found[0] = 0x10
+    defer win.keep(found)
+    let context = bind_found(found)?
+    defer release(context)
+    if !Item.parse(path, context)?.admits(hwnd)? { fail Problem { code: 1223 } }
+    Item.parse(path)?
+}
+
+/// IShellItem unless a different interface is requested.
+fn Item.open(item: Item, iid: [u64; 2] = [0x42EEE71843826D1E, 0xFE7BC361E2A155BC]) -> u64 needs { Shell } fails { Problem } {
+    let out: u64 = 0
+    check(Shell.open(item.id, iid, mut out))?
+    out
+}
+
+fn Item.attributes(item: Item, mask: u32) -> u32 needs { Shell, win.Sys, win.Ordinals } fails { Problem } {
+    let object = item.open()?
+    defer release(object)
+    let out: u32 = 0
+    check(Shell.attributes(method(object, 6), object, mask, mut out))?
+    out
+}

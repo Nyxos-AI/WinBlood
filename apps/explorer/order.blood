@@ -1,0 +1,215 @@
+/// A view is an order of indices. Sorting never moves the entries or their names.
+namespace explorer
+
+@derive(Eq, win.Json)
+struct Sort {
+    by: str = "System.ItemNameDisplay"
+    down: bool = false
+}
+
+fn Sort.click(mut s: Sort, column: Property) {
+    s.down = if column.name == s.by { !s.down } else { column.flags & 16 != 0 }
+    s.by = column.name.clone()
+}
+
+/// LCMapStringEx with SORT_DIGITSASNUMBERS gives the order of StrCmpLogicalW.
+struct SortKeys {
+    order: Vec<u64> = []
+    starts: Vec<u64> = []
+    bytes: Vec<u8> = []
+}
+
+fn SortKeys.add(mut k: SortKeys, mut d: Directory, path: str, o: Options) needs { Files, win.Sys } fails { Problem } {
+    let flags: u32 = if o.numbers { 0x409 } else { 0x401 }
+    let key: [u8; 4096] = [0; 4096]
+    for i in k.starts.len()..d.entries.len() {
+        k.starts.push(k.bytes.len())
+        if !o.shows(d.entries[i].attributes) { continue }
+        k.order.push(i)
+        if d.entries[i].localizable() && d.entries[i].localized(d.path(path, i) ?? "") {
+            let title = d.labels(path, i).0
+            if title != d.name(i) { d.titles.push((i, std.utf16.utf8_to_utf16(title))) }
+        }
+        let text = d.title(i)
+        let used = win.Sys.sort_key(0, flags, text, text.len.to_i32(), mut key, 4096, 0, 0, 0)
+        if used == 0 { fail Problem { code: win.Sys.last_error() } }
+        k.bytes.push_bytes(key[0..used.to_u64()])
+    }
+}
+
+fn SortKeys.finish(move k: SortKeys, d: Directory) -> Vec<u64> {
+    let SortKeys { order, starts, bytes } = move k
+    if order.len() < 2 { return order }
+    starts.push(bytes.len())
+    // Skip the part of the sort key shared by every name in the folder.
+    let first = starts[order[0]]
+    let common = starts[order[0] + 1] - first
+    for i in order {
+        if common == 0 { break }
+        let start = starts[i]
+        let end = std.num.min(common, starts[i + 1] - start)
+        let n = 0u64
+        while n < end && bytes[start + n] == bytes[first + n] { n += 1 }
+        common = n
+    }
+    // One bit for folder/file, 31 bits of key, 32 for the original row. Only ties need full keys.
+    for row in mut order {
+        let head = if d.entries[row].folder() { 0u64 } else { 1 }
+        let start = starts[row] + common
+        for j in 0..4u64 {
+            head <<= 8
+            if start + j < starts[row + 1] { head |= bytes[start + j].to_u64() }
+        }
+        row |= (head >> 1) << 32
+    }
+    std.slice.sort_u64(mut order)
+    let a = 0u64
+    while a < order.len() {
+        let b = a + 1
+        while b < order.len() && order[a] >> 32 == order[b] >> 32 { b += 1 }
+        for i in a..b { order[i] &= 0xFFFFFFFF }
+        if b > a + 1 {
+            std.slice.sort_by(mut order.items.slice_mut(a, b), { (x: u64, y: u64) -> std.Ordering =>
+                std.slice.cmp(bytes.items.slice(starts[x] + common, starts[x + 1]), bytes.items.slice(starts[y] + common, starts[y + 1]))
+            })
+        }
+        a = b
+    }
+    order
+}
+
+fn Directory.alphabetical(mut d: Directory, path: str, o: Options) -> Vec<u64> needs { Files, win.Sys } fails { Problem } {
+    let keys = SortKeys {}
+    keys.add(mut d, path, o)?
+    SortKeys.finish(move keys, d)
+}
+
+fn compare_result(hr: u32) -> std.Ordering {
+    // The low word of a successful HRESULT is a signed short.
+    if hr >= 0x80000000 { .Equal } else { ((hr & 65535) ^ 32768).cmp(32768) }
+}
+
+/// CompareIDs takes the column's number in this particular shell folder.
+priv fn index(folder: u64, name: str) -> u64 needs { Props, win.Sys } fails { Problem } {
+    if name == "System.ItemNameDisplay" { return 0 }
+    let wanted: [u32; 5] = [0; 5]
+    check(win.Sys.property_key(win.wide(name), mut wanted))?
+    let column = method(folder, 19)
+    for i in 0..65536u32 {
+        let key: [u32; 5] = [0; 5]
+        if Props.column(column, folder, i, mut key) != 0 { break }
+        if key == wanted { return i.to_u64() }
+    }
+    fail Problem { code: 1168 }
+}
+
+fn Item.rank(item: Item, items: [Item], sort: Sort) -> Vec<u64> needs { Props, Shell, win.Sys, win.Ordinals } fails { Problem } {
+    let order = [i for i in 0..items.len]
+    if items.len < 2 { return order }
+    let folder = if sort.by == "System.ItemNameDisplay" { item.folder()? } else { item.folder([0x11D31D1B93F2F68C, 0xD1AB794FC0000EA3])? }
+    defer release(folder)
+    let by = index(folder, sort.by)?
+    let compare = method(folder, 7)
+    defer win.keep(items)
+    let ids = [Shell.last(items[i].id) for i in 0..items.len]
+    order.sort_by({ (a: u64, b: u64) -> std.Ordering =>
+        let hr = Shell.compare(compare, folder, by, ids[a], ids[b])
+        let result = compare_result(hr)
+        if sort.down { result.reverse() } else { result }
+    })
+    order
+}
+
+fn Listing.ordered(l: Listing, sort: Sort) -> Vec<u64> needs { Files, Shell, Props, win.Sys, win.Ordinals } fails { Problem } {
+    if sort.by == "System.Search.Rank" {
+        let ranked = l.results()?
+        if !sort.down { ranked.reverse() }
+        return ranked
+    }
+    let order = l.names.clone()
+    if order.len() < 2 { return order }
+    if sort.by == "System.ItemNameDisplay" {
+        if sort.down { order.reverse() }
+        return order
+    }
+    if l.contents is .Hits(hits) {
+        let values: Vec<u64> = match sort.by {
+            "System.Size" => [if h.file.folder() { 0u64 } else { h.file.bytes } for h in hits]
+            "System.DateCreated" => [h.file.created for h in hits]
+            "System.DateModified" => [h.file.modified for h in hits]
+            "System.DateAccessed" => [h.file.accessed for h in hits]
+            _ => []
+        }
+        let text: Vec<str> = []
+        if values.is_empty() {
+            let column = [Property.named(sort.by)?]
+            for i in 0..hits.len() {
+                let cells = l.details(i, column) ?? []
+                text.push(if cells.is_empty() { "" } else { win.sort_key(cells[0], true) })
+            }
+        }
+        order.sort_by({ (a: u64, b: u64) -> std.Ordering =>
+            let by = if text.is_empty() { values[a].cmp(values[b]) } else { text[a].cmp(text[b]) }
+            if sort.down { by.reverse() } else { by }
+        })
+        return order
+    }
+    if l.contents is .Files { path, data } {
+        let values: Vec<u64> = match sort.by {
+            "System.Size" => [if e.folder() { 0u64 } else { e.bytes } for e in data.entries],
+            "System.DateCreated" => [e.created for e in data.entries],
+            "System.DateModified" => [e.modified for e in data.entries],
+            "System.DateAccessed" => [e.accessed for e in data.entries],
+            "System.ItemType" | "System.ItemTypeText" => data.types(path, order).index,
+            _ => [],
+        }
+        if !values.is_empty() {
+            order.sort_by({ (a: u64, b: u64) -> std.Ordering =>
+                let folders = data.entries[b].folder().cmp(data.entries[a].folder())
+                let result = if folders != .Equal { folders } else { values[a].cmp(values[b]) }
+                if sort.down { result.reverse() } else { result }
+            })
+            return order
+        }
+    }
+    let ranked = l.folder.rank(l.items(order)?, sort)?
+    [order[i] for i in ranked]
+}
+
+/// Single changes use the same collation as the batch sort.
+priv fn Directory.compare(d: Directory, i: u64, folder: bool, name: [u16], o: Options) -> i32 needs { Categories } {
+    if d.entries[i].folder() != folder { return if folder { 3 } else { 1 } }
+    let other = d.title(i)
+    let flags: u32 = if o.numbers { 9 } else { 1 }
+    Categories.compare(0, flags, other, other.len.to_i32(), name, name.len.to_i32(), 0, 0, 0)
+}
+
+fn Directory.position(d: Directory, names: [u64], folder: bool, name: [u16], o: Options) -> u64 needs { Categories } {
+    let a = 0u64
+    let b = names.len
+    while a < b {
+        let mid = (a + b) / 2
+        if d.compare(names[mid], folder, name, o) <= 2 { a = mid + 1 } else { b = mid }
+    }
+    a
+}
+
+fn Directory.find(d: Directory, names: [u64], name: [u16], o: Options) -> Option<u64> needs { Categories } {
+    // Removed items can no longer tell us whether they were folders. Equal keys can differ in spelling.
+    for folder in [false, true] {
+        let at = d.position(names, folder, name, o)
+        while at > 0 {
+            at -= 1
+            let i = names[at]
+            if std.slice.eq(d.units(i), name) { return .Some(i) }
+            if d.compare(i, folder, name, o) != 2 { break }
+        }
+    }
+    for (i, _) in d.titles { if std.slice.eq(d.units(i), name) { return .Some(i) } }
+    if d.entries.len() != names.len {
+        for i in 0..d.entries.len() {
+            if !o.shows(d.entries[i].attributes) && std.slice.eq(d.units(i), name) { return .Some(i) }
+        }
+    }
+    .None
+}

@@ -1,0 +1,175 @@
+/// Without network discovery Network stays empty. A bar says so and offers to turn it on.
+namespace explorer
+
+const SHARE: str = "/share"
+const SHARE_PRIVATE: str = "/shareprivate"
+
+shareable extern service Sharing {
+    fn text(@ptr s: [u16]) -> u64 = "SysAllocString";
+    fn free(text: u64) = "SysFreeString";
+    @indirect fn number(f: u64, object: u64, mut value: i32) -> u32;
+    @indirect fn open(f: u64, policy: u64, rules: u64, mut on: i16) -> u32;
+    @indirect fn enable(f: u64, policy: u64, profiles: i32, rules: u64, on: i16) -> u32;
+    @indirect fn connected(f: u64, manager: u64, mut on: i16) -> u32;
+    @indirect fn networks(f: u64, manager: u64, which: i32, mut list: u64) -> u32;
+    @indirect fn next(f: u64, list: u64, count: u32, mut network: u64, read: u64) -> u32;
+    @indirect fn change(f: u64, network: u64, category: i32) -> u32;
+}
+
+/// What keeps other computers out of sight.
+@derive(Eq)
+enum Barrier { Offline, All, Discovery, Sharing }
+
+/// NetFwPolicy2, INetFwPolicy2
+priv fn firewall() -> Option<win.Object> needs { win.Sys } { win.Object.new([0x41AC6AE1E2B3C97F, 0xDDD76621F9F67A81], [0x4174C67198325047, 0x8631F0D3FCDE818D]) }
+
+/// NetworkListManager, INetworkListManager
+priv fn network_list() -> Option<win.Object> needs { win.Sys } { win.Object.new([0x4A9B570FDCB00C01, 0x3B72A5DB9F19698D], [0x4A9B570FDCB00000, 0x3B72A5DB9F19698D]) }
+
+/// The names of the rules for network discovery and those for file sharing.
+priv fn rules() -> [u64; 2] needs { Sharing, win.Sys } { [Sharing.text(win.wide("@FirewallAPI.dll,-32752")), Sharing.text(win.wide("@FirewallAPI.dll,-28502"))] }
+
+fn barrier() -> Option<Barrier> needs { Sharing, win.Sys, win.Ordinals } {
+    if network_list() is .Some(manager) {
+        defer manager.release()
+        let on = 0i16
+        if Sharing.connected(manager.method(12), manager.at, mut on) == 0 && on == 0 { return .Some(.Offline) }
+    }
+    let policy = firewall() ?? { return .None }
+    defer policy.release()
+    let names = rules()
+    let on: [i16; 2] = [-1; 2]
+    for i in 0u64..2 {
+        let open = -1i16
+        let _ = Sharing.open(policy.method(27), policy.at, names[i], mut open)
+        on[i] = open
+        Sharing.free(names[i])
+    }
+    match (on[0] != 0, on[1] != 0) {
+        (true, true) => .None
+        (false, false) => .Some(.All)
+        (false, true) => .Some(.Discovery)
+        (true, false) => .Some(.Sharing)
+    }
+}
+
+fn Barrier.text(b: Barrier) -> str needs { win.Sys } {
+    win.system_text("NetworkExplorer.dll", match b { .Offline => 1034, .All => 1036, .Discovery => 1047, .Sharing => 1048 })
+}
+
+fn network_menu(r: win.Resources) -> win.Menu needs { Sharing, win.Sys, win.Ordinals } {
+    if barrier() == .Some(.Offline) { return r.menu(2003, [2005, 2007]) }
+    let menu = r.menu(2004, [2008, 2007])
+    let images = win.Resources.open("C:\\Windows\\System32\\imageres.dll")
+    defer { let _ = win.Sys.unload(images.module) }
+    if images.icon(78) is .Some(shield) { menu.picture(0, shield) }
+    menu
+}
+
+/// Does what was chosen in the menu of the bar, or gives back what needs administrator rights.
+fn open_network(id: u32, hwnd: u64) -> str needs { Sharing, Indexing, win.Sys, win.Ordinals } {
+    if id == 2005 { win.launch("ms-availablenetworks:") }
+    if id == 2007 { win.launch("control.exe", "/name Microsoft.NetworkAndSharingCenter") }
+    if id != 2008 { return "" }
+    let profiles = 0i32
+    if firewall() is .Some(policy) {
+        let _ = Sharing.number(policy.method(7), policy.at, mut profiles)
+        policy.release()
+    }
+    if profiles & 4 == 0 { return SHARE }
+    // In a public network Windows would rather make it a private one.
+    let (title, question) = match barrier() { .Some(.Sharing) => (40018u32, 40019u16), .Some(.Discovery) => (40022u32, 40023u16), _ => (40001u32, 40010u16) }
+    let resources = win.Resources.open("C:\\Windows\\System32\\dtsh.dll")
+    let images = win.Resources.open("C:\\Windows\\System32\\imageres.dll")
+    defer { let _ = win.Sys.unload(resources.module); let _ = win.Sys.unload(images.module) }
+    let icon = win.Sys.load_image(images.module, 178, 1, 32, 32, 0)
+    defer { if icon != 0 { let _ = win.Sys.destroy_icon(icon) } }
+    match ask(hwnd, resources.module, resources.text(title), question.to_u32(), 0, [(1, question + 2), (3, question + 1)], true, icon) { 1 => SHARE_PRIVATE, 3 => SHARE, _ => "" }
+}
+
+/// The elevated instance opens the firewall for the networks in use, or for private ones after making those in use private.
+fn share(private: bool) -> u8 needs { Sharing, win.Sys, win.Ordinals } {
+    if win.Sys.start_ole(0) < 0 { return 1 }
+    defer win.Sys.end_ole()
+    let policy = firewall() ?? { return 1 }
+    defer policy.release()
+    let profiles = 2i32
+    if !private { let _ = Sharing.number(policy.method(7), policy.at, mut profiles) }
+    else if network_list() is .Some(manager) {
+        defer manager.release()
+        let list = 0u64
+        if Sharing.networks(manager.method(7), manager.at, 1, mut list) == 0 && list != 0 {
+            defer release(list)
+            while true {
+                let network = 0u64
+                if Sharing.next(method(list, 8), list, 1, mut network, 0) != 0 || network == 0 { break }
+                let _ = Sharing.change(method(network, 19), network, 1)
+                release(network)
+            }
+        }
+    }
+    let failed = false
+    for name in rules() {
+        if Sharing.enable(policy.method(20), policy.at, profiles, name, -1) != 0 { failed = true }
+        Sharing.free(name)
+    }
+    if failed { 1 } else { 0 }
+}
+
+/// Answers each request for a folder. Computers come one by one, for up to a quarter of a minute, so the folder opens before.
+fn read_folders(folders: win.Worker<Read, Result<Arrival, Problem>>, hwnd: u64) needs { Sharing, Categories, Query, Ops, Indexing, index.Shell, index.Sql, winrt.Runtime, index.Ipc, index.Disk, std.tasks.Tasks, Images, Props, Views, Address, Verbs, Files, Shell, win.Sys, win.Ordinals } {
+    let client = suite.document_client()
+    defer { if client != 0 { let _ = win.Sys.close_handle(client) } }
+    if client != 0 { index.wake(suite.INDEX) }
+    folders.stream(hwnd) { move request, batch =>
+        match move request {
+            .Updates(folder, changes) => { let _ = folders.reply(batch, .Ok(updates(folder, changes))) }
+            .Open(trip, options) => {
+                let (source, live) = (trip.source.clone(), trip.live)
+                let arrival = try Trip.open(move trip, options, hwnd, folders, batch)
+                while arrival is .Err(e) && e.missing() {
+                    if !live { arrival = .Ok(.Gone(source.place())); break }
+                    // Like Windows, go to what is left above, and close with the drive.
+                    let above = source.above() ?? { arrival = .Ok(.Lost); break }
+                    source = .Shell(above.clone())
+                    arrival = try Trip.open(Trip { source: .Shell(above) }, options, hwnd, folders, batch)
+                }
+                let network: Option<Item> = if arrival is .Ok(.Folder(page)) && page.incomplete { .Some(page.contents.listing.folder.clone()) } else { .None }
+                if !folders.reply(batch, move arrival) { return }
+                let place = network ?? { return }
+                let found: Vec<Item> = []
+                let _ = try place.each_child(options, .All) { move computer =>
+                    found.push(move computer)
+                    folders.reply(batch, .Ok(.Network(found.clone(), false)))
+                }
+                let _ = folders.reply(batch, .Ok(.Network(move found, true)))
+            }
+        }
+    }
+}
+
+fn read_branches(branches: win.Worker<(Expand, Options), Branches>, hwnd: u64) needs { Props, Views, Shell, win.Sys, win.Ordinals } {
+    branches.stream(hwnd) { move request, batch =>
+        let (expand, options) = move request
+        if expand is .Children(parent, folder) && folder.parsing_name() == NETWORK {
+            let answer = Branches { parent }
+            let _ = try folder.each_child(options, .Navigation) { move computer =>
+                answer.rows.push(Branch.of(move computer))
+                branches.reply(batch, answer.clone())
+            }
+            let _ = branches.reply(batch, move answer)
+        } else { let _ = branches.reply(batch, Branches.load(expand, options)) }
+    }
+}
+
+/// Those that no longer answer go when the search is over.
+fn State.meet(mut s: State, found: [Item], done: bool) needs { Shell } {
+    let known = std.mem.replace(mut s.network, [])
+    let changed = false
+    for item in move known {
+        if !done || found.any({ f => f.same(item) }) { s.network.push(move item) } else { changed = true }
+    }
+    for item in found { if !s.network.any({ n => n.same(item) }) { s.network.push(item.clone()); changed = true } }
+    if done { s.searching = false }
+    if changed { for tab in mut s.tabs.tabs { if tab.location.kind == .Network { tab.record(.Met) } } }
+}

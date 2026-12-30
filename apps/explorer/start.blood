@@ -1,0 +1,492 @@
+/// Home has one scrollable list. Quick access wraps above three lists of activity.
+namespace explorer
+
+struct StartStyle {
+    quick: str
+    more: str
+    labels: Vec<str>
+    columns: [str; 3]
+    empty: [(str, str); 3]
+    locate: pane.Symbol
+    tips: [str; 2]
+    illustration: pane.Symbol = pane.Symbol.empty()
+    scene: Option<(Pivot, f32)> = .None
+}
+
+fn StartStyle.load(dark: bool) -> StartStyle needs { win.Sys } {
+    let labels = win.Resources.open("propsys.dll")
+    let pivots: Vec<str> = [labels.text(42336), labels.text(42250)]
+    // Files are shared with an account of Microsoft or of an organization.
+    if !win.registry_keys("Software\\Microsoft\\IdentityCRL\\UserExtendedProperties", win.USER).is_empty() || !win.registry_keys("SYSTEM\\CurrentControlSet\\Control\\CloudDomainJoin\\JoinInfo").is_empty() { pivots.push(labels.text(42400)) }
+    StartStyle {
+        quick: labels.text(42249)
+        more: win.xaml_text("NavigationOverflowButtonName")
+        labels: pivots
+        columns: [labels.text(38671), labels.text(38627), labels.text(42327)]
+        empty: [
+            (explorer_text("HomeNoRecentActivityText"), explorer_text("HomeNoRecentActivitySubtext"))
+            (explorer_text("HomeNoFavoritesActivityText"), explorer_text("HomeNoFavoritesActivitySubtext"))
+            (explorer_text("HomeNoSharedFilesText"), explorer_text("HomeNoSharedFilesSubtext"))
+        ]
+        locate: symbol("windows.openfolder", dark)
+        tips: [explorer_text("HomeOnHoverOpenFileLocationButton/ToolTipService/ToolTip"), explorer_text("HomeOnHoverSeeMoreButton/ToolTipService/ToolTip")]
+    }
+}
+
+@derive(Copy)
+struct StartGrid {
+    classic: bool = false
+    width: f32
+    view: HomeView
+    tiles: bool
+    quick: u64
+    count: u64
+    across: u64
+    strip: f32
+    date: f32
+    activity: f32
+    pivots: u64 = 7
+    visible: u64 = 7
+}
+
+fn StartGrid.new(width: f32, view: HomeView, tiles: bool, quick: u64, count: u64) -> StartGrid {
+    let across = if tiles { std.num.max(1u64, (std.num.max(0.0, width - 11.0) / 284.0).to_u64()) } else { 1u64 }
+    let strip = if view.filter != .All { 19.0 }
+        else if !view.folders { 59.0 }
+        else if tiles { 64.0 + ((quick + across - 1) / across).to_f32() * 60.0 }
+        else { 55.0 + quick.to_f32() * 44.0 }
+    let date = if width >= 520.0 { 56.0 + std.f32.round(width * 3.0 / 7.0) }
+        else if width >= 410.0 { std.f32.round(width * 0.6 + 32.0) } else { width }
+    let activity = if width >= 520.0 { 16.0 + std.f32.round(width * 5.0 / 7.0) } else { width }
+    StartGrid { width, view, tiles, quick, count, across, strip, date, activity }
+}
+
+fn StartGrid.height(g: StartGrid) -> f32 {
+    if g.classic { return g.strip + if g.count == g.quick { 0.0 } else if g.view.files { 39.0 + 30.0 * (g.count - g.quick).to_f32() } else { 31.0 } }
+    if !g.view.files { return g.strip + 45.0 }
+    if g.quick == g.count { return g.strip + 288.0 }
+    g.strip + 91.0 + 44.0 * (g.count - g.quick).to_f32()
+}
+
+fn StartGrid.group(g: StartGrid, id: Spot) -> pane.Rect {
+    if g.classic { return pane.rect(0.0, if id == .Quick { 6.0 } else { g.strip }, g.width, 27.0) }
+    if id == .Quick { return pane.rect(0.0, 3.0, g.width, g.strip - if g.view.folders { 18.0 } else { 17.0 }) }
+    pane.rect(0.0, g.strip - 15.0, g.width, if g.view.files && g.count > g.quick { 102.0 } else { 60.0 })
+}
+
+priv fn StartGrid.bounds(g: StartGrid, id: Spot, scroll: f32, height: f32) -> pane.Rect {
+    let b = g.group(id)
+    let y = std.num.max(b.y, scroll)
+    pane.rect(0.0, y, b.w, std.num.min(b.y + b.h, scroll + height) - y)
+}
+
+/// Where the keyboard opens the menu of a heading.
+fn StartGrid.below(g: StartGrid, id: Spot) -> f32 {
+    if g.classic { return g.group(id).y + 27.0 }
+    if id == .Quick { if g.tiles { 46.0 } else { 42.0 } } else { g.strip + 38.0 }
+}
+
+fn StartGrid.item(g: StartGrid, i: u64) -> pane.Rect {
+    if g.classic {
+        if i >= g.quick { return pane.rect(14.0, g.strip + 35.0 + (i - g.quick).to_f32() * 30.0, g.width - 14.0, 26.0) }
+        return pane.rect(14.0 + (i % g.across).to_f32() * 228.0, 41.0 + (i / g.across).to_f32() * 64.0, 224.0, 52.0)
+    }
+    if i < g.quick && g.tiles {
+        return pane.rect(11.0 + (i % g.across).to_f32() * 284.0, 44.0 + (i / g.across).to_f32() * 60.0, 270.0, 64.0)
+    }
+    let y = if i < g.quick { 39.0 + i.to_f32() * 44.0 }
+        else { g.strip + 86.0 + (i - g.quick).to_f32() * 44.0 }
+    pane.rect(11.0, y, g.width - 22.0, 46.0)
+}
+
+fn StartGrid.inside(g: StartGrid, rect: pane.Rect) -> Vec<u64> {
+    let selected: Vec<u64> = []
+    let first = if g.view.folders { 0u64 } else { g.quick }
+    let end = if g.view.files { g.count } else { g.quick }
+    for i in first..end {
+        // An item shows its state 3 px inside.
+        let r = g.item(i).within(if g.classic { 0.0 } else { 3.0 })
+        if r.y >= rect.y + rect.h { break }
+        if r.y + r.h > rect.y && rect.x < r.x + r.w && rect.x + rect.w > r.x { selected.push(i) }
+    }
+    selected
+}
+
+const PIVOTS: [Pivot; 3] = [.Recent, .Favorites, .Shared]
+const PIVOT_ICONS: [str; 3] = ["\u{E121}", "\u{E734}", "\u{E716}"]
+
+fn Pivot.index(pivot: Pivot) -> u64 { match pivot { .Recent => 0, .Favorites => 1, .Shared => 2 } }
+
+fn HomeView.visible(view: HomeView, widths: [f32], room: f32) -> u64 {
+    let n = widths.len
+    let used = -8.0f32
+    for w in widths { used += w + 8.0 }
+    if used > room {
+        while n > 1 && used + 35.0 > room { n -= 1; used -= widths[n] + 8.0 }
+    }
+    let mask = (1u64 << n) - 1
+    if view.pivot.index() >= n { mask = mask & ~(1u64 << (n - 1)) | (1u64 << view.pivot.index()) }
+    mask
+}
+
+fn HomeView.first(view: HomeView) -> Spot {
+    if view.filter == .All { .Quick } else { .Pivot(view.pivot) }
+}
+
+/// Arrow keys move the focus ring independently of the selected list.
+priv fn StartGrid.beside(g: StartGrid, from: Spot, code: u32) -> Spot {
+    let buttons: Vec<Spot> = [.Activity]
+    for i in 0..3u64 {
+        if g.visible & (1u64 << i) != 0 { buttons.push(.Pivot(PIVOTS[i])) }
+    }
+    if g.visible != g.pivots { buttons.push(.StartMore(g.visible)) }
+    if code == 0x24 { return buttons[1] }
+    if code == 0x23 { return buttons[buttons.len() - 1] }
+    for i in 0..buttons.len() {
+        if buttons[i] == from { return adjacent(buttons, i, code == 0x25, false) }
+    }
+    .Pivot(g.view.pivot)
+}
+
+fn StartGrid.step(g: StartGrid, from: Spot, code: u32, scroll: f32, height: f32) -> Spot {
+    if g.classic { return g.quick_step(from, code, height) }
+    let folders = g.view.folders && g.quick != 0
+    let files = g.view.files && g.count > g.quick
+    let pivot = Spot.Pivot(g.view.pivot)
+    if from is .Row(i) && i < g.quick && folders {
+        return match code {
+            0x24 | 0x21 => .Row(0)
+            0x23 | 0x22 => .Row(g.quick - 1)
+            0x25 => .Row(i.saturating_sub(1))
+            0x27 => .Row(std.num.min(i + 1, g.quick - 1))
+            0x26 => if i < g.across { .Quick } else { .Row(i - g.across) }
+            0x28 => if i + g.across >= g.quick { pivot } else { .Row(i + g.across) }
+            _ => from
+        }
+    }
+    if from is .Pivot(_) | .StartMore(_) {
+        if code == 0x23 || code == 0x24 || code == 0x25 || code == 0x27 { return g.beside(from, code) }
+        if code == 0x26 { return if folders { .Row(0) } else { g.view.first() } }
+    }
+    if code == 0x24 { return g.view.first() }
+    if code == 0x23 { return if files { .Row(g.count - 1) } else { pivot } }
+    if code == 0x26 {
+        if from is .Row(i) { return if i <= g.quick { pivot } else { .Row(i - 1) } }
+        return g.view.first()
+    }
+    if code == 0x28 {
+        if from == .Quick { return if folders { .Row(0) } else { pivot } }
+        if !files { return from }
+        return if from is .Row(i) { .Row(std.num.min(i + 1, g.count - 1)) } else { .Row(g.quick) }
+    }
+    if code == 0x21 || code == 0x22 {
+        if !files { return pivot }
+        let top = g.item(g.quick).y
+        let rows = std.num.max(1u64, (height / 44.0).to_u64())
+        if code == 0x21 {
+            if scroll == 0.0 { return g.view.first() }
+            if scroll < top { return pivot }
+            let first = g.quick + std.f32.ceil((scroll - top) / 44.0).to_u64()
+            if from is .Row(i) && i <= first {
+                if i < g.quick + rows + 1 { return pivot }
+                first = i - rows - 1
+            }
+            return .Row(first)
+        }
+        let count = (std.num.max(0.0, scroll + height - top) / 44.0).to_u64()
+        let end = g.quick + count.saturating_sub(1)
+        if from is .Row(i) && i >= end { end = i + rows }
+        return .Row(std.num.min(g.count - 1, end))
+    }
+    from
+}
+
+priv fn expander(mut p: pane.Pane<Spot>, t: fluent.Theme, top: f32, open: bool, id: Spot) needs { pane.Ink } {
+    let at = pane.rect(22.0, top, 16.0, 16.0)
+    let lit = p.spot(at.within(-9.0), id, id != .Quick)
+    p.text(if open { "\u{E70D}" } else { "\u{E76C}" }, fluent.glyphs(16.0), t.text_of(lit), at, .Middle)
+}
+
+priv fn StartGrid.headers(g: StartGrid, mut p: pane.Pane<Spot>, t: fluent.Theme, style: StartStyle, widths: [f32], active: bool, scroll: f32, height: f32) needs { pane.Ink } {
+    if g.classic {
+        if g.quick != 0 { Spot.Quick.group_title(mut p, t, g.group(.Quick), style.quick, g.view.folders, active) }
+        if g.count > g.quick { Spot.Activity.group_title(mut p, t, g.group(.Activity), style.labels[0], g.view.files, active) }
+        return
+    }
+    if g.view.filter == .All {
+        let top: f32 = if g.tiles { 16.0 } else { 14.0 }
+        let quick = pane.rect(14.0, 6.0, std.f32.ceil(p.width(style.quick, fluent.BODY_STRONG)) + 56.0, if g.tiles { 36.0 } else { 32.0 })
+        let head = p.spot(quick, .Quick)
+        // The headings answer fingers like the bars, the files like Windows' own lists.
+        p.wheel(quick, .Body)
+        if p.reading {
+            p.describe(.Quick, win.Control { role: .Group, class_name: "ListViewItem", name: style.quick.clone(), expandable: true, expanded: g.view.folders })
+            p.bounds(.Quick, g.bounds(.Quick, scroll, height))
+        }
+        t.subtle(mut p, quick, head)
+        if active && p.marks(.Quick) { p.ring(quick.within(-3.0), 8.0, t.ink(), 2.0) }
+        expander(mut p, t, top, g.view.folders, .Quick)
+        p.text(style.quick, fluent.BODY_STRONG, t.text(), pane.rect(58.0, if g.tiles { 15.0 } else { 13.0 }, g.width - 72.0, 19.0))
+    }
+    let y = g.strip
+    expander(mut p, t, y + 7.0, g.view.files, .Activity)
+    if active && p.marks(.Activity) { p.ring(pane.rect(11.0, y - 4.0, 38.0, 38.0), 8.0, t.ink(), 2.0) }
+    if p.reading {
+        let index = g.view.pivot.index()
+        p.describe(.Activity, win.Control { role: .Group, class_name: "ListViewItem", name: style.labels[index].clone(), expandable: true, expanded: g.view.files })
+        p.bounds(.Activity, g.bounds(.Activity, scroll, height))
+    }
+    let x = 54.0f32
+    let visible = g.visible
+    for i in 0..3u64 {
+        if visible & (1u64 << i) == 0 { continue }
+        let pivot = PIVOTS[i]
+        let label = style.labels[i]
+        let w = widths[i]
+        let at = pane.rect(x, y, w, 31.0)
+        let lit = p.spot(at, .Pivot(pivot))
+        p.wheel(at, .Body)
+        let box = pane.rect(x - 1.0, y, w + 2.0, 31.0)
+        if p.reading {
+            let id = match pivot { .Recent => "3", .Favorites => "2", .Shared => "4" }
+            p.describe(.Pivot(pivot), win.Control { role: .Tab, class_name: "Microsoft.UI.Xaml.Controls.NavigationViewItem", automation_id: id, name: label.clone(), selected: g.view.pivot == pivot })
+            if p.focus == .Some(.Pivot(pivot)) { p.bounds(.Pivot(pivot), box) }
+        }
+        let chosen = g.view.pivot == pivot
+        let color = if chosen { t.text_on_accent() } else { t.text_of(lit) }
+        let fill = if chosen { t.accent() } else if lit.over { t.pressed() } else { t.hover() }
+        p.round(at, 15.0, fill)
+        if active { t.stop(mut p, box.within(3.0), .Pivot(pivot), 10.0) }
+        p.text(PIVOT_ICONS[i], fluent.glyphs(16.0), color, pane.rect(x + 12.0, y + 8.0, 16.0, 16.0), .Middle)
+        p.text(label, fluent.BODY, color, pane.rect(x + 36.0, y + 5.0, w - 42.0, 19.0))
+        x += w + 8.0
+    }
+    if visible != g.pivots {
+        let button = pane.rect(x - 4.0, y - 5.0, 40.0, 40.0)
+        let lit = p.spot(button, .StartMore(visible))
+        if p.reading { p.describe(.StartMore(visible), win.Control { role: .Button, automation_id: "TopNavOverflowButton", name: style.more.clone() }) }
+        p.round(button, 4.0, if lit.over { t.pressed() } else { t.hover() })
+        if active && p.marks(.StartMore(visible)) {
+            p.ring(button, 0.0, t.pick(0xE4000000, 0xFFFFFFFF), 2.0)
+            p.ring(button.within(2.0), 0.0, t.pick(0xB3FFFFFF, 0xB3000000))
+        }
+        p.text("\u{E712}", fluent.glyphs(16.0), t.text_of(lit), button.within(12.0), .Middle)
+    }
+    if !g.view.files { return }
+    if g.count == g.quick {
+        let i = g.view.pivot.index()
+        let (heading, detail) = style.empty[i]
+        let width = 380.0f32
+        let left = std.num.max(46.0, std.f32.floor((g.width - width) / 2.0) + 16.0)
+        p.within(pane.rect(0.0, y + 66.0, g.width - 14.0, 222.0), { mut p =>
+            style.illustration.draw(mut p, left + 116.0, y + 66.0)
+            let line_y = y + 214.0
+            p.text(heading, pane.Font { size: 12.0, ..fluent.BODY_BOLD }, t.text(), pane.rect(left, line_y, width, 20.0), .Middle)
+            for line in p.wrap(detail, fluent.CAPTION, width) {
+                line_y += 20.0
+                p.text(line, fluent.CAPTION, t.text(), pane.rect(left, line_y, width, 20.0), .Middle)
+            }
+        })
+        return
+    }
+    let columns = [73.0f32, g.date, g.activity, g.width]
+    for i in 0..3u64 {
+        if columns[i] >= g.width { break }
+        let at = pane.rect(columns[i] + 12.0, y + 46.0, columns[i + 1] - columns[i] - 18.0, 20.0)
+        p.text(style.columns[i], fluent.BODY, t.text(), at)
+    }
+}
+
+priv fn Table.home_picture(mut t: Table, page: Folder, index: u64, grid: StartGrid, scale: f32, images: win.Worker<ImageRequest, Picture>) -> u64 {
+    let i = t.assign(index)
+    if !t.rows[i].loading && (try page.listing.source(page.rows.order[index])) is .Ok(source) {
+        let size = win.px(if grid.tiles && index < grid.quick { 48.0 } else if grid.classic { 24.0 } else { 32.0 }, scale).to_u32()
+        let kind: ImageKind = if grid.classic { if index < grid.quick { .Thumbnail } else { .Icon } } else if index < grid.quick { .Icon } else { .Bare }
+        t.rows[i].loading = images.ask(ImageRequest { row: t.rows[i].ticket, source, size, kind })
+    }
+    i
+}
+
+priv fn StartGrid.draw(g: StartGrid, mut p: pane.Pane<Spot>, t: fluent.Theme, style: StartStyle, entry: Activity, row: Row, chosen: bool, focus: bool) needs { pane.Ink } {
+    let i = row.index
+    let at = g.item(i)
+    let lit = p.spot(at, .Row(i))
+    let tile = g.tiles && i < g.quick
+    if p.reading {
+        p.describe(.Row(i), win.Control { role: .ListItem, class_name: if tile { "GridViewItem" } else { "" }, name: entry.name.clone(), selected: chosen })
+        if !tile { p.bounds(.Row(i), pane.rect(0.0, at.y, g.width, at.h)) }
+    }
+    let hot = lit.over || p.hot == .Some(.Locate(i)) || p.hot == .Some(.Actions(i))
+    if chosen || hot {
+        let box = at.within(3.0)
+        p.round(box, 4.0, if lit.down || hot && chosen { t.pressed() } else { t.hover() })
+        if chosen || tile { p.ring(box, 4.0, if chosen { t.accent() } else { t.hover() }, 2.0) }
+    }
+    if focus { p.ring(at, 7.0, t.ink(), 2.0) }
+    let x = at.x + 79.0
+    let y = at.y + if tile { 8.0 } else { 7.0 }
+    row.picture(mut p, x, y, if tile { 48.0 } else { 32.0 })
+    let label = x + if tile { 60.0 } else { 44.0 }
+    let width = if tile { 113.0 } else { g.date - label - if chosen || hot { 76.0 } else { 10.0 } }
+    p.text(entry.name, fluent.CAPTION, t.text(), pane.rect(label, y, width, 16.0))
+    p.text(entry.location, fluent.CAPTION, t.text_secondary(), pane.rect(label, y + 16.0, width, 16.0))
+    if tile {
+        if entry.pinned {
+            let at = pane.rect(label + 1.0, y + 35.0, 16.0, 12.0)
+            let ink = if chosen || hot { t.text_secondary() } else { t.pick(0x66000000, 0x66FFFFFF) }
+            for glyph in ["\u{E842}", "\u{E840}"] { p.text(glyph, fluent.glyphs(10.0), ink, at, .Middle) }
+        }
+        return
+    }
+    if g.date < g.width { p.text(entry.date, fluent.CAPTION, t.text_secondary(), pane.rect(g.date + 15.0, y + 8.0, g.activity - g.date - 22.0, 16.0)) }
+    if chosen || hot {
+        for j in 0..2u64 {
+            let id: Spot = if j == 0 { .Locate(i) } else { .Actions(i) }
+            let button = pane.rect(g.date - if j == 0 { 65.0 } else { 25.0 }, y + 4.0, 24.0, 24.0)
+            let over = p.spot(button, id)
+            if over.over { p.round(button, 4.0, if over.down { t.pressed() } else { t.hover() }) }
+            if j == 0 { style.locate.draw(mut p, button.x + 4.0, button.y + 4.0) }
+            else { p.text("\u{E712}", fluent.glyphs(16.0), t.text_of(over), button.within(4.0), .Middle) }
+            if p.explains(id) is .Some(seen) { t.tip(mut p, id, seen, .Above, style.tips[j]) }
+        }
+    }
+}
+
+fn Table.show_home(mut t: Table, mut p: pane.Pane<Spot>, theme: fluent.Theme, style: StartStyle, at: pane.Rect, page: Folder, home: Home, view: HomeView, scroll: f32, active: bool, images: win.Worker<ImageRequest, Picture>) -> f32 needs { pane.Ink } {
+    let grid = if home.classic { StartGrid.access(at, view, home.quick, page.rows.order.len()) }
+        else { StartGrid.new(at.w, view, page.layout.view == .Tiles, home.quick, page.rows.order.len()) }
+    let widths = [std.f32.ceil(p.width(label, fluent.BODY)) + 48.0 for label in style.labels]
+    grid.pivots = (1u64 << widths.len()) - 1
+    grid.visible = view.visible(widths, grid.width - 129.0)
+    if t.heading is .Some(.StartMore(old)) && old != grid.visible || t.heading is .Some(.Pivot(section)) && grid.visible & (1u64 << section.index()) == 0 {
+        t.heading = .Some(.Pivot(view.pivot))
+    }
+    t.body = pane.Rect { w: grid.width, ..at }
+    t.start = .Some(grid)
+    t.grid.view = .Content
+    t.width = grid.width
+    t.pitch = if grid.classic { 30.0 } else { 44.0 }
+    t.height = grid.height()
+    // On entry an oversized Quick access section starts with its top margin scrolled away.
+    let offset = if t.fresh && scroll == 0.0 && view.filter == .All && grid.group(.Quick).h > at.h { 7.0 } else { scroll }
+    if t.fresh || t.glide.to != offset || std.f32.round(offset) != t.clamp(offset) { t.glide.jump(offset, at.h, t.height) }
+    if t.fresh { t.recall(images); t.fresh = false }
+    let position = t.glide.place(win.now())
+    if position != t.glide.to { p.moves = true }
+    let y = std.f32.round(position)
+    let rows = grid.inside(pane.rect(0.0, y, at.w, at.h))
+    t.reserve(rows.len())
+    t.forget(mut p, (0, std.u64.MAX))
+    p.wheel(at, .Body)
+    p.classic(at)
+    p.within(at, { mut p =>
+        let _ = p.spot(at, .Body)
+        p.shift(at.x, at.y - y, { mut p =>
+            grid.headers(mut p, theme, style, widths, active, y, at.h)
+            for i in rows {
+                let slot = t.home_picture(page, i, grid, p.scale, images)
+                let chosen = page.rows.selection.chosen[i]
+                let focus = active && t.focus && (if grid.classic { t.heading.is_none() && page.rows.selection.focus == .Some(i) } else { t.keyboard && p.marks(.Row(i)) })
+                if grid.classic { grid.access_row(mut p, theme, home.entry(i), t.rows[slot], chosen, active, focus) }
+                else { grid.draw(mut p, theme, style, home.entry(i), t.rows[slot], chosen, focus) }
+            }
+        })
+        t.frame(mut p, y)
+        if grid.classic { t.bars(mut p, theme, y) }
+        else { theme.scroll_bar(mut p, at, t.height, position, { part => Spot.StartBar(part) }) }
+    })
+    t.glide.to
+}
+
+fn State.home_view(mut s: State, view: HomeView) needs { win.Sys, win.Ordinals, Shell, Verbs, Ops } {
+    let i = s.tabs.active
+    let j = s.tabs.tabs[i].at
+    let before = s.tabs.tabs[i].current().home
+    s.tabs.tabs[i].history[j].home = view
+    if before.pivot == view.pivot && before.filter == view.filter { return }
+    let .Some(page) = s.tabs.tabs[i].page.take() else { return }
+    if page.home.take() is .Some(home) {
+        page.rows = home.rows(view)
+        page.home = .Some(move home)
+        if before.filter != view.filter { s.tabs.tabs[i].scroll = 0.0; s.table.heading = .Some(view.first()) }
+        else { s.table.heading = .Some(.Pivot(view.pivot)) }
+        s.table.rows.clear()
+        s.table.focus = false
+    }
+    s.tabs.tabs[i].page = .Some(move page)
+    s.commands.selection(s.tabs.tabs[i])
+}
+
+fn State.home_heading(mut s: State, id: Spot, keep: bool) needs { win.Sys, win.Ordinals, Shell, Verbs, Ops } {
+    let .Some(grid) = s.table.start else { return }
+    let i = s.tabs.active
+    let same = s.table.heading == .Some(id)
+    s.table.heading = .Some(id)
+    if !keep && s.tabs.tabs[i].page.take() is .Some(page) {
+        page.rows.selection.all(false)
+        s.tabs.tabs[i].page = .Some(move page)
+        s.commands.selection(s.tabs.tabs[i])
+    }
+    let b = grid.group(id)
+    let current = s.tabs.tabs[i].scroll
+    let y = if id == .Quick && (same || b.h <= s.table.body.h) { 0.0 } else { b.y }
+    s.tabs.tabs[i].scroll = s.table.clamp(std.num.min(y, std.num.max(current, b.y + b.h - s.table.body.h)))
+}
+
+fn State.home_fold(mut s: State, id: Spot, code: u32) -> bool needs { win.Sys, win.Ordinals, Shell, Verbs, Ops } {
+    if (id != .Quick && id != .Activity) || (code != 0x25 && code != 0x27) { return false }
+    let view = s.tabs.tabs[s.tabs.active].current().home
+    let open = code == 0x27
+    if id == .Quick { view.folders = open } else if !open { view.files = false }
+    s.home_view(view)
+    if open && id == .Activity { s.home_heading(.Pivot(view.pivot), false) }
+    true
+}
+
+fn State.heading_menu(mut s: State, id: Spot, at: (f32, f32), keyed: bool) needs { win.Sys } {
+    let from: Spot = if id == .Quick { .Quick } else { .Activity }
+    let view = s.tabs.tabs[s.tabs.active].current().home
+    let open = if from == .Quick { view.folders } else { view.files }
+    let turned = if from == .Quick { HomeView { folders: !open, ..view } } else { HomeView { files: !open, ..view } }
+    s.bar.leave()
+    s.fly = Flyout.at(from, at.0, at.1)
+    s.fly.show([
+        fluent.Item { text: explorer_text(if open { "GroupHeaderMenu_Collapse/Text" } else { "GroupHeaderMenu_Expand/Text" }), choice: .Some(.Home(turned)) }
+        fluent.Item { text: explorer_text("GroupHeaderMenu_Expand_All/Text"), choice: .Some(.Home(HomeView { folders: true, files: true, ..view })) }
+        fluent.Item { text: explorer_text("GroupHeaderMenu_Collapse_All/Text"), choice: .Some(.Home(HomeView { folders: false, files: false, ..view })) }
+    ], .None, keyed)
+}
+
+fn State.locate(mut s: State, move source: Source) needs { Shell, win.Sys, win.Ordinals } fails { Problem } {
+    let file = Source.resolve(move source)?
+    let parent = file.parent() ?? { fail Problem { code: 3 } }
+    s.go = .Some(Trip { source: .Shell(parent), select: .Some(file) })
+}
+
+fn State.home_touch(mut s: State, t: pane.Touch<Spot>, hwnd: u64) -> bool needs { win.Sys, win.Ordinals, Shell, Verbs, Ops } {
+    let i = s.tabs.active
+    if s.table.start.is_none() { return false }
+    let view = s.tabs.tabs[i].current().home
+    match (t.id, t.kind) {
+        (.Quick, .Click) | (.Activity, .Click) | (.Pivot(_), .Click) => {
+            if t.id is .Pivot(pivot) { view.pivot = pivot; view.files = true }
+            else if t.id == .Quick { view.folders = !view.folders }
+            else { view.files = !view.files }
+            s.home_view(view)
+            s.home_heading(t.id, false)
+        }
+        (.Body, .Wheel { .. }) | (.StartBar(_), _) => {
+            let part: fluent.BarPart = if t.id is .StartBar(p) { p } else { .Thumb }
+            s.table.glide.touch(part, t.kind, s.table.body.h, s.table.height, win.now())
+            s.tabs.tabs[i].scroll = s.table.glide.to
+        }
+        (.Locate(k), .Click) => if s.tabs.tabs[i].page is .Some(page) && k < page.rows.order.len() {
+            match try page.target(k) {
+                .Ok(source) => if (try s.locate(move source)) is .Err(e) { s.report(e, hwnd) }
+                .Err(e) => s.report(e, hwnd)
+            }
+        }
+        _ => { return false }
+    }
+    true
+}

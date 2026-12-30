@@ -1,0 +1,310 @@
+/// The column list previews checks immediately. Escape puts the previous filter back.
+namespace explorer
+
+struct FilterQuery {
+    column: Property
+    listing: Listing
+    layout: Layout
+    filters: Vec<Filter>
+}
+
+struct Buckets {
+    by: str
+    groups: Groups
+    /// Categories present after applying the other columns' filters.
+    available: Vec<u64>
+    order: Vec<u64>
+    sections: Vec<Group>
+    before: Vec<bool>
+    checked: Vec<bool>
+}
+
+fn FilterQuery.read(q: FilterQuery) -> Buckets needs { Categories, Props, Files, Verbs, Shell, win.Sys, win.Ordinals } fails { Problem } {
+    let by = q.column.name
+    let others = [f.clone() for f in q.filters if f.by != by]
+    let (order, sections) = q.listing.restrict(q.listing.ordered(q.layout.sort)?, q.layout.group, others)?
+    let groups = q.listing.groups(q.column)
+    let present: Vec<bool> = Vec.filled(groups.labels.len(), false)
+    for i in order { present[groups.index[i]] = true }
+    let available = [i for i in 0..present.len() if present[i]]
+    let checked: Vec<bool> = Vec.filled(groups.labels.len(), false)
+    for filter in q.filters {
+        if filter.by == by {
+            for i in available { checked[i] = filter.checked.contains(groups.labels[i]) }
+        }
+    }
+    Buckets { by: by.clone(), groups, available, order, sections, before: checked.clone(), checked }
+}
+
+fn Buckets.apply(b: Buckets, mut filters: Vec<Filter>, mut page: Folder) {
+    filters.retain({ f => f.by != b.by })
+    let checked = [b.groups.labels[i].clone() for i in b.available if b.checked[i]]
+    let all = checked.is_empty()
+    if !all { filters.push(Filter { by: b.by.clone(), checked }) }
+    let order = [i for i in b.order if all || b.checked[b.groups.index[i]]]
+    let sections: Vec<Group> = []
+    for group in b.sections {
+        let rows = [i for i in group.rows if all || b.checked[b.groups.index[i]]]
+        if !rows.is_empty() { sections.push(Group { id: group.id, title: group.title.clone(), closed: group.closed, rows }) }
+    }
+    page.rows = Rows.new(move order)
+    page.groups = move sections
+}
+
+const CHECKED_COLUMN: u32 = FOLD - 2
+const BUCKET_ICON: u32 = CHECKED_COLUMN + 1
+
+struct FilterList {
+    column: u64
+    pending: bool = false
+    buckets: Option<Buckets> = .None
+    row: Option<u64> = .Some(0)
+    top: u64 = 0
+    lines: u64 = 0
+    /// What the wheel has turned beyond whole rows.
+    rest: f32 = 0.0
+    thumb: u64 = 0
+    width: f32 = 0.0
+    changed: bool = false
+}
+
+fn State.filter_values(mut s: State, words: win.Worker<Lookup, Answer>, mut p: pane.Pane<Spot>) needs { pane.Ink } {
+    let .Some(list) = s.table.filters.take() else { return }
+    let tab = s.tabs.tabs[s.tabs.active]
+    let .Some(page) = tab.page else { return }
+    if list.column >= page.columns.len() { return }
+    if !list.pending && list.buckets.is_none() {
+        words.reset()
+        list.pending = words.ask(.Values(FilterQuery {
+            column: page.columns[list.column].clone(), listing: page.listing.clone(), layout: page.layout.clone()
+            filters: tab.current().filters.clone()
+        }))
+    }
+    if list.pending && words.take() is .Some(answer) {
+        p.stale = true
+        let .Values(.Some(b)) = move answer else { return }
+        if b.available.is_empty() { return }
+        list.pending = false
+        list.lines = std.num.min(b.available.len(), 28u64)
+        let font = fluent.classic(12.0)
+        for i in b.available {
+            list.width = std.num.max(list.width, p.width(b.groups.labels[i], font))
+            if list.width >= 131.0 { break }
+        }
+        list.width = std.num.min(p.room.w, std.num.min(268.0, std.f32.ceil(list.width) + 137.0))
+        let closed = [g.id for g in page.groups if g.closed]
+        if !closed.is_empty() { for g in mut b.sections { g.closed = closed.contains(g.id) } }
+        list.buckets = .Some(move b)
+    }
+    s.table.filters = .Some(move list)
+}
+
+fn State.show_filter(mut s: State, b: Buckets, restore: bool = false) needs { Verbs, Shell, Ops, win.Sys, win.Ordinals } {
+    let i = s.tabs.active
+    let .Some(page) = s.tabs.tabs[i].page.take() else { return }
+    let at = s.tabs.tabs[i].at
+    let first = if restore && !page.rows.order.is_empty() { page.rows.order[0] } else { std.u64.MAX }
+    b.apply(mut s.tabs.tabs[i].history[at].filters, mut page)
+    if first != std.u64.MAX && (try page.rows.order.index_of(first)) is .Ok(index) { page.rows.selection.pick(index, .Focus) }
+    s.tabs.tabs[i].page = .Some(move page)
+    s.tabs.tabs[i].scroll = 0.0
+    s.table.rows.clear()
+    s.table.fresh = true
+    s.table.group = .None
+    s.table.focus = false
+    s.table.header_focus = .None
+    s.commands.selection(s.tabs.tabs[i])
+}
+
+@derive(Copy)
+enum FilterAction { Cancel, Accept, Only(u64), Preview(u64), Toggle(u64) }
+
+priv fn State.filter_action(mut s: State, action: FilterAction) needs { Verbs, Shell, Ops, win.Sys, win.Ordinals } {
+    let .Some(list) = s.table.filters.take() else { return }
+    let .Some(b) = list.buckets.take() else { return }
+    match action {
+        .Cancel => { if !list.changed { return }; b.checked = b.before.clone(); s.show_filter(b, true) }
+        .Accept => {}
+        .Only(i) | .Preview(i) | .Toggle(i) => {
+            if i >= b.available.len() { return }
+            let at = b.available[i]
+            if !(action is .Toggle(_)) {
+                for j in b.available { b.checked[j] = j == at }
+            } else { b.checked[at] = !b.checked[at] }
+            s.show_filter(b)
+            if !(action is .Only(_)) {
+                list.buckets = .Some(move b)
+                list.changed = true
+                s.table.filters = .Some(move list)
+                return
+            }
+        }
+    }
+    s.table.header_focus = .None
+    s.table.focus = true
+}
+
+fn State.filter_key(mut s: State, code: u32) -> bool needs { Verbs, Shell, Ops, win.Sys, win.Ordinals } {
+    let .Some(list) = s.table.filters.take() else { return false }
+    if code == 27 || code == 13 && (list.changed || list.row.is_none()) {
+        s.table.filters = .Some(move list)
+        s.filter_action(if code == 27 { .Cancel } else { .Accept })
+        return true
+    }
+    let .Some(b) = list.buckets else { s.table.filters = .Some(move list); return true }
+    let n = b.available.len()
+    let row = list.row ?? 0
+    if code == 13 || code == 32 {
+        s.table.filters = .Some(move list)
+        s.filter_action(if code == 13 { .Only(row) } else { .Toggle(row) })
+        return true
+    }
+    let next = match code {
+        0x24 => 0u64
+        0x23 => n - 1
+        0x26 => (row + n - 1) % n
+        0x28 => (row + 1) % n
+        0x21 => row.saturating_sub(list.lines)
+        0x22 => std.num.min(row + list.lines, n - 1)
+        _ => row
+    }
+    list.row = .Some(next)
+    list.top = std.num.clamp(list.top, (next + 1).saturating_sub(list.lines), next)
+    s.table.filters = .Some(move list)
+    if code == 0x24 || code == 0x23 { s.filter_action(.Preview(next)) }
+    true
+}
+
+fn State.header_key(mut s: State, code: u32, keys: win.Keys, hwnd: u64) -> bool needs { Images, Shell, Verbs, Views, win.Sys, win.Ordinals } {
+    let .Some(i) = s.table.header_focus else { return false }
+    let .Some(page) = s.tabs.tabs[s.tabs.active].page else { return false }
+    let n = page.columns.len()
+    if i >= n { s.table.header_focus = .None; return false }
+    if keys.alt || keys.ctrl { return false }
+    if code == 0x28 {
+        if !s.reading && !s.updating { s.table.filters = .Some(FilterList { column: i }) }
+        return true
+    }
+    if code == 13 || code == 32 {
+        let sort = page.layout.sort.clone()
+        sort.click(page.columns[i])
+        s.table.header_focus = .None
+        s.table.focus = true
+        s.arrange(.Sort(sort), hwnd)
+        return true
+    }
+    let next = match code {
+        0x25 => (i + n - 1) % n
+        0x27 => (i + 1) % n
+        0x24 => 0u64
+        0x23 => n - 1
+        _ => { return false }
+    }
+    s.table.show_column(page.layout, next)
+    s.table.header_focus = .Some(next)
+    true
+}
+
+fn State.filter_touch(mut s: State, t: pane.Touch<Spot>) -> bool needs { Shell, Verbs, Ops, win.Sys, win.Ordinals } {
+    if t.id is .Filter(i) && t.kind == .Click {
+        if s.table.filters is .Some(list) && list.column == i { s.filter_action(.Accept); return true }
+        if !s.reading && !s.updating {
+            s.bar.leave()
+            s.tree.focus = false
+            s.table.focus = false
+            s.table.header_focus = .Some(i)
+            s.table.filters = .Some(FilterList { column: i })
+        }
+        return true
+    }
+    if s.table.filters.is_none() {
+        if t.kind == .Press || t.kind == .Right { s.table.header_focus = .None }
+        return false
+    }
+    match (t.id, t.kind) {
+        (.Bucket(i), .Click) => s.filter_action(.Only(i))
+        (.Tick(i), .Click) => s.filter_action(.Toggle(i))
+        (.Bucket(_), _) | (.Tick(_), _) | (.Values, _) | (.ValueBar(_), _) => {
+            if s.table.filters.take() is .Some(list) {
+                list.scroll(t)
+                s.table.filters = .Some(move list)
+            }
+        }
+        (.Filter(_), .Press) => {}
+        (_, .Press) | (_, .Right) | (_, .Middle) => { s.filter_action(.Accept); return false }
+        _ => { return false }
+    }
+    true
+}
+
+priv fn FilterList.track(list: FilterList, count: u64) -> Track {
+    Track.new(21.0 * list.lines.to_f32(), list.lines.to_f32(), count.to_f32(), list.top.to_f32())
+}
+
+priv fn FilterList.scroll(mut list: FilterList, t: pane.Touch<Spot>) {
+    let .Some(b) = list.buckets else { return }
+    let n = b.available.len()
+    let offset = list.top.to_f32()
+    match (t.id, t.kind) {
+        (.Tick(_), .Press) => list.row = .None
+        (_, .Wheel { dy, finger, .. }) => offset += pane.whole(mut list.rest, if finger { dy / 21.0 } else { 3.0 * dy })
+        (.ValueBar(part), .Press) | (.ValueBar(part), .Twice) => {
+            list.thumb = list.top
+            offset += match part {
+                .Thumb => 0.0, .Back => -1.0, .On => 1.0,
+                .Before => -list.lines.to_f32(), .After => list.lines.to_f32()
+            }
+        }
+        (.ValueBar(.Thumb), .Drag { dy, .. }) => offset = list.thumb.to_f32() + list.track(n).scale * dy
+        _ => return
+    }
+    list.top = std.num.clamp(std.f32.round(offset), 0.0, n.saturating_sub(list.lines).to_f32()).to_u64()
+}
+
+fn FilterList.draw(list: FilterList, mut p: pane.Pane<Spot>, t: Table, page: Folder, theme: fluent.Theme) needs { pane.Ink } {
+    let .Some(b) = list.buckets else { return }
+    if list.column >= page.layout.columns.len() { return }
+    let x = t.body.x - t.left - 16.0
+    for i in 0..list.column + 1 { x += page.layout.columns[i].width.to_f32() }
+    let y = t.body.y
+    let h = 6.0 + 21.0 * list.lines.to_f32()
+    let room = p.room
+    x = std.num.clamp(x, room.x, room.x + room.w - list.width)
+    if y + h > room.y + room.h { y = std.num.max(room.y, y - 25.0 - h) }
+    let frame = pane.rect(x, y, list.width, h)
+    let scroll = b.available.len() > list.lines
+    let w = frame.w - if scroll { 17.0 } else { 0.0 }
+    let hot: Option<u64> = if p.hot is .Some(.Bucket(j)) { .Some(j) } else if p.hot is .Some(.Tick(_)) { .None } else { list.row }
+    p.float(frame, { mut p =>
+        p.shadow(pane.rect(x + 3.0, y + 3.0, frame.w - 1.0, h - 1.0), 0.0, 3.0, 0.0, 0.53)
+        p.fill(frame, 0xFF646464)
+        p.fill(frame.within(1.0), 0xFFF9F9F9)
+        let _ = p.spot(frame, .Values)
+        if p.reading { p.describe(.Values, win.Control { role: .List, name: page.columns[list.column].title.clone() }) }
+        p.wheel(frame, .Values)
+        for i in list.top..list.top + list.lines {
+            let at = b.available[i]
+            let top = y + 3.0 + 21.0 * (i - list.top).to_f32()
+            let _ = p.spot(pane.rect(x + 1.0, top, w - 2.0, 21.0), .Bucket(i))
+            let check = p.spot(pane.rect(x + 1.0, top, 32.0, 21.0), .Tick(i))
+            if p.reading {
+                let name = b.groups.labels[at]
+                p.describe(.Bucket(i), win.Control { role: .ListItem, name: name.clone(), selected: b.checked[at] })
+                p.describe(.Tick(i), win.Control { role: .CheckBox, name: name.clone(), selected: b.checked[at] })
+            }
+            let area = pane.rect(x + 33.0, top, w - 36.0, 21.0)
+            if hot == .Some(i) {
+                p.round(area, 1.0, 0xFFC7E3FA)
+                p.ring(area, 1.0, 0xFF0078D4)
+            } else if check.over { p.round(area, 2.0, 0xFFE0EEFA) }
+            let state: u32 = if check.down { 2 } else if check.over { 1 } else { 0 }
+            p.image(CHECK + state + if b.checked[at] { 4 } else { 0 }, pane.rect(x + 9.0, top + 4.0, 13.0, 13.0))
+            p.image(BUCKET_ICON, pane.rect(x + 39.0, top + 2.0, 16.0, 16.0))
+            p.text(b.groups.labels[at], fluent.classic(12.0), 0xFF000000, pane.rect(x + 61.0, top + 3.0, w - 65.0, 16.0))
+        }
+        if scroll {
+            let track = pane.rect(x + w - 3.0, y + 3.0, 17.0, h - 6.0)
+            list.track(b.available.len()).draw(mut p, fluent.Theme { dark: false, ..theme }, track, false, { part => .ValueBar(part) })
+        }
+    })
+}

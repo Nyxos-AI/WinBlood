@@ -1,0 +1,175 @@
+/// Let Windows interpret AQS for each property, including quotes, prefixes and word boundaries.
+namespace explorer
+
+struct MatchQuery { text: str, since: u64 }
+struct Matcher { started: bool = false, text: str = "", query: Option<win.Object> = .None }
+
+fn Matcher.close(m: Matcher) needs { winrt.Runtime, win.Sys, win.Ordinals } {
+    if m.query is .Some(q) { q.release() }
+    if m.started { winrt.Runtime.stop() }
+}
+
+priv fn semantic_query(filter: str) -> Option<win.Object> needs { winrt.Runtime, win.Sys, win.Ordinals } {
+    let factory = winrt.factory("Windows.Data.Text.SemanticTextQuery", [0x4587F995238C0503, 0xEFCF0AD8B7A27787]) ?? { return .None }
+    defer factory.release()
+    let text = winrt.string(filter)
+    defer { let _ = winrt.Runtime.free(text) }
+    let at = 0u64
+    if factory.ask(6, text, mut at) != 0 { return .None }
+    .Some(win.Object { at })
+}
+
+fn Matcher.prepare(mut m: Matcher, search: Option<MatchQuery>) needs { winrt.Runtime, win.Sys, win.Ordinals } {
+    let filter = if search is .Some(q) { q.text } else { "" }
+    if m.text == filter { return }
+    if m.query.take() is .Some(old) { old.release() }
+    m.text = filter.clone()
+    if filter == "" { return }
+    if !m.started {
+        if winrt.Runtime.start(0) < 0 { return }
+        m.started = true
+    }
+    m.query = semantic_query(filter)
+}
+
+// A hyphen can join a compound or delimit words. Check only these candidates,
+// using the same word breaker that highlights matches in the result list.
+fn Matcher.matches(mut m: Matcher, name: str, words: index.Query) -> bool needs { winrt.Runtime, win.Sys, win.Ordinals } {
+    if !name.contains("-") { return true }
+    let value = winrt.string(name)
+    defer { let _ = winrt.Runtime.free(value) }
+    words.check_words { term, whole =>
+        m.prepare(.Some(MatchQuery { text: if whole { "\"$term\"" } else { term.clone() }, since: 0 }))
+        let query = m.query ?? { return true }
+        let found = win.Object { at: 0 }
+        if query.ask(6, value, mut found.at) != 0 || found.at == 0 { return true }
+        defer found.release()
+        let n = 0u64
+        found.get(7, mut n) != 0 || n > 0
+    }
+}
+
+test "a hyphen inside one word does not begin a second name match" {
+    provide { std.Unsafe } { provide { win.Sys, win.Ordinals, winrt.Runtime, index.Shell } {
+        let p = index.Parser.new()
+        defer p.close()
+        let matcher = Matcher {}
+        defer matcher.close()
+        let q = p.parse("orchid", true) ?? { assert false; return }
+        assert matcher.matches("orchid-thread.txt", q)
+        assert !matcher.matches("thread-orchid.txt", q)
+        let whole = p.parse("\"orchid\"", true) ?? { assert false; return }
+        assert !matcher.matches("orchid-thread.txt", whole)
+        let pair = p.parse("orchid thread", true) ?? { assert false; return }
+        assert !matcher.matches("orchid-thread.txt", pair)
+        let glob = p.parse("*thread*", true) ?? { assert false; return }
+        assert matcher.matches("orchid-thread.txt", glob)
+    } }
+}
+
+@derive(Copy, Eq)
+struct Match { column: u64, start: u64, end: u64 }
+struct Matches { since: u64 = 0, spans: Vec<Match> = [] }
+
+/// A TextSegment is two 32-bit counts of UTF-16 units. The paint code slices by UTF-8 bytes.
+priv fn advance(text: str, from: u64, units: u64) -> Option<u64> {
+    let i = from
+    let n = 0u64
+    while n < units && i < text.len() {
+        let bytes = std.text.decode_char(text, i).len
+        i += bytes
+        n += if bytes == 4 { 2u64 } else { 1u64 }
+    }
+    if n == units { .Some(i) } else { .None }
+}
+
+fn Matches.add(mut hits: Matches, column: u64, text: str, span: u64) {
+    let start = advance(text, 0, span.to_u32().to_u64()) ?? { return }
+    let end = advance(text, start, span >> 32) ?? { return }
+    if end > start { hits.spans.push(Match { column, start, end }) }
+}
+
+fn Matches.find(mut hits: Matches, m: Matcher, column: u64, name: str, text: str) needs { Query, winrt.Runtime, win.Sys, win.Ordinals } {
+    let q = m.query ?? { return }
+    if text == "" { return }
+    let field = winrt.string(name)
+    let value = winrt.string(text)
+    defer { let _ = winrt.Runtime.free(field); let _ = winrt.Runtime.free(value) }
+    let at = 0u64
+    if Query.segments(q.method(7), q.at, value, field, mut at) != 0 { return }
+    let found = win.Object { at }
+    defer found.release()
+    let n = 0u64
+    if found.get(7, mut n) != 0 || n == 0 { return }
+    for i in 0..n {
+        let span = 0u64
+        if found.ask(6, i, mut span) == 0 { hits.add(column, text, span) }
+    }
+}
+
+/// Split the themed strip at the right cap. The cache grows with the log of the widest match.
+priv fn marker(mut p: pane.Pane<Spot>, box: pane.Rect, state: u32, opacity: u32) needs { pane.Ink } {
+    let width = win.px(box.w, p.scale)
+    let height = win.px(box.h, p.scale)
+    if width < 1 || height < 1 { return }
+    let span = 64i32
+    while span < width { span *= 2 }
+    let id = 0x50000000u32 + (height.to_u32() << 19) + 2 * span.to_u32() + state
+    if p.kept(id).is_none() { p.keep_part(id, "ItemsView", 1, state.to_i32(), .Some((span, height))) }
+    let w = span.to_f32() / p.scale
+    let edge = std.num.min(3.0, box.w / 2.0)
+    p.within(pane.Rect { w: box.w - edge, ..box }, { mut p => p.image(id, pane.Rect { w, ..box }, opacity) })
+    p.within(pane.Rect { x: box.x + box.w - edge, w: edge, ..box }, { mut p => p.image(id, pane.Rect { x: box.x + box.w - w, w, ..box }, opacity) })
+}
+
+priv fn Matches.paint(hits: Matches, mut p: pane.Pane<Spot>, x: f32, y: f32, w: f32, h: f32) needs { pane.Ink } {
+    let box = pane.rect(x, y, w, h)
+    let age = win.now().saturating_sub(hits.since)
+    if age < 2000 {
+        p.later((2000 - age).to_u32())
+        marker(mut p, box, 1, 255)
+    } else {
+        marker(mut p, box, 2, 255)
+        if age < 3500 {
+            p.later(30)
+            marker(mut p, box, 1, ((3500 - age) * 255 / 1500).to_u32())
+        }
+    }
+}
+
+// A prefix ends flush against the next letter. At a word boundary the cap extends past the ink.
+priv fn cap(text: str, end: u64) -> f32 {
+    if end == text.len() { return 2.0 }
+    let c = text.byte(end)
+    if c >= 128 || c >= '0' && c <= '9' || c >= 'A' && c <= 'Z' || c >= 'a' && c <= 'z' { 0.0 } else { 2.0 }
+}
+
+fn Matches.label(hits: Matches, mut p: pane.Pane<Spot>, column: u64, text: str, font: pane.Font, color: u32, at: pane.Rect, align: pane.Align = .Left, start: u64 = 0) needs { pane.Ink } {
+    if text == "" || at.w <= 0.0 { return }
+    if !hits.spans.is_empty() {
+        let x = at.x
+        let h: f32 = if at.h == 22.0 { 21.0 } else { 16.0 }
+        let limit = at.w
+        let left = 0.0f32
+        let right = 0.0f32
+        for span in hits.spans {
+            if span.column != column || span.start >= start + text.len() || span.end <= start { continue }
+            if right == 0.0 {
+                let room = at.w - p.width(text, font)
+                if room < 0.0 { limit -= p.width("...", font) }
+                else if align == .Right { x += room }
+                else if align == .Middle { x += std.f32.floor(room * p.scale / 2.0) / p.scale }
+            }
+            let end = std.num.min(text.len(), span.end - start)
+            let a = p.width(text[0..span.start.saturating_sub(start)], font) - 2.0
+            let b = std.num.min(limit, p.width(text[0..end], font) + cap(text, end))
+            if a >= b { continue }
+            if right == 0.0 { left = a }
+            else if a > right { hits.paint(mut p, x + left, at.y, right - left, h); left = a }
+            right = std.num.max(right, b)
+        }
+        if right > left { hits.paint(mut p, x + left, at.y, right - left, h) }
+        if x > at.x { p.text(text, font, color, pane.Rect { x, w: at.w - (x - at.x), ..at }); return }
+    }
+    p.text(text, font, color, at, align)
+}

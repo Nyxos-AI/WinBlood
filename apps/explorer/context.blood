@@ -1,0 +1,721 @@
+/// The folder view supplies the window and arrangement commands. The shell keeps its own
+/// menu, including the identifiers and drawing code of extensions, until InvokeCommand returns.
+namespace explorer
+
+@derive(Copy)
+enum Target { Selected, Folder, Place(u64) }
+
+struct Subject {
+    target: Target
+    point: win.Point
+    items: Vec<Item>
+    keyed: bool
+    mixed: bool
+}
+
+enum Action { Classic(bool), Verb(str), App(str), Provider(str, str), Package(Extension), Create(str), Columns, Branch }
+
+fn State.target(s: State, id: Spot) -> Option<Target> {
+    let .Some(page) = s.tabs.tabs[s.tabs.active].page else { return .None }
+    match id {
+        .Place(i) | .Expand(i) if i < s.tree.rows.len() => .Some(.Place(i))
+        .Row(_) | .Check(_) | .Group(_) | .Fold(_) if page.rows.selection.count > 0 => .Some(.Selected)
+        .Row(_) | .Body | .Check(_) => .Some(.Folder)
+        _ => .None
+    }
+}
+
+fn State.targets(s: State, target: Target) -> Vec<Item> needs { Shell, win.Sys, win.Ordinals } fails { Problem } {
+    let .Some(page) = s.tabs.tabs[s.tabs.active].page else { return [] }
+    match target {
+        .Selected => page.listing.items(page.rows.selected(true))?
+        .Folder => [page.listing.folder.clone()]
+        .Place(i) => if i < s.tree.rows.len() { [s.tree.rows[i].source().to_owned()] } else { [] }
+    }
+}
+
+priv const TAB: u32 = 0x8000
+priv const WINDOW_ITEM: u32 = TAB + 1
+
+priv fn Context.window_items(c: Context, single: bool) needs { Verbs, win.Sys } {
+    let at = 0u32
+    for i in 0..win.Sys.menu_len(c.menu) {
+        let verb = c.verb(win.Sys.menu_id(c.menu, i)).lower()
+        if verb == "opennewtab" || verb == "opennewwindow" { return }
+        if verb == "open" || verb == "opennewprocess" { at = i.to_u32() + 1 }
+    }
+    if at == 0 { return }
+    if single {
+        let _ = win.Sys.insert_menu(c.menu, at, 0x400, TAB.to_u64(), win.wide(win.system_text("windows.storage.dll", 8519)))
+        at += 1
+    }
+    let _ = win.Sys.insert_menu(c.menu, at, 0x400, WINDOW_ITEM.to_u64(), win.wide(win.system_text("windows.storage.dll", 8517)))
+}
+
+priv const ARRANGE: u32 = WINDOW_ITEM + 1
+
+priv fn add_change(menu: u64, mut changes: Vec<Arrangement>, move change: Arrangement, label: str, selected: bool, at: u32 = std.u32.MAX) needs { win.Sys } {
+    let id = ARRANGE.to_u64() + changes.len()
+    let _ = win.Sys.insert_menu(menu, at, if selected { 0x608 } else { 0x400 }, id, win.wide(label))
+    changes.push(move change)
+}
+
+/// The shell view providing the background menu doesn't know this window's layout.
+priv fn Context.arrangements(c: Context, page: Folder, texts: Texts, paste: bool) -> Vec<Arrangement> needs { win.Sys, Verbs } {
+    let _ = win.Sys.default_menu(c.menu, std.u32.MAX, 0)
+    let changes: Vec<Arrangement> = []
+    let layout = page.layout
+    for i in 0..win.Sys.menu_len(c.menu) {
+        let entry = win.item_info(c.menu, i.to_u32())
+        let verb = c.verb(entry.id).lower()
+        if verb == "paste" { let _ = win.Sys.enable_menu(c.menu, entry.id, if paste { 0 } else { 1 }) }
+        let menu = entry.sub
+        if menu == 0 || !(verb == "view" || verb == "arrange" || verb == "groupby") { continue }
+        let _ = menu_message(c.object, c.version, 0x117, menu, i.to_i64())
+        if verb == "view" {
+            for _ in 0..win.Sys.menu_len(menu) { let _ = win.Sys.remove_menu(menu, 0, 0x400) }
+            for j in 0..VIEWS.len() {
+                let view = VIEWS[j]
+                add_change(menu, mut changes, .View(view), texts.frame.text(41728 + j.to_u32()), layout.view == view)
+            }
+            continue
+        }
+        let group = verb == "groupby"
+        let down = if group && layout.group is .Some(sort) { sort.down } else { layout.sort.down }
+        for _ in 0..win.Sys.menu_len(menu) {
+            if win.item_info(menu, 0).kind & 0x800 != 0 { break }
+            let _ = win.Sys.remove_menu(menu, 0, 0x400)
+        }
+        let at = 0u32
+        if group && layout.group.is_some() {
+            add_change(menu, mut changes, .Group(.None), texts.shell.text(4256), false, at)
+            at += 1
+        }
+        for column in page.columns {
+            let on = if group { layout.group is .Some(sort) && sort.by == column.name } else { layout.sort.by == column.name }
+            let order = Sort { by: column.name.clone(), down: if on { down } else { column.flags & 16 != 0 } }
+            add_change(menu, mut changes, if group { .Group(.Some(order)) } else { .Sort(order) }, column.title.replace("&", "&&"), on, at)
+            at += 1
+        }
+        for j in at.to_i32()..win.Sys.menu_len(menu) {
+            let item = win.item_info(menu, j.to_u32())
+            if item.kind & 0x800 != 0 {
+                // In the shell view a separator shares its ID with the command that follows.
+                item.mask = 2
+                item.id = std.u32.MAX
+                let _ = win.Sys.set_item(menu, j.to_u32(), 1, item)
+                continue
+            }
+            let action = c.verb(item.id)
+            if action.ends_with("ascending") || action.ends_with("descending") {
+                let active = !group || layout.group.is_some()
+                let _ = win.Sys.enable_menu(menu, item.id, if active { 0 } else { 1 })
+                let _ = win.Sys.check_menu(menu, item.id, if active && action.ends_with("descending") == down { 8 } else { 0 })
+            }
+        }
+    }
+    changes
+}
+
+priv fn State.classic_menu(mut s: State, request: Subject, extended: bool, images: win.Worker<ImageRequest, Picture>, w: win.Window) needs { Images, Shell, win.Sys, win.Ordinals, Verbs, Views, Ops, Changes, Props, Details, std.Unsafe, Child } fails { Problem } {
+    let items = request.items
+    let background = request.target is .Folder
+    let c = if background { items[0].background(w.hwnd, extended)? } else {
+        match try selection_menu(items, w.hwnd, if extended { 0x194 } else { 0x94 }) {
+            .Ok(menu) => menu
+            .Err(e) => {
+                if !request.mixed { fail e }
+                return s.basic_menu(request, w.hwnd)?
+            }
+        }
+    }
+    defer Context.close(move c)
+    if !background && Item.for_open(items[0].clone())?.1 { c.window_items(items.len() == 1) }
+    // Windows lets only its own Explorer change Start.
+    for verb in ["pintostartscreen", "unpinfromstartscreen"] { if c.find(verb) is .Some(id) { let _ = win.Sys.remove_menu(c.menu, id, 0) } }
+    let tab = s.tabs.tabs[s.tabs.active]
+    let changes = if background && tab.page is .Some(page) { c.arrangements(page, s.texts, s.commands.enabled(.Paste, tab)) } else { [] }
+    let id = c.pick(request.point)
+    if id == 0 { return }
+    if id >= ARRANGE && (id - ARRANGE).to_u64() < changes.len() {
+        s.arrange(changes[(id - ARRANGE).to_u64()].clone(), w.hwnd)
+        return
+    }
+    let verb = c.verb(id).lower()
+    if request.mixed && Command.from_verb(verb) is .Some(command) { s.hit_command(request, command, w.hwnd); return }
+    if background && tab.page is .Some(page) {
+        if verb == "viewcolsettings" { s.change_columns(.None, w.hwnd); return }
+        if verb == "sortascending" || verb == "sortdescending" {
+            s.arrange(.Sort(Sort { by: page.layout.sort.by.clone(), down: verb == "sortdescending" }), w.hwnd)
+            return
+        }
+        if (verb == "groupascending" || verb == "groupdescending") && page.layout.group is .Some(group) {
+            s.arrange(.Group(.Some(Sort { by: group.by.clone(), down: verb == "groupdescending" })), w.hwnd)
+            return
+        }
+    }
+    if !background && items.len() > 1 && id == WINDOW_ITEM { s.open_selected(true, w.hwnd); return }
+    if !background && items.len() == 1 && s.enter_folder(items[0], if id == TAB { "opennewtab" } else if id == WINDOW_ITEM { "opennewwindow" } else { verb }, images, w)? { return }
+    if verb == "rename" && request.target is .Selected { s.command(.Rename, w.hwnd) }
+    else if verb == "rename" && request.target is .Place(i) { s.naming.branch = .Some(i); s.naming.ready = true }
+    else if background && verb == "refresh" { s.go = s.tabs.tabs[s.tabs.active].destination(.Refresh) }
+    else if background && verb == "undo" { s.command(.Undo, w.hwnd) }
+    else if background && verb == "redo" { s.command(.Redo, w.hwnd) }
+    else if background && verb == "paste" { s.command(.Paste, w.hwnd) }
+    else if background && verb == "newfolder" { s.command(.NewFolder, w.hwnd) }
+    else {
+        if background { s.tabs.tabs[s.tabs.active].expect(verb) }
+        c.invoke(id)?
+        s.after_verb(verb)
+    }
+}
+
+fn State.context(mut s: State, target: Target, at: (f32, f32), scale: f32, hwnd: u64, keyed: bool) needs { win.Sys, win.Ordinals, Shell, Verbs } {
+    let items = s.targets(target) ?? { return }
+    if items.is_empty() { return }
+    let (x, y) = at
+    if !keyed && !(target is .Place(_)) && s.tabs.tabs[s.tabs.active].location.kind == .Home {
+        x -= 1.0 / scale
+        y -= 1.0 / scale
+    }
+    let point = win.Point { x: win.px(x, scale), y: win.px(y, scale) }
+    let _ = win.Sys.client_to_screen(hwnd, mut point)
+    let mixed = target is .Selected && s.tabs.tabs[s.tabs.active].page is .Some(page) && page.listing.contents is .Hits(_) && sibling_count(items) < items.len()
+    let subject = Subject { target, point, items, keyed, mixed }
+    s.bar.leave()
+    let extended = !keyed && win.Sys.key_state(0x10) < 0
+    if extended || s.shows_fonts() && !(target is .Place(_)) { s.action = .Some((subject, .Classic(extended))); return }
+    s.fly = Flyout { subject: .Some(subject), ..Flyout.at(.Context, x, y) }
+}
+
+fn State.context_key(mut s: State, mut p: pane.Pane<Spot>, w: win.Window) needs { pane.Ink, Shell, Verbs, Address, Props, Views } {
+    if s.bar.edit.is_some() { s.edit_menu(mut p, true); return }
+    if p.focus is .Some(.Tab(id) | .Close(id)) { s.tab_menu(mut p, id); return }
+    if p.focus.is_some() { return }
+    if s.table.header_focus is .Some(i) {
+        if p.corner(.Header(i)) is .Some(at) { let _ = s.column_menu(.Header(i), w, .Some(at)) }
+        return
+    }
+    if s.tree.focus && s.tree.selected is .Some(i) && i < s.tree.rows.len() {
+        let row = s.tree.rows[i]
+        let top = s.list_top(win.now()) + if s.tree.scroll == 0 { 6.0 } else { -32.0 * s.tree.scroll.to_f32() }
+        s.context(.Place(i), (35.0 + row.level.to_f32() * 8.0, top + row.slot.to_f32() * 32.0 + 16.0), p.scale, w.hwnd, true)
+        return
+    }
+    let tab = s.tabs.tabs[s.tabs.active]
+    let .Some(page) = tab.page else { return }
+    let b = s.table.body
+    let corner = (b.x, s.list_top(win.now()))
+    let id = s.current_spot()
+    if s.table.start is .Some(grid) && !(id is .Row(_)) {
+        if id != .Activity { s.heading_menu(id, (corner.0 + 58.0, corner.1 + grid.below(id) - tab.scroll), true) }
+        return
+    }
+    if page.rows.selection.count > 0 && s.table.group.is_none() {
+        let first = page.rows.selection.focus ?? 0
+        if first >= page.rows.order.len() || !page.rows.selection.chosen[first] {
+            for i in 0..page.rows.order.len() { if page.rows.selection.chosen[i] { first = i; break } }
+        }
+        let row = s.table.item(first)
+        let half = s.table.grid.size / 2.0
+        let (dx, dy) = if s.table.start.is_some() || s.table.wall.is_some() { (row.w / 2.0, row.h / 2.0) } else { match s.table.grid.view {
+            .ExtraLarge | .Large | .Medium => (row.w / 2.0, 2.0 + half)
+            .Small | .List => (32.0 + half, row.h / 2.0)
+            .Tiles => (4.0 + half, 2.0 + half)
+            .Content => (34.0 + half, 7.0 + half)
+            _ => (13.0f32, row.h / 2.0)
+        } }
+        let (x, y) = (row.x + dx - s.table.left, row.y + dy - tab.scroll)
+        let at = if pane.rect(0.0, 0.0, b.w, b.h).contains(x, y) { (b.x + x, b.y + y) } else { corner }
+        s.context(.Selected, at, p.scale, w.hwnd, true)
+    } else { s.context(if page.rows.selection.count > 0 { .Selected } else { .Folder }, corner, p.scale, w.hwnd, true) }
+}
+
+priv fn State.enter_folder(mut s: State, item: Item, verb: str, images: win.Worker<ImageRequest, Picture>, w: win.Window) -> bool needs { Shell, win.Sys, win.Ordinals, Child } fails { Problem } {
+    if verb == "opencontaining" {
+        let tab = s.tabs.tabs[s.tabs.active]
+        if tab.location.kind != .Home && tab.current().search.is_none() { return false }
+        s.locate(.Path(item.parsing_name()))?
+        return true
+    }
+    if !(verb == "open" || verb == "opennewtab" || verb == "opennewwindow" || verb == "opennewprocess") { return false }
+    let (folder, opens) = Item.for_open(item.clone())?
+    if !opens { return false }
+    if s.tabs.tabs[s.tabs.active].location.kind == .Home { folder = Item.parse(folder.parsing_name())? }
+    if verb == "opennewtab" { s.add(folder, images, true) }
+    else if verb == "open" && !open_separately() { s.go = .Some(Trip { source: .Shell(folder) }) }
+    else { s.new_window(w, [Stop { folder: folder.parsing_name(), drive: folder.on_drive(), title: folder.name() }]) }
+    true
+}
+
+/// A new batch of hits can change the selection while the menu is open.
+priv fn State.hit_command(mut s: State, on: Subject, command: Command, hwnd: u64) needs { Shell, Ops, Verbs, win.Sys, win.Ordinals } {
+    let .Some(page) = s.tabs.tabs[s.tabs.active].page else { return }
+    let .Hits(hits) = page.listing.contents else { return }
+    let rows = page.rows.selected(true)
+    if rows.len() != on.items.len() { return }
+    for i in 0..rows.len() { if hits[rows[i]].path != on.items[i].path() { return } }
+    s.command(command, hwnd)
+}
+
+/// Run after hiding the flyout. Shell verbs can enter their own message loop.
+fn State.act(mut s: State, on: Subject, action: Action, images: win.Worker<ImageRequest, Picture>, extensions: win.Worker<ExtensionJob, Contribution>, w: win.Window) needs { Images, Shell, win.Sys, win.Ordinals, Verbs, Views, Ops, Changes, Props, Details, std.Unsafe, Child } fails { Problem } {
+    match action {
+        .Classic(extended) => s.classic_menu(on, extended, images, w)?
+        .Columns => s.change_columns(.None, w.hwnd)
+        .Branch => if on.target is .Place(i) && i < s.tree.rows.len() && s.tree.rows[i].source().same(on.items[0]) && s.tree.toggle(i) { s.place(i) }
+        .Create(verb) => s.create(on.items[0], verb, w.hwnd)?
+        .App(program) => {
+            let item = on.items[0].link_target() ?? on.items[0].clone()
+            let _ = open_with([item], program)?
+        }
+        .Provider(name, verb) => {
+            let _ = subcommands(on.items, name, verb)?
+            if name == "CompressTo" && on.target is .Selected { s.tabs.tabs[s.tabs.active].compressed(verb) }
+        }
+        .Package(pick) => {
+            extensions.reset()
+            if !extensions.ask(.Invoke(on.items.clone(), on.target is .Folder, pick.clone())) { fail Problem { code: 170 } }
+            s.providers = .Invoking
+        }
+        .Verb(verb) => {
+            if verb == EDIT_TEXT { return edit_documents(on.items, w.hwnd)? }
+            if on.mixed && Command.from_verb(verb) is .Some(command) { s.hit_command(on, command, w.hwnd); return }
+            if verb == "opennewwindow" && on.items.len() > 1 { s.open_selected(true, w.hwnd); return }
+            if on.items.len() == 1 && s.enter_folder(on.items[0], verb, images, w)? { return }
+            if verb == "rename" && on.target is .Selected { s.command(.Rename, w.hwnd); return }
+            if verb == "rename" && on.target is .Place(i) { s.naming.branch = .Some(i); s.naming.ready = true; return }
+            if verb == "addnetworkplace" { return on.items[0].add_network_place(w.hwnd)? }
+            if verb == "paste" && on.target is .Folder { s.tabs.tabs[s.tabs.active].await_clipboard() }
+            invoke(on.items, w.hwnd, verb)?
+            if verb == "cut" && on.target is .Selected { s.mark_cut() }
+            s.after_verb(verb)
+        }
+    }
+}
+
+priv fn State.after_verb(mut s: State, verb: str) {
+    match verb {
+        "pintohome" | "unpinfromhome" | "removefromhome" => s.home_changed(true)
+        "pintohomefile" | "unpinfromhomefile" | "remove" => s.home_changed(false)
+        _ => {}
+    }
+}
+
+struct ContextData {
+    entries: Vec<ShellLine>
+    programs: Vec<ShellLine> = []
+    share: Vec<ShellLine> = []
+    pack: Vec<ShellLine> = []
+    create: Vec<ShellLine> = []
+    icon: Option<win.Image> = .None
+    folder: bool = false
+    new_window: bool = false
+    /// The labels of the views, and of the entry that adds columns to sort by
+    views: Vec<str> = []
+    more: str = ""
+}
+
+priv fn caption(entries: [ShellLine], verb: str) -> str {
+    for entry in entries { if entry.verb.lower() == verb { return entry.label.clone() } }
+    ""
+}
+
+priv fn usable(entries: [ShellLine], verb: str) -> bool {
+    for entry in entries { if entry.verb.lower() == verb { return entry.usable } }
+    true
+}
+
+/// Fall back to the common file commands if the results view is unavailable.
+priv fn State.basic_menu(mut s: State, request: Subject, hwnd: u64) needs { Shell, Verbs, Ops, win.Sys, win.Ordinals } fails { Problem } {
+    let entries = mixed_entries(request.items)?
+    let menu = win.Sys.new_menu()
+    if menu == 0 { fail Problem { code: 8 } }
+    defer { let _ = win.Sys.destroy_menu(menu) }
+    for i in 0..entries.len() {
+        let _ = win.Sys.insert_menu(menu, std.u32.MAX, 0x400, i + 1, win.wide(entries[i].label))
+    }
+    let id = win.Sys.track_menu(menu, 0x102, request.point.x, request.point.y, hwnd, 0)
+    if id > 0 && id.to_u64() <= entries.len() && Command.from_verb(entries[id.to_u64() - 1].verb) is .Some(command) {
+        s.hit_command(request, command, hwnd)
+    }
+}
+
+priv fn mixed_entries(items: [Item]) -> Vec<ShellLine> needs { Shell, Verbs, Ops, win.Sys, win.Ordinals } fails { Problem } {
+    let array = item_array(items)?
+    defer release(array)
+    let allowed = 0u32
+    check(Verbs.allowed(method(array, 6), array, 1, 0x73, mut allowed))?
+    let shell = win.Resources { module: win.Sys.loaded_module(win.wide("shell32.dll")) }
+    let menu = win.Sys.load_menu(shell.module, 216)
+    defer { let _ = win.Sys.destroy_menu(menu) }
+    let entries: Vec<ShellLine> = []
+    for (verb, id, mask) in [
+        ("cut", 28696u32, 2u32), ("copy", 28697, 1), ("copyaspath", 30328, 1)
+        ("delete", 28689, 32), ("rename", 28690, 16), ("properties", 28691, 64)
+    ] {
+        if allowed & mask == 0 { continue }
+        let label = if verb == "copyaspath" { shell.text(id) } else { menu_label(menu, id, false) }
+        if label != "" { entries.push(ShellLine { label, verb: verb.clone() }) }
+    }
+    for (name, verb, fallback) in [("ModernShare", "windows.modernshare", 33011u32), ("PinToHomeFile", "pintohomefile", 37408)] {
+        let command = selection_command(name, array) ?? { continue }
+        defer release(command)
+        let label = command_text(command, array, 3)
+        entries.push(ShellLine { label: if label == "" { shell.text(fallback) } else { move label }, verb: verb.clone() })
+    }
+    entries
+}
+
+test "search commands keep equal file names in different folders distinct" {
+    provide { std.Unsafe } { provide { Ops, Verbs, Shell, win.Sys, win.Ordinals, std.sys.Host } {
+        let apartment = win.Apartment.new()
+        defer apartment.close()
+        let dir = std.r#test.TempDir.with_prefix("explorer")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let items: Vec<Item> = []
+        for path in ["a\\sample.txt", "a\\other.txt", "b\\sample.txt"] {
+            let file = dir.join(path)?
+            assert win.write_text(file, "")
+            items.push(Item.at(file)?)
+        }
+        assert sibling_count(items[0..2]) == 2 && sibling_count(items) == 2 && sibling_count(items[2..3]) == 1
+        let menu = selection_menu(items, 0)?
+        defer Context.close(move menu)
+        assert menu.find("copy").is_some() && menu.find("properties").is_some()
+        let entries = mixed_entries(items)?
+        for verb in ["copy", "cut", "delete", "rename", "copyaspath", "properties"] {
+            assert caption(entries, verb) != "" && Command.from_verb(verb).is_some()
+        }
+        let source = item_array(items)?
+        defer release(source)
+        // The shell extension must receive the same files as a drag.
+        for from_view in [false, true] {
+            let data = if from_view { result_object(items, 0, DATA_OBJECT)? } else { data_object(source)? }
+            defer release(data)
+            let found = win.Object { at: dropped_items(data) }
+            assert found.at != 0
+            defer found.release()
+            let count = 0u64
+            assert found.get(7, mut count) == 0 && count == items.len()
+            for i in 0..count {
+                let at = 0u64
+                assert found.ask(8, i, mut at) == 0
+                defer release(at)
+                let id = 0u64
+                assert Ops.item(at, mut id) == 0 && Item.take(id)?.path() == items[i].path()
+            }
+        }
+    } }
+}
+
+/// Obtain the names, app associations, extensions and icons on the shell worker.
+fn Subject.read(on: Subject) -> ContextData needs { Shell, Verbs, Ops, win.Sys, win.Ordinals, Images } fails { Problem } {
+    let items = on.items
+    let background = on.target is .Folder
+    let c = if background { items[0].background(0)? } else {
+        match try selection_menu(items, 0) {
+            .Ok(menu) => menu
+            .Err(e) => {
+                if !on.mixed { fail e }
+                return ContextData { entries: mixed_entries(items)?, share: subcommands(items, "ModernShareFlyout") ?? [], pack: subcommands(items, "CompressTo") ?? [] }
+            }
+        }
+    }
+    defer Context.close(move c)
+    let data = ContextData { entries: c.entries(c.menu, false, background) }
+    if background {
+        if caption(data.entries, "new") != "" { data.create = c.entries(c.templates(), true) }
+        for i in 0..win.Sys.menu_len(c.menu) {
+            let item = win.item_info(c.menu, i.to_u32())
+            if item.sub == 0 { continue }
+            let verb = c.verb(item.id)
+            if verb == "view" { data.views = [menu_label(item.sub, j.to_u32()) for j in 0..win.Sys.menu_len(item.sub)] }
+            if verb != "groupby" { continue }
+            let _ = menu_message(c.object, c.version, 0x117, item.sub, i.to_i64())
+            data.more = caption(c.entries(item.sub), "viewcolsettings")
+        }
+        return data
+    }
+    let first = items[0].link_target() ?? items[0].clone()
+    let folder = (first.attributes(0x20000000) ?? 0) != 0
+    data.folder = items.len() == 1 && folder
+    data.new_window = data.folder || folder && caption(data.entries, "open") != ""
+    if on.target is .Place(_) {
+        if data.folder && (try items[0].new_menu(0)) is .Ok(bg) {
+            defer Context.close(move bg)
+            if bg.find("addnetworkplace").is_some() {
+                let label = caption(bg.entries(bg.menu), "addnetworkplace")
+                data.entries.push(ShellLine { label, verb: "addnetworkplace" })
+            }
+            data.create = bg.entries(bg.templates(), true)
+        }
+    } else {
+        // Windows hides Open for a web link here because the link's own handler provides it.
+        if win.extension(first.name(0x80018001)) == ".url" { data.entries.retain({ entry => entry.verb.lower() != "open" }) }
+        if items.len() == 1 && caption(data.entries, "openas") != "" { data.programs = open_with([first.clone()]) ?? [] }
+        if caption(data.entries, "open") != "" { data.icon = first.open_icon(folder) }
+    }
+    let deleted = items[0].deleted()
+    if deleted || caption(data.entries, "windows.modernshare") != "" { data.share = subcommands(items, "ModernShareFlyout") ?? [] }
+    if deleted || caption(data.entries, "copyaspath") != "" { data.pack = subcommands(items, "CompressTo") ?? [] }
+    data
+}
+
+struct ContextRows {
+    entries: Vec<fluent.Item<Choice>> = []
+    fly: Flyout
+    dark: bool
+}
+
+priv fn ContextRows.icon(mut m: ContextRows, name: str) -> u32 needs { win.Sys } {
+    if name == "" { 0 } else { m.fly.icon(symbol(name, m.dark)) }
+}
+
+priv fn ContextRows.picture(m: ContextRows, mut p: pane.Pane<Spot>, image: Option<win.Image>) -> u32 needs { pane.Ink } {
+    let .Some(icon) = image else { return 0 }
+    let id = PICTURE + m.entries.len().to_u32()
+    p.keep(id, icon.clone())
+    id
+}
+
+priv fn ContextRows.command(mut m: ContextRows, text: str, icon: str, move choice: Choice, keys: str = "", apart: bool = false, usable: bool = true) needs { win.Sys } {
+    if text == "" { return }
+    let art = m.icon(icon)
+    m.entries.push(fluent.Item { text: text.clone(), icon: art, choice: .Some(choice), keys: keys.clone(), apart, usable })
+}
+
+priv fn ContextRows.provider(mut m: ContextRows, mut p: pane.Pane<Spot>, lines: [ShellLine], icon: str) needs { pane.Ink } {
+    if lines.len < 2 { return }
+    let art = m.icon(icon)
+    m.entries.push(fluent.Item { text: lines[0].label.clone(), automation_id: "Windows.${lines[0].verb}", icon: art })
+    for i in 1..lines.len {
+        let n = m.picture(mut p, lines[i].image)
+        let action = Action.Provider(lines[0].verb.clone(), lines[i].verb.clone())
+        m.entries.push(fluent.Item { text: lines[i].label.clone(), level: 1, icon: n, choice: .Some(.Shell(move action)) })
+    }
+}
+
+priv fn ContextRows.buttons(mut m: ContextRows, s: State, data: ContextData, background: bool, ctrl: str) needs { win.Sys, Address } {
+    let paste = if background { s.commands.enabled(.Paste, s.tabs.tabs[s.tabs.active]) } else { caption(data.entries, "paste") != "" && s.commands.holds_files() }
+    for b in s.commands.actions {
+        let (verb, keys) = match b.command {
+            .Cut => ("cut", "$ctrl+X")
+            .Copy => ("copy", "$ctrl+C")
+            .Paste if paste => ("paste", "$ctrl+V")
+            .Rename => ("rename", s.texts.key_label(5395, 0x3C))
+            .Share => ("windows.modernshare", "")
+            .Delete => ("delete", s.texts.key_label(5375, 0x153))
+            _ => continue
+        }
+        if verb != "paste" && (background || caption(data.entries, verb) == "") { continue }
+        let icon = m.fly.icon(b.icon.clone())
+        m.entries.push(fluent.Item { text: b.label.clone(), tip: if keys == "" { b.label.clone() } else { "${b.label} ($keys)" }, access: access_key(caption(data.entries, verb)), icon, tile: true, choice: .Some(.Shell(.Verb(verb))) })
+    }
+}
+
+priv fn ContextRows.order(mut m: ContextRows, page: Folder, shell: win.Resources, group: bool) needs { win.Sys } {
+    let layout = page.layout
+    let active = !group || layout.group.is_some()
+    let order = if group && layout.group is .Some(sort) { sort } else { layout.sort }
+    if group && active { m.entries.push(fluent.Item { text: shell.text(4256), level: 1, choice: .Some(.Arrange(.Group(.None))) }) }
+    for column in page.columns {
+        let on = active && column.name == order.by
+        let sort = Sort { by: column.name.clone(), down: if on { order.down } else { column.flags & 16 != 0 } }
+        let change: Arrangement = if group { .Group(.Some(sort)) } else { .Sort(sort) }
+        m.entries.push(fluent.Item { text: column.title.clone(), level: 1, mark: if on { .Dot } else { .None }, choice: .Some(.Arrange(change)) })
+    }
+    for down in [false, true] {
+        let sort = Sort { by: order.by.clone(), down }
+        let change: Arrangement = if group { .Group(.Some(sort)) } else { .Sort(sort) }
+        let text = shell.text(if down { 37470 } else { 37468 })
+        m.entries.push(fluent.Item { text, level: 1, apart: !down, usable: active, mark: if active && order.down == down { .Dot } else { .None }, choice: .Some(.Arrange(change)) })
+    }
+}
+
+priv fn ContextRows.background(mut m: ContextRows, s: State, data: ContextData, ctrl: str, shift: str) needs { win.Sys } {
+    let tab = s.tabs.tabs[s.tabs.active]
+    let .Some(page) = tab.page else { return }
+    let view = caption(data.entries, "view")
+    if view != "" {
+        let icon = m.icon("View")
+        m.entries.push(fluent.Item { text: view, automation_id: "view", icon })
+        for i in 0..VIEWS.len() {
+            if page.gallery.is_some() && i >= 4 { break }
+            let mode = VIEWS[i]
+            let text = s.texts.frame.text(41728 + i.to_u32())
+            let icon = m.fly.icon(s.commands.views[i].clone())
+            let access = if i < data.views.len() { access_key(data.views[i]) } else { 0u32 }
+            let keys = "$ctrl+$shift+${i + 1}"
+            m.entries.push(fluent.Item { text, access, level: 1, icon, keys: keys.clone(), tip: keys, mark: if page.layout.view == mode { .Dot } else { .None }, choice: .Some(.Arrange(.View(mode))) })
+        }
+    }
+    for group in [false, true] {
+        let verb = if group { "groupby" } else { "arrange" }
+        let text = caption(data.entries, verb)
+        // The shell's menu of a library has only its own arrangement.
+        if text == "" && group && tab.location.kind == .Library { text = s.texts.shell.text(37462) }
+        if text == "" { continue }
+        let icon = m.icon(if group { "windows.groupbycolumn" } else { "windows.sortbycolumn" })
+        let usable = !page.columns.is_empty() && usable(data.entries, verb)
+        m.entries.push(fluent.Item { text, automation_id: verb, icon, usable })
+        if !usable { m.entries.push(fluent.Item { text: "", level: 1 }); continue }
+        m.order(page, s.texts.shell, group)
+        if group && data.more != "" { m.entries.push(fluent.Item { text: plain_label(data.more), access: access_key(data.more), level: 1, apart: true, choice: .Some(.Shell(.Columns)) }) }
+    }
+    let n = m.entries.len()
+    m.command(caption(data.entries, "addnetworkplace"), "windows.addnetworklocation", .Run(.NetworkPlace), "", n > 0)
+    m.command(caption(data.entries, "extract"), "windows.compressedfile.extract", .Run(.Extract), "", n > 0)
+    m.command(caption(data.entries, "empty"), "windows.recyclebin.empty", .Run(.EmptyBin), "", n > 0, usable(data.entries, "empty"))
+    m.command(caption(data.entries, "undo"), "windows.undo", .Run(.Undo), "$ctrl+Z", n > 0 && n == m.entries.len())
+    m.command(caption(data.entries, "redo"), "windows.redo", .Run(.Redo), "$ctrl+Y", n > 0 && n == m.entries.len())
+}
+
+/// The commands of a heading precede those of the files below it.
+priv fn ContextRows.heading(mut m: ContextRows, s: State, group: u64) needs { win.Sys, Address } {
+    let n = s.table.grid.sections.len()
+    let closed = s.table.grid.sections[group].closed
+    let (id, icon, key, scan) = if closed { (28758u32, "windows.expand", 5497u32, 0x14Di32) } else { (28757u32, "windows.collapse", 5449u32, 0x14Bi32) }
+    m.command(menu_text(s.texts.frame, 41728, id), icon, .Fold(group, group + 1, !closed), s.texts.key_label(key, scan))
+    m.command(menu_text(s.texts.frame, 41728, 28755), "windows.expandall", .Fold(0, n, false))
+    m.command(menu_text(s.texts.frame, 41728, 28756), "windows.collapseall", .Fold(0, n, true))
+}
+
+priv fn ContextRows.selection(mut m: ContextRows, s: State, mut p: pane.Pane<Spot>, data: ContextData, target: Target, enter: str) needs { win.Sys, pane.Ink } {
+    let menu = data.entries
+    if target is .Place(i) && i < s.tree.rows.len() {
+        let open = s.tree.rows[i].open
+        if s.tree.rows[i].more { m.command(win.system_text("UIAutomationCore.dll", if open { 205 } else { 204 }), if open { "windows.collapse" } else { "windows.expand" }, .Shell(.Branch)) }
+    } else {
+        let open = caption(menu, "open")
+        let mount = open == "" && caption(menu, "mount") != "" && caption(menu, "burn") != ""
+        if open != "" {
+            let icon = m.picture(mut p, data.icon)
+            m.entries.push(fluent.Item { text: open.clone(), keys: enter.clone(), icon, choice: .Some(.Shell(.Verb("open"))) })
+        } else if mount {
+            m.command(caption(menu, "mount"), "windows.mount", .Shell(.Verb("mount")), enter)
+        } else { m.command(caption(menu, "print"), "", .Shell(.Verb("print"))) }
+        let other = caption(menu, "openas").replace("...", "")
+        if other != "" {
+            let icon = m.icon("windows.openwith")
+            if data.programs.is_empty() {
+                m.entries.push(fluent.Item { text: other, keys: if open == "" && !mount { enter.clone() } else { "" }, icon, apart: mount, choice: .Some(.Shell(.Verb("openas"))) })
+            } else {
+                m.entries.push(fluent.Item { text: other, automation_id: "openas", icon, apart: mount })
+                for app in data.programs {
+                    let picture = m.picture(mut p, app.image)
+                    m.entries.push(fluent.Item { text: app.label.clone(), level: 1, icon: picture, choice: .Some(.Shell(.App(app.verb.clone()))) })
+                }
+                let choose = s.texts.shell.text(5378)
+                m.entries.push(fluent.Item { text: plain_label(choose), access: access_key(choose), level: 1, choice: .Some(.Shell(.Verb("openas"))) })
+            }
+        }
+    }
+    if data.new_window {
+        let apart = target is .Place(_) && !m.entries.is_empty() && !m.entries[m.entries.len() - 1].tile
+        if data.folder { m.command(win.system_text("windows.storage.dll", 8519), "windows.opennewtab", .Shell(.Verb("opennewtab")), "", apart) }
+        m.command(win.system_text("windows.storage.dll", 8517), "windows.opennewwindow", .Shell(.Verb("opennewwindow")))
+    }
+    m.provider(mut p, data.share, "Windows.ModernShare")
+    for (verb, name) in [
+        ("undelete", "windows.recyclebin.restoreitems")
+        ("runas", "RunAsAdmin")
+        ("Windows.PowerShell.Run", "windows.powershell.run")
+        ("opencontaining", "windows.shortcut.opencontaining")
+        ("remove", "windows.close")
+        ("addnetworkplace", "windows.addnetworklocation")
+        ("connectNetworkDrive", "windows.mapnetworkdrive")
+        ("disconnectNetworkDrive", "windows.disconnectnetworkdrive")
+        ("extract", "windows.compressedfile.extract")
+        ("unlock-bde", "windows.bitlocker.manage")
+        ("encrypt-bde", "encrypt-bde-elev")
+        ("encrypt-bde-elev", "encrypt-bde-elev")
+        ("manage-bde", "windows.bitlocker.manage")
+        ("format", "windows.diskformat")
+        ("eject", "windows.eject")
+        ("setdesktopwallpaper", "windows.setdesktopwallpaper")
+        ("rotate90", "windows.rotate90")
+        ("rotate270", "windows.rotate270")
+        ("pintohome", "windows.pintohome")
+        ("unpinfromhome", "windows.unpinfromstartscreen")
+        ("removefromhome", "windows.close")
+        ("pintohomefile", "windows.pintohomefile")
+        ("unpinfromhomefile", "windows.unpinfromhome")
+    ] { m.command(caption(menu, verb.lower()), name, .Shell(.Verb(verb.clone()))) }
+    m.provider(mut p, data.pack, "Windows.Zip.Action")
+}
+
+/// Commands that share a letter get a number, too.
+fn number_letters(mut items: Vec<fluent.Item<Choice>>) {
+    let letters = [if item.level == 0 { item.access & 0xFF } else { 0u32 } for item in items]
+    for i in 0..letters.len() {
+        if letters[i] == 0 { continue }
+        let (before, all) = (0u32, 0u32)
+        for j in 0..letters.len() { if letters[j] == letters[i] { all += 1; if j < i { before += 1 } } }
+        items[i].access = if all > 1 { letters[i] | (0x31 + before) << 8 } else { letters[i] }
+    }
+}
+
+fn State.offer(mut s: State, mut p: pane.Pane<Spot>, move subject: Subject, move data: ContextData) needs { win.Sys, pane.Ink, Address } {
+    let classic = s.texts.files.text(51792)
+    if classic == "" { s.fly = Flyout {}; s.action = .Some((subject, .Classic(false))); return }
+    let ctrl = s.texts.key_label(5371, 0x1D)
+    let shift = s.texts.key_label(5504, 0x2A)
+    let enter = s.texts.key_label(5380, 0x1C)
+    let m = ContextRows { fly: std.mem.replace(mut s.fly, Flyout {}), dark: s.theme.dark }
+    let background = subject.target is .Folder
+    m.buttons(s, data, background, ctrl)
+    if background { m.background(s, data, ctrl, shift) }
+    else {
+        let headed = !subject.keyed && subject.target is .Selected && s.table.grid.view != .List
+        if headed && s.table.group is .Some(group) { m.heading(s, group) }
+        let at = m.entries.len()
+        m.selection(s, mut p, data, subject.target, enter)
+        if at < m.entries.len() && !m.entries[at].tile { m.entries[at].apart = headed && s.table.group.is_some() }
+    }
+    m.command(caption(data.entries, "copyaspath"), "windows.copyaspath", .Shell(.Verb("copyaspath")), "$ctrl+$shift+C")
+    if !data.create.is_empty() {
+        let icon = m.icon("windows.newitem")
+        let apart = background && caption(data.entries, "undo") == "" && caption(data.entries, "redo") == ""
+        m.entries.push(fluent.Item { text: s.texts.shell.text(4151), access: access_key(caption(data.entries, "new")), automation_id: "New", icon, apart })
+        for entry in data.create {
+            let picture = m.picture(mut p, entry.image)
+            let choice: Choice = if background { .Create(entry.verb.clone()) } else { .Shell(.Create(entry.verb.clone())) }
+            m.entries.push(fluent.Item { text: plain_label(entry.label), access: access_key(entry.label), icon: picture, level: 1, choice: .Some(choice) })
+        }
+    }
+    m.command(caption(data.entries, "properties"), "windows.properties", .Shell(.Verb("properties")), "${s.texts.key_label(5452, 0x38)}+$enter")
+    m.command(classic, "expandtoclassic", .Shell(.Classic(false)), "", !m.entries.is_empty())
+    m.entries[m.entries.len() - 1].access = access_key(s.texts.files.text(51841))
+    let next = 32000u64
+    for row in mut m.entries {
+        if row.level != 0 {
+            row.automation_id = "$next"
+            next += 1
+            continue
+        }
+        if row.access == 0 { row.access = access_key(row.text) }
+        row.text = plain_label(row.text)
+        if row.choice is .Some(action) {
+            row.automation_id = match action {
+                .Shell(.Verb(v)) => match v {
+                    "windows.modernshare" => "Windows.ModernShare"
+                    _ => v.clone()
+                }
+                .Shell(.Classic(_)) => "expandtoclassic"
+                .Shell(.Branch) => if subject.target is .Place(i) && i < s.tree.rows.len() && s.tree.rows[i].open { "collapseNSC" } else { "expandNSC" }
+                .Run(.Undo) => "undo"
+                .Run(.Redo) => "redo"
+                _ => ""
+            }
+        }
+    }
+    number_letters(mut m.entries)
+    m.fly.additions = .Some(Additions { start: m.entries.len() - 1, next })
+    m.fly.menus.show(move m.entries, m.fly.anchor, 96.0, 0.0, subject.keyed, fluent.MenuOptions { style: .Context, width: 480.0, estimate: 39.0 })
+    m.fly.menus.tips = subject.keyed
+    // The menu covers the pointer.
+    if !subject.keyed { p.hot = .None }
+    m.fly.subject = .Some(subject)
+    s.fly = move m.fly
+}

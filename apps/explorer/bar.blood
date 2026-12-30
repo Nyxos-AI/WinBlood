@@ -1,0 +1,676 @@
+/// The tabs, navigation buttons and two fields above the commands.
+namespace explorer
+
+@derive(Copy)
+struct Strip {
+    x: f32 = 8.0
+    width: f32 = 0.0
+    pitch: f32 = 240.0
+    add: f32 = 0.0
+    scroll: f32 = 0.0
+    active: u64 = 0
+}
+
+fn Strip.fit(mut r: Strip, wide: f32, count: u64, index: u64, active: u64) {
+    let n = count.to_f32()
+    let pitch = std.num.clamp(std.f32.round((wide - 233.0) / n), 100.0, 240.0)
+    let overflow = 100.0 * n > wide - 233.0
+    let width = if overflow { std.num.max(0.0, wide - 313.0) } else { n * pitch }
+    if r.active != active || r.width != width {
+        let start = index.to_f32() * pitch
+        r.scroll = std.num.min(std.num.max(r.scroll, start + pitch - width), start)
+    }
+    r.active = active
+    r.pitch = pitch
+    r.width = width
+    r.x = if overflow { 45.0 } else { 8.0 }
+    r.add = if overflow { wide - 220.0 } else { 15.0 + width }
+    r.scroll = std.num.clamp(r.scroll, 0.0, n * pitch - width)
+}
+
+@derive(Copy)
+struct LiftedTab { id: u64, gap: u64, x: f32, y: f32, since: u64, over: u64 = 0 }
+
+fn Strip.tabs(r: Strip, count: u64) -> fluent.TabStrip {
+    fluent.TabStrip {
+        n: count, x: r.x - r.scroll, pitch: r.pitch, from: r.x, to: r.x + r.width, add: r.add
+        scrolls: r.x > 8.0, most: count.to_f32() * r.pitch - r.width, arrow: 40.0, edge: 0.2
+    }
+}
+
+/// From another window a tab goes before the tab under the pointer, even on its trailing half.
+fn Strip.insertion(r: Strip, x: f32, count: u64) -> u64 {
+    let slot = std.num.max(0.0, x - r.x + r.scroll) / r.pitch
+    std.num.min(count, slot.to_u64())
+}
+
+fn State.tab_slot(s: State, i: u64) -> u64 {
+    if s.lifted is .Some(q) { tab_position(i, s.tabs.active, q.gap) }
+    else if s.guest is .Some((gap, _)) && i >= gap { i + 1 }
+    else { i }
+}
+
+fn State.lift_tab(mut s: State, id: u64, dx: f32, dy: f32, p: pane.Pane<Spot>, w: win.Window) needs { win.Sys } {
+    if s.lifted.is_some() || fluent.drag_distance(dx, dy, p.scale, w) <= 2.0 { return }
+    let i = s.tabs.index(id) ?? { return }
+    let (x, y) = p.mouse()
+    let left = s.strip.x + i.to_f32() * s.strip.pitch - s.strip.scroll
+    s.tabs.active = i
+    s.tabs.tabs[i].transfer = .Here
+    s.peers = win.siblings(CABINET, w.hwnd)
+    s.lifted = .Some(LiftedTab { id, gap: i, x: x - dx - left - 4.0, y: y - dy - 8.0, since: win.now() })
+}
+
+/// Keep room for a tab that another window is holding over ours.
+fn State.host_tab(mut s: State, point: Option<(i32, i32)>, scale: f32) {
+    let n = s.tabs.tabs.len()
+    if point is .Some((x, y)) && y >= 0 && y < win.px(40.0, scale) {
+        let x = x.to_f32() / scale
+        if s.strip.tabs(n + 1).holds(x) {
+            let gap = if s.guest is .Some((was, _)) { std.num.min(n, was) } else { n }
+            s.guest = .Some((gap, x))
+            return
+        }
+    }
+    s.guest = .None
+    s.hover = fluent.TabHover {}
+}
+
+fn State.follow_tab(mut s: State, mut p: pane.Pane<Spot>, w: win.Window) needs { win.Sys } {
+    if s.lifted.is_none() && s.guest.is_none() { return }
+    let r = s.strip.tabs(s.tabs.tabs.len() + if s.guest.is_some() { 1 } else { 0 })
+    let held = s.guest
+    if s.lifted is .Some(q) {
+        let point = fluent.tab_pointer(p, w)
+        let over = fluent.tab_window(point, w.hwnd, s.peers, 0.0, 40.0)
+        if q.over != over && q.over != 0 && q.over != w.hwnd { win.hold_over(q.over, .None) }
+        if over != 0 && over != w.hwnd { win.hold_over(over, .Some(point)) }
+        let x = p.mouse().0
+        let gap = if over == w.hwnd && r.holds(x) { held = .Some((q.gap, x)); q.gap } else { s.tabs.active }
+        s.lifted = .Some(LiftedTab { over, gap, ..q })
+    }
+    let scroll = fluent.Scroll { to: s.strip.scroll }
+    if s.hover.place(r, held, win.now(), mut scroll, mut p) is .Some((_, to)) {
+        if s.lifted is .Some(q) { s.lifted = .Some(LiftedTab { gap: to, ..q }) }
+        else if s.guest is .Some((_, x)) { s.guest = .Some((to, x)) }
+    }
+    s.strip.scroll = scroll.to
+}
+
+fn cover(t: fluent.Theme) -> u32 { t.pick(0xB3FFFFFF, 0x80343434) }
+
+priv fn tab_button(mut p: pane.Pane<Spot>, t: fluent.Theme, id: Spot, x: f32, y: f32, symbol: str, tip: str) needs { pane.Ink } {
+    let at = pane.rect(x, y, 32.0, 24.0)
+    let lit = p.spot(at, id)
+    if id == .Add && t.contrast.is_some() { t.control(mut p, at, lit) } else { t.subtle_button(mut p, at, lit) }
+    t.stop(mut p, at, id)
+    p.text(symbol, fluent.glyphs(12.0), t.text_of(lit), pane.rect(x, y + 6.0, 32.0, 16.0), .Middle, true)
+    if p.explains(id) is .Some(seen) { t.tip(mut p, id, seen, .Below, tip) }
+}
+
+fn State.draw_tabs(s: State, mut p: pane.Pane<Spot>) needs { pane.Ink } {
+    let (t, r) = (s.theme, s.strip)
+    let bound = pane.rect(4.0, 0.0, r.add - 4.0, 40.0)
+    if p.reading {
+        p.element(pane.rect(0.0, 2.0, p.w, 38.0), win.Control { role: .TabList, class_name: "Microsoft.UI.Xaml.Controls.TabView", automation_id: "TabView" })
+        p.element(bound, win.Control { role: .List, automation_id: "TabListView" })
+    }
+    let x = r.x + s.tab_slot(s.tabs.active).to_f32() * r.pitch - r.scroll
+    let l = std.num.clamp(x - 4.0, r.x - 4.0, r.x + r.width + 4.0)
+    let end = std.num.clamp(x + r.pitch + 4.0, r.x - 4.0, r.x + r.width + 4.0)
+    let line = t.card_line()
+    if s.lifted.is_some() { p.fill(pane.rect(0.0, 39.0, p.w, 1.0), line) }
+    else {
+        p.fill(pane.rect(0.0, 39.0, l, 1.0), line)
+        p.fill(pane.rect(end, 39.0, p.w - end, 1.0), line)
+    }
+    if r.x > 8.0 {
+        p.wheel(bound, .Strip)
+        p.grip(bound)
+        for right in [false, true] {
+            let center = if right { r.x + r.width + 21.0 } else { 26.0 }
+            let at = pane.rect(center - 16.0, 13.0, 32.0, 24.0)
+            let lit = p.spot(at, .Scroll(right))
+            if p.reading {
+                let key = if right { "Increase" } else { "Decrease" }
+                let name = win.xaml_text("TabViewScroll${key}ButtonTooltip")
+                p.identify(.Scroll(right), "Scroll${key}Button", name)
+            }
+            t.subtle(mut p, at, lit)
+            let arrow = if right { "\u{EDDA}" } else { "\u{EDD9}" }
+            p.text(arrow, fluent.glyphs(8.0), t.text_secondary(), pane.rect(at.x, 21.0, at.w, 12.0), .Middle, true)
+        }
+    }
+    let inset = if r.x > 8.0 { 0.0 } else { 4.0 }
+    p.area(pane.rect(r.x - inset, 0.0, r.width + if inset == 0.0 { 2.0 } else { 8.0 }, 40.0), { mut p =>
+        for i in 0..s.tabs.tabs.len() {
+            let left = inset + s.tab_slot(i).to_f32() * r.pitch - r.scroll
+            if left + r.pitch < 0.0 || left >= r.width + inset { continue }
+            let at = pane.rect(left, 8.0, r.pitch, 32.0)
+            if s.lifted is .Some(q) {
+                if q.id == s.tabs.tabs[i].id { continue }
+                let part = std.num.min(1.0, (win.now() - q.since).to_f32() / 240.0)
+                if part < 1.0 { p.moves = true }
+                let hover = p.hot == .Some(.Tab(s.tabs.tabs[i].id))
+                let scale = if hover { 1.0 - 0.05 * part } else { 1.0 }
+                let bounds = pane.Rect { x: left + at.w * (1.0 - scale) / 2.0, y: at.y + at.h * (1.0 - scale) / 2.0, ..at }
+                p.layer(bounds, if hover { 1.0 } else { 1.0 - 0.5 * part }, { mut p =>
+                    s.draw_tab(mut p, i, pane.rect(0.0, 0.0, r.pitch, at.h), false)
+                }, scale)
+            } else { s.draw_tab(mut p, i, at, false) }
+        }
+    })
+    tab_button(mut p, t, .Add, r.add, 13.0, "\u{E710}", s.texts.add)
+    if p.reading { p.identify(.Add, "AddButton", s.texts.tab_name) }
+    if s.lifted is .Some(q) {
+        let (x, y) = p.mouse()
+        let at = pane.rect(x - q.x, y - q.y, r.pitch, 32.0)
+        p.float(at, { mut p => s.draw_tab(mut p, s.tabs.active, at, true) })
+    }
+}
+
+priv fn State.draw_tab(s: State, mut p: pane.Pane<Spot>, i: u64, at: pane.Rect, floating: bool) needs { pane.Ink } {
+    let tab = s.tabs.tabs[i]
+    let (t, active) = (s.theme, i == s.tabs.active)
+    let surface = t.pick(0xFFF9F9F9, 0xFF282828)
+    if floating {
+        p.round(at.within(1.0), 7.0, surface)
+        p.ring(at, 8.0, t.card_line())
+    } else {
+        let hit = if active { pane.Rect { x: at.x - 4.0, w: at.w + 8.0, ..at } } else { at }
+        let lit = p.spot(hit, .Tab(tab.id))
+        p.grip(hit)
+        let over = lit.over || p.hot == .Some(.Close(tab.id))
+        if active { t.tab(mut p, at, cover(t), true) }
+        else if over { t.tab_lit(mut p, pane.rect(at.x, at.y + 1.0, at.w, at.h - 2.0), lit.down) }
+        else if i + 1 != s.tabs.active { p.fill(pane.rect(at.x + at.w - 1.0, at.y + 8.0, 1.0, 16.0), t.divider()) }
+        if p.marks(.Tab(tab.id)) { mark_tab(mut p, t, at, active) }
+    }
+    let offset = if floating { -1.0f32 } else if active { 0.0 } else { 1.0 }
+    let title = pane.rect(at.x + 32.0 + offset, at.y + if floating { 7.0 } else { 8.0 }, at.w - 72.0 - 2.0 * offset, 17.0)
+    let font = if active { pane.Font { face: 1, size: 12.0 } } else { fluent.CAPTION }
+    let icon = if tab.symbol() is .Some(.Search) { 0u32 } else { tab.id.to_u32() }
+    let x = at.x + 8.0 + offset
+    let waited = if active && s.busy() { win.now() - s.asked } else { 0 }
+    if waited > 500 { t.busy(mut p, x, at.y + 8.0, waited) } else {
+        if active && s.busy() { p.later((501 - waited).to_u32()) }
+        p.image(icon, pane.rect(x, at.y + 8.0, 16.0, 16.0))
+    }
+    if floating {
+        // The drag image centres the icon half a point above the tab's centre.
+        p.layer(pane.rect(x, at.y + 7.0, 16.0, 17.0), 0.5, { mut p =>
+            p.fill(pane.rect(0.0, 0.0, 16.0, 17.0), surface)
+            p.image(icon, pane.rect(0.0, 0.0, 16.0, 16.0))
+        })
+    }
+    let name = if active { s.caption } else { tab.current().title }
+    p.area(title, { mut p =>
+        let width = p.width(name, font) + 1.0
+        p.text(name, font, t.tab_text(active), pane.rect(2.0, 0.0, width, title.h))
+    })
+    if floating {
+        p.text("\u{E711}", fluent.glyphs(12.0), t.text(), pane.rect(at.x + at.w - 35.0, at.y + 10.0, 32.0, 16.0), .Middle, true)
+        return
+    }
+    if p.reading { p.describe(.Tab(tab.id), win.Control { role: .Tab, class_name: "ListViewItem", name: name.clone(), selected: active }) }
+    if p.explains(.Tab(tab.id)) is .Some(seen) { t.tip(mut p, .Tab(tab.id), seen, .Below, name.clone()) }
+    tab_button(mut p, t, .Close(tab.id), at.x + at.w - 36.0 - offset, at.y + 4.0, "\u{E711}", s.texts.close_tip)
+    if p.reading { p.identify(.Close(tab.id), "CloseButton", s.texts.close) }
+}
+
+priv fn mark_tab(mut p: pane.Pane<Spot>, t: fluent.Theme, at: pane.Rect, active: bool) {
+    let outset: f32 = if active { 1.0 } else { 0.0 }
+    let outline = pane.rect(at.x - outset, at.y, at.w + 2.0 * outset, at.h - outset)
+    for (inset, weight, color) in [(0.0f32, 2.0f32, t.pick(0xE4000000, 0xFFFFFFFF)), (2.0, 1.0, t.pick(0xB3FFFFFF, 0xB3000000))] {
+        let b = outline.within(inset)
+        p.within(pane.Rect { h: b.h - weight, ..b }, { mut p =>
+            p.ring(pane.Rect { h: b.h + 10.0, ..b }, 9.0 - inset, color, weight)
+        })
+        p.fill(pane.rect(b.x, b.y + b.h - weight, b.w, weight), color)
+    }
+}
+
+@derive(Copy, Eq)
+enum Edit { Location, Search }
+
+/// Explorer titles the tab before the first search starts. Refinements go straight to results.
+struct LiveSearch {
+    text: str = ""
+    title: str = ""
+    due: u64 = 0
+    heading: bool = false
+    reading: bool = false
+}
+
+fn LiveSearch.ready(mut q: LiveSearch, value: str, here: Visit, now: u64) -> bool {
+    if q.text != value {
+        q.text = value.clone()
+        q.heading = here.search.is_none() && value.trim() != ""
+        q.due = now + if q.heading { 150u64 } else { 500u64 }
+        if value == "" { q.title = "" }
+    }
+    if q.due == 0 || q.due > now { return false }
+    if q.heading {
+        q.heading = false
+        q.title = "$value - ${here.title}"
+        q.due += 500
+        return false
+    }
+    q.due = 0
+    value.trim() != here.query().trim()
+}
+
+struct Bar {
+    find: LiveSearch = LiveSearch {}
+    edit: Option<Edit> = .None
+    address: pane.Field
+    search: pane.Field
+    scope: str = ""
+    list: Suggestions
+    symbols: Vec<pane.Symbol> = []
+}
+
+fn Bar.new(dark: bool) -> Bar needs { win.Sys } {
+    let b = Bar { list: Suggestions.load(), address: pane.Field.new(), search: pane.Field.new() }
+    b.load(dark)
+    b
+}
+
+fn Bar.load(mut b: Bar, dark: bool) needs { win.Sys } {
+    b.symbols = [symbol("addressbar.$name", dark) for name in ["desktop", "home", "gallery", "network"]]
+}
+
+fn Bar.leave(mut b: Bar) { b.edit = .None; b.find = LiveSearch {} }
+
+fn Bar.field(b: Bar) -> view pane.Field from { b } {
+    if b.edit == .Some(.Location) { b.address } else { b.search }
+}
+
+fn Bar.input(mut b: Bar, unit: u16) -> bool {
+    match b.edit {
+        .Some(.Location) => b.address.type(unit)
+        .Some(.Search) => b.search.type(unit)
+        .None => false
+    }
+}
+
+fn Edit.box(kind: Edit, wide: f32) -> pane.Rect {
+    let search = std.num.max(0.0, std.f32.round((wide - 258.0) * 0.3))
+    if kind == .Location { pane.rect(201.0, 48.0, std.num.max(wide - 220.0 - search, 0.0), 32.0) }
+    else { pane.rect(wide - 11.0 - search, 48.0, search, 32.0) }
+}
+
+priv fn Edit.text_box(kind: Edit, wide: f32, clear: bool) -> pane.Rect {
+    let at = kind.box(wide)
+    let buttons: f32 = if kind == .Location { 41.0 } else if !clear { 45.0 } else { 79.0 }
+    pane.rect(at.x + 11.0, at.y + 6.0, std.num.max(8.0, at.w - 11.0 - buttons), 19.0)
+}
+
+fn Bar.fit(mut b: Bar, mut p: pane.Pane<Spot>, wide: f32) needs { pane.Ink } {
+    if b.edit is .Some(kind) {
+        let w = kind.text_box(wide, b.field().text != "").w
+        if kind == .Location { b.address.fit(mut p, w, fluent.TYPED) } else { b.search.fit(mut p, w, fluent.TYPED) }
+    }
+}
+
+fn State.edit(mut s: State, kind: Edit, history: bool = true) {
+    s.typing = Typing {}
+    s.table.header_focus = .None
+    s.tree.focus = false
+    if kind == .Location {
+        s.bar.address.set(s.tabs.tabs[s.tabs.active].location.input)
+        s.bar.address.select_all()
+        let recent = if history { s.bar.list.recent.clone() } else { [] }
+        s.bar.list.show(s.bar.address.text, move recent)
+        s.bar.find = LiveSearch {}
+    } else {
+        let here = s.tabs.tabs[s.tabs.active].current()
+        if here.search.is_none() {
+            s.bar.scope = here.title.clone()
+            s.bar.search.select_all()
+        }
+        if s.bar.edit != .Some(kind) { s.bar.find = LiveSearch { text: s.bar.search.text.clone() } }
+    }
+    s.bar.edit = .Some(kind)
+}
+
+fn State.travel(mut s: State, by: Travel) needs { Shell, win.Sys } {
+    s.bar.leave()
+    s.go = s.tabs.tabs[s.tabs.active].destination(by)
+}
+
+priv fn State.submit(mut s: State, stay: bool = false) {
+    let here = s.tabs.tabs[s.tabs.active].current()
+    if s.bar.edit == .Some(.Location) {
+        if s.bar.address.text.trim() == "" { return }
+        s.go = .Some(Trip { source: .Shell(here.base().to_owned()), typed: s.bar.address.text.clone() })
+    } else {
+        let query = s.bar.search.text
+        if query.trim() == "" { return }
+        if query != here.query() && (!s.bar.find.reading || query != s.bar.find.text) {
+            s.go = .Some(here.refine(query.clone()))
+            if stay { s.bar.find = LiveSearch { text: query.clone(), reading: true } }
+        }
+    }
+    if !stay { s.bar.leave() }
+}
+
+fn address_key(code: u32, keys: win.Keys) -> Option<Edit> {
+    if keys.ctrl && code == 0x4C || keys.alt && code == 0x44 || code == 0x73 && !keys.ctrl && !keys.alt { return .Some(.Location) }
+    if keys.ctrl && (code == 0x46 || code == 0x45 && !keys.shift) || code == 0x72 { return .Some(.Search) }
+    .None
+}
+
+fn State.bar_key(mut s: State, code: u32, keys: win.Keys, hwnd: u64) -> bool needs { Shell, win.Sys } {
+    if address_key(code, keys) is .Some(kind) {
+        if kind == .Search && s.tabs.tabs[s.tabs.active].current().search.is_some() { s.bar.scope = "" }
+        if s.bar.edit != .Some(kind) { s.edit(kind) }
+        return true
+    }
+    if s.bar.edit is .Some(kind) {
+        if code == 13 { s.submit(); return true }
+        if code == 27 {
+            let v = s.tabs.tabs[s.tabs.active].current()
+            if kind == .Search && v.search.is_some() { s.travel(.Back) }
+            else {
+                if s.bar.find.reading { s.cancel = true }
+                s.bar.search.set(v.query())
+                s.bar.leave()
+            }
+            return true
+        }
+        if kind == .Location && !keys.alt && (code == 0x26 || code == 0x28) {
+            s.bar.list.step(code == 0x28)
+            let value = s.bar.list.text().to_owned()
+            s.bar.address.set(value)
+            return true
+        }
+        if kind == .Location && s.bar.address.press(code, keys, hwnd) { return true }
+        if kind == .Search && s.bar.search.press(code, keys, hwnd) { return true }
+    }
+    if code == 27 && s.busy() { s.cancel = true }
+    else if keys.alt && code == 0x25 { s.travel(.Back) }
+    else if code == 8 { s.travel(if s.tabs.tabs[s.tabs.active].can_travel(.Back) { .Back } else { .Up }) }
+    else if keys.alt && code == 0x27 { s.travel(.Forward) }
+    else if keys.alt && code == 0x26 { s.travel(.Up) }
+    else if code == 0x74 || keys.ctrl && code == 0x52 { s.travel(.Refresh) }
+    else { return false }
+    true
+}
+
+fn State.bar_touch(mut s: State, t: pane.Touch<Spot>, mut p: pane.Pane<Spot>) -> bool needs { Shell, pane.Ink } {
+    match t.id {
+        .Suggestion(i) => {
+            if t.kind == .Click && i < s.bar.list.paths.len() {
+                s.bar.address.set(s.bar.list.paths[i])
+                s.submit()
+            }
+            return true
+        }
+        .Suggestions | .SuggestBar(_) => {
+            let list = s.bar.list
+            let part = if t.id is .SuggestBar(part) { part } else { fluent.BarPart.Thumb }
+            let (view, all) = (list.height(), list.all())
+            s.bar.list.scroll.touch(part, t.kind, view, all, win.now())
+            return true
+        }
+        _ => {}
+    }
+    if t.kind == .Press || t.kind == .Twice {
+        if t.id is .Edit(kind) {
+            if s.bar.edit != .Some(kind) {
+                s.edit(kind)
+                if kind == .Location { return true }
+            }
+        } else if !(t.id is .Clear(_)) && t.id != .Find { s.bar.leave() }
+    }
+    match (t.id, t.kind) {
+        (.Travel(.Refresh), .Click) if s.busy() => s.cancel = true
+        (.Travel(by), .Click) => s.travel(by)
+        (.Crumb(i), .Click) => {
+            let parts = s.tabs.tabs[s.tabs.active].location.parts
+            if i < parts.len() { s.go = .Some(Trip { source: .Shell(parts[i].item.clone()) }) }
+        }
+        (.Edit(kind), .Press) | (.Edit(kind), .Twice) | (.Edit(kind), .Drag { .. }) => {
+            let shift = win.Keys.now().shift
+            if kind == .Location { fluent.touch_text(mut s.bar.address, mut p, t, shift) } else { fluent.touch_text(mut s.bar.search, mut p, t, shift) }
+            // Typing goes by bar.edit.
+            p.focus = .None
+        }
+        (.Clear(.Location), .Click) => s.bar.address.set("")
+        (.Clear(.Search), .Click) => {
+            s.bar.search.set("")
+            if s.tabs.tabs[s.tabs.active].current().search.is_some() { s.travel(.Back) }
+            s.edit(.Search)
+        }
+        (.Find, .Click) => {
+            if s.bar.edit != .Some(.Search) { s.edit(.Search) }
+            s.submit(true)
+        }
+        _ => return false
+    }
+    true
+}
+
+const TRAVEL: [Travel; 4] = [.Back, .Forward, .Up, .Refresh]
+
+fn Tab.can_travel(tab: Tab, by: Travel) -> bool {
+    match by {
+        .Back => tab.at > 0
+        .Forward => tab.at + 1 < tab.history.len()
+        .Up => tab.current().folder.id.len() > 2
+        .Refresh => true
+    }
+}
+
+fn State.draw_bar(mut s: State, mut p: pane.Pane<Spot>, focused: bool) needs { pane.Ink } {
+    let tab = s.tabs.tabs[s.tabs.active]
+    let t = s.theme
+    if s.bar.find.due != 0 { p.later(std.num.max(1u64, s.bar.find.due.saturating_sub(win.now())).to_u32()) }
+    if p.reading { p.element(pane.rect(3.0, 40.0, 198.0, 48.0), win.Control { role: .AppBar, automation_id: "NavigationCommands" }) }
+    let refresh = if s.busy() { "\u{E711}" } else { "\u{E72C}" }
+    for (by, symbol, x) in [(Travel.Back, "\u{E72B}", 11.0f32), (.Forward, "\u{E72A}", 59.0), (.Up, "\u{E74A}", 107.0), (.Refresh, refresh, 155.0)] {
+        let at = pane.rect(x, 48.0, 32.0, 32.0)
+        let enabled = tab.can_travel(by)
+        let lit = p.spot(at, .Travel(by))
+        if enabled { t.subtle_button(mut p, at, lit); t.stop(mut p, at, .Travel(by)) }
+        let color = if enabled { t.text_of(lit) } else { t.text_disabled() }
+        p.text(symbol, fluent.glyphs(12.0), color, pane.rect(x, 58.0, 32.0, 16.0), .Middle)
+        if p.reading {
+            let id = match by { .Back => "backButton", .Forward => "forwardButton", .Up => "upButton", .Refresh => "refreshButton" }
+            let name = match by { .Back => s.texts.shell.text(49858), .Forward => s.texts.shell.text(49859), _ => "" }
+            let key = s.texts.keys.text(match by { .Back => 5449, .Forward => 5497, .Up => 5513, .Refresh => 5403 })
+            let shortcut = if by == .Refresh { key } else { "${s.texts.keys.text(5452)}+$key" }
+            p.describe(.Travel(by), win.Control { class_name: "AppBarButton", automation_id: id, name, shortcut, disabled: !enabled })
+        }
+        if enabled && p.explains(.Travel(by)) is .Some(seen) {
+            t.tip(mut p, .Travel(by), seen, .Above, match by {
+                .Back => s.texts.shell.text(49856).replace("%s", tab.history[tab.at - 1].label())
+                .Forward => s.texts.shell.text(49857).replace("%s", tab.history[tab.at + 1].label())
+                .Up => if tab.location.parent == "" { s.texts.frame.text(14343) } else { s.texts.frame.text(14342).replace("%s", tab.location.parent) }
+                .Refresh => s.texts.frame.text(12662).replace("%s", tab.current().label())
+            })
+        }
+    }
+    for kind in [Edit.Location, .Search] {
+        let at = kind.box(p.w)
+        if at.w <= 0.0 { continue }
+        let editing = s.bar.edit == .Some(kind)
+        if p.reading {
+            let id = if kind == .Location { "PART_AutoSuggestBox" } else { "FileExplorerSearchBox" }
+            p.element(at, win.Control { role: .Group, class_name: "AutoSuggestBox", automation_id: id, focusable: false }, .Some(.Submit(kind)))
+        }
+        let lit = p.spot(at, .Edit(kind))
+        let prompt = if kind == .Search && (s.bar.search.text == "" || p.reading) {
+            let scope = if tab.current().search.is_some() { s.bar.scope } else { tab.current().title }
+            if scope == "" { s.texts.frame.text(13824) } else { s.texts.frame.text(13830).replace("%1", scope) }
+        } else { "" }
+        if p.reading {
+            let name = if kind == .Location { s.texts.frame.text(12352) } else { prompt.clone() }
+            let value = if kind == .Search { s.bar.search.text.clone() } else if editing { s.bar.address.text.clone() } else { "" }
+            p.describe(.Edit(kind), win.Control { role: .Edit, automation_id: "TextBox", name, value })
+        }
+        if kind == .Location || !editing && !lit.over { p.round(at, 4.0, t.pick(0xB3FFFFFF, 0x0FFFFFFF)) }
+        if editing { t.field(mut p, at, lit, true, t.pick(0x0F000000, 0x12FFFFFF)) }
+        else if kind == .Search && lit.over {
+            p.ring(at, 4.0, 0x0F000000)
+            p.inside(at, 4.0, t.pick(0x80F9F9F9, 0x15FFFFFF))
+        }
+        if kind == .Location && !editing {
+            s.bar.crumbs(mut p, t, tab.location, at, tab.current().search.is_some(), s.fly.from, s.texts.more)
+            continue
+        }
+        s.bar.content(mut p, t, kind, prompt, editing, focused)
+    }
+}
+
+/// The text of a field and its buttons. In a narrow window these keep their distance to the text and are cut off.
+priv fn Bar.content(mut b: Bar, mut p: pane.Pane<Spot>, t: fluent.Theme, kind: Edit, prompt: str, editing: bool, focused: bool) needs { pane.Ink } {
+    let empty = (if kind == .Location { b.address.text } else { b.search.text }) == ""
+    let clear = !empty && (editing || kind == .Search)
+    let box = kind.text_box(p.w, clear)
+    let end = box.x + box.w
+    p.within(kind.box(p.w), { mut p =>
+        if kind == .Search && empty {
+            p.area(box, { mut p => p.text(prompt, fluent.BODY, t.text_secondary(), pane.rect(0.0, 0.0, 4096.0, box.h)) })
+        }
+        if kind == .Location { b.address.draw(mut p, box, fluent.TYPED, t.text(), editing && focused, t.accents[3]) }
+        else { b.search.draw(mut p, box, fluent.TYPED, t.text(), editing && focused, t.accents[3]) }
+        if kind == .Search { field_button(mut p, t, .Find, end + if clear { 60.0 } else { 26.0 }, "\u{E721}", 12.0, editing) }
+        if clear { field_button(mut p, t, .Clear(kind), end + if kind == .Location { 21.0 } else { 25.0 }, "\u{E711}", 12.0, true) }
+    })
+}
+
+priv fn field_button(mut p: pane.Pane<Spot>, t: fluent.Theme, id: Spot, x: f32, symbol: str, size: f32, quiet: bool) needs { pane.Ink } {
+    let at = pane.rect(x - 16.0, 52.0, 32.0, 24.0)
+    let lit = p.spot(at, id, false)
+    t.subtle(mut p, at, lit)
+    p.text(symbol, fluent.glyphs(size), if quiet { t.text_secondary() } else { t.text_of(lit) }, pane.rect(at.x, 58.0, at.w, 16.0), .Middle)
+}
+
+priv fn Bar.crumbs(b: Bar, mut p: pane.Pane<Spot>, t: fluent.Theme, location: Location, at: pane.Rect, results: bool, open: Option<Spot>, label: str) needs { pane.Ink } {
+    if location.parts.is_empty() { return }
+    let root = pane.rect(at.x + 13.0, 52.0, 51.0, 24.0)
+    let lit = p.spot(root, .Root)
+    if p.reading {
+        p.describe(.Root, win.Control { role: .SplitButton, class_name: "FileExplorerExtensions.FirstCrumbStackPanelControl", automation_id: "FirstCrumbStackPanel", name: location.parts[0].name.clone(), expanded: open == .Some(.Root) })
+        p.element(pane.rect(root.x + root.w, 52.0, at.w - 92.0, 24.0), win.Control { role: .Group, class_name: "LandmarkTarget", automation_id: "PART_BreadcrumbBar" })
+    }
+    if lit.down { t.subtle(mut p, root, lit) }
+    t.stop(mut p, pane.rect(root.x - 8.0, 51.0, 56.0, 26.0), .Root, 5.0)
+    if open == .Some(.Root) { p.round(pane.rect(root.x + 25.0, root.y, 26.0, root.h), 4.0, t.hover()) }
+    let icon: u64 = match location.kind { .Home => 1, .Gallery => 2, .Network => 3, _ => 0 }
+    b.symbols[icon].draw(mut p, root.x, 56.0)
+    chevron(mut p, t, root.x + 38.0, open == .Some(.Root))
+    let x = root.x + root.w
+    let room = std.num.max(at.x + at.w - x - 28.0, 0.0)
+    let first = location.first(mut p, at, results)
+    if first != 0 {
+        let more = pane.rect(x, 52.0, std.num.min(31.0, room), 24.0)
+        let over = p.spot(more, .More)
+        if p.reading { p.describe(.More, win.Control { role: .SplitButton, name: label.clone(), expanded: open == .Some(.More) }) }
+        t.subtle(mut p, more, over)
+        t.stop(mut p, more, .More)
+        p.area(more, { mut p => p.text("\u{E712}", fluent.glyphs(14.0), t.text_of(over), pane.rect(0.0, 4.0, 32.0, 18.0), .Middle) })
+        x += 31.0
+    }
+    for i in first..location.parts.len() {
+        let leads = location.leads(i, results)
+        let whole = std.f32.ceil(p.width(location.parts[i].name, fluent.BODY)) + if leads { 41.0 } else { 18.0 }
+        let w = std.num.min(whole, at.x + at.w - 28.0 - x)
+        if w <= 0.0 { break }
+        let box = pane.rect(x, 52.0, w, 24.0)
+        let text = pane.rect(9.0, 2.0, whole - if leads { 39.0 } else { 16.0 }, 19.0)
+        if results {
+            p.area(box, { mut p => p.text(location.parts[i].name, fluent.BODY, t.text(), text) })
+            continue
+        }
+        let name = p.spot(box, .Crumb(i))
+        t.stop(mut p, box, .Crumb(i))
+        let part = if leads { 24.0f32 } else { 0.0 }
+        let arrow = p.spot(pane.rect(x + w - part, 52.0, part, 24.0), .Branch(i), false)
+        let expanded = open == .Some(.Branch(i))
+        if p.reading {
+            p.describe(.Crumb(i), win.Control { role: .SplitButton, class_name: "FileExplorerExtensions.BreadcrumbBarItemControl", name: location.parts[i].name.clone(), expanded })
+        }
+        if expanded { p.round(pane.rect(x + w - 23.0, 52.0, 22.0, 24.0), 4.0, t.hover()) }
+        else if name.over || arrow.over {
+            p.ring(box, 4.0, t.hover())
+            let hot = if name.over { name } else { arrow }
+            let side = if name.over { pane.rect(x, 52.0, w - std.num.max(part - 1.0, 0.0), 24.0) } else { pane.rect(x + w - 24.0, 52.0, 24.0, 24.0) }
+            p.area(side, { mut p => p.inside(pane.rect(x - side.x, 0.0, w, 24.0), 4.0, if hot.down { t.pressed() } else { t.hover() }) })
+        }
+        p.area(box, { mut p => p.text(location.parts[i].name, fluent.BODY, t.text_of(name), text) })
+        if leads && w > whole - 8.0 { chevron(mut p, t, x + w - 12.0, expanded) }
+        x += w
+    }
+    p.classic(pane.rect(x, at.y, at.x + at.w - x, at.h))
+}
+
+/// Only a folder with folders in it has an arrow behind its name.
+priv fn Location.leads(location: Location, i: u64, results: bool) -> bool { !results && (location.below || i + 1 < location.parts.len()) }
+
+fn Location.first(location: Location, mut p: pane.Pane<Spot>, at: pane.Rect, results: bool) -> u64 needs { pane.Ink } {
+    let first = location.parts.len()
+    let left = at.w - 92.0
+    while first > 0 {
+        let w = std.f32.ceil(p.width(location.parts[first - 1].name, fluent.BODY)) + if location.leads(first - 1, results) { 41.0 } else { 18.0 }
+        // The open folder shows as much of its name as fits.
+        if first < location.parts.len() && left < w + if first == 1 { 0.0 } else { 31.0 } { break }
+        first -= 1
+        left -= w
+    }
+    first
+}
+
+priv fn chevron(mut p: pane.Pane<Spot>, t: fluent.Theme, x: f32, expanded: bool) needs { pane.Ink } {
+    p.text(if expanded { "\u{E972}" } else { "\u{E974}" }, fluent.glyphs(12.0), t.text(), pane.rect(x - 8.0, 58.0, 16.0, 14.0), .Middle)
+}
+
+fn Texts.key_label(t: Texts, id: u32, scan: i32) -> str needs { win.Sys, Address } {
+    let label = t.keys.text(id)
+    if label != "" { return label }
+    let names: [u16; 64] = [0; 64]
+    let count = Address.key_name(scan << 16, mut names, 64)
+    for i in 1..std.num.max(count, 1).to_u64() {
+        if names[i] >= 65 && names[i] <= 90 { names[i] += 32 }
+    }
+    win.narrow(names)
+}
+
+fn State.tab_menu(mut s: State, mut p: pane.Pane<Spot>, id: u64, point: Option<(f32, f32)> = .None) needs { pane.Ink, Address } {
+    let i = s.tabs.index(id) ?? { return }
+    let n = s.tabs.tabs.len()
+    let items: Vec<fluent.Item<Choice>> = [
+        fluent.Item { text: s.texts.close.clone(), choice: .Some(.Close), icon: 0xE711, keys: "${s.texts.key_label(5371, 0x1D)}+W" }
+        fluent.Item { text: explorer_text("CloseOtherTabs/Text"), choice: .Some(.Others), usable: n > 1 }
+        fluent.Item { text: explorer_text("CloseTabsToTheRight"), choice: .Some(.Right), usable: i + 1 < n }
+        fluent.Item { text: explorer_text("DuplicateTab/Text"), choice: .Some(.Duplicate), icon: 0xF5ED }
+    ]
+    s.bar.leave()
+    s.fly = if point is .Some((x, y)) { Flyout.at(.Tab(id), x, y) } else {
+        let middle = s.strip.x + (i.to_f32() + 0.5) * s.strip.pitch - s.strip.scroll
+        Flyout.at(.Tab(id), middle + 0.5, 44.0, .Middle)
+    }
+    // The first layout precedes WinUI measuring the accelerator column.
+    let hint = s.tab_hint
+    s.tab_hint = std.f32.ceil(p.width(items[0].keys, fluent.CAPTION))
+    s.fly.show(move items, .Some(hint), point.is_none())
+}
+
+fn Tab.history_menu(tab: Tab, forward: bool) -> Vec<fluent.Item<Choice>> {
+    let lines: Vec<fluent.Item<Choice>> = []
+    for i in tab.destinations(forward) {
+        lines.push(fluent.Item { text: tab.history[i].label().to_owned(), choice: .Some(.Visit(i)) })
+    }
+    lines
+}
+
+fn address_menu() -> Vec<fluent.Item<Choice>> needs { win.Sys } {
+    [
+        fluent.Item { text: explorer_text("ContextMenuStringForCopyAddressAction"), choice: .Some(.CopyAddress) }
+        fluent.Item { text: explorer_text("ContextMenuStringForCopyAddressTextAction"), choice: .Some(.CopyText) }
+        fluent.Item { text: explorer_text("ContextMenuStringEditAddressAction"), choice: .Some(.EditAddress) }
+        fluent.Item { text: explorer_text("ContextMenuStringForDeleteHistoryAction"), choice: .Some(.ClearHistory) }
+    ]
+}

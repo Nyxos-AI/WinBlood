@@ -1,0 +1,967 @@
+/// The Explorer window. File operations, pictures and labels belong to the shell.
+namespace explorer
+
+@derive(Copy, Eq)
+enum Spot {
+    Quick, Activity, Pivot(Pivot), StartBar(fluent.BarPart), StartMore(u64), Locate(u64), Actions(u64), Years, Welcome(Command)
+    Group(u64), Fold(u64)
+    Values, Bucket(u64), Tick(u64), ValueBar(fluent.BarPart)
+    Columns, Header(u64), Filter(u64), Resize(u64), CheckAll, Check(u64), Row(u64), Cell(u64, u64), Body, Hollow, Bar(bool, fluent.BarPart)
+    Tree, Place(u64), Expand(u64), TreeBar(fluent.BarPart), Splitter
+    Reading, Inspector, PaneSwitch, SideSplit, Facts, Inspect(Command), Fact(u64, bool), InspectBar(fluent.BarPart)
+    Frame, TopBar, ContentHost, Results, Toolbar, Command(Command), Mode(View), Index, IndexClose
+    Context, Menu(u64, fluent.MenuPart)
+    Suggestions, Suggestion(u64), SuggestBar(fluent.BarPart)
+    Tab(u64), Close(u64), Add, Scroll(bool), Strip
+    Travel(Travel), Edit(Edit), Submit(Edit), Clear(Edit), Find, Root, More, Crumb(u64), Branch(u64)
+}
+
+struct Texts {
+    files: win.Resources
+    keys: win.Resources
+    frame: win.Resources
+    shell: win.Resources
+    images: win.Resources
+    add: str
+    tab_name: str = ""
+    more: str = ""
+    close: str
+    close_tip: str
+}
+
+priv fn explorer_text(key: str) -> str needs { win.Sys } {
+    win.resource("$EXPLORER_RESOURCES\\resources.pri", "ms-resource://MicrosoftWindows.Client.FileExp/FileExplorerExtensions/Resources/$key")
+}
+
+fn Texts.load(images: win.Resources) -> Texts needs { win.Sys } {
+    Texts {
+        keys: win.Resources.open("${win.xaml_folder()}\\Microsoft.UI.Xaml.dll")
+        files: win.Resources.open("C:\\Windows\\System32\\Windows.UI.FileExplorer.dll")
+        frame: win.Resources.open("C:\\Windows\\System32\\ExplorerFrame.dll")
+        shell: win.Resources.open("C:\\Windows\\System32\\Shell32.dll")
+        images
+        add: explorer_text("AddNewTabButtonTooltip")
+        close: explorer_text("CloseTab/Text")
+        close_tip: explorer_text("CloseButtonTooltip")
+    }
+}
+
+struct State {
+    site: u64 = 0
+    dragging: bool = false
+    right: Option<(Spot, i32, i32)> = .None
+    theme: fluent.Theme
+    texts: Texts
+    tabs: Tabs = Tabs {}
+    strip: Strip = Strip {}
+    lifted: Option<LiftedTab> = .None
+    peers: Vec<u64> = []
+    guest: Option<(u64, f32)> = .None
+    hover: fluent.TabHover = fluent.TabHover {}
+    caption: str = ""
+    symbol: Option<TabIcon> = .None
+    icons: [u64; 2] = [0; 2]
+    others: u64 = 0
+    options: Options
+    compact_change: Option<(bool, u64)> = .None
+    bar: Bar
+    naming: Naming = Naming {}
+    asks: Vec<Ask> = []
+    /// The computers found so far, and whether the search for them goes on.
+    network: Vec<Item> = []
+    searching: bool = false
+    typing: Typing = Typing {}
+    commands: Commands
+    before_tools: Spot = .Body
+    inspector: Inspector = Inspector {}
+    status: Status
+    fonts: FontPage = FontPage {}
+    start: Option<StartStyle> = .None
+    tree: Tree = Tree {}
+    table: Table = Table {}
+    choosing: Option<ColumnMenu> = .None
+    index_menu: Option<win.Resources> = .None
+    action: Option<(Subject, Action)> = .None
+    /// Told once the window shows that nothing is loading any more
+    trouble: Option<Trouble> = .None
+    providers: Providers = .Idle
+    fly: Flyout = Flyout {}
+    tab_hint: f32 = 0.0
+    full: Option<win.Frame> = .None
+    current: u64 = 0
+    /// The first folder was asked for before there was a tab.
+    ahead: bool = false
+    /// The keyboard was used last, clicks above the files and the navigation pane aside.
+    keyed: bool = false
+    go: Option<Trip> = .None
+    cascade: Option<(win.Rect, win.Rect)> = .None
+    reading: bool = false
+    asked: u64 = 0
+    updating: bool = false
+    cancel: bool = false
+}
+
+priv fn State.heading(s: State) -> view str from { s } {
+    if s.bar.find.title != "" { s.bar.find.title } else { s.tabs.tabs[s.tabs.active].current().title }
+}
+
+fn State.title(mut s: State) -> str needs { win.Sys } {
+    s.others = s.tabs.tabs.len() - 1
+    s.caption = s.heading().to_owned()
+    let n = s.others
+    s.texts.frame.text(35104 + std.num.min(n, 2).to_u32()).replace("%2!u!", "$n").replace("%1!ws!", s.caption)
+}
+
+fn State.add(mut s: State, move folder: Item, images: win.Worker<ImageRequest, Picture>, background: bool = false) needs { Shell, win.Sys } {
+    s.begin(Journey.to(move folder), images, background)
+}
+
+fn State.begin(mut s: State, move journey: Journey, images: win.Worker<ImageRequest, Picture>, background: bool = false) needs { win.Sys } {
+    let i = s.tabs.tabs.len()
+    s.tabs.add(move journey, background)
+    let tab = s.tabs.tabs[i]
+    let _ = images.ask(ImageRequest { row: tab.id, source: .Shell(tab.current().folder.clone()), size: win.small_icon().to_u32(), kind: .Icon, tab: true })
+}
+
+/// Where a new tab begins.
+fn beginning() -> str needs { win.Sys } {
+    let start = win.registry_number("Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Advanced", "LaunchTo", win.USER)
+    if start == 1 { THIS_PC } else { HOME }
+}
+
+fn State.new_tab(mut s: State, images: win.Worker<ImageRequest, Picture>) needs { Shell, win.Sys } {
+    if (try Item.parse(beginning())) is .Ok(folder) { s.add(move folder, images) }
+}
+
+pub fn main() -> u8 {
+    provide { std.Unsafe } { provide { std.sys.Host, std.tasks.PoolTasks, Child, win.Sys, win.Ordinals, pane.Gdi, pane.Write, Shell, Verbs, Images, Files, Props, Views, Categories, Address, Ops, Query, Changes, Shown, Editing, Details, Dragging, Previewing, Indexing, index.Ipc, index.Shell, index.Sql, index.Disk, Sharing, Pages, winrt.Runtime } {
+        let args = std.os.args()
+        if args.len() == 3 && args[0] == OPTIONS { return show_options(std.num.parse_u64(args[1]) ?? { return 1 }) }
+        if args.len() == 1 && args[0] == START_INDEX { return start_index() }
+        if args.len() == 1 && (args[0] == SHARE || args[0] == SHARE_PRIVATE) { return share(args[0] == SHARE_PRIVATE) }
+        if win.Sys.start_ole(0) < 0 { return 1 }
+        defer win.Sys.end_ole()
+        let threads = Threads.new()
+        let images: win.Worker<ImageRequest, Picture> = win.Worker.new(64, 8)
+        defer win.Worker.close(move images)
+        let cells: win.Worker<LabelRequest, Labels> = win.Worker.new(64, 8)
+        defer win.Worker.close(move cells)
+        let branches: win.Worker<(Expand, Options), Branches> = win.Worker.new(8, 8)
+        defer win.Worker.close(move branches)
+        let words: win.Worker<Lookup, Answer> = win.Worker.new()
+        defer win.Worker.close(move words)
+        let extensions: win.Worker<ExtensionJob, Contribution> = win.Worker.new(1, 8)
+        defer win.Worker.close(move extensions)
+        let folders: win.Worker<Read, Result<Arrival, Problem>> = win.Worker.new()
+        defer win.Worker.close(move folders)
+        let first = First.of(args) ?? { return 1 }
+        let theme = fluent.Theme.load()
+        win.theme_menus(theme.dark)
+        let options = Options.load()
+        let (place, zoomed) = first.place()
+        let copy = first is .Copy(_)
+        let w = win.Window.open(win.Start { class: CABINET, title: "", place, zoomed, w: 1100.0, h: 760.0, tabs: true, dark: theme.dark })
+        w.keep_above(145.0, 235.0)
+        let hwnd = w.hwnd
+        let _ = win.Sys.set_style(hwnd, -16, win.Sys.style(hwnd, -16) | 0x02000000)
+        scope {
+            let helpers: Vec<std.tasks.Task<(), std.tasks.NoError>> = []
+            defer { for t in move helpers { std.tasks.Task.join_ok(move t) } }
+            // While the shell gets ready for a drive it answers nobody else, so what the window waits for comes first.
+            let opening = fork {
+                let apartment = win.Apartment.new()
+                defer apartment.close()
+                let (tabs, active) = first.open(options, hwnd)
+                let ahead = if active < tabs.len() {
+                    let tab = tabs[active]
+                    let trip = tab.history[tab.at].trip(tab.at)
+                    // A search link from the launcher has no previous page.
+                    // Show each batch just as for typing in an open window.
+                    if first is .Folder(_) && trip.query.is_some() { trip.history = .None }
+                    folders.ask(.Open(trip, options))
+                } else { false }
+                (tabs, active, ahead, options.tree && branches.ask((.Roots, options)))
+            }
+            helpers.push(fork { read_folders(folders, hwnd) })
+            // Going Back must still work while the shell is blocked looking for the first hit.
+            helpers.push(fork { read_folders(folders, hwnd) })
+            helpers.push(fork { read_branches(branches, hwnd) })
+            helpers.push(fork {
+                let (finder, icons) = (Finder {}, Icons {})
+                images.run(hwnd) { move request => Picture.load(move request, mut finder, mut icons) }
+            })
+            helpers.push(fork {
+                let (matches, finder) = (Matcher {}, Finder {})
+                defer { matches.close() }
+                cells.run(hwnd) { move request => LabelRequest.read(move request, mut matches, mut finder) }
+            })
+            helpers.push(fork { read_branches(branches, hwnd) })
+            helpers.push(fork { words.run(hwnd) { move request => Lookup.answer(move request) } })
+            helpers.push(fork {
+                let catalog = Catalog {}
+                extensions.stream(hwnd) { move job, batch => catalog.work(move job, batch, extensions) }
+            })
+            // A server that doesn't answer keeps its thread busy for seconds.
+            for _ in 0..2 { helpers.push(fork { read_folders(folders, hwnd) }) }
+            let pictures = win.Resources.open("imageres.dll")
+            let loading = fork {
+                let apartment = win.Apartment.new()
+                defer apartment.close()
+                let texts = Texts.load(pictures)
+                let commands = Commands.load(texts, theme.dark)
+                (texts, commands)
+            }
+            let faces = fluent.faces()
+            faces.push(pane.Face { family: "Segoe UI", kind: .Classic, underline: true })
+            let p: pane.Pane<Spot> = pane.Pane.new(move faces)
+            p.rises = false
+            Tree.load(mut p, theme.dark, pictures)
+            Table.load(mut p, theme.dark, pictures)
+            let watches = Watches.new(hwnd)
+            let shown = ShownTabs {}
+            w.prepare()
+            let (texts, commands) = std.tasks.Task.join_ok(move loading)
+            Status.load(mut p, texts.shell, theme.dark)
+            if texts.shell.icon(323) is .Some(icon) { p.keep(0, move icon) }
+            let status = Status.new(texts.shell)
+            let s = State { theme, texts, status, commands, options, bar: Bar.new(theme.dark), keyed: !w.by_mouse() }
+            s.load_panes()
+            s.table.focus = copy
+            let site = win.handler([0x11CE74366D5140C1, 0xFA096000AA003480], hwnd, [Verbs.owner().raw()])
+            if site is .Some(owner) { s.site = owner.at }
+            let (tabs, active, ahead, growing) = std.tasks.Task.join_ok(move opening)
+            for journey in move tabs { s.begin(move journey, images, true) }
+            s.tabs.active = active
+            s.ahead = ahead
+            if !s.tabs.tabs.is_empty() {
+                s.depart(folders)
+                if growing { s.tree.dirty = false; s.tree.follow = advanced("NavPaneExpandToCurrentFolder", false) }
+                s.grow(branches, mut watches, mut p)
+                let point = win.Point { x: 0, y: 0 }
+                if win.Sys.cursor(mut point) != 0 && win.Sys.screen_to_client(hwnd, mut point) != 0 {
+                    let _ = p.on(.Move { x: point.x, y: point.y })
+                }
+                s.show(mut p, w, images, cells)
+                w.present()
+            }
+            let drops = Drops.new(w)
+            if !s.tabs.tabs.is_empty() { drops.map(s, p) }
+            watches.registration()
+            let closing = false
+            while !s.tabs.tabs.is_empty() {
+                s.drag_feedback(mut drops, mut p)
+                if closing && !s.dragging { break }
+                let Heard { made, asks, shared } = watches.collect(mut s.tabs, mut s.tree)
+                if made is .Some((item, archive)) {
+                    if archive { s.naming.archive = .Some(move item); s.naming.due = win.now() + 700 }
+                    else { s.naming.edit = true; s.naming.created = .Some(move item) }
+                }
+                for ask in move asks { s.asks.push(move ask) }
+                if shared is .Some(apply) { s.share_view(apply, hwnd) }
+                s.name_field(mut p, hwnd, watches.at)
+                s.answer(mut p, hwnd)
+                if s.tabs.tabs.is_empty() { break }
+                s.depart(folders)
+                if (!s.updating || s.can_update()) && folders.take() is .Some(result) {
+                    s.arrive(move result, images, w, mut watches, mut p)
+                    p.stale = true
+                    if s.tabs.index(s.current).is_none() { continue }
+                    s.select_new(hwnd)
+                    s.select_arrivals()
+                }
+                s.grow(branches, mut watches, mut p)
+                s.receive(cells, images, mut p)
+                s.window_icon(hwnd)
+                if !w.has_next() && !w.minimized() {
+                    s.complete(words, extensions, mut p)
+                    s.contribute(extensions, mut p, hwnd)
+                    if p.stale {
+                        s.show(mut p, w, images, cells)
+                        drops.map(s, p)
+                    }
+                    if !s.inspector.sync(hwnd) { p.stale = true; continue }
+                    if p.focus == .Some(.Reading) && s.inspector.reader.host == 0 { p.focus = .None; p.stale = true; continue }
+                    if s.trouble.take() is .Some(trouble) {
+                        s.explain(trouble, hwnd)
+                        p.stale = true
+                        continue
+                    }
+                    if s.action.take() is .Some((subject, action)) {
+                        if (try s.act(subject, action, images, extensions, w)) is .Err(e) { s.report(e, hwnd) }
+                        p.stale = true
+                        continue
+                    }
+                }
+                let now = win.now()
+                w.wake_in(s.inspector.reader.wait(now, s.naming.wait(now, p.blink(w))))
+                watches.snapshot(s.tabs, w)
+                if !s.reading && !w.has_next() { shown.follow(s.tabs, hwnd, watches.at) }
+                shown.choose(s.tabs)
+                let e = w.next()
+                if e is .Changed { watches.restart.dirty = true }
+                if e is .Down { .. } || e is .Key { .. } || e is .Wheel { .. } || e is .Changed && (!w.focused() || w.size() != (win.px(p.w, p.scale), win.px(p.h, p.scale)) || p.scale != w.scale()) || e is .Look || e is .Close || e is .End {
+                    s.naming.cancel()
+                    s.table.hover = .None
+                    if s.naming.active.is_some() { s.finish_name(mut p, hwnd, watches.at, ACCEPT) }
+                }
+                if e is .Down { .. } | .Key { .. } { s.tabs.tabs[s.tabs.active].arrivals = .None }
+                if e is .Alt { e = .Key { code: 0x79, keys: win.NO_KEYS } }
+                match e {
+                    .Close | .End => if s.dragging { closing = true } else { s.lower_tab(mut p, hwnd); break }
+                    .Held(at) => { s.host_tab(at, p.scale); p.stale = true }
+                    .Given(files) => {
+                        for data in win.given(files) { s.accept_tab(data, images, w) }
+                        p.stale = true
+                    }
+                    .Signal(key) if key >= PREVIEW_NEW => { s.preview_key(key, hwnd, mut p, images); continue }
+                    .Signal(key) => {
+                        for i in 0..s.tabs.tabs.len() {
+                            if s.tabs.tabs[i].transfer == .Sending(key) { s.tabs.close(i); p.stale = true; break }
+                        }
+                        continue
+                    }
+                    .Look => s.dress(mut p, w, mut watches)
+                    .Access { key, action } => {
+                        let old = p.focus
+                        p.focus = .None
+                        let touch = p.on(e)
+                        let id = if action is .Focus { p.focus } else { p.access_id(key) }
+                        p.focus = old
+                        if touch is .Some(t) && (t.kind is .Position(_) | .Step) {
+                            s.touch(t, mut p, images, w)
+                        } else if id is .Some(target) && !(action is .Press) {
+                            s.access(target, action, mut p, images, w)
+                            p.stale = true
+                        }
+                        continue
+                    }
+                    .Key { code, .. } if code == 0xA6 || code == 0xA7 => {
+                        s.fly = Flyout {}
+                        s.travel(if code == 0xA6 { .Back } else { .Forward })
+                        p.stale = true
+                        continue
+                    }
+                    .Key { code, keys } => {
+                        p.lead()
+                        s.keyed = true
+                        s.key(code, keys, mut p, images, w)
+                        p.stale = true
+                        continue
+                    }
+                    .Picked(id) => {
+                        if s.index_menu.take() is .Some(resources) {
+                            defer { let _ = win.Sys.unload(resources.module) }
+                            let option = if id == 1 && ask_index(hwnd, false, resources.text(38281), resources) { START_INDEX } else { open_network(id, hwnd) }
+                            if option != "" {
+                                let tab = s.tabs.tabs[s.tabs.active]
+                                let trip = tab.current().trip(tab.at)
+                                trip.elevation = .Some(Elevation { hwnd, option })
+                                s.go = .Some(move trip)
+                            }
+                        } else { s.pick_column(id, mut p, w.hwnd) }
+                        p.stale = true
+                    }
+                    .Char(unit) => if p.focus.is_none() && s.table.header_focus.is_none() && s.character(unit, words) { p.stale = true }
+                    .Changed => if !w.focused() {
+                        s.lower_tab(mut p, hwnd)
+                        s.typing = Typing {}
+                        s.bar.leave()
+                        s.fly = Flyout {}
+                        s.table.filters = .None
+                        s.table.pending = .None
+                        s.right = .None
+                    }
+                    .Wake => {
+                        if p.focus != .Some(.Reading) && s.inspector.reader.focused() {
+                            s.focus_at(.Reading, mut p)
+                            p.stale = true
+                        } else if s.bar.edit.is_some() || s.fly.from.is_some() { p.stale = true }
+                    }
+                    _ => {}
+                }
+                let before = p.mouse()
+                let touch = p.on(e)
+                if e is .Down { .. } {
+                    if touch is .Some(t) && t.id is .Row(_) && (p.focus.is_some() || s.tree.focus || s.table.header_focus.is_some()) {
+                        s.table.focus = false
+                    }
+                    if s.inspector.reader.focused() { let _ = Editing.focus(hwnd) }
+                    p.focus = .None
+                    s.before_tools = .Body
+                    s.typing = Typing {}
+                }
+                if e is .Move { .. } && s.options.single_click is .Some(style) && p.mouse() != before && p.held.is_none() && s.table.start.is_none() && s.table.wall.is_none() && p.hot is .Some(.Row(_)) {
+                    s.table.hover = .Some(win.now() + style.delay.to_u64())
+                    p.stale = true
+                }
+                if e is .Down { .. } && touch.is_none() { s.table.filters = .None; s.tree.focus = false; s.bar.leave(); s.fly = Flyout {} }
+                if s.lifted.is_some() && e is .Up { button: .Left, .. } {
+                    s.release_tab(false, mut p, w)
+                    p.stale = true
+                    continue
+                }
+                if s.drag_files(e, touch, mut p, drops, hwnd) { p.stale = true; continue }
+                if touch is .Some(t) {
+                    if t.id is .Row(_) && t.kind == .Click && s.naming.click.is_some() { s.naming.due = win.now() + win.Sys.double_click_time().to_u64() }
+                    s.touch(t, mut p, images, w)
+                    p.stale = true
+                }
+            }
+            shown.shut()
+            save_place(hwnd, false)
+            let _ = win.Sys.show(hwnd, 0)
+            s.inspector.reader.close()
+            Drops.close(move drops)
+            Watches.shut(move watches)
+            w.close()
+            // What is being copied goes on, and what was copied stays there without us. The helpers may still wait for a server.
+            threads.close()
+            let _ = Ops.finish_clipboard()
+            win.quit()
+        }
+        0
+    } }
+}
+
+/// Takes what the workers found out about files.
+priv fn State.receive(mut s: State, cells: win.Worker<LabelRequest, Labels>, images: win.Worker<ImageRequest, Picture>, mut p: pane.Pane<Spot>) needs { win.Sys } {
+    while cells.take() is .Some(reply) {
+        match move reply {
+            .Row(row) => {
+                let seen = s.table.sees(row.ticket)
+                let _ = s.table.receive(move row)
+                if !seen { continue }
+            }
+            .Info(ticket, text) => s.table.tip.receive(ticket, move text)
+            .Card(card) => s.inspector.accept(move card, mut p)
+            .Total(revision, bytes) => {
+                s.status.pending = .None
+                if revision == s.commands.revision {
+                    s.status.measured = revision
+                    s.commands.bytes = bytes
+                }
+            }
+        }
+        p.stale = true
+    }
+    while images.take() is .Some(pic) {
+        let still = !p.stale && !s.table.sees(pic.row)
+        if pic.tab is .Some(icon) {
+            let i = s.tabs.index(pic.row) ?? { continue }
+            s.tabs.tabs[i].icon = .Some(icon)
+        }
+        if pic.icon is .Some(image) && s.tree.accept(pic.row) && s.table.accept(pic.row, image.w.to_f32() / p.scale, image.h.to_f32() / p.scale) { p.keep(pic.row.to_u32(), move image) }
+        p.stale = !still
+    }
+}
+
+/// Windows has other colours, texts or settings now.
+priv fn State.dress(mut s: State, mut p: pane.Pane<Spot>, w: win.Window, mut watches: Watches) needs { Ops, Shell, Verbs, pane.Gdi, pane.Write, Child, std.Unsafe, Files, win.Sys, win.Ordinals } {
+    s.theme = fluent.Theme.load()
+    s.start = .None
+    s.inspector.style = .None
+    s.inspector.hide(mut p)
+    w.dress(s.theme.dark, true)
+    win.theme_menus(s.theme.dark)
+    s.read_options()
+    watches.registration()
+    s.bar.load(s.theme.dark)
+    s.tree.dirty = true
+    Tree.load(mut p, s.theme.dark, s.texts.images)
+    Table.load(mut p, s.theme.dark, s.texts.images)
+    Status.load(mut p, s.texts.shell, s.theme.dark)
+    let Commands { side, open, revision, .. } = s.commands
+    s.commands = Commands { side, open, revision, ..Commands.load(s.texts, s.theme.dark) }
+    s.commands.selection(s.tabs.tabs[s.tabs.active])
+    p.stale = true
+}
+
+fn State.top(s: State) -> f32 { if s.full.is_some() { 0.0 } else { 136.0 } }
+
+/// MARGINS is left, right, top, bottom. Native Edit draws without alpha below the Mica strip.
+priv fn State.extend(s: State, w: win.Window) needs { win.Sys } {
+    let _ = win.Sys.extend_frame(w.hwnd, win.Rect { left: 0, top: 0, right: win.px(s.top(), w.scale()), bottom: 0 })
+}
+
+/// Full screen shows nothing but the tree, the folder and the status bar.
+fn State.fullscreen(mut s: State, w: win.Window) needs { win.Sys } {
+    if s.full.take() is .Some(frame) { w.uncover(frame) }
+    else { s.full = .Some(w.cover()) }
+    s.extend(w)
+}
+
+priv fn State.show(mut s: State, mut p: pane.Pane<Spot>, w: win.Window, images: win.Worker<ImageRequest, Picture>, cells: win.Worker<LabelRequest, Labels>) needs { pane.Ink, Verbs, Props, Shell, Ops, win.Ordinals } {
+    let count = s.tabs.tabs.len()
+    let active = s.tabs.tabs[s.tabs.active].id
+    let scale = w.scale()
+    if p.w == 0.0 || p.scale != scale {
+        s.extend(w)
+    }
+    s.strip.fit(w.size().0.to_f32() / scale, count + if s.guest.is_some() { 1 } else { 0 }, s.tab_slot(s.tabs.active), active)
+    if count != s.others + 1 || s.heading() != s.caption {
+        let text = win.wide(s.title())
+        defer win.keep(text)
+        let _ = win.Sys.send(w.hwnd, 0xC, 0, win.Sys.address(text, 0, 0))
+    }
+    w.layout(win.px(std.num.min(s.top(), 40.0), scale), [win.Rect { left: win.px(4.0, scale), top: win.px(8.0, scale), right: win.px(s.strip.add + 32.0, scale), bottom: win.px(40.0, scale) }])
+    let wide = w.size().0.to_f32() / scale
+    s.bar.fit(mut p, wide)
+    let focused = w.focused()
+    // A menu takes the keyboard from the files and the tree
+    let held = focused && !s.fly.menus.is_open()
+    let target = p.focus
+    p.frame(w, s.theme.dark, { mut p =>
+        s.follow_tab(mut p, w)
+        s.read_compact(mut p, w.hwnd)
+        s.hover_row(mut p, focused)
+        s.pull(mut p)
+        if s.fly.menus.is_open() {
+            p.focus = if s.fly.menus.on_button() { s.fly.from } else { .None }
+            s.table.tip.quiet = true
+        }
+        else if target.is_none() { p.focus = .Some(s.current_spot()) }
+        let t = s.theme
+        if s.full.is_none() {
+            p.fill(pane.rect(0.0, 40.0, p.w, 48.0), cover(t))
+            p.fill(pane.rect(0.0, 88.0, p.w, 48.0), t.pick(0x14000000, 0xFF3A3A3A))
+            p.fill(pane.rect(0.0, 89.0, p.w, 46.0), t.pane())
+        }
+        p.fill(pane.rect(0.0, s.top(), p.w, p.h - s.top()), t.pane())
+        s.font_heading(mut p)
+        let bottom = p.h - s.foot()
+        let now = win.now()
+        let top = s.list_top(now)
+        let tree = s.tree.bound(p.w, bottom, top)
+        if s.has_tree() {
+            let _ = p.spot(tree, .Tree)
+            if p.reading { p.describe(.Tree, win.Control { role: .Tree, class_name: "SysTreeView32", automation_id: "100", name: s.texts.frame.text(3010) }) }
+            s.tree.draw(mut p, t, tree, held, images)
+        }
+        let i = s.tabs.active
+        if s.tabs.tabs[i].page is .Some(page) {
+            if page.warning is .Some(bar) { bar.draw(mut p, s.top(), now, s.texts.shell) }
+            let left = if s.has_tree() { 6.0 + tree.w } else { 0.0 }
+            let side = if s.commands.open && !s.shows_fonts() { s.inspector.room(p.w - left, s.commands.side) } else { 0.0 }
+            let at = pane.rect(left, top, p.w - left - side, bottom - top)
+            let empty = page.rows.order.is_empty()
+            let active = held && target.is_none() && !s.tree.focus && s.bar.edit.is_none() && s.table.header_focus.is_none()
+            if page.home is .Some(home) {
+                let style = s.start.take() ?? StartStyle.load(t.dark)
+                let tab = s.tabs.tabs[i]
+                let view = tab.current().home
+                if !home.classic && view.files && home.quick == page.rows.order.len() && style.scene != .Some((view.pivot, scale)) {
+                    let key = match view.pivot { .Recent => "Recent", .Favorites => "Favorites", .Shared => "Shared" }
+                    style.illustration = illustration(mut p, "Home.EmptyStateNo$key", t.dark)
+                    style.scene = .Some((view.pivot, scale))
+                }
+                s.tabs.tabs[i].scroll = s.table.show_home(mut p, t, style, at, page, home, view, tab.scroll, active, images)
+                s.start = .Some(move style)
+            } else if page.gallery is .Some(gallery) {
+                s.tabs.tabs[i].scroll = s.table.show_wall(mut p, t, at, page, gallery, s.tabs.tabs[i].scroll, active, images, cells, s.options.tips)
+            } else if !page.columns.is_empty() {
+                let scroll = s.table.fit(mut p, at, page, s.options.compact, s.tabs.tabs[i].scroll)
+                s.table.draw(mut p, t, at, page, s.tabs.tabs[i].current().filters, s.options, scroll, active, images, cells)
+                s.tabs.tabs[i].scroll = scroll
+            } else { let _ = p.spot(at, .Body) }
+            if p.reading {
+                let list = if page.home is .Some(home) && !home.classic { win.Control { role: .List, automation_id: "HomeListView" } }
+                    else if page.gallery.is_some() { win.Control { role: .List, class_name: "ItemsView", automation_id: "ItemsView" } }
+                    else { win.Control { role: .List, class_name: "UIItemsView", name: s.texts.frame.text(41219) } }
+                p.describe(.Body, move list)
+                p.describe(.Columns, win.Control { role: .Header, class_name: "UIViewHeader", name: s.texts.frame.text(41222) })
+                p.identify(.CheckAll, "", s.texts.shell.text(31276))
+            }
+            let pane_at = pane.rect(p.w - side + 3.0, at.y, side - 3.0, at.h)
+            if s.shows_fonts() && s.fonts.details { s.font_details(mut p, cells) }
+            else { s.inspector.draw(mut p, t, pane_at, page, s.commands, s.texts, s.options.extensions, cells) }
+            if empty && page.home.is_none() && page.gallery.is_none() {
+                let text = if s.reading && page.search.is_some() { s.texts.frame.text(41480) }
+                    else if page.search.is_some() { s.texts.shell.text(13333) } else { s.texts.frame.text(41478) }
+                let y = at.y + if page.layout.view == .Details { 40.0 } else { 15.0 }
+                let font = fluent.classic(12.0)
+                let offset = std.num.max(0.0, std.f32.floor((at.w - p.width(text, font)) / 2.0))
+                p.text(text, font, t.pick(0xFF6D6D6D, 0xFFFFFFFF), pane.rect(at.x + offset, y, at.w - offset, 16.0))
+                if p.reading { p.element(pane.rect(at.x, y - 9.0, at.w, 33.0), win.Control { role: .Text, class_name: "Element", automation_id: "EmptyTextFocusable", name: text.clone() }, .Some(.Hollow)) }
+            }
+        } else { s.inspector.hide(mut p) }
+        if s.naming.active is .Some(b) {
+            p.fill(b.frame, t.pick(0xFFFFFFFF, 0xFF191919))
+            p.ring(b.frame, 0.0, t.pick(if b.branch { 0xFF646464 } else { 0xFF000000 }, 0xFFFFFFFF))
+        }
+        if s.has_status() { s.draw_status(mut p, cells) }
+        if p.reading && s.texts.tab_name == "" {
+            s.texts.tab_name = win.xaml_text("TabViewAddButtonName")
+            s.texts.more = win.xaml_text("AutomationNameEllipsisBreadcrumbBarItem")
+        }
+        if p.reading && p.focus == .Some(.ContentHost) {
+            p.element(pane.rect(0.0, s.top(), p.w, p.h - s.top()), win.Control { role: .Pane, class_name: "DUIViewWndClassName" }, p.focus)
+        }
+        if p.reading && (p.focus is .Some(.Toolbar) | .Some(.TopBar)) {
+            let name = if p.focus == .Some(.TopBar) { "InputSiteWindowClass" } else { "" }
+            p.element(pane.rect(0.0, 2.0, p.w, 134.0), win.Control { role: .Pane, class_name: name }, p.focus)
+        }
+        if s.full.is_none() {
+            s.draw_tabs(mut p)
+            s.draw_bar(mut p, focused)
+            s.draw_commands(mut p)
+        }
+        if focused && s.bar.edit == .Some(.Location) && s.fly.from.is_none() { s.bar.list.draw(mut p, t, if s.full.is_some() { 8.0 } else { 72.0 }) }
+        if focused && s.table.filters is .Some(list) && s.tabs.tabs[i].page is .Some(page) { list.draw(mut p, s.table, page, t) }
+        if focused { s.fly.draw(mut p, t) }
+    })
+    p.focus = target
+    if target is .Some(.Inspector) | .Some(.Inspect(_)) && (!s.commands.open || s.commands.side != .Details || s.inspector.requested.is_none()) {
+        p.focus = .None
+        p.stale = true
+    }
+    let resize = p.hot is .Some(.Resize(_)) || p.held is .Some(.Resize(_))
+    let split = p.hot is .Some(.Splitter) | .Some(.SideSplit) || p.held is .Some(.Splitter) | .Some(.SideSplit)
+    w.point_with(if resize || split { 32644 }
+        else if p.hot is .Some(.Edit(_)) { 32513 }
+        else if p.hot is .Some(.Row(_)) && s.table.start.is_none() && s.table.wall.is_none() && s.options.single_click.is_some() { 32649 }
+        else { 32512 })
+}
+
+fn State.key(mut s: State, code: u32, keys: win.Keys, mut p: pane.Pane<Spot>, images: win.Worker<ImageRequest, Picture>, w: win.Window) needs { Images, Sharing, Shell, pane.Ink, Address, Verbs, Ops, Views, win.Ordinals, Child, Props, Categories } {
+    if s.lifted.is_some() {
+        if code == 27 { s.release_tab(true, mut p, w) }
+        return
+    }
+    if code == 9 || code == 27 && !s.tree.focus { s.typing = Typing {} }
+    if s.filter_key(code) { return }
+    if s.menu_key(code, keys, mut p, images, w.hwnd) { return }
+    if keys.menu(code) { s.context_key(mut p, w); return }
+    if code == 0x7A && !keys.ctrl && !keys.alt && !keys.shift { s.fullscreen(w); return }
+    if s.toolbar_key(mut p, code, keys) { return }
+    if s.traverse(mut p, code, keys) { return }
+    let edit = s.bar.edit
+    if code == 27 && edit == .Some(.Location) && !s.tabs.tabs[s.tabs.active].location.parts.is_empty() {
+        s.focus_at(.Root, mut p)
+        return
+    }
+    if code == 27 && p.focus == .Some(.Root) {
+        let tab = s.tabs.tabs[s.tabs.active]
+        if tab.current().search.is_some() { s.go = tab.destination(.Back) }
+        s.focus_at(.TopBar, mut p)
+        return
+    }
+    if s.bar_key(code, keys, w.hwnd) {
+        p.focus = .None
+        if edit == .Some(.Search) {
+            if code == 27 { p.focus = .Some(.TopBar) }
+            else if code == 13 && s.bar.edit.is_none() {
+                // Enter before the results have arrived leaves focus outside the new list.
+                if s.bar.search.text != s.tabs.tabs[s.tabs.active].current().query() { p.focus = .Some(.Results) }
+                else { s.table.focus = true }
+            }
+        }
+        return
+    }
+    if !keys.ctrl && !keys.alt && p.focus is .Some(id) {
+        s.button_key(id, code, mut p, images, w)
+        return
+    }
+    if s.header_key(code, keys, w.hwnd) { return }
+    if !keys.ctrl && !keys.alt && s.table.header_focus.is_some() { return }
+    if s.tree_key(code, keys) { s.typing = Typing {}; return }
+    if keys.ctrl && code == 0x6B && s.bar.edit.is_none() { s.auto_size(mut p, .None, w.hwnd); return }
+    if p.focus.is_none() && s.table.header_focus.is_none() {
+        if s.table.start.is_some() && !keys.alt && !keys.ctrl && (code == 13 || code == 32) {
+            let id = s.current_spot()
+            if id is .Quick | .Activity | .Pivot(_) | .StartMore(_) { s.press(id, mut p, images, w); return }
+        }
+        if s.table_key(code, keys, w.hwnd) { return }
+    }
+    if !(p.focus is .Some(.Frame) | .Some(.TopBar) | .Some(.ContentHost) | .Some(.Results)) && s.command_key(code, keys, mut p, w.hwnd) { return }
+    if !keys.ctrl || keys.alt { return }
+    let i = s.tabs.active
+    let n = s.tabs.tabs.len()
+    if code == 9 { s.tabs.cycle(keys.shift) }
+    else if keys.shift {
+        if code == 0x45 && s.has_tree() {
+            s.tree.expand = true
+            s.tree.track(s.tabs.tabs[i].location, false)
+        }
+        return
+    }
+    else if code == 0x4E {
+        let stops = s.tabs.tabs[i].stops()
+        let at = s.tabs.tabs[i].at
+        s.new_window(w, move stops, at)
+        return
+    }
+    else if code == 0x54 { s.new_tab(images) }
+    else if code == 0x57 || code == 0x73 { s.tabs.close(i) }
+    else if code == 0x39 { s.tabs.active = n - 1 }
+    else if code >= 0x31 && code < 0x39 && (code - 0x31).to_u64() < n { s.tabs.active = (code - 0x31).to_u64() }
+    else { return }
+    p.focus = .None
+}
+
+fn State.touch(mut s: State, t: pane.Touch<Spot>, mut p: pane.Pane<Spot>, images: win.Worker<ImageRequest, Picture>, w: win.Window) needs { Images, Sharing, Shell, Address, Verbs, Ops, win.Ordinals, pane.Ink, Views, Props, Categories } {
+    let hwnd = w.hwnd
+    if s.filter_touch(t) { return }
+    if s.menu_touch(t, mut p, images, hwnd) { return }
+    if t.kind == .Click && t.id == .Index {
+        let network = s.tabs.tabs[s.tabs.active].location.kind == .Network
+        let resources = win.Resources.open("C:\\Windows\\System32\\${if network { "NetworkExplorer" } else { "SearchFolder" }}.dll")
+        let at: Option<(i32, i32)> = if p.focus == .Some(.Index) && p.place(.Index) is .Some(at) { let b = p.box(at); .Some((b.l, b.t)) } else { .None }
+        w.pick(if network { network_menu(resources) } else { resources.menu(1, [1]) }, at, true)
+        s.index_menu = .Some(resources)
+        return
+    }
+    if t.kind == .Click && t.id == .Facts { s.fonts.all = s.commands.revision; return }
+    if t.kind == .Click && t.id == .IndexClose {
+        let i = s.tabs.active
+        if p.focus == .Some(.IndexClose) { s.focus_at(.ContentHost, mut p) }
+        if s.tabs.tabs[i].page.take() is .Some(page) {
+            page.warning = .None
+            s.tabs.tabs[i].page = .Some(move page)
+        }
+        return
+    }
+    if t.kind == .Menu && s.column_menu(t.id, w) { return }
+    if t.kind == .Click && t.id is .Actions(at) {
+        s.select(at, .Only)
+        s.context(.Selected, p.mouse(), p.scale, hwnd, false)
+        return
+    }
+    if t.kind == .Menu && s.target(t.id) is .Some(target) {
+        s.context(target, p.mouse(), p.scale, hwnd, false)
+        return
+    }
+    if s.bar_touch(t, mut p) { return }
+    if s.inspector_touch(t, mut p, hwnd) || s.tree_touch(t, p, hwnd) { return }
+    if s.home_touch(t, hwnd) { return }
+    if s.wall_touch(t) { return }
+    if s.table_touch(t, mut p, hwnd) { return }
+    match (t.id, t.kind) {
+        (.Mode(view), .Click) => { p.focus = .Some(.Mode(view)); s.arrange(.View(view), hwnd) }
+        (.Command(command), .Click) | (.Welcome(command), .Click) => s.command(command, hwnd)
+        (.Add, .Click) => s.new_tab(images)
+        (.Place(i), .Middle) if i < s.tree.rows.len() => s.add(s.tree.rows[i].item.clone(), images, true)
+        (.Crumb(i), .Middle) => {
+            let parts = s.tabs.tabs[s.tabs.active].location.parts
+            if i < parts.len() { s.add(parts[i].item.clone(), images, true) }
+        }
+        (.Row(at), .Middle) => {
+            let .Some(page) = s.tabs.tabs[s.tabs.active].page else { return }
+            if at >= page.rows.order.len() { return }
+            let .Ok(source) = try page.target(at) else { return }
+            s.select(at, .Mark)
+            let .Ok(item) = try Source.resolve(move source) else { return }
+            if (item.attributes(0x20000000) ?? 0) != 0 { s.add(move item, images, true) }
+        }
+        (.Scroll(right), .Click) => s.strip.scroll += if right { 50.0 } else { -50.0 }
+        (.Strip, .Wheel { dx, dy }) => s.strip.scroll += 100.0 * (dx + dy)
+        (.Close(id), .Click) | (.Close(id), .Middle) | (.Tab(id), .Middle) => if s.tabs.index(id) is .Some(i) { s.tabs.close(i) }
+        (.Tab(id), .Click) => if s.tabs.index(id) is .Some(i) { s.tabs.active = i }
+        (.Tab(id), .Drag { dx, dy }) => s.lift_tab(id, dx, dy, p, w)
+        _ => {}
+    }
+}
+
+priv fn State.can_update(s: State) -> bool {
+    !s.dragging && s.table.pending.is_none() && s.right.is_none() && s.table.filters.is_none() && s.table.band.is_none() && s.fly.from != .Some(.Context)
+}
+
+priv fn State.abandon(mut s: State, folders: win.Worker<Read, Result<Arrival, Problem>>) {
+    folders.reset()
+    s.reading = false
+    s.searching = false
+}
+
+/// Whether the open folder isn't complete yet.
+fn State.busy(s: State) -> bool { s.reading || s.searching && s.tabs.tabs[s.tabs.active].location.kind == .Network }
+
+priv fn State.depart(mut s: State, folders: win.Worker<Read, Result<Arrival, Problem>>) needs { Shell, Verbs, Ops, win.Sys, win.Ordinals } {
+    if s.updating && (s.current != s.tabs.tabs[s.tabs.active].id || s.go.is_some()) {
+        s.abandon(folders)
+        s.updating = false
+        if s.tabs.index(s.current) is .Some(previous) { s.tabs.tabs[previous].record(.Refresh) }
+    }
+    if s.current != s.tabs.tabs[s.tabs.active].id {
+        s.change_tree()
+        if s.reading && s.tabs.index(s.current) is .Some(previous) && s.tabs.tabs[previous].current().search.is_some() {
+            s.tabs.tabs[previous].record(.Refresh)
+        }
+    }
+    let tab = s.tabs.tabs[s.tabs.active]
+    if s.current != tab.id {
+        s.current = tab.id
+        s.typing = Typing {}
+        s.table.reset()
+        s.tree.focus = false
+        s.tree.track(tab.location)
+        s.commands.selection(tab)
+        s.bar.leave()
+        s.bar.scope = ""
+        s.bar.search.set(tab.current().query())
+        if s.reading { s.abandon(folders) }
+        if tab.page.is_none() && s.go.is_none() { s.go = tab.destination(.Refresh) }
+    }
+    if s.bar.edit == .Some(.Search) && s.go.is_none() {
+        if s.bar.find.reading && s.bar.search.text != s.bar.find.text {
+            s.abandon(folders)
+            s.bar.find.reading = false
+        }
+        if s.bar.find.ready(s.bar.search.text, tab.current(), win.now()) {
+            s.go = if s.bar.search.text.trim() == "" { tab.destination(.Back) } else { .Some(tab.current().refine(s.bar.search.text.clone())) }
+            s.bar.find.reading = s.go.is_some()
+        }
+    }
+    if s.cancel {
+        s.cancel = false
+        s.abandon(folders)
+        s.bar.search.set(tab.current().query())
+    }
+    if !s.reading && !s.updating && s.go.is_none() && !tab.changes.is_empty() && s.can_update() && tab.page is .Some(page) {
+        let editing = s.naming.active.is_some()
+        let files = tab.current().filters.is_empty() && page.layout.group.is_none() && page.listing.contents is .Files { .. }
+        if files && !(tab.changes[0] is .Refresh) {
+            if editing && !tab.changes.any({ c => c is .Renamed { .. } }) { return }
+            let item = page.listing.folder.clone()
+            let changes = std.mem.replace(mut s.tabs.tabs[s.tabs.active].changes, [])
+            s.updating = folders.ask(.Updates(item, move changes))
+        } else if !editing {
+            let renamed: Vec<(Item, Item)> = []
+            let met = !tab.changes.any({ c => !(c is .Met) })
+            for change in tab.changes {
+                if change is .Renamed { before, after } { renamed.push((before.clone(), after.clone())) }
+            }
+            let trip = tab.current().trip(tab.at)
+            trip.look = !met
+            trip.live = true
+            s.go = .Some(move trip)
+            s.tabs.tabs[s.tabs.active].changes.clear()
+            s.tabs.tabs[s.tabs.active].renamed = .Some(move renamed)
+        }
+    }
+    if s.go.take() is .Some(trip) {
+        if trip.history != .Some(s.tabs.tabs[s.tabs.active].at) { s.tabs.tabs[s.tabs.active].transfer = .Here }
+        s.table.filters = .None
+        if !s.bar.find.reading { s.fly = Flyout {} }
+        if !s.busy() { s.asked = win.now() }
+        if s.ahead { s.ahead = false; s.reading = true; return }
+        if s.reading { s.abandon(folders) }
+        trip.network = s.network.clone()
+        s.reading = folders.ask(.Open(trip, s.options))
+    }
+}
+
+priv fn State.arrive(mut s: State, move result: Result<Arrival, Problem>, images: win.Worker<ImageRequest, Picture>, w: win.Window, mut watches: Watches, mut p: pane.Pane<Spot>) needs { Shell, win.Sys, win.Ordinals, Categories, Verbs, Ops, Changes, Indexing, Child } {
+    if result is .Ok(.Network(found, done)) { s.meet(found, done); win.wake(w.hwnd); return }
+    s.reading = false
+    s.updating = false
+    let typing = s.bar.find.reading
+    s.bar.find.reading = false
+    s.bar.find.title = ""
+    let i = s.tabs.active
+    match move result {
+        .Ok(.Folder(page)) => {
+            if !(page.search is .Some(search) && search.query != "") && !page.contents.listing.folder.same(s.tabs.tabs[i].current().folder) {
+                let _ = images.ask(ImageRequest { row: s.current, source: .Shell(page.contents.listing.folder.clone()), size: win.small_icon().to_u32(), kind: .Icon, tab: true })
+            }
+            s.typing = Typing {}
+            if page.incomplete && page.search.is_some() {
+                s.reading = true
+                s.bar.find.reading = typing
+            } else if page.incomplete { s.searching = true }
+            let refining = page.history.is_none() && page.search.is_some() && s.tabs.tabs[i].current().search.is_some()
+            let returning = page.search.is_some() && page.history is .Some(index) && s.tabs.tabs[i].history[index].selected.is_some()
+            let focus = returning || s.table.focus && (refining || page.history == .Some(s.tabs.tabs[i].at))
+            let new = (s.tabs.tabs[i].page.is_none() || page.history != .Some(s.tabs.tabs[i].at)) && page.contents.home.is_none() && s.bar.edit.is_none() && !s.tree.focus
+            s.table.reset()
+            s.table.focus = focus
+            if new && !s.keyed && page.history.is_none() && page.contents.gallery.is_none() && p.hot is .Some(.Row(_)) && s.options.single_click is .Some(style) {
+                s.table.hover = .Some(win.now() + style.delay.to_u64())
+            }
+            if focus && s.tabs.tabs[i].page.is_none() { page.contents.rows.selection.pick(0, .Focus) }
+            if page.typed != "" && page.search.is_some() {
+                if refining { p.focus = .Some(.TopBar) } else { s.table.focus = true }
+            }
+            s.bar.list.remember(page.typed)
+            s.tabs.tabs[i].arrive(move page, s.options)
+            // Confirm only once the destination has actually opened.
+            if s.tabs.tabs[i].transfer is .Receiving(sender, key) {
+                s.tabs.tabs[i].transfer = .Here
+                win.signal(sender, key)
+            }
+            watches.visit(mut s.tabs.tabs[i])
+            if s.tabs.tabs[i].page is .Some(ready) {
+                let chosen = ready.rows.selection.count > 0
+                if chosen { s.table.seek = ready.rows.selection.focus }
+                // Windows frames a file it selects itself, and the first one of a folder opened with the keyboard.
+                if new && (chosen || s.keyed) || ready.home is .Some(home) && home.classic { s.table.focus = true }
+            }
+            s.tree.track(s.tabs.tabs[i].location)
+            if s.tabs.tabs[i].location.kind is .Home | .Gallery { s.tree.focus = false }
+            s.commands.selection(s.tabs.tabs[i])
+            if s.bar.edit != .Some(.Search) { s.bar.search.set(s.tabs.tabs[i].current().query()) }
+        }
+        .Ok(.Results(contents, done)) => {
+            s.reading = !done
+            s.bar.find.reading = !done && typing
+            s.tabs.tabs[i].results(move contents, s.options)
+            let focus = s.table.focus
+            s.table.reset()
+            s.table.focus = focus
+            if s.tabs.tabs[i].page is .Some(page) && page.rows.selection.count > 0 { s.table.seek = page.rows.selection.focus }
+            s.commands.selection(s.tabs.tabs[i])
+        }
+        .Ok(.Missing(path)) => s.trouble = .Some(.Path(12353, 12352, path))
+        .Ok(.Gone(path)) => s.trouble = .Some(.Path(4229, 32964, path))
+        .Ok(.Gallery(item)) => {
+            if ask_index(w.hwnd, true, item.name(), s.texts.shell) {
+                s.go = .Some(Trip { source: .Shell(item), elevation: .Some(Elevation { hwnd: w.hwnd, option: START_INDEX }) })
+            } else { s.cancel_gallery() }
+            win.wake(w.hwnd)
+        }
+        // Windows shows the Control Panel in a window without tabs, which takes the place of the tab.
+        .Ok(.Lost) => s.tabs.close(i)
+        .Ok(.Panel(path)) => { win.launch("explorer.exe", "\"$path\""); s.tabs.close(i) }
+        .Ok(.Network(_, _)) => {}
+        .Ok(.Canceled) => { s.cancel_gallery(); win.wake(w.hwnd) }
+        .Ok(.Refresh) => { s.tabs.tabs[i].record(.Refresh); win.wake(w.hwnd) }
+        .Ok(.Changes(patches)) => if s.tabs.tabs[i].page.take() is .Some(page) {
+            if !s.table.apply(mut page, patches, s.options) {
+                s.tabs.tabs[i].record(.Refresh)
+                win.wake(w.hwnd)
+            }
+            s.tabs.tabs[i].page = .Some(move page)
+            s.commands.selection(s.tabs.tabs[i])
+        }
+        .Ok(.Launch(launch)) => {
+            let Launch { here, windows, files, typed } = move launch
+            if typed { p.focus = .Some(.Frame) }
+            for other in move windows { s.new_window(w, [other]) }
+            if !files.is_empty() && (try invoke(files, w.hwnd)) is .Err(e) { s.report(e, w.hwnd) }
+            if here is .Some(item) {
+                s.go = .Some(Trip { source: .Shell(item.clone()) })
+                win.wake(w.hwnd)
+            }
+        }
+        .Err(e) => if !typing { s.trouble = .Some(.Code(e)) }
+    }
+}
+
+priv fn State.cancel_gallery(mut s: State) needs { Shell } {
+    let tab = s.tabs.tabs[s.tabs.active]
+    if tab.page.is_none() { s.go = .Some(Trip { source: .Path(HOME) }) }
+    else { s.tree.track(tab.location) }
+}
+
+priv fn State.explain(s: State, trouble: Trouble, hwnd: u64) needs { Verbs, win.Sys, win.Ordinals } {
+    match trouble {
+        .Path(text, title, path) => {
+            let path = win.wide(path)
+            let _ = win.themed({ => Verbs.message_box(s.texts.shell.module, hwnd, text, title, 0x10, path, path) })
+        }
+        .Code(e) => s.report(e, hwnd)
+    }
+}
+
+fn State.report(s: State, e: Problem, hwnd: u64) needs { Verbs, win.Sys } {
+    let message = win.error_text(e.code)
+    let _ = Verbs.error(hwnd, win.wide(if message == "" { s.texts.shell.text(6146) } else { message }), win.wide(s.caption), 0x10)
+}

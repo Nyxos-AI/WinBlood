@@ -1,0 +1,186 @@
+/// Home IDs keep their pin and activity properties. The parsing name leads to the real folder.
+namespace explorer
+
+const HOME: str = "::{F874310E-B6B7-47DC-BC84-B9E6B38F5903}"
+const QUICK_ACCESS: str = "::{679F85CB-0220-4080-B29B-5540CC05AAB6}"
+/// The name "shell:MyComputerFolder" takes Windows ten times as long.
+const THIS_PC: str = "::{20D04FE0-3AEA-1069-A2D8-08002B30309D}"
+const LIBRARIES: str = "::{031E4825-7B94-4DC3-B131-E946B44C8DD5}"
+const NETWORK: str = "::{F02C1A0D-BE21-4350-88B0-7367FC96EF3C}"
+const APPS: str = "::{4234D49B-0245-4DF3-B780-3893943456E1}"
+
+@derive(Copy, Eq)
+enum FileKind { All, Word, Excel, Slides, Pictures, Videos, Pdf, Other }
+
+const KINDS: [FileKind; 7] = [.All, .Word, .Excel, .Slides, .Pictures, .Videos, .Pdf]
+
+fn FileKind.label(k: FileKind) -> str needs { win.Sys } {
+    for i in 0..7u64 {
+        if KINDS[i] == k { return win.system_text("Windows.UI.FileExplorer.dll", 51824 + i.to_u32()) }
+    }
+    ""
+}
+
+fn file_kind(suffix: str, perceived: u64) -> FileKind {
+    match suffix.lower() {
+        ".doc" | ".docx" | ".docm" | ".dot" | ".dotx" | ".dotm" | ".odt" | ".rtf" => .Word
+        ".xls" | ".xlsx" | ".xlsm" | ".xlsb" | ".xlt" | ".xltx" | ".xltm" |
+        ".xlam" | ".xla" | ".xlm" | ".xlw" | ".ods" | ".odc" => .Excel
+        ".ppt" | ".pptx" | ".pptm" | ".pot" | ".potx" | ".potm" | ".pps" | ".ppsx" | ".ppsm" | ".odp" => .Slides
+        ".pdf" | ".fdf" | ".pdx" | ".xfdf" | ".xdp" => .Pdf
+        _ if perceived == 2 => .Pictures
+        _ if perceived == 4 => .Videos
+        _ => .Other
+    }
+}
+
+struct Activity {
+    section: Option<Pivot> = .None
+    kind: FileKind = .Other
+    row: u64
+    name: str = ""
+    date: str = ""
+    bytes: Option<u64> = .None
+    pinned: bool
+    location: str
+    accessed: u64
+    position: u64 = std.u64.MAX
+}
+
+struct Home {
+    classic: bool = false
+    items: Vec<Activity> = []
+    shown: Vec<u64> = []
+    quick: u64 = 0
+    count: u64 = 0
+}
+
+/// Pinned folders have explicit positions. Frequent folders share UINT_MAX and sort by name.
+priv fn Activity.compare(a: Activity, b: Activity, classic: bool) -> std.Ordering needs { Categories } {
+    if a.position != b.position { return a.position.cmp(b.position) }
+    if !classic && a.section.is_some() && a.accessed != b.accessed { return b.accessed.cmp(a.accessed) }
+    Categories.compare(0, 9, win.wide(a.name), -1, win.wide(b.name), -1, 0, 0, 0).cmp(2)
+}
+
+fn Home.add(mut h: Home, group: u64, move a: Activity) {
+    // A favorite also has a Recent ID, even when it has never been opened.
+    a.section = match group {
+        1 => .None
+        2 => .Some(.Favorites)
+        3 if a.pinned => .Some(.Favorites)
+        3 => .Some(.Recent)
+        5 => .Some(.Shared)
+        _ => { return }
+    }
+    h.items.push(move a)
+}
+
+fn Listing.home(l: Listing, classic: bool) -> Home needs { Props, Shell, Categories, win.Sys, win.Ordinals } fails { Problem } {
+    let .Shell(items) = l.contents else { fail Problem { code: 87 } }
+    let grouping = Property.named("System.Home.Grouping")?
+    let pinned = Property.named("System.Home.IsPinned")?
+    let order = Property.named("System.Home.SortOrder")?
+    let location = Property.named("System.Home.ItemFolderPathDisplay")?
+    let accessed = Property.named("System.DateAccessed")?
+    let size = Property.named("System.Size")?
+    let perceived = Property.named("System.PerceivedType")?
+    let h = Home { classic }
+    for i in l.names {
+        // Delay handlers until needed. GPS_FASTPROPERTIESONLY omits the location text.
+        let store = items[i].store(0x60) ?? { continue }
+        defer release(store)
+        let time = accessed.scalar(store)
+        let group = grouping.scalar(store)
+        let kind = if group == 1 { FileKind.Other } else { file_kind(win.extension(items[i].parsing_name()), perceived.scalar(store)) }
+        h.add(group, Activity {
+            kind
+            bytes: if group == 1 { .None } else { .Some(size.scalar(store)) }
+            row: i, name: items[i].name(0x80080001), pinned: pinned.scalar(store) != 0, location: location.text(store)
+            accessed: time, date: if time == 0 { "" } else { accessed.format([64, time, 0], true) }
+            position: if group == 1 { order.number(store) ?? i } else { std.u64.MAX }
+        })
+    }
+    h.items = [h.items[i].clone() for i in win.sorted(h.items.len(), { a, b => h.items[a].compare(h.items[b], classic) })]
+    h
+}
+
+/// Ask the shell for the navigation tree, including namespace extensions and cloud providers.
+fn Item.branches(item: Item, o: Options) -> Vec<Item> needs { Props, Shell, win.Sys, win.Ordinals } fails { Problem } {
+    let children = item.children(o, .Navigation)?
+    let order = item.rank(children, Sort {})?
+    [children[i].clone() for i in order]
+}
+
+struct Places {
+    roots: Vec<Item> = []
+    devices: Vec<Item> = []
+}
+
+fn Places.read(o: Options, all: bool = false) -> Places needs { Props, Shell, win.Sys, win.Ordinals } fails { Problem } {
+    let desktop = Item { id: [0, 0] }
+    let roots = desktop.branches(o)?
+    if all {
+        // After Show all folders the Desktop can still enumerate redirected copies
+        // of the profile folders before Home. Keep each one in its normal position.
+        let seen: Vec<str> = []
+        roots.reverse()
+        roots.retain({ item =>
+            let path = item.parsing_name()
+            if path == "" { return true }
+            let new = !seen.contains(path)
+            seen.push(move path)
+            new
+        })
+        roots.reverse()
+        return Places { roots }
+    }
+    let pc = Item.parse(THIS_PC)?
+    let pinned = Property.named("System.IsPinnedToNameSpaceTree")?
+    let places = Places {}
+    let devices = false
+    for item in move roots {
+        if item.same(pc) { devices = true }
+        let store = item.store(0x48) ?? { continue }
+        defer release(store)
+        if pinned.scalar(store) == 0 { continue }
+        if devices { places.devices.push(item) } else { places.roots.push(item) }
+    }
+    places
+}
+
+@derive(Copy, Eq)
+enum Pivot { Recent, Favorites, Shared }
+
+/// Shell notifications for a pin can name the target folder instead of Home.
+fn State.home_changed(mut s: State, folders: bool) {
+    if folders { s.tree.dirty = true }
+    for tab in mut s.tabs.tabs { if tab.location.kind is .Home | .QuickAccess { tab.record(.Refresh) } }
+}
+
+@derive(Copy)
+struct HomeView {
+    filter: FileKind = .All
+    pivot: Pivot = .Recent
+    folders: bool = true
+    files: bool = true
+}
+
+fn Home.entry(h: Home, i: u64) -> view Activity from { h } { h.items[h.shown[i]] }
+
+fn Home.rows(mut h: Home, view: HomeView) -> Rows {
+    h.shown.clear()
+    if view.filter == .All {
+        for i in 0..h.items.len() { if h.items[i].section.is_none() { h.shown.push(i) } }
+    }
+    h.quick = h.shown.len()
+    h.count = h.quick
+    for i in 0..h.items.len() {
+        let a = h.items[i]
+        if a.section.is_none() || view.filter != .All && a.kind != view.filter { continue }
+        h.count += 1
+        // A placeholder for an unopened favorite counts, but has no row in Recent.
+        if a.section == .Some(.Recent) && a.accessed == 0 { continue }
+        if h.classic || a.section == .Some(view.pivot) { h.shown.push(i) }
+    }
+    Rows.new([h.items[i].row for i in h.shown])
+}

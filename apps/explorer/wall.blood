@@ -1,0 +1,464 @@
+/// Gallery keeps the shell's items for commands. Its rows depend on the aspect ratios in the index.
+namespace explorer
+
+@derive(Copy)
+struct Photo {
+    taken: u64 = 0
+    year: u16 = 0
+    ratio: f32 = 1.0
+    folder: u64 = 0
+}
+
+priv const PICTURES_LIBRARY: [u64; 2] = [0x4E80A03BA990AE9F, 0x044150D71299BC94]
+
+struct Gallery {
+    photos: Vec<Photo>
+    folders: Vec<(str, str)> = []
+    range: str = ""
+}
+
+priv fn Gallery.folder(g: Gallery, path: str) -> u64 {
+    if g.folders.len() <= 1 { return 0 }
+    for i in 0..g.folders.len() { if path.starts_with(g.folders[i].0) { return i } }
+    std.u64.MAX
+}
+
+fn Photo.new(time: u64, w: u64, h: u64, turn: u64, source: u64) -> Photo needs { win.Sys } {
+    let ratio = if w == 0 || h == 0 { 1.0f32 } else if turn >= 5 && turn <= 8 { h.to_f32() / w.to_f32() } else { w.to_f32() / h.to_f32() }
+    Photo { taken: time, year: if time == 0 { 0 } else { win.calendar(time)[0] }, ratio, folder: source }
+}
+
+priv fn gallery_path(url: str) -> str {
+    if url.starts_with("file:///") {
+        let text = ""
+        if (try std.url.decode_segment(url[8..url.len()], mut text)).is_ok() { return text.replace("/", "\\").lower() }
+    } else if url.starts_with("file:") { return url[5..url.len()].clone().replace("/", "\\").lower() }
+    ""
+}
+
+priv fn gallery_number(v: win.Variant) -> u64 {
+    match v.tag.to_u16() {
+        2 | 18 => v.data & 65535
+        3 | 19 => v.data & 0xFFFFFFFF
+        20 | 21 | 64 => v.data
+        7 => {
+            // ADO dates count days from 30 December 1899, FILETIME counts 100 ns from 1 January 1601.
+            let days = std.f64.from_bits(v.data) + 109205.0
+            if days > 0.0 && days < 3067671.0 { (days * 864000000000.0).to_u64() } else { 0 }
+        }
+        _ => 0
+    }
+}
+
+/// Read the projected properties together. The shell still decides which items exist and which to show.
+priv fn Gallery.catalog(g: Gallery) -> Map<str, Photo> needs { Sharing, index.Shell, win.Sys, win.Ordinals } {
+    let photos: Map<str, Photo> = Map.new()
+    let roots: Vec<str> = []
+    for (root, _) in g.folders {
+        let end = if root.len() == 3 { 3u64 } else { root.len() - 1 }
+        let scope = root[..end].clone().replace("\\", "/").replace("'", "''")
+        roots.push("SCOPE='file:$scope'")
+    }
+    if roots.is_empty() { return photos }
+    let where = std.text.join(roots, " OR ")
+    let sql = "SELECT System.ItemUrl, System.ItemDate, System.Image.HorizontalSize, System.Image.VerticalSize, System.Photo.Orientation, System.Video.FrameWidth, System.Video.FrameHeight FROM SystemIndex WHERE ($where) AND (System.Kind='picture' OR System.Kind='video')"
+    let query = Sharing.text(win.wide(sql))
+    let connection = Sharing.text(win.wide("Provider=Search.CollatorDSO;Extended Properties='Application=Windows';"))
+    defer { Sharing.free(connection); Sharing.free(query) }
+    if query == 0 || connection == 0 { return photos }
+    // ADODB.Recordset, _Recordset. A forward-only, read-only cursor, as in index.Parser.indexed.
+    let r = win.Object.new([0x0010000000000535, 0xA42E6D00AA000080], [0x001000000000150E, 0xA42E6D00AA000080]) ?? { return photos }
+    defer r.release()
+    if index.Shell.open(r.method(40), r.at, win.Variant { tag: 8, data: query }, win.Variant { tag: 8, data: connection }, 0, 1, 1) < 0 { return photos }
+    defer { let _ = r.call(32) }
+    let done = 0i16
+    while index.Shell.end(r.method(20), r.at, mut done) >= 0 && done == 0 {
+        let path = ""
+        let values: [u64; 7] = [0; 7]
+        for i in 0u64..7 {
+            let value = win.Variant {}
+            defer { let _ = index.Shell.clear_value(mut value) }
+            if index.Shell.field(r.method(63), r.at, win.Variant { tag: 3, data: i }, mut value) < 0 { break }
+            if i == 0 && value.tag.to_u16() == 8 { path = gallery_path(win.text_at(value.data)) }
+            else { values[i] = gallery_number(value) }
+        }
+        let (w, h) = if values[2] == 0 { (values[5], values[6]) } else { (values[2], values[3]) }
+        if path != "" && values[1] != 0 && w != 0 && h != 0 {
+            let photo = Photo.new(values[1], w, h, values[4], g.folder(path))
+            let _ = photos.insert(move path, photo)
+        }
+        if r.call(36) < 0 { break }
+    }
+    photos
+}
+
+fn Gallery.read(items: [Item]) -> Gallery needs { Props, Shell, Sharing, index.Shell, win.Sys, win.Ordinals } fails { Problem } {
+    let date = Property.named("System.ItemDate")?
+    let taken = Property.named("System.Photo.DateTaken")?
+    let modified = Property.named("System.DateModified")?
+    let width = Property.named("System.Image.HorizontalSize")?
+    let height = Property.named("System.Image.VerticalSize")?
+    let orientation = Property.named("System.Photo.Orientation")?
+    let video_width = Property.named("System.Video.FrameWidth")?
+    let video_height = Property.named("System.Video.FrameHeight")?
+    let g = Gallery { photos: Vec.with_capacity(items.len), range: explorer_text("GalleryMonthInViewHeaderText") }
+    for path in win.library_folders(PICTURES_LIBRARY) {
+        let folder = win.shell_item(path) ?? { continue }
+        defer folder.release()
+        let root = path.lower()
+        if !root.ends_with("\\") { root = "$root\\" }
+        g.folders.push((root, folder.name(0)))
+    }
+    if items.len == 0 { return g }
+    let metadata = g.catalog()
+    for item in items {
+        let path = item.path().lower()
+        if (try metadata.get(path)) is .Ok(photo) { g.photos.push(photo); continue }
+        let source = g.folder(path)
+        // Prefer the search result. Item.store restricts a cloud placeholder to cached metadata.
+        let store = item.store(0x140) ?? { g.photos.push(Photo { folder: source }); continue }
+        defer release(store)
+        let time = date.number(store) ?? taken.number(store) ?? modified.scalar(store)
+        let w = width.number(store) ?? video_width.scalar(store)
+        let h = height.number(store) ?? video_height.scalar(store)
+        let turn = orientation.scalar(store)
+        g.photos.push(Photo.new(time, w, h, turn, source))
+    }
+    g
+}
+
+fn Gallery.rows(g: Gallery, names: [u64], root: str = "") -> Rows {
+    let filter = g.folders.len()
+    for i in 0..g.folders.len() { if g.folders[i].0 == root { filter = i; break } }
+    let order = [i for i in names if filter == g.folders.len() || g.photos[i].folder == filter]
+    order.sort_by({ (a: u64, b: u64) -> std.Ordering => g.photos[b].taken.cmp(g.photos[a].taken) })
+    Rows.new(move order)
+}
+
+fn State.collection(mut s: State, root: str) needs { win.Sys, win.Ordinals, Shell, Verbs, Ops } {
+    let i = s.tabs.active
+    let at = s.tabs.tabs[i].at
+    if s.tabs.tabs[i].current().collection == root { return }
+    let .Some(page) = s.tabs.tabs[i].page.take() else { return }
+    if page.gallery is .Some(gallery) {
+        page.rows = gallery.rows(page.listing.names, root)
+        s.tabs.tabs[i].history[at].collection = root.clone()
+        s.tabs.tabs[i].scroll = 0.0
+        s.table.reset()
+    }
+    s.tabs.tabs[i].page = .Some(move page)
+    s.commands.selection(s.tabs.tabs[i])
+}
+
+fn State.manage_gallery(mut s: State, hwnd: u64) needs { Shell, Verbs, win.Sys, win.Ordinals } {
+    let library = win.shell_item(win.known_folder(PICTURES_LIBRARY)) ?? { return }
+    defer library.release()
+    let result = Shell.manage(library.at, hwnd, win.wide(s.texts.files.text(51860)), win.wide(s.texts.files.text(51861)), 0)
+    if result == 0 { s.go = s.tabs.tabs[s.tabs.active].destination(.Refresh) }
+    else if (try check(result)) is .Err(e) && e.code != 1223 { s.report(e, hwnd) }
+}
+
+fn Photo.month(photo: Photo) -> str needs { win.Sys } {
+    if photo.year == 0 { return "" }
+    let time = win.calendar(photo.taken)
+    win.date(time[0], time[1], 1, "MMMM yyyy")
+}
+
+struct Wall {
+    width: f32
+    pitch: f32
+    intro: Option<GalleryIntro> = .None
+    tiles: Vec<pane.Rect> = []
+    /// The start of each row and the end of the last one.
+    breaks: Vec<u64> = [0]
+    years: Vec<(u16, u64)> = []
+}
+
+struct GalleryIntro {
+    dark: bool
+    title: str
+    detail: str
+    phone: str
+    folder: str
+}
+
+priv fn Wall.welcome(mut w: Wall, mut p: pane.Pane<Spot>, t: fluent.Theme, at: pane.Rect, images: win.Worker<ImageRequest, Picture>) needs { pane.Ink, win.Sys } {
+    let left = FILE_ICON - if t.dark { 34u32 } else { 32u32 }
+    if !(w.intro is .Some(v) && v.dark == t.dark) {
+        w.intro = .Some(GalleryIntro {
+            dark: t.dark, title: explorer_text("GalleryColdStateTitle/Text"), detail: explorer_text("GalleryColdStateDescription/Text")
+            phone: explorer_text("GalleryAddPhonePhotosButton/Text"), folder: explorer_text("GalleryColdStateAddAFolderButton/Text")
+        })
+        for (id, name) in [(left, "GalleryColdStateLeft.jpg"), (left + 1, "GalleryColdStateRight.jpg")] {
+            if p.kept(id).is_none() {
+                let _ = images.ask(ImageRequest { row: id.to_u64(), source: .Path(asset_path(name, t.dark)), size: 1024, kind: .Preview })
+            }
+        }
+    }
+    let .Some(v) = w.intro else { return }
+    let width = std.num.clamp(at.w - 48.0, 1.0, 560.0)
+    let center = at.x + at.w / 2.0
+    let title = p.wrap(v.title, fluent.SUBTITLE, width)
+    let detail = p.wrap(v.detail, fluent.BODY, width)
+    let phone = std.f32.ceil(p.width(v.phone, fluent.BODY)) + 26.0
+    let folder = std.f32.ceil(p.width(v.folder, fluent.BODY)) + 26.0
+    let stack = phone + folder + 8.0 > width
+    let height = 28.0 * title.len().to_f32() + 20.0 * detail.len().to_f32() + if stack { 104.0 } else { 64.0 }
+    let photo = std.num.clamp(std.num.min(width / 2.75, at.h - height - 48.0), 0.0, 184.0)
+    let y = at.y + std.num.max(0.0, (at.h - height - photo) / 2.0 - 12.0)
+    if photo > 0.0 {
+        let x = center - 1.358 * photo - 4.0
+        p.image(left, pane.rect(x, y, photo, photo), 255, 8.0)
+        p.image(left + 1, pane.rect(x + photo + 8.0, y, 1.716 * photo, photo), 255, 8.0)
+        y += photo + 24.0
+    }
+    for (lines, font, color, h) in [(move title, fluent.SUBTITLE, t.text(), 28.0f32), (move detail, fluent.BODY, t.text_secondary(), 20.0f32)] {
+        for line in lines {
+            let box = pane.rect(center - width / 2.0, y, width, h)
+            p.text(line, font, color, box, .Middle)
+            if p.reading { p.element(box, win.Control { role: .Text, name: line.clone() }) }
+            y += h
+        }
+        y += 8.0
+    }
+    y += 16.0
+    let first = pane.rect(center - (if stack { phone } else { phone + 8.0 + folder }) / 2.0, y, phone, 32.0)
+    let next = if stack { pane.rect(center - folder / 2.0, y + 40.0, folder, 32.0) } else { pane.rect(first.x + phone + 8.0, y, folder, 32.0) }
+    t.button(mut p, first, v.phone, .Welcome(.AddPhone), .Enter)
+    t.button(mut p, next, v.folder, .Welcome(.Manage))
+    if p.reading {
+        p.describe(.Welcome(.AddPhone), win.Control { role: .Button, name: v.phone.clone() })
+        p.describe(.Welcome(.Manage), win.Control { role: .Button, name: v.folder.clone() })
+    }
+}
+
+fn Wall.new(width: f32, height: f32, photos: [Photo], order: [u64]) -> Wall {
+    let wall = Wall { width, pitch: height + 12.0 }
+    let year = 0u16
+    let first = 0u64
+    while first < order.len {
+        // Fill a fixed-height line with the least horizontal stretch.
+        let sum = 0.0f32
+        let scale = 0.0f32
+        let end = first
+        while end < order.len {
+            sum += photos[order[end]].ratio * height
+            let next = (width - 12.0 * (end - first).to_f32()) / sum
+            if end > first && (next <= 0.0 || std.f32.abs(next - 1.0) >= std.f32.abs(scale - 1.0)) { break }
+            scale = next
+            end += 1
+        }
+        let line = wall.breaks.len() - 1
+        let x = 0.0f32
+        for i in first..end {
+            let photo = photos[order[i]]
+            if photo.year != year && photo.year != 0 {
+                year = photo.year
+                wall.years.push((year, line))
+            }
+            let right = if i + 1 == end { width } else { x + photo.ratio * height * scale }
+            wall.tiles.push(pane.rect(x, line.to_f32() * wall.pitch, right - x, height))
+            x = right + 12.0
+        }
+        wall.breaks.push(end)
+        first = end
+    }
+    wall
+}
+
+fn Wall.lines(w: Wall) -> u64 { w.breaks.len() - 1 }
+
+fn Wall.range(w: Wall, top: f32, height: f32) -> (u64, u64) {
+    let first = std.num.min(w.lines(), std.f32.floor((top + 12.0) / w.pitch).to_u64())
+    let end = std.num.min(w.lines(), std.f32.ceil((top + height) / w.pitch).to_u64())
+    (w.breaks[first], w.breaks[std.num.max(first, end)])
+}
+
+/// Moving vertically aims at the center of the current picture, also across unequal lines.
+fn Wall.step(w: Wall, i: u64, code: u32, view: f32) -> u64 {
+    let tile = w.tiles[i]
+    let line = std.f32.round(tile.y / w.pitch).to_u64()
+    let count = if code == 0x21 || code == 0x22 { std.num.max(1u64, std.f32.floor(view / w.pitch).to_u64()) } else { 1u64 }
+    let next = match code {
+        0x21u32 | 0x26u32 => line.saturating_sub(count)
+        0x22u32 | 0x28u32 => std.num.min(line + count, w.lines() - 1)
+        0x23u32 => { return w.tiles.len() - 1 }
+        0x24u32 => { return 0 }
+        0x25u32 => { return i.saturating_sub(1) }
+        _ => { return std.num.min(i + 1, w.tiles.len() - 1) }
+    }
+    for j in w.breaks[next]..w.breaks[next + 1] {
+        let other = w.tiles[j]
+        if tile.x + tile.w / 2.0 < other.x + other.w + 6.0 { return j }
+    }
+    w.breaks[next + 1] - 1
+}
+
+fn Wall.height(w: Wall) -> f32 { std.num.max(0.0, w.lines().to_f32() * w.pitch - 12.0) }
+
+fn Wall.offset(w: Wall, track: f32, y: f32, view: f32) -> u64 {
+    let fraction = std.num.clamp((y - 5.0) / std.num.max(1.0, track - 10.0), 0.0, 1.0)
+    let top = std.num.max(0.0, w.height() * fraction - (view - w.pitch + 12.0) / 2.0)
+    std.num.min(w.lines().saturating_sub(1), std.f32.round(top / w.pitch).to_u64())
+}
+
+/// AnnotatedScrollBar fits labels from the bottom. Only the first year can displace a later label.
+fn Wall.labels(w: Wall, track: f32) -> Vec<(u16, f32)> {
+    let labels: Vec<(u16, f32)> = []
+    let next = w.years.len()
+    let i = next
+    while i > 0 {
+        i -= 1
+        let (year, line) = w.years[i]
+        let top = (track - 10.0) * line.to_f32() * w.pitch / w.height()
+        if top + 20.0 > track { continue }
+        if !labels.is_empty() && top + 20.0 >= labels[labels.len() - 1].1 {
+            if i != 0 || next + 1 == w.years.len() { continue }
+            labels.truncate(labels.len() - 1)
+        }
+        labels.push((year, top))
+        next = i
+    }
+    labels.reverse()
+    labels
+}
+
+priv fn Wall.dates(w: Wall, mut p: pane.Pane<Spot>, t: fluent.Theme, body: pane.Rect, g: Gallery, order: [u64], start: u64, end: u64, scroll: f32) needs { pane.Ink, win.Sys } {
+    if start < end {
+        let first = g.photos[order[start]].month()
+        let last = g.photos[order[end - 1]].month()
+        let title = if last == first || last == "" { first } else { g.range.replace("%1", first).replace("%2", last) }
+        let heading = pane.rect(body.x, body.y - 43.0, body.w + 24.0, 19.0)
+        p.text(title, fluent.BODY_STRONG, t.text(), heading)
+        if p.reading { p.element(heading, win.Control { role: .Text, class_name: "TextBlock", automation_id: "MonthInViewHeader", name: title.clone() }) }
+    }
+    let track = body.h - 45.0
+    let height = w.height()
+    if track < 24.0 || height <= body.h { return }
+    let x = body.x + body.w + 53.0
+    let y = body.y + 14.0
+    for (part, glyph, top) in [(fluent.BarPart.Back, "\u{EDDB}", y - 14.0), (.On, "\u{EDDC}", y + track)] {
+        let lit = p.spot(pane.rect(x - 25.0, top, 50.0, 14.0), .StartBar(part))
+        p.repeat(.StartBar(part), 500, 50)
+        p.text(glyph, fluent.glyphs(8.0), if lit.over { t.text_secondary() } else { t.text() }, pane.rect(x - 4.0, top + if part == .Back { 5.0 } else { 3.0 }, 8.0, 8.0))
+    }
+    let lit = p.spot(pane.rect(x - 25.0, y, 50.0, track), .Years)
+    for (year, top) in w.labels(track) {
+        let box = pane.rect(x - 16.0, y + std.f32.round(top), 31.0, 20.0)
+        p.text("$year", fluent.BODY, t.text(), box)
+        if p.reading { p.element(box, win.Control { role: .Text, class_name: "TextBlock", name: "$year" }) }
+    }
+    let mark = 5.0 + (track - 10.0) * scroll / height
+    p.round(pane.rect(x - 15.0, y + std.f32.round(mark), 30.0, 3.0), 1.5, t.accent())
+    if lit.over || lit.down {
+        let at = std.num.clamp(p.mouse().1, y, y + track)
+        p.round(pane.rect(x - 15.0, at, 30.0, 3.0), 1.5, t.pick(0x37000000, 0x37FFFFFF))
+        let month = g.photos[order[w.breaks[w.offset(track, at - y, body.h)]]].month()
+        let width = std.f32.ceil(p.width(month, fluent.BODY_STRONG)) + 20.0
+        let near = pane.Near { x: x + 25.0 - width / 2.0, y: at, along: 1.0, part: 1.0 }
+        t.tip_box(mut p, .Years, near, .Above, width, 39.0, { mut p, box =>
+            p.text(month, fluent.BODY_STRONG, t.text(), box.within(10.0))
+        })
+    }
+}
+
+priv fn Table.photo(mut t: Table, page: Folder, index: u64, tile: pane.Rect, scale: f32, images: win.Worker<ImageRequest, Picture>) -> u64 {
+    let slot = t.assign(index)
+    if !t.rows[slot].loading && (try page.listing.source(page.rows.order[index])) is .Ok(source) {
+        let w = std.num.max(1, win.px(tile.w, scale)).to_u32()
+        let h = win.px(tile.h, scale).to_u32()
+        let size = std.num.min(1024u32, std.num.max(w, h))
+        t.rows[slot].loading = images.ask(ImageRequest { row: t.rows[slot].ticket, source, size, kind: .Fill(w, h) })
+    }
+    slot
+}
+
+fn Table.show_wall(mut t: Table, mut p: pane.Pane<Spot>, theme: fluent.Theme, at: pane.Rect, page: Folder, gallery: Gallery, scroll: f32, active: bool, images: win.Worker<ImageRequest, Picture>, cells: win.Worker<LabelRequest, Labels>, tips: bool) -> f32 needs { pane.Ink, Shell, win.Sys } {
+    let body = pane.rect(at.x + 30.0, at.y + 61.0, std.num.max(1.0, at.w - 118.0), std.num.max(0.0, at.h - 61.0))
+    let order = page.rows.order
+    let height: f32 = match page.layout.view { .ExtraLarge => 320.0, .Large => 256.0, .Small => 96.0, _ => 160.0 }
+    let wall = if t.wall.take() is .Some(w) && w.width == body.w && w.pitch == height + 12.0 && t.grid.scale == p.scale { move w }
+        else {
+            if !t.rows.is_empty() { t.zoom(height) }
+            Wall.new(body.w, height, gallery.photos, order)
+        }
+    t.grid.view = page.layout.view
+    t.grid.scale = p.scale
+    t.body = body
+    t.height = wall.height()
+    t.pitch = wall.pitch
+    t.tall = height
+    let offset = scroll
+    if t.seek.take() is .Some(i) && i < wall.tiles.len() { offset = wall.tiles[i].y }
+    if t.fresh || t.glide.to != offset || t.clamp(offset) != std.f32.round(offset) { t.glide.jump(offset, body.h, t.height) }
+    if t.fresh { t.recall(images); cells.reset(); t.fresh = false }
+    let position = t.glide.place(win.now())
+    if position != t.glide.to { p.moves = true }
+    let y = p.snap(position)
+    let (first, end) = wall.range(y, body.h)
+    let (before, after) = wall.range(std.num.max(0.0, y - wall.pitch), body.h + 2.0 * wall.pitch)
+    t.first = first
+    t.end = end
+    t.reserve(after - before)
+    t.forget(mut p, (before, after))
+    let next = t.next
+    for i in before..after { let _ = t.assign(i) }
+    if next != t.next { t.recall(images) }
+    if !(p.hot is .Some(.Row(_))) || !tips { t.tip = FileTip {} }
+    if p.held.is_some() { t.tip = FileTip { ticket: t.tip.ticket, quiet: true } }
+    p.wheel(at, .Body)
+    let _ = p.spot(at, .Body)
+    p.within(at, { mut p =>
+        if order.is_empty() { wall.welcome(mut p, theme, at, images) }
+        wall.dates(mut p, theme, body, gallery, order, first, end, y)
+        p.within(body, { mut p =>
+            for i in first..end {
+                let tile = wall.tiles[i]
+                let slot = t.photo(page, i, tile, p.scale, images)
+                let row = t.rows[slot]
+                let chosen = page.rows.selection.chosen[i]
+                let focus = active && t.focus && t.keyboard && p.marks(.Row(i))
+                let box = p.whole(pane.rect(body.x + tile.x, body.y + tile.y - y, tile.w, height))
+                let lit = p.spot(box, .Row(i))
+                if p.reading && page.listing.contents is .Shell(items) {
+                    p.describe(.Row(i), win.Control { role: .ListItem, class_name: "ItemContainer", name: items[order[i]].name(), selected: chosen })
+                    p.element(box, win.Control { role: .Image, class_name: "Image" })
+                }
+                p.round(box, 4.0, theme.pick(0x17000000, 0x08FFFFFF))
+                if row.image.is_some() { p.image(row.ticket.to_u32(), box, 255, 4.0) }
+                if lit.over {
+                    p.round(box, 4.0, theme.pick(0x09000000, 0x09FFFFFF))
+                    if tips {
+                        t.tip.hover(mut p, row, page, cells)
+                        if !t.tip.quiet && t.tip.text != "" && p.explains(.Row(i)) is .Some(near) {
+                            theme.tip(mut p, .Row(i), near, .Above, t.tip.text)
+                        }
+                    }
+                }
+                if chosen || focus {
+                    p.ring(box, 4.0, if focus { theme.text() } else { theme.accent() }, 2.0)
+                    p.ring(box.within(2.0), 2.0, if focus { theme.pick(0xB3FFFFFF, 0xB3000000) } else { theme.pane() })
+                }
+            }
+        })
+    })
+    for i in before..after { if i < first || i >= end { let _ = t.photo(page, i, wall.tiles[i], p.scale, images) } }
+    t.wall = .Some(move wall)
+    t.glide.to
+}
+
+fn State.wall_touch(mut s: State, touch: pane.Touch<Spot>) -> bool {
+    let .Some(wall) = s.table.wall else { return false }
+    let body = s.table.body
+    let h = s.table.height
+    let now = win.now()
+    match (touch.id, touch.kind) {
+        (.Years, .Press | .Twice | .Drag { .. }) => s.table.glide.jump(wall.offset(body.h - 45.0, touch.y, body.h).to_f32() * wall.pitch, body.h, h)
+        (.StartBar(part), _) => s.table.glide.touch(part, touch.kind, body.h, h, now)
+        (.Body, .Wheel { dy, ctrl: false, finger: false, .. }) => s.table.glide.glide(s.table.glide.to + 48.0 * dy, body.h, h, now)
+        (.Body, .Wheel { finger: true, .. }) => s.table.glide.touch(.Thumb, touch.kind, body.h, h, now)
+        _ => { return false }
+    }
+    s.tabs.tabs[s.tabs.active].scroll = s.table.glide.to
+    true
+}
