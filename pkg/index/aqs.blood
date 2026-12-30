@@ -1,0 +1,455 @@
+/// Parse Advanced Query Syntax in the caller's language and time zone.
+/// Only file predicates cross into the index. The shell handles other properties.
+namespace index
+
+pub shareable extern service Shell {
+    @indirect fn next(f: u64, iter: u64, count: u32, mut item: u64, mut fetched: u32) -> i32;
+    @indirect fn includes(f: u64, crawl: u64, @ptr url: [u16], mut included: u32) -> i32;
+    fn xml(@ptr iid: [u64], mut reader: u64, allocator: u64) -> i32 = "CreateXmlReader";
+    @indirect fn xml_value(f: u64, obj: u64, mut value: u64, length: u64) -> i32;
+    @indirect fn xml_chunk(f: u64, obj: u64, @ptr mut text: [u16], size: u32, mut count: u32) -> i32;
+    @indirect fn package_stream(f: u64, factory: u64, stream: u64, flags: u32, mut package: u64) -> i32;
+    @indirect fn filter(f: u64, @ptr path: [u16], flags: u32, @ptr iid: [u64], mut object: u64) -> i32;
+    @indirect fn init_filter(f: u64, filter: u64, flags: u32, count: u32, attributes: u64, mut out: u32) -> i32;
+    @indirect fn chunk(f: u64, filter: u64, @ptr mut stat: [u64]) -> i32;
+    @indirect fn chunk_text(f: u64, filter: u64, mut size: u32, @ptr mut text: [u16]) -> i32;
+    fn bstr(ptr: u64) -> u64 = "SysAllocString";
+    fn free(ptr: u64) = "SysFreeString";
+    fn length(ptr: u64) -> u32 = "SysStringLen";
+    fn clear_value(mut value: win.Variant) -> i32 = "VariantClear";
+    @indirect fn text(f: u64, obj: u64, @ptr s: [u16], mut out: u64) -> i32;
+    @indirect fn open(f: u64, obj: u64, move query: win.Variant, move connection: win.Variant, cursor: i32, lock: i32, options: i32) -> i32;
+    @indirect fn end(f: u64, obj: u64, mut done: i16) -> i32;
+    @indirect fn field(f: u64, obj: u64, move i: win.Variant, mut out: win.Variant) -> i32;
+    @indirect fn load(f: u64, manager: u64, @ptr catalog: [u16], language: u16, @ptr iid: [u64], mut parser: u64) -> i32;
+    @indirect fn options(f: u64, manager: u64, natural: i32, prefix: i32, parser: u64) -> i32;
+    @indirect fn parse(f: u64, parser: u64, @ptr text: [u16], custom: u64, mut solution: u64) -> i32;
+    @indirect fn query(f: u64, solution: u64, mut condition: u64, entity: u64) -> i32;
+    @indirect fn resolve(f: u64, solution: u64, condition: u64, flags: u32, @ptr now: [u16], mut resolved: u64) -> i32;
+    @indirect fn number(f: u64, object: u64, mut n: u32) -> i32;
+    @indirect fn children(f: u64, condition: u64, @ptr iid: [u64], mut array: u64) -> i32;
+    @indirect fn child(f: u64, array: u64, i: u32, @ptr iid: [u64], mut condition: u64) -> i32;
+    @indirect fn value(f: u64, condition: u64, mut property: u64, mut op: u32, @ptr mut variant: [u64]) -> i32;
+}
+
+priv fn shell_string(at: u64) -> str needs { win.Sys } {
+    if at == 0 { return "" }
+    let buf: [u16; 4097] = [0; 4097]
+    let _ = win.Sys.copy_text(mut buf, at, 4097)
+    win.narrow(buf)
+}
+
+/// Keep one parser on the querying thread. A plain name never loads its schema.
+pub linear struct Parser { priv handle: win.Object, priv initialized: bool }
+
+pub fn Parser.new() -> Parser { Parser { handle: win.Object { at: 0 }, initialized: false } }
+
+pub fn Parser.close(move p: Parser) needs { win.Sys, win.Ordinals } {
+    let Parser { handle, initialized } = move p
+    if handle.at != 0 { handle.release() }
+    if initialized { win.Sys.end_com() }
+}
+
+priv fn initialize(mut p: Parser) -> bool needs { win.Sys } {
+    if !p.initialized {
+        let hr = win.Sys.start_com(0, 2)
+        if hr < 0 && hr.to_u32() != 0x80010106 { return false }
+        p.initialized = hr >= 0
+    }
+    true
+}
+
+priv fn Parser.start(mut p: Parser) -> bool needs { Shell, win.Sys, win.Ordinals } {
+    if p.handle.at != 0 { return true }
+    if !initialize(mut p) { return false }
+    // QueryParserManager, IQueryParserManager and IQueryParser.
+    let manager = win.Object { at: 0 }
+    if win.Sys.create([0x4D9D29B45088B39A, 0x662F2289E24E4582], 0, 1, [0x44FBAF77A879E3C4, 0x20F97C48D1EB378F], mut manager.at) != 0 { return false }
+    defer manager.release()
+    let parser = win.Object { at: 0 }
+    if Shell.load(manager.method(3), manager.at, win.wide("SystemIndex"), win.language(), [0x43F835052EBDEE67, 0xB0E5C8AB44EA4699], mut parser.at) != 0 { return false }
+    if Shell.options(manager.method(4), manager.at, 0, 1, parser.at) != 0 { parser.release(); return false }
+    p.handle = parser
+    true
+}
+
+priv fn valid_text(text: str) -> bool { text.len() <= 4096 && std.bytes.find_byte(text, 0, text.len(), 0) == text.len() }
+
+@derive(Copy, Eq)
+enum Terms { Substrings, Words, Documents }
+
+/// Explorer starts matches on word boundaries. A launcher also accepts a
+/// substring inside a file name. Explicit AQS operators always take precedence.
+pub fn Parser.parse(mut p: Parser, text: str, words: bool = false) -> Option<Query> needs { Shell, win.Sys, win.Ordinals } {
+    p.expression(text, if words { .Words } else { .Substrings })
+}
+
+fn Parser.expression(mut p: Parser, text: str, mode: Terms) -> Option<Query> needs { Shell, win.Sys, win.Ordinals } {
+    if !valid_text(text) { return .None }
+    if !advanced(text) {
+        let q = plain_query(text, mode)?
+        if mode == .Documents { q.words() }
+        return .Some(move q)
+    }
+    // Explorer distinguishes the localized display name from System.FileName.
+    // Launcher aliases such as "name" would erase this distinction.
+    let expression = if mode == .Words { text.clone() } else { canonical(text) }
+    if literal_type(expression) is .Some(q) { return .Some(move q) }
+    let resolved = p.resolve(expression)?
+    defer resolved.release()
+    let budget: u32 = 64
+    condition(resolved, 0, mut budget, mode)
+}
+
+// A catalog hit can also come from a title or a property. Claim a contents
+// match only for one positive restriction, in the user's own query language.
+pub fn Parser.content_term(mut p: Parser, text: str) -> Option<str> needs { Shell, win.Sys, win.Ordinals } {
+    if !valid_text(text) || !text.contains(":") { return .None }
+    let node = p.resolve(canonical(text))?
+    defer node.release()
+    let kind: u32 = 0
+    if Shell.number(node.method(8), node.at, mut kind) != 0 || kind != 3 { return .None }
+    let data: [u64; 3] = [0; 3]
+    defer { let _ = win.Sys.clear_variant(mut data) }
+    let (key, op) = leaf_value(node, mut data)?
+    if key != "System.Search.Contents" || data[0].to_u16() != 31 || !(op is 1 | 7 | 8 | 9 | 12 | 13) { return .None }
+    let term = shell_string(data[1])
+    if term.is_empty() { .None } else { .Some(move term) }
+}
+
+priv fn Parser.resolve(mut p: Parser, expression: str) -> Option<win.Object> needs { Shell, win.Sys, win.Ordinals } {
+    if !p.start() { return .None }
+    let solution = win.Object { at: 0 }
+    if Shell.parse(p.handle.method(3), p.handle.at, win.wide(expression), 0, mut solution.at) != 0 { return .None }
+    defer solution.release()
+    let root = win.Object { at: 0 }
+    if Shell.query(solution.method(7), solution.at, mut root.at, 0) != 0 || root.at == 0 { return .None }
+    defer root.release()
+    let now = win.local_time()
+    let resolved = win.Object { at: 0 }
+    // SQRO_DONT_MAP_RELATIONS keeps a localized type filter intact, even
+    // for exact matches. The index knows extensions, not shell display names.
+    if Shell.resolve(solution.method(6), solution.at, root.at, 8, now, mut resolved.at) != 0 || resolved.at == 0 { return .None }
+    .Some(resolved)
+}
+
+// Exact kind and extension choices need no localized schema. The shell
+// can be unable to load it for a user without a profile.
+priv fn literal_type(expression: str) -> Option<Query> {
+    for (prefix, field) in [("System.Kind:=System.Kind#", Field.Kind), ("System.FileExtension:=.", .Extension)] {
+        if !expression.starts_with(prefix) || expression.len() == prefix.len() { continue }
+        for i in prefix.len()..expression.len() {
+            if !std.text.is_ascii_alnum(expression.byte(i)) { return .None }
+        }
+        return .Some(Query { field, op: 1, text: expression[prefix.len()..expression.len()].lower() })
+    }
+    .None
+}
+
+// ICondition derives from IPersistStream. GetConditionType occupies slot 8.
+priv fn condition(node: win.Object, depth: u32, mut budget: u32, mode: Terms) -> Option<Query> needs { Shell, win.Sys, win.Ordinals } {
+    if depth > 12 || budget == 0 { return .None }
+    budget -= 1
+    let kind: u32 = 0
+    if Shell.number(node.method(8), node.at, mut kind) != 0 { return .None }
+    if kind == 3 { return leaf(node, mode) }
+    let children = win.Object { at: 0 }
+    if Shell.children(node.method(9), node.at, [0x4BBA562292CA9DCD, 0xC9D81B549F5E05A8], mut children.at) != 0 { return .None }
+    defer children.release()
+    let count: u32 = 0
+    if Shell.number(children.method(3), children.at, mut count) != 0 || count == 0 || count > budget { return .None }
+    let parts: Vec<Query> = []
+    for i in 0..count {
+        let child = win.Object { at: 0 }
+        if Shell.child(children.method(4), children.at, i, [0x4B97C9350FC988D4, 0xC875A12E284673A9], mut child.at) != 0 { return .None }
+        defer child.release()
+        parts.push(condition(child, depth + 1, mut budget, mode)?)
+    }
+    let field: Field = match kind { 0 => .All, 1 => .Any, 2 if count == 1 => .Not, _ => return .None }
+    // Refining a word boundary after a scan cannot recover a hit that a
+    // negated word has already removed. Let the shell evaluate it instead.
+    if mode == .Words && field == .Not && !parts[0].check_words({ _, _ => false }) { return .None }
+    .Some(Query { field, parts })
+}
+
+priv fn leaf_value(node: win.Object, mut data: [u64; 3]) -> Option<(str, u32)> needs { Shell, win.Sys } {
+    let property: u64 = 0
+    let op: u32 = 0
+    if Shell.value(node.method(10), node.at, mut property, mut op, mut data) != 0 { return .None }
+    defer win.Sys.task_free(property)
+    .Some((shell_string(property), op))
+}
+
+priv fn leaf(node: win.Object, mode: Terms) -> Option<Query> needs { Shell, win.Sys } {
+    let data: [u64; 3] = [0; 3]
+    defer { let _ = win.Sys.clear_variant(mut data) }
+    let (key, op) = leaf_value(node, mut data)?
+    let vt = data[0].to_u16()
+    if mode == .Documents && vt == 31 && column(key) is .Some(field) {
+        return word_query(field, op, shell_string(data[1]))
+    }
+    if vt == 11 && (op == 1 || op == 2) {
+        let test_op = if (op == 1) == (data[1].to_u16() != 0) { 1u8 } else { 2u8 }
+        if key == "System.IsFolder" { return .Some(Query { field: .ItemType, op: test_op, text: "directory" }) }
+        let bit = match key { "System.IsHidden" => 2u64, "System.IsEncrypted" => 0x4000u64, _ => return .None }
+        return .Some(Query { field: .Flag, op: test_op, value: bit })
+    }
+    let field: Field = match key {
+        "" | "*" | "System.ItemNameDisplay" | "System.FileName" => .Name,
+        "System.FileExtension" | "System.StructuredQuery.Virtual.Type" => .Extension,
+        "System.Kind" => .Kind,
+        "System.ItemType" => .ItemType,
+        "System.FileAttributes" => .Attributes,
+        "System.ItemFolderPathDisplay" => .Folder,
+        "System.ItemFolderNameDisplay" => .Parent,
+        "System.ItemPathDisplay" => .Path,
+        "System.Size" => .Size,
+        "System.ItemDate" | "System.DateModified" => .Modified,
+        "System.DateCreated" => .Created,
+        "System.DateAccessed" => .Accessed,
+        "System.Photo.DateTaken" if mode == .Documents => .Taken,
+        _ => return .None
+    }
+    if metadata(field) || field == .Taken {
+        if op < 1 || op > 6 || (vt != 20 && vt != 21 && vt != 64) { return .None }
+        return .Some(Query { field, op: op.to_u8(), value: data[1] })
+    }
+    if vt != 31 || op < 1 || op > 13 { return .None }
+    let text = shell_string(data[1]).lower()
+    if key == "System.StructuredQuery.Virtual.Type" && text == "directory" {
+        return .Some(Query { field: .ItemType, op: op.to_u8(), text })
+    }
+    // Shell type descriptions and word matches against a property's rendered
+    // value depend on the user's file associations and extension visibility.
+    if mode == .Words && (key == "System.StructuredQuery.Virtual.Type" || key == "System.FileName" && (op is 12 | 13)) {
+        return .None
+    }
+    if field == .Extension {
+        let start = if text.starts_with(".") { 1u64 } else if op == GLOB.to_u32() && text.starts_with("*.") { 2u64 } else { 0u64 }
+        if start > 0 { text = text[start..text.len()].clone() }
+    }
+    if text.is_empty() { return .None }
+    .Some(Query { field, op: if mode == .Substrings && (key.is_empty() || key == "*") && op == 13 { CONTAINS } else { op.to_u8() }, text })
+}
+
+/// The shell registers one or more System.Kind values for each extension.
+pub fn file_kinds() -> win.Words needs { win.Sys } {
+    let kinds = win.Words.new()
+    let key: u64 = 0
+    let path = "SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Explorer\\KindMap"
+    if win.Sys.reg_open(win.MACHINE, win.wide(path), 0, 1, mut key) != 0 { return kinds }
+    defer { let _ = win.Sys.reg_close(key) }
+    let name: [u16; 256] = [0; 256]
+    let value: [u16; 256] = [0; 256]
+    for i in 0..4096u32 {
+        let n: u32 = 256
+        let bytes: u32 = 512
+        let kind: u32 = 0
+        let error = win.Sys.reg_entry(key, i, mut name, mut n, 0, mut kind, mut value, mut bytes)
+        if error == 259 { break }
+        if error == 0 && kind == 1 && n > 1 && name[0] == 46 {
+            kinds.insert(win.narrow(name[1..n.to_u64()]).lower(), win.narrow(value[0..bytes.to_u64() / 2]).lower())
+        }
+    }
+    kinds
+}
+
+priv fn advanced(text: str) -> bool {
+    if text.contains(":") || text.contains("(") || text.contains(")") { return true }
+    if text.contains(" ") {
+        for token in std.text.split_views(text, " ") {
+            if token.len() > 1 && token.upper() == token && token.lower() != token { return true }
+        }
+    }
+    false
+}
+
+// Without Windows Search, a recursive search in This PC can omit even an
+// immediate subdirectory. Name the containing folders if we know all of them.
+priv fn locations(reply: Reply) -> Option<str> {
+    if !reply.complete || reply.hits.is_empty() || reply.hits.len() >= LIMIT { return .None }
+    let seen = win.Names.new()
+    let scopes = ""
+    for hit in reply.hits {
+        let end = std.bytes.rfind_byte(hit.path, '\\')?
+        if end <= 2 { return .None }
+        let folder = hit.path[0..end]
+        if !seen.add(folder.clone()) { continue }
+        scopes.push("&crumb=location:")
+        std.url.encode_component(mut scopes, folder)
+    }
+    .Some(move scopes)
+}
+
+priv fn search_url(text: str, filter: str = "", folders: Option<str> = .None) -> Option<str> needs { win.Sys } {
+    if text.trim().is_empty() || !valid_text(text) || !valid_text(filter) { return .None }
+    let url = "search-ms:query="
+    std.url.encode_component(mut url, canonical(text.trim()))
+    if !filter.is_empty() {
+        url.push("&crumb=")
+        std.url.encode_component(mut url, canonical(filter))
+    }
+    if folders is .Some(scopes) && url.len() + scopes.len() < 32767 { url.push(scopes) }
+    else { url.push("&crumb=location:%3A%3A{20D04FE0-3AEA-1069-A2D8-08002B30309D}") }
+    .Some(move url)
+}
+
+/// Only narrow an offline name search. A content-aware client may find
+/// documents outside every directory that contained a matching file name.
+pub fn explorer_query(service: str, text: str, filter: str = "", contents: bool = false) -> Option<str> needs { Shell, Disk, Ipc, win.Sys, win.Ordinals } {
+    if contents || service_pid("WSearch").is_some() { return search_url(text, filter) }
+    let parser = Parser.new()
+    defer parser.close()
+    let page = parser.files(service, text, LIMIT, "", filter)
+    search_url(text, filter, if page is .Some(reply) { locations(reply) } else { .None })
+}
+
+priv enum Qualifier { Free, Localized, Named(str) }
+
+// Windows interprets a wildcard differently inside a property group. Expand
+// our aliases on the terms so kind:(picture OR pdf) can mix two properties.
+priv fn canonical(text: str) -> str needs { win.Sys } {
+    let out = ""
+    let start: u64 = 0
+    let quoted = false
+    let groups: Vec<Qualifier> = []
+    let group = Qualifier.Free
+    for i in 0..text.len() + 1 {
+        let c = if i < text.len() { text.byte(i) } else { 0u8 }
+        if c == '"' { quoted = !quoted }
+        if i < text.len() && (quoted || (!std.text.is_ascii_space(c) && c != '(' && c != ')')) { continue }
+        if c == '(' { groups.push(group.clone()) }
+        if i > start {
+            if text.byte(start) == '-' { out.push("-"); start += 1 }
+            let token = text[start..i].clone()
+            if c == '(' && token.ends_with(":") {
+                let key = token[0..token.len() - 1].lower()
+                if property(key).is_empty() { group = .Localized; out.push(token) }
+                else { group = .Named(move key) }
+            } else if group is .Localized { out.push(token) }
+            else if group is .Named(key) && !token.contains(":") {
+                match token {
+                    "OR" | "AND" | "NOT" | "ODER" | "UND" | "NICHT" => out.push(token),
+                    _ => out.push(keyword("$key:$token"))
+                }
+            } else { out.push(keyword(token)) }
+        }
+        if c == ')' { group = (try groups.pop()).ok() ?? .Free }
+        if i < text.len() { out.push(text[i..i + 1]) }
+        start = i + 1
+    }
+    out
+}
+
+priv fn kind_name(value: str) -> str {
+    match value.lower() {
+        "photo" | "image" => "picture", "audio" => "music", "directory" => "folder",
+        "app" | "application" => "program", "other" => "unknown", _ => value.clone()
+    }
+}
+
+priv fn property(key: str) -> str {
+    match key {
+        "name" | "filename" | "system.filename" => "FileName",
+        "ext" | "extension" | "fileextension" | "system.fileextension" | "type" => "FileExtension",
+        "folder" | "folderpath" => "ItemFolderPathDisplay",
+        "foldername" | "in" => "ItemFolderNameDisplay",
+        "path" => "ItemPathDisplay",
+        "itemtype" => "ItemType", "attributes" | "fileattributes" => "FileAttributes",
+        "isfolder" | "system.isfolder" => "IsFolder",
+        "hidden" | "ishidden" | "system.ishidden" => "IsHidden",
+        "encrypted" | "isencrypted" | "system.isencrypted" => "IsEncrypted",
+        "date" => "ItemDate",
+        "modified" | "datemodified" => "DateModified",
+        "created" | "datecreated" => "DateCreated",
+        "accessed" | "dateaccessed" => "DateAccessed",
+        "size" => "Size", "kind" => "Kind",
+        "contents" | "content" => "Search.Contents", "author" => "Author",
+        "title" => "Title", "tags" | "keywords" => "Keywords", "subject" => "Subject",
+        "comment" | "comments" => "Comment", "artist" => "Music.Artist", "album" => "Music.AlbumTitle",
+        "cameramake" => "Photo.CameraManufacturer", "cameramodel" => "Photo.CameraModel", "datetaken" => "Photo.DateTaken",
+        _ => ""
+    }
+}
+
+priv fn keyword(token: str) -> str needs { win.Sys } {
+    let colon = (try token.find(":")).ok() ?? token.len()
+    let key = if colon < token.len() { token[0..colon].lower() } else { "" }
+    let from = if colon < token.len() { colon + 1 } else { 0u64 }
+    let value = token[from..token.len()].clone()
+    let property = property(key)
+    let negative = value.starts_with("<>") || value.starts_with("!=")
+    let at = if negative { 2u64 } else if value.starts_with("=") { 1u64 } else { 0u64 }
+    if (key.is_empty() || property == "FileName" || property == "FileExtension") &&
+        !value.contains("\"") && (value.contains("*") || value.contains("?")) {
+        let field = if key.is_empty() { "FileName" } else { property.clone() }
+        let at = if value.starts_with("~") { 1u64 } else { at }
+        let sign = if negative { "-" } else { "" }
+        return "${sign}System.$field:~\"${value[at..value.len()]}\""
+    }
+    if property.is_empty() { return token.clone() }
+    let op = if negative { "<>" } else { "=" }
+    if property.starts_with("Is") {
+        let truth = match value[at..value.len()].lower() {
+            "true" | "yes" | "1" => "True", "false" | "no" | "0" => "False",
+            _ => return "System.$property:$value"
+        }
+        return "System.$property:${op}System.StructuredQueryType.Boolean#$truth"
+    }
+    if property == "Kind" && !value.is_empty() {
+        let name = value[at..value.len()].clone().replace("\"", "")
+        if name.lower() == "pdf" { return "System.FileExtension:${op}.pdf" }
+        if name.starts_with("System.Kind#") { return "System.Kind:$op$name" }
+        return "System.Kind:${op}System.Kind#${kind_name(name)}"
+    }
+    if property == "Size" || property.contains("Date") {
+        let span = value.split("..")
+        if span.len() <= 2 {
+            let limits = std.text.join([bound(property, s) for s in span], "..")
+            return "System.$property:$limits"
+        }
+    }
+    "System.$property:$value"
+}
+
+// Translate the two bounds separately. The shell sets the local calendar
+// boundaries, inclusive endpoints and the sizes of its named ranges.
+priv fn bound(property: str, value: str) -> str needs { win.Sys } {
+    let i: u64 = 0
+    while i < value.len() && (value.byte(i) == '<' || value.byte(i) == '>' || value.byte(i) == '=') { i += 1 }
+    let op = value[0..i]
+    let text = value[i..value.len()].clone()
+    let name = text.lower().replace("\"", "").replace(" ", "")
+    if property == "Size" {
+        match name {
+            "empty" | "tiny" | "small" | "medium" | "large" | "huge" | "gigantic" => return "${op}System.Size#$name",
+            _ => {}
+        }
+        if text.contains(".") { return "$op${local_size(text, win.Numbers.load())}" }
+    } else {
+        match name {
+            "today" | "yesterday" | "tomorrow" |
+            "lastweek" | "thisweek" | "nextweek" | "earlierthisweek" | "laterthisweek" |
+            "lastmonth" | "thismonth" | "nextmonth" | "earlierthismonth" | "laterthismonth" |
+            "lastyear" | "thisyear" | "nextyear" | "earlierthisyear" | "laterthisyear" |
+            "monday" | "tuesday" | "wednesday" | "thursday" | "friday" | "saturday" | "sunday" |
+            "january" | "february" | "march" | "april" | "may" | "june" | "july" |
+            "august" | "september" | "october" | "november" | "december" =>
+                return "${op}System.StructuredQueryType.DateTime#$name",
+            _ => {}
+        }
+    }
+    value.clone()
+}
+
+priv fn local_size(text: str, numbers: win.Numbers) -> str {
+    if numbers.decimal == "." || text.contains(numbers.decimal) { return text.clone() }
+    // Preserve native thousands separators, but accept 0.125 and 1.5 too.
+    if numbers.group == "." && !text.starts_with("0.") {
+        let dot = (try text.find(".")).ok() ?? return text.clone()
+        let end = dot + 1
+        while end < text.len() && std.text.is_ascii_digit(text.byte(end)) { end += 1 }
+        if dot > 0 && dot <= 3 && end == dot + 4 { return text.clone() }
+    }
+    text.replace(".", numbers.decimal)
+}

@@ -1,0 +1,184 @@
+/// A bounded request returns either the best matches or a page in volume order.
+/// The service keeps no client handles or permissions between pages.
+namespace index
+
+pub const REQUEST_BYTES: u32 = 16384
+pub const REPLY_BYTES: u32 = 131072
+
+priv const REQUEST: u32 = 0x01514257 // WBQ, version 1
+priv const REPLY: u32 = 0x01524257
+priv const SCAN: u32 = 0x02514257
+priv const SCAN_REPLY: u32 = 0x02524257
+priv const PAGE_HEADER: u64 = 23
+priv const RECORD_BYTES: u64 = 45
+priv const LIMIT: u64 = 256
+priv const FIELDS: [Field; 16] = [.All, .Any, .Not, .Name, .Extension, .Kind, .Folder, .Path, .Size, .Modified, .Created, .Accessed, .Parent, .ItemType, .Attributes, .Flag]
+
+@derive(Copy, Eq)
+pub struct Cursor { priv generation: u64 = 0, priv next: u64 = 0, priv deep: bool = true }
+
+pub struct Request { query: Query, scope: str, limit: u64, cursor: Option<Cursor> = .None }
+pub struct Reply { hits: Vec<Hit>, complete: bool, cursor: Option<Cursor> = .None }
+
+priv fn write_cursor(mut b: std.bytes.Bytes, c: Cursor) {
+    b.push_u64_le(c.generation)
+    b.push_u64_le(c.next)
+    b.push_byte(if c.deep { 1 } else { 0 })
+}
+
+priv fn read_cursor(mut r: std.bytes.Reader) -> Option<Cursor> {
+    .Some(Cursor { generation: r.u64_le()?, next: r.u64_le()?, deep: r.bool()? })
+}
+
+priv fn read_text(mut r: std.bytes.Reader, bytes: u64) -> Option<str> {
+    let s = r.take(bytes)?
+    if s.find_byte(0, bytes, 0) != bytes { return .None }
+    (try std.text.from_utf8_slice(s)).ok()
+}
+
+priv fn absolute(path: str) -> bool {
+    if path.len() < 3 || !std.text.is_ascii_alpha(path.byte(0)) || path.byte(1) != ':' || path.byte(2) != '\\' { return false }
+    let start: u64 = 3
+    while start < path.len() {
+        let end = std.bytes.find_byte(path, start, path.len(), '\\')
+        if !component(path[start..end]) { return false }
+        start = end + 1
+    }
+    true
+}
+
+priv fn write_term(mut b: std.bytes.Bytes, q: Query) -> bool {
+    let tag = for i in 0..FIELDS.len { if FIELDS[i] == q.field { break i } } else { return false }
+    b.push_byte(tag.to_u8())
+    if q.field is .All | .Any | .Not {
+        b.push_byte(q.parts.len().to_u8())
+        for part in q.parts { if !write_term(mut b, part) { return false } }
+    } else {
+        b.push_byte(q.op)
+        if metadata(q.field) {
+            b.push_u64_le(q.value)
+        } else {
+            b.push_u16_le(q.text.len().to_u16())
+            b.push_str(q.text)
+        }
+    }
+    true
+}
+
+priv fn read_term(mut r: std.bytes.Reader, depth: u8, mut left: u8) -> Option<Query> {
+    if depth > 12 || left == 0 { return .None }
+    left -= 1
+    let tag = r.u8()?.to_u64()
+    if tag >= FIELDS.len { return .None }
+    let field = FIELDS[tag]
+    let op = r.u8()?
+    if op == 0 { return .None }
+    if field is .All | .Any | .Not {
+        if op > left || (field == .Not && op != 1) { return .None }
+        let parts: Vec<Query> = []
+        for _ in 0..op { parts.push(read_term(mut r, depth + 1, mut left)?) }
+        return .Some(Query { field, parts })
+    }
+    if metadata(field) {
+        if op > 6 { return .None }
+        let value = r.u64_le()?
+        if field == .Flag && (op > 2 || value != 2 && value != 0x4000) { return .None }
+        if field == .Attributes && value > std.u32.MAX.to_u64() { return .None }
+        return .Some(Query { field, op, value })
+    }
+    let bytes = r.u16_le()?.to_u64()
+    if op > 13 || bytes == 0 || bytes > 4096 { return .None }
+    .Some(Query { field, op, text: read_text(mut r, bytes)? })
+}
+
+priv fn folder_scope(path: str) -> Option<str> {
+    if path.len() > 4096 { return .None }
+    let scope = path.replace("/", "\\")
+    if !scope.is_empty() && !scope.ends_with("\\") { scope.push("\\") }
+    if scope.len() > 4096 || (!scope.is_empty() && !absolute(scope)) { return .None }
+    .Some(scope)
+}
+
+priv fn encode_request(req: Request) -> Option<std.bytes.Bytes> {
+    if req.limit == 0 || req.limit > LIMIT { return .None }
+    let scope = folder_scope(req.scope)?
+    let b = std.bytes.Bytes.new()
+    b.push_u32_le(if req.cursor.is_some() { SCAN } else { REQUEST })
+    b.push_u16_le(req.limit.to_u16())
+    b.push_u16_le(scope.len().to_u16())
+    b.push_str(scope)
+    if req.cursor is .Some(c) { write_cursor(mut b, c) }
+    if !write_term(mut b, req.query) || b.len() > REQUEST_BYTES.to_u64() { .None } else { .Some(move b) }
+}
+
+pub fn Request.decode(data: [u8]) -> Option<Request> {
+    if data.len > REQUEST_BYTES.to_u64() { return .None }
+    let r = std.bytes.Reader.new(data)
+    let tag = r.u32_le()?
+    if tag != REQUEST && tag != SCAN { return .None }
+    let limit = r.u16_le()?.to_u64()
+    let bytes = r.u16_le()?.to_u64()
+    if limit == 0 || limit > LIMIT || bytes > 4096 { return .None }
+    let scope = read_text(mut r, bytes)?
+    if !scope.is_empty() && (!scope.ends_with("\\") || !absolute(scope)) { return .None }
+    if tag == SCAN && scope.is_empty() { return .None }
+    let cursor: Option<Cursor> = if tag == SCAN { .Some(read_cursor(mut r)?) } else { .None }
+    let left: u8 = 64
+    let query = read_term(mut r, 0, mut left)?
+    if !r.is_empty() { return .None }
+    .Some(Request { query, scope, limit, cursor })
+}
+
+pub fn Reply.bytes(reply: Reply) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.new()
+    b.push_u32_le(if reply.cursor.is_some() { SCAN_REPLY } else { REPLY })
+    b.push_u16_le(0)
+    if reply.cursor is .Some(c) { write_cursor(mut b, c) }
+    let count: u16 = 0
+    let complete = reply.complete
+    for hit in reply.hits {
+        let bytes = if reply.cursor.is_some() { RECORD_BYTES } else { 9u64 }
+        if b.len() + bytes + hit.path.len() > REPLY_BYTES.to_u64() || count.to_u64() >= LIMIT {
+            if reply.cursor.is_some() { return std.bytes.Bytes.new() }
+            complete = false
+            break
+        }
+        b.push_u32_le(hit.score)
+        b.push_byte(if hit.folder { 1 } else { 0 })
+        b.push_u32_le(hit.path.len().to_u32())
+        b.push_str(hit.path)
+        if reply.cursor.is_some() {
+            b.push_u32_le(hit.info.attributes)
+            for value in [hit.info.size, hit.info.modified, hit.info.created, hit.info.accessed] { b.push_u64_le(value) }
+        }
+        count += 1
+    }
+    b.put_u16_le(4, if complete { count } else { count | 0x8000 })
+    b
+}
+
+priv fn decode_reply(data: [u8], limit: u64) -> Option<Reply> {
+    if data.len > REPLY_BYTES.to_u64() { return .None }
+    let r = std.bytes.Reader.new(data)
+    let tag = r.u32_le()?
+    if tag != REPLY && tag != SCAN_REPLY { return .None }
+    let header = r.u16_le()?
+    let count = (header & 0x7FFF).to_u64()
+    if count > limit || count > LIMIT { return .None }
+    let cursor: Option<Cursor> = if tag == SCAN_REPLY { .Some(read_cursor(mut r)?) } else { .None }
+    let hits: Vec<Hit> = []
+    for _ in 0..count {
+        let score = r.u32_le()?
+        let folder = r.bool()?
+        let bytes = r.u32_le()?.to_u64()
+        if bytes <= 3 || bytes > 98_301 { return .None }
+        let path = read_text(mut r, bytes)?
+        if !absolute(path) || path.ends_with("\\") { return .None }
+        let info = if tag == SCAN_REPLY {
+            Info { folder, attributes: r.u32_le()?, size: r.u64_le()?, modified: r.u64_le()?, created: r.u64_le()?, accessed: r.u64_le()? }
+        } else { Info {} }
+        hits.push(Hit { score, path, folder, info })
+    }
+    if !r.is_empty() { return .None }
+    .Some(Reply { hits, complete: header & 0x8000 == 0, cursor })
+}

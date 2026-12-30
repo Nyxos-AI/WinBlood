@@ -1,0 +1,81 @@
+/// On machines without an Office IFilter, read only the document parts that
+/// hold visible text or core properties. Follow no relationships, even local ones.
+namespace index
+
+fn Document.office(mut doc: Document, path: str, send: (Fragment) -> bool) needs { Shell, win.Sys, win.Ordinals } {
+    let stream = win.Object { at: 0 }
+    if win.Sys.stream(win.wide(path), 64, 0, 0, 0, mut stream.at) < 0 { return }
+    defer stream.release()
+    let factory = win.Object.new([0x4F279F3E6B2D6BA0, 0x9EA326C43C310B92], [0x4AB3CD736D0B4446, 0x546111F6CD8CF494]) ?? { return }
+    defer factory.release()
+    let package = win.Object { at: 0 }
+    if Shell.package_stream(factory.method(7), factory.at, stream.at, 0, mut package.at) < 0 { return }
+    defer package.release()
+    let parts = win.Object { at: 0 }
+    if package.get(3, mut parts.at) < 0 { return }
+    defer parts.release()
+    let iter = win.Object { at: 0 }
+    if parts.get(7, mut iter.at) < 0 { return }
+    defer iter.release()
+    let next = 0u32
+    let nodes = 0u32
+    while Shell.number(iter.method(3), iter.at, mut next) == 0 && next != 0 {
+        if !advance(mut nodes, send) { return }
+        let part = win.Object { at: 0 }
+        if iter.get(5, mut part.at) < 0 { return }
+        defer part.release()
+        let content = 0u64
+        if part.get(6, mut content) < 0 { continue }
+        defer win.Sys.task_free(content)
+        let kind = win.text_at(content)
+        let core = kind.ends_with(".core-properties+xml")
+        if !core && !(kind.ends_with(".document.main+xml") || kind.ends_with(".macroEnabled.main+xml") ||
+            kind.ends_with(".slide+xml") || kind.ends_with(".sharedStrings+xml") || kind.ends_with(".worksheet+xml")) { continue }
+        let input = win.Object { at: 0 }
+        if part.get(4, mut input.at) < 0 { continue }
+        defer input.release()
+        if !doc.xml_part(input, core, mut nodes, send) { return }
+    }
+}
+
+priv fn advance(mut nodes: u32, send: (Fragment) -> bool) -> bool {
+    nodes += 1
+    if nodes < 8192 { return true }
+    nodes = 0
+    send(.Poll)
+}
+
+priv fn property_text(reader: win.Object, mut field: str) -> bool needs { Shell, win.Sys } {
+    append_text(reader, true, { text => if field.len() < 8 * 1024 * 1024 { field.push(text) }; true })
+}
+
+fn Document.xml_part(mut doc: Document, stream: win.Object, core: bool, mut nodes: u32, send: (Fragment) -> bool) -> bool needs { Shell, win.Sys, win.Ordinals } {
+    let reader = win.Object { at: 0 }
+    if Shell.xml([0x4095709D7279FC81, 0x30900D4BFE693DB6], mut reader.at, 0) < 0 { return true }
+    defer reader.release()
+    if reader.call(3, stream.at) < 0 { return true }
+    let node = 0u64
+    let element = ""
+    while reader.get(6, mut node) == 0 {
+        if !advance(mut nodes, send) { return false }
+        if node == 1 {
+            let name = 0u64
+            if Shell.xml_value(reader.method(14), reader.at, mut name, 0) != 0 { return true }
+            element = win.text_at(name)
+            if !core && (element is "p" | "si" | "c" | "br" | "tab") && !doc.append(" ", send) { return false }
+        } else if node == 15 { element = "" }
+        else if node is 3 | 4 | 13 {
+            let ok = match element {
+                "t" if !core => append_text(reader, true, { text => doc.append(text, send) })
+                "title" if core && doc.title == "" => property_text(reader, mut doc.title)
+                "creator" if core && doc.author == "" => property_text(reader, mut doc.author)
+                "subject" if core && doc.subject == "" => property_text(reader, mut doc.subject)
+                "keywords" if core && doc.tags == "" => property_text(reader, mut doc.tags)
+                "description" if core && doc.comment == "" => property_text(reader, mut doc.comment)
+                _ => true
+            }
+            if !ok { return false }
+        }
+    }
+    true
+}

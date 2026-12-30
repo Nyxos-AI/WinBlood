@@ -1,0 +1,1244 @@
+namespace index
+
+fn Volume.search(v: Volume, text: str, limit: u64, scope: str = "") -> Vec<Hit> {
+    let .Some(q) = Query.names(text) else { return [] }
+    v.find(q, limit, scope, win.Words.new()) { _, _ => .Some(Info {}) }
+}
+
+fn Volume.find(v: Volume, q: Query, limit: u64, scope: str, kinds: win.Words, inspect: (str, u64) -> Option<Info>) -> Vec<Hit> {
+    let .Some((id, _)) = directory(v, scope, 0) else { return [] }
+    if id == PROJECTED { return [] }
+    collect(v, q, limit, id, kinds, 0, inspect)
+}
+
+test "a folder move updates descendants and a reused file number does not inherit them" {
+    let v = Volume.new("C:", 5)
+    assert v.put(12, 14, "Ångström.txt")
+    assert v.search("ång", 4).is_empty()
+    assert v.put(14, 5, "Draft", 16)
+    assert v.search("STRÖM", 4)[0].path == "C:\\Draft\\Ångström.txt"
+    assert v.put(14, 5, "Final", 16)
+    assert v.search("ång", 4)[0].path == "C:\\Final\\Ångström.txt"
+    v.remove(14)
+    assert v.put(0x100000000000E, 5, "Other", 16)
+    assert v.search("ång", 4).is_empty()
+    assert v.put(14, 13, "Loop", 16)
+    assert v.put(13, 14, "Back", 16)
+    assert v.search("ång", 4).is_empty()
+    assert !v.put(15, 5, "..")
+    assert !v.put(15, 5, "a\\b")
+}
+
+test "wide references keep the full record and sequence through moves, links and repacking" {
+    let v = Volume.new("C:", 5)
+    let top = 0x007F_0000_00FF_FFFFu64
+    let later = 0x0080_0000_00FF_FFFFu64
+    let far = 0x0001_0000_01FF_FFFFu64
+    let huge = 0xFFFE_FFFF_FFFF_FFFEu64
+    assert v.put(far, later, "Letter")
+    assert v.put(top, 5, "Draft", 16)
+    assert v.search("Letter", 2).is_empty()
+    assert v.put(later, 5, "Final", 16)
+    assert v.put(huge, top, "Note")
+    assert record(mut v, huge, later, "Note", 0, true)
+    assert v.search("Note", 2).len() == 2
+    for i in 1..129u64 { assert v.put(i + 10, top, "File$i") }
+    for i in 0..8u64 { assert v.put(far, if i % 2 == 0 { top } else { later }, "Letter") }
+    let fresh = v.compact()
+    assert copy_names(v, mut fresh, 0, v.frozen)
+    let q = Query.names("Letter") ?? { assert false; return }
+    let hits = fresh.find(q, 4, "C:\\Final", win.Words.new()) { _, id => assert id == far; .Some(Info {}) }
+    assert hits.len() == 1 && hits[0].path == "C:\\Final\\Letter"
+    fresh.remove(huge)
+    assert fresh.search("Note", 2).is_empty()
+    fresh.remove(later)
+    assert fresh.search("Letter", 2).is_empty() && fresh.search("File", 2).len() == 2
+}
+
+test "a link in a gap in a run cannot replace its primary slot" {
+    let v = Volume.new("C:", 5, 256)
+    assert v.put(16, 5, "Start")
+    assert v.put(18, 5, "First")
+    assert record(mut v, 18, 5, "Alias", 0, true)
+    assert number(v, 18) == 2
+    for i in 64..512u64 { assert v.put(i, 5, "Test$i") }
+    v.remove(18)
+    assert v.search("First", 1).is_empty() && v.search("Alias", 1).is_empty()
+    let child = 0x1000000000041u64
+    assert v.put(child, 5, "New")
+    assert number(v, 65) != number(v, child)
+    v.remove(65)
+    assert v.search("New", 1)[0].path == "C:\\New"
+}
+
+test "identical names can share storage across a rename and a deletion" {
+    let v = Volume.new("C:", 5, 64)
+    assert v.put(16, 5, "Draft", 16)
+    assert v.put(17, 5, "Final", 16)
+    assert v.put(18, 16, "Readme")
+    assert v.put(19, 17, "Readme")
+    assert v.files[2].start == v.files[3].start
+    assert v.put(18, 16, "Moved")
+    assert v.put(20, 5, "Readme")
+    v.remove(20)
+    assert v.put(21, 5, "README")
+    let paths = [h.path.clone() for h in v.search("readme", 3)]
+    assert paths.len() == 2 && paths.contains("C:\\Final\\Readme") && paths.contains("C:\\README")
+}
+
+test "shared prefixes end at character boundaries and survive losing the original" {
+    let v = Volume.new("C:", 5, 64)
+    let base = std.text.repeat("A", 126)
+    assert v.put(16, 5, "${base}Ä.txt")
+    assert v.put(17, 5, "${base}Ö.txt")
+    assert v.put(18, 5, "${base}Ö.csv")
+    assert v.name_end < base.len() * 2
+    assert v.put(16, 5, "Other")
+    v.remove(17)
+    assert v.search("ö", 3)[0].path == "C:\\${base}Ö.csv"
+    let fresh = v.compact()
+    assert copy_names(v, mut fresh, 0, v.frozen)
+    assert fresh.search("ö", 3)[0].path == "C:\\${base}Ö.csv"
+}
+
+test "names can end on either side of a block boundary" {
+    let base = std.text.repeat("Ü", 126)
+    for name in ["End!", "End!!"] {
+        let v = Volume.new("C:", 5)
+        for i in 1000..1000 + PAGE / 256 - 1 { assert v.put(i, 5, "$i$base") }
+        assert v.put(1, 5, base)
+        assert v.name_end + 4 == PAGE
+        assert v.put(2, 5, name)
+        assert v.put(3, 5, "First")
+        assert v.search("end", 1)[0].path == "C:\\$name"
+        assert v.search("first", 1)[0].path == "C:\\First"
+    }
+}
+
+test "the best matches survive the limit even when they arrive last" {
+    let v = Volume.new("D:", 0)
+    for i in 1..100u64 { assert v.put(i, 0, "Prototype$i.txt") }
+    assert v.put(100, 0, "Copy of Proto.txt")
+    assert v.put(101, 0, "XProto.txt")
+    assert v.put(102, 0, "Proto.txt")
+    assert v.put(103, 0, "PROTO", 16)
+    let hits = v.search("proto", 3)
+    assert hits.len() == 3 && hits[0].folder && hits[1].path == "D:\\Proto.txt" && hits[2].path == "D:\\Prototype1.txt"
+    let all = v.search("proto", 110)
+    assert all.len() == 103 && all[101].path == "D:\\Copy of Proto.txt" && all[102].path == "D:\\XProto.txt"
+    assert v.search("  ", 8).is_empty() && v.search("p", 0).is_empty()
+}
+
+test "write time breaks name ties before the page limit and across drives" {
+    let v = Volume.new("D:", 0)
+    let old = 133_000_000_000_000_000u64
+    let new = old + 864_000_000_000
+    for i in 1..160u64 { assert record(mut v, i, 0, "Proto$i.txt", 0, false, hint(0, old)) }
+    assert record(mut v, 160, 0, "Prototype.txt", 0, false, hint(0, new))
+    assert record(mut v, 161, 0, "Prototype (new).txt", 0, false, hint(0, new))
+    assert record(mut v, 162, 0, "Proto.txt", 0, false, hint(0, old))
+    for text in ["proto", "proto txt"] {
+        let q = Query.names(text) ?? { assert false; return }
+        let hits = v.find(q, 2, "", win.Words.new()) { _, id =>
+            .Some(Info { modified: if id == 161 { new + 10_000_000 } else if id == 160 { new } else { old } })
+        }
+        assert hits.len() == 2 && hits[0].path == "D:\\Proto.txt" && hits[1].path == "D:\\Prototype (new).txt"
+        if text == "proto" {
+            hits.push(matched("C:\\Proto1.txt", false, rank("Proto1.txt", text), new))
+            hits.sort()
+            assert hits[2].path == "C:\\Proto1.txt"
+        }
+    }
+}
+
+test "a suffix can tie an earlier batch and a word in the stem can beat both" {
+    let v = Volume.new("C:", 0)
+    assert v.put(1, 0, "Other.abc")
+    for i in 100..240u64 { assert v.put(i, 0, "AB$i.abc") }
+    assert v.search("abc", 1)[0].path == "C:\\Other.abc"
+    assert v.put(3, 0, "A-Abc.abc")
+    assert v.search("abc", 1)[0].path == "C:\\A-Abc.abc"
+    assert v.put(3, 0, "Longer.abc")
+    assert v.put(4, 0, "Q.ABC", 16)
+    assert v.search("abc", 1)[0].path == "C:\\Q.ABC"
+}
+
+test "late words and repeated dots can outrank a full page of extensions" {
+    let v = Volume.new("C:", 0)
+    for i in 1..150u64 { assert v.put(i, 0, "Quarterly statement $i.txt") }
+    assert v.put(150, 0, "Quarterly report.txt")
+    assert v.search("txt", 1)[0].path == "C:\\Quarterly report.txt"
+    assert v.search("quarter txt", 1)[0].path == "C:\\Quarterly report.txt"
+    assert v.put(151, 0, "Quarter.txt")
+    assert v.put(152, 0, "Quarterly report..txt")
+    assert v.search(".txt", 1)[0].path == "C:\\Quarterly report..txt"
+    assert v.search("quarter txt", 1)[0].path == "C:\\Quarter.txt"
+}
+
+test "missing and redirected parents never crowd out usable paths" {
+    let v = Volume.new("C:", 1)
+    assert v.put(2, 1, "Junction", 0x410)
+    assert v.put(3, 2, "Ball")
+    assert v.put(4, 9, "Ball.png")
+    assert v.put(5, 1, "Blue Ball.png")
+    assert v.search("ball", 1)[0].path == "C:\\Blue Ball.png"
+    assert v.put(5, 1, "Basketball ball.png")
+    assert v.search("ball", 1)[0].score < 0x40_0000
+    v.remove(5)
+    assert v.search("b", 5).is_empty()
+}
+
+test "a longer name can outrank shorter prefixes when the whole stem matches" {
+    let v = Volume.new("C:", 0)
+    assert v.put(1, 0, "Draft1")
+    assert v.put(2, 0, "Draft2.txt")
+    assert v.put(3, 0, "Draft.copy.txt")
+    assert v.put(4, 0, "Draft.txt")
+    assert v.search("draFT", 1)[0].path == "C:\\Draft.txt"
+    assert v.put(5, 0, "Draft.v2", 16)
+    assert v.search("draft", 1)[0].path == "C:\\Draft.v2"
+    assert v.put(6, 0, "Draft")
+    assert v.search("draft", 1)[0].path == "C:\\Draft"
+}
+
+test "all words can appear in either order and quotes keep a phrase together" {
+    let v = Volume.new("C:", 0)
+    assert v.put(1, 0, "Winter Walk.jpg")
+    assert v.put(2, 0, "Walk in Winter.jpg")
+    assert v.put(3, 0, "Walk in Winter raw.jpg")
+    assert v.search("walk winter -raw", 10).len() == 2
+    assert v.search("walk winter -raw", 1)[0].path == "C:\\Winter Walk.jpg"
+    assert v.put(4, 0, "Walk Winter.Ä")
+    assert v.search("winter -raw walk", 1)[0].path == "C:\\Walk Winter.Ä"
+    assert v.search("\"winter walk\"", 10)[0].path == "C:\\Winter Walk.jpg"
+    assert v.search("\"winter walk", 10).len() == 1
+    assert v.search("*.jpg -\"in Winter\"", 10).len() == 1
+}
+
+test "wildcards respect character and folder boundaries" {
+    let v = Volume.new("D:", 0)
+    assert v.put(1, 0, "Doc", 16)
+    assert v.put(2, 0, "Docs", 16)
+    assert v.put(3, 1, "Ä🦊.txt")
+    assert v.put(4, 2, "Äx.txt")
+    assert v.put(5, 1, "Äxx.txt")
+    let hits = v.search("ä?.TXT", 10, "d:/doc")
+    assert hits.len() == 1 && hits[0].path == "D:\\Doc\\Ä🦊.txt"
+    assert v.search("*.txt", 10, "D:\\Doc\\").len() == 2
+    assert v.search("*x*x*.*", 10).len() == 1
+    assert v.search("**", 1).len() == 1
+    assert v.search("*?.T?T", 10).len() == 3 && v.search("*🦊.txt", 10).len() == 1
+    assert v.search("ä*?.txt", 10).len() == 3 && v.search("ä*??.txt", 10).len() == 1
+    assert v.search("Do*?s", 10).len() == 1 && v.search("D*?*s", 10).len() == 1
+}
+
+test "path and metadata predicates wait for the caller's view of a file" {
+    let v = Volume.new("C:", 0)
+    assert v.put(1, 0, "Samples", 16)
+    assert v.put(2, 1, "Secret.png")
+    assert v.put(3, 1, "Small.jpg")
+    assert v.put(4, 1, "Poster.png")
+    assert v.put(5, 0, "Outside.png")
+    let kinds = win.Words.new()
+    kinds.insert("png", "picture")
+    let q = Query { field: .All, parts: [
+        Query { field: .Any, parts: [Query { field: .Kind, op: 1, text: "picture" }, Query { field: .Extension, op: 1, text: "jpg" }] },
+        Query { field: .Folder, op: 13, text: "samp" },
+        Query { field: .Not, parts: [Query { field: .Size, op: 3, value: 1024 }] }
+    ] }
+    let inspected: Vec<u64> = []
+    let hits = v.find(q, 1, "", kinds) { _, id =>
+        inspected.push(id)
+        if id == 2 { .None } else { .Some(Info { size: if id == 3 { 1023u64 } else { 1024u64 } }) }
+    }
+    assert inspected == [2u64, 3, 4]
+    assert hits.len() == 1 && hits[0].path == "C:\\Samples\\Poster.png"
+}
+
+test "physical folder and hidden attributes are independent of the shell kind" {
+    let v = Volume.new("C:", 0)
+    assert v.put(1, 0, "Docs.zip")
+    assert v.put(2, 0, "Docs.txt", 16)
+    assert v.put(3, 0, "Docs")
+    let kinds = win.Words.new()
+    kinds.insert("zip", "folder")
+    let folder = Query { field: .ItemType, op: 1, text: "directory" }
+    let kind = Query { field: .Kind, op: 1, text: "folder" }
+    assert v.find(kind, 3, "", kinds) { _, _ => .Some(Info {}) }.len() == 2
+    let dirs = v.find(folder, 3, "", kinds) { _, _ => .Some(Info {}) }
+    assert dirs.len() == 1 && dirs[0].folder
+    let hidden = Query { field: .Flag, op: 1, value: 2 }
+    let q = Query { field: .All, parts: [Query.names("docs") ?? { assert false; return }, hidden] }
+    let found = v.find(q, 3, "", kinds) { _, id => .Some(Info { attributes: if id == 1 { 34u32 } else { 32u32 } }) }
+    assert found.len() == 1 && found[0].path == "C:\\Docs.zip"
+    assert v.find(q, 3, "", kinds) { _, _ => .Some(Info {}) }.is_empty()
+}
+
+test "canonical English filters coexist with localized and quoted text" {
+    provide { win.Sys } {
+        assert canonical("*.txt Größe:>1MB -folder:\"Build Logs\"") == "System.FileName:~\"*.txt\" Größe:>1MB -System.ItemFolderPathDisplay:\"Build Logs\""
+        let kind = literal_type(canonical("kind:other")) ?? { assert false; return }
+        assert kind.field == .Kind && kind.text == "unknown" && kind.op == 1
+        let ext = literal_type(canonical("ext:=.7Z")) ?? { assert false; return }
+        assert ext.field == .Extension && ext.text == "7z" && ext.op == 1
+        assert literal_type(canonical("kind:folder OR kind:picture")).is_none()
+        assert literal_type(canonical("ext:=.jp*")).is_none()
+        assert canonical("kind:(image OR document) date:today") == "(System.Kind:=System.Kind#picture OR System.Kind:=System.Kind#document) System.ItemDate:System.StructuredQueryType.DateTime#today"
+        assert canonical("-kind:(=photo OR (pdf OR <>app))") == "-(System.Kind:=System.Kind#picture OR (System.FileExtension:=.pdf OR System.Kind:<>System.Kind#program))"
+        assert canonical("ext:(*.jpg OR *.pn?)") == "(System.FileExtension:~\"*.jpg\" OR System.FileExtension:~\"*.pn?\")"
+        assert canonical("name:(*.jpg OR *.png) *.txt") == "(System.FileName:~\"*.jpg\" OR System.FileName:~\"*.png\") System.FileName:~\"*.txt\""
+        assert canonical("Art:(Bild ODER Dokument)") == "Art:(Bild ODER Dokument)"
+        assert canonical("modified:>=today") == "System.DateModified:>=System.StructuredQueryType.DateTime#today"
+        assert canonical("date:\"last week\"..tomorrow") == "System.ItemDate:System.StructuredQueryType.DateTime#lastweek..System.StructuredQueryType.DateTime#tomorrow"
+        assert canonical("created:2026-03-04..2026-03-05") == "System.DateCreated:2026-03-04..2026-03-05"
+        assert canonical("size:small..HUGE") == "System.Size:System.Size#small..System.Size#huge"
+        let decimal = win.Numbers.load().decimal
+        assert canonical("size:1.5MB..2.0MB") == "System.Size:1${decimal}5MB..2${decimal}0MB"
+        let german = win.Numbers { decimal: ",", group: "." }
+        assert local_size("1.234KB", german) == "1.234KB"
+        assert local_size("1.234,5KB", german) == "1.234,5KB"
+        assert local_size("0.125MB", german) == "0,125MB"
+        assert canonical("\"kind:picture\"") == "\"kind:picture\""
+    }
+}
+
+test "a contents caption requires a single positive condition" {
+    provide { std.Unsafe } { provide { win.Sys, win.Ordinals, Shell } {
+        let p = Parser.new()
+        defer p.close()
+        assert p.content_term("content:\"Alte Straße\"") == .Some("Alte Straße")
+        assert p.content_term("contents:Orchid") == .Some("Orchid")
+        assert p.parse("contents:Orchid").is_none()
+        assert p.parse("name:Orchid").is_some()
+        for text in ["Orchid", "\"content:Orchid\"", "author:Orchid", "name:Orchid", "-content:Orchid", "content:<>Orchid", "content:~!Orchid", "content:Orchid OR author:Rose"] {
+            assert p.content_term(text).is_none()
+        }
+    } }
+}
+
+test "Explorer keeps query characters in the text and the filter out of it" {
+    provide { std.Unsafe } { provide { win.Sys } {
+        let text = "ü + &crumb=next?"
+        let url = search_url("  $text  ", "kind:picture") ?? { assert false; return }
+        let parts = url.split("&")
+        assert parts.len() == 3 && parts[2].starts_with("crumb=location:")
+        let query = ""
+        assert (try std.url.decode_component(parts[0], mut query)).is_ok()
+        assert query == "search-ms:query=${canonical(text)}"
+        let filter = ""
+        assert (try std.url.decode_component(parts[1], mut filter)).is_ok()
+        assert filter == "crumb=System.Kind:=System.Kind#picture"
+        let words = search_url("plans") ?? { assert false; return }
+        assert words.starts_with("search-ms:query=plans&crumb=location:")
+        assert search_url(" \t").is_none() && search_url("x\0y").is_none()
+    } }
+}
+
+test "Explorer gets every containing folder once or the whole computer" {
+    let a = Hit { path: "C:\\A & B\\one", folder: false, score: 0 }
+    let b = Hit { path: "D:\\Other\\two", folder: true, score: 1 }
+    let c = Hit { path: "C:\\A & B\\three", folder: false, score: 2 }
+    assert locations(Reply { complete: true, hits: [a.clone(), b, c] }) == .Some("&crumb=location:C%3A%5CA%20%26%20B&crumb=location:D%3A%5COther")
+    assert locations(Reply { complete: false, hits: [a.clone()] }).is_none()
+    assert locations(Reply { complete: true, hits: [] }).is_none()
+    assert locations(Reply { complete: true, hits: Vec.filled(LIMIT, a.clone()) }).is_none()
+    assert locations(Reply { complete: true, hits: [Hit { path: "D:\\one", ..a }] }).is_none()
+}
+
+test "unregistered extensions and bare files have the shell kind unknown" {
+    let v = Volume.new("C:", 0)
+    assert v.put(1, 0, "Samples", 16)
+    assert v.put(2, 1, "Package.custom")
+    assert v.put(3, 1, "Readme")
+    assert v.put(4, 1, "Photo.jpg")
+    let kinds = win.Words.new()
+    kinds.insert("jpg", "picture")
+    let hits = v.find(Query { field: .Kind, op: 1, text: "unknown" }, 4, "", kinds) { _, _ => .Some(Info {}) }
+    assert hits.len() == 2
+    for hit in hits { assert hit.path.ends_with("Readme") || hit.path.ends_with(".custom") }
+}
+
+test "a negative file kind must exclude every matching kind of a playlist" {
+    let v = Volume.new("C:", 0)
+    assert v.put(1, 0, "Songs.m3u")
+    let kinds = win.Words.new()
+    kinds.insert("m3u", "music;playlist")
+    let q = Query { field: .Kind, op: 2, text: "music" }
+    let hits = v.find(q, 4, "", kinds) { _, _ => .Some(Info {}) }
+    assert hits.is_empty()
+}
+
+test "MFT and change records share the layout but only changes carry reasons" {
+    let v = Volume.new("C:", 5)
+    let links = Map.new<u64, u64>()
+    let data: [u16; 40] = [0; 40]
+    data[0] = 100
+    data[4] = 72
+    data[6] = 2
+    data[8] = 24
+    data[12] = 5
+    data[24] = 0x200
+    data[32] = 4
+    data[33] = 64
+    data[36] = 0xC4
+    data[37] = 0x42
+    assert records(mut v, data, 80, false, mut links) == .Some(100u64)
+    assert v.search("ä", 1)[0].path == "C:\\ÄB"
+    for (low, high) in [(2u16, 0u16), (0x8000, 0), (0, 4)] {
+        v.set_hint(0, hint(1, 0, 0x4000))
+        data[24] = low
+        data[25] = high
+        assert records(mut v, data, 80, true, mut links).is_some() && v.hints[0] == 0
+    }
+    data[25] = 0
+    data[24] = 0x2000
+    data[37] = 0x43
+    assert records(mut v, data, 80, true, mut links).is_some()
+    assert v.search("ä", 1)[0].path == "C:\\ÄC"
+    assert record(mut v, 24, 5, "Alias.txt", 0, true)
+    data[24] = 0
+    data[25] = 1
+    assert records(mut v, data, 80, true, mut links).is_some() && links.contains(24)
+    data[25] = 0
+    data[24] = 0x200
+    assert records(mut v, data, 80, true, mut links).is_some()
+    assert links.is_empty() && v.search("*", 2).is_empty()
+    assert record(mut v, PROJECTED, 5, "ÄC", 0, true)
+    data[24] = 0x1000
+    assert records(mut v, data, 80, true, mut links).is_some()
+    assert v.search("ä", 1).is_empty() && v.revealed.is_empty()
+    assert record(mut v, PROJECTED, 5, "ÄC", 16, true)
+    data[30] = 0x1410
+    assert records(mut v, data, 80, true, mut links).is_some()
+    data[24] = 0x2000
+    data[37] = 0x44
+    assert records(mut v, data, 80, true, mut links).is_some()
+    assert links.lookup(24) == .Some(1u64)
+    assert v.revealed == [24u64] && v.search("ä", 2).len() == 1
+    assert record(mut v, PROJECTED, 5, "ÄE", 16, true)
+    data[8] = 25
+    data[24] = 0x200
+    data[37] = 0x45
+    assert records(mut v, data, 80, true, mut links).is_some()
+    assert v.revealed == [24u64] && v.search("äe", 1).is_empty()
+    for size in 0..80u32 { if size != 8 { assert records(mut v, data, size, true, mut links).is_none() } }
+    for (i, n) in [(4u64, 0u16), (4, 80), (6, 3), (32, 3), (32, 10), (33, 59), (33, 61)] {
+        let broken = data
+        broken[i] = n
+        assert records(mut v, broken, 80, true, mut links).is_none()
+    }
+}
+
+test "a repeated MFT name only refreshes its hint, an alias invalidates both" {
+    let v = Volume.new("C:", 5)
+    let pending: Vec<Child> = []
+    assert v.put(17, 5, "ab")
+    let row: [u16; 42] = [0; 42]
+    row[20] = 123
+    row[28] = 34
+    row[30] = 4
+    row[36] = 17
+    row[40] = 97
+    row[41] = 98
+    assert listing(mut v, 5, row, true, mut pending)
+    assert v.files.len() == 1 && v.hints[0] == hint(123, 0, 34).data
+    for parent in [6u64, 5] { assert listing(mut v, parent, row, true, mut pending) }
+    assert v.files.len() == 2 && v.hints[0] == 0 && v.hints[1] == 0
+    // Two UTF-16 code units can look like the UTF-8 bytes of one character.
+    assert v.put(18, 5, "é")
+    row[36] = 18
+    row[40] = 0xC3
+    row[41] = 0xA9
+    assert listing(mut v, 5, row, true, mut pending)
+    assert v.files.len() == 4 && v.links.contains(18)
+}
+
+test "directory entries add hard links once and deleting the file clears every name" {
+    let v = Volume.new("C:", 5)
+    assert v.put(16, 5, "Code", 16)
+    assert record(mut v, 17, 5, "readme.txt", 0, true, hint(8192, 0))
+    assert record(mut v, 17, 16, "readme.txt", 0, true, hint(1, 0))
+    assert v.hints[1] == 0 && v.hints[2] == 0
+    assert record(mut v, 17, 16, "notes.txt", 0, true)
+    assert record(mut v, 17, 16, "notes.txt", 0, true)
+    for id in 18..200u64 { assert v.put(id, 5, "f$id") }
+    assert v.search("*.txt", 10).len() == 3
+    v.remove(17)
+    assert v.search("*.txt", 10).is_empty()
+    assert v.put(17, 16, "new.txt")
+    let hits = v.search("*.txt", 10)
+    assert hits.len() == 1 && hits[0].path == "C:\\Code\\new.txt"
+}
+
+test "snapshot rows reject truncation, duplicate entries and invalid components" {
+    let v = Volume.new("C:", 5)
+    let row = std.bytes.Bytes.new()
+    row.push_u64_le(29)
+    row.push_u64_le(5)
+    row.push_u16_le(1)
+    row.push_u16_le(3)
+    let (first, bits) = mark("Äx")
+    row.push_u16_le(first)
+    row.push_u64_le(bits)
+    row.push_u32_le(0x0001_0001)
+    row.push_str("Äx")
+    for end in 1..row.len() { assert unpack(mut v, row.view_range(0, end)).is_none() }
+    for bad in [3u16, 1 << 2, 96 << 9] {
+        row.put_u16_le(16, bad)
+        assert unpack(mut v, row).is_none()
+    }
+    row.put_u16_le(16, 1 | (80 << 2) | (83 << 9))
+    assert unpack(mut v, row).is_some()
+    assert v.file_hint(0).hours == Hours { first: 80, last: 83 }
+    assert v.search("ä", 1)[0].folder && v.hints[0] == 0x0001_0001
+    assert unpack(mut v, row).is_none()
+    row.clear()
+    row.push_u64_le(30)
+    row.push_u64_le(29)
+    row.push_u16_le(0)
+    row.push_u16_le(2)
+    row.push_u16_le(0x2E2E)
+    row.push_u64_le(0)
+    row.push_u32_le(0)
+    row.push_str("..")
+    assert unpack(mut v, row).is_none()
+    row.put_u16_le(34, 0xFF2E)
+    assert unpack(mut v, row).is_none()
+}
+
+test "the service accepts one complete bounded request and rejects malformed input" {
+    let q = Query { field: .All, parts: [
+        Query { field: .Name, op: CONTAINS, text: "ä🦊" },
+        Query { field: .Not, parts: [Query { field: .Size, op: 3, value: 1024 }] }
+    ] }
+    let req = Request { query: q, scope: "d:/Docs", limit: 32 }
+    let .Some(b) = encode_request(req) else { assert false; return }
+    for end in 0..b.len() { assert Request.decode(b.view_range(0, end)).is_none() }
+    let .Some(decoded) = Request.decode(b) else { assert false; return }
+    assert decoded.scope == "d:\\Docs\\" && decoded.limit == 32
+    assert decoded.query.parts[0].text == "ä🦊" && decoded.query.parts[1].parts[0].value == 1024
+    b.push_byte(0)
+    assert Request.decode(b).is_none()
+    for path in ["\\", "a", "C:\\..", "C:\\a:b", "C:\\a\\\\b", "\\\\server\\share"] {
+        let bad = Request { scope: path.clone(), ..req.clone() }
+        assert Request.decode(encode_request(bad) ?? std.bytes.Bytes.new()).is_none()
+    }
+    let one = Request { query: Query { field: .Name, op: CONTAINS, text: "ab" }, scope: "", limit: 1 }
+    for (offset, value) in [(0u64, 0u16), (4, 0), (4, 257), (6, 4097), (8, 255), (8, 0x0202), (8, 0x0E03), (10, 0), (12, 0xFF61), (12, 0)] {
+        let .Some(broken) = encode_request(one) else { assert false; return }
+        broken.put_u16_le(offset, value)
+        assert Request.decode(broken).is_none()
+    }
+    for bad in [Query { field: .Flag, op: 3, value: 2 }, Query { field: .Flag, op: 1, value: 3 }, Query { field: .Attributes, op: 1, value: 1u64 << 32 }] {
+        let wire = encode_request(Request { query: bad.clone(), scope: "", limit: 1 }) ?? { assert false; return }
+        assert Request.decode(wire).is_none()
+    }
+    let deep = one.query
+    for _ in 0..13u64 { deep = Query { field: .Not, parts: [move deep] } }
+    let nested = Request { query: deep, scope: "", limit: 1 }
+    assert Request.decode(encode_request(nested) ?? std.bytes.Bytes.new()).is_none()
+}
+
+test "partial replies preserve rank, folder and Unicode without exposing extra bytes" {
+    let hits: Vec<Hit> = [Hit { score: 2, path: "D:\\样本\\ä", folder: true }]
+    let b = Reply { hits, complete: false }.bytes()
+    for end in 0..b.len() { assert decode_reply(b.view_range(0, end), 1).is_none() }
+    let .Some(decoded) = decode_reply(b, 1) else { assert false; return }
+    assert !decoded.complete && decoded.hits[0].score == 2 && decoded.hits[0].folder && decoded.hits[0].path == "D:\\样本\\ä"
+    assert decode_reply(b, 0).is_none()
+    b.push_byte(1)
+    assert decode_reply(b, 1).is_none()
+}
+
+test "a visible directory entry must match the current name, type and file number" {
+    provide { std.Unsafe } { provide { win.Sys, Disk, std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("listed")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("Öffentlich")?
+        assert win.make_folder(path)
+        std.sys.write_text(dir.join("notes.txt")?, "notes")?
+        let root = open_root(path[0..2].upper()) ?? { assert false; return }
+        let parents: Vec<Ancestor> = [Ancestor { dir: root, end: 3 }]
+        defer close_ancestors(parents)
+        let p = descend(mut parents, path) ?? { assert false; return }
+        let (child, data) = open_dir(p.dir, "Öffentlich") ?? { assert false; return }
+        defer { let _ = win.Sys.close_handle(child) }
+        let id = file_id(data)
+        let current = folder_entry(p.dir, "Öffentlich", id) ?? { assert false; return }
+        let original = inspect(p, path, id) ?? { assert false; return }
+        assert current.folder && current.attributes == original.attributes
+        assert current.created == original.created && current.modified == original.modified
+        assert folder_entry(p.dir, "Öffentlich", 0).is_some()
+        assert folder_entry(p.dir, "Öff*", 0).is_none()
+        assert folder_entry(p.dir, "notes.txt", 0).is_none()
+        assert win.Sys.move_file(win.wide(path), win.wide(dir.join("old")?), 0) != 0
+        assert win.make_folder(path)
+        assert folder_entry(p.dir, "Öffentlich", id).is_none()
+    } }
+}
+
+test "a full listing resumes after denied files and byte-limited pages without dropping the next match" {
+    let v = Volume.new("C:", 5)
+    assert v.put(6, 5, "Documents", 16)
+    assert v.put(7, 6, "Sub", 16)
+    let prefix = "ü".repeat(240)
+    for i in 0..1103u64 { assert v.put(i + 8, if i % 2 == 0 { 6 } else { 7 }, "$prefix$i.txt") }
+    let q = Query.names("*.txt") ?? { assert false; return }
+    for deep in [false, true] {
+        let req = Request { query: q.clone(), scope: "C:\\Documents", limit: LIMIT, cursor: .Some(Cursor { deep }) }
+        let seen = win.Names.new()
+        let calls = 0u64
+        let pages = 0u64
+        while true {
+            let sent = encode_request(req) ?? { assert false; return }
+            let input = Request.decode(sent) ?? { assert false; return }
+            let page = provide { std.Unsafe } { provide { Disk } { gather(v, input, 6, win.Words.new(), 0) { _, id =>
+                calls += 1
+                if id % 5 == 0 { return .None }
+                .Some(Info { size: id, attributes: 32, modified: id * 3 })
+            } } }
+            let bytes = page.bytes()
+            assert bytes.len() <= REPLY_BYTES.to_u64()
+            let reply = decode_reply(bytes, LIMIT) ?? { assert false; return }
+            assert reply.cursor == page.cursor && reply.hits == page.hits
+            for hit in reply.hits {
+                assert seen.add(hit.path.clone())
+                assert hit.info.size % 5 != 0 && hit.info.modified == hit.info.size * 3
+                assert deep || !hit.path.contains("\\Sub\\")
+            }
+            pages += 1
+            if reply.complete { break }
+            assert !reply.hits.is_empty() && reply.hits.len() < LIMIT
+            req.cursor = reply.cursor
+        }
+        assert pages >= 2
+        assert calls == (if deep { 1103u64 } else { 552u64 })
+        assert seen.len() == (if deep { 882u64 } else { 441u64 })
+    }
+}
+
+test "Explorer matches whole words and accented variants without changing the displayed name" {
+    provide { std.Unsafe } { provide { Disk, Shell, win.Sys, win.Ordinals } {
+        let v = Volume.new("C:", 5)
+        assert v.put(6, 5, "Apfel.txt")
+        assert v.put(7, 5, "große_Äpfel.pdf")
+        assert v.put(8, 5, "Erdapfel.txt")
+        let p = Parser.new()
+        defer p.close()
+        for (text, expected) in [("apfel", 2u64), ("äpf", 2), ("_apfel", 1), ("\"äpfel große\"", 1), ("\"apf\"", 0)] {
+            let q = p.parse(text, true) ?? { assert false; return }
+            let req = Request { query: q, scope: "C:\\", limit: LIMIT, cursor: .Some(Cursor {}) }
+            let page = gather(v, req, 5, win.Words.new(), 0) { _, _ => .Some(Info {}) }
+            assert page.complete && page.hits.len() == expected
+            if expected != 0 { assert page.hits.any({ h => h.path == "C:\\große_Äpfel.pdf" }) }
+        }
+    } }
+}
+
+test "a loading drive invites a retry only before the first page" {
+    provide { std.Unsafe } { provide { Disk, win.Sys } {
+        let d = Drive { volume: Volume.new("C:", 5), event: 0, ntfs: .None, work: .Idle, cache: "" }
+        d.volume.revealed.push(7)
+        let q = Query.names("*.txt") ?? { assert false; return }
+        let req = Request { query: q, scope: "C:\\", limit: LIMIT, cursor: .Some(Cursor {}) }
+        let waiting = d.search(req, win.Words.new(), 0)
+        let page = decode_reply(waiting.bytes(), LIMIT) ?? { assert false; return }
+        assert !page.complete && page.hits.is_empty() && page.cursor == req.cursor
+        req.cursor = .Some(Cursor { generation: d.volume.generation, next: 1 })
+        assert d.search(req, win.Words.new(), 0).cursor.is_none()
+    } }
+}
+
+test "a new volume cannot continue the slots of a replaced table" {
+    let v = Volume.new("C:", 5)
+    assert v.put(8, 5, "one.txt")
+    assert v.put(9, 8, "two.txt")
+    let req = Request { query: Query.names("*.txt") ?? { assert false; return }, scope: "C:\\", limit: 1, cursor: .Some(Cursor { generation: v.generation + 1 }) }
+    let page = provide { std.Unsafe } { provide { Disk } { gather(v, req, 5, win.Words.new(), 0) { _, _ => assert false; .None } } }
+    assert page.cursor.is_none() && !page.complete
+}
+
+test "expired requests stop before inspecting candidates" {
+    let v = Volume.new("C:", 0)
+    assert v.put(1, 0, "letter.txt")
+    let .Some(q) = Query.names("letter") else { assert false; return }
+    let hits = collect(v, q, 1, v.root_id, win.Words.new(), std.perf.now_ns()) { _, _ => assert false; .None }
+    assert hits.is_empty()
+}
+
+test "only live projected entries can rule out an open by size or date" {
+    let row: [u16; 41] = [0; 41]
+    row[20] = 123
+    row[30] = 2
+    for i in 36..40u64 { row[i] = 0xFFFF }
+    row[40] = 0x03A9
+    let larger = band(Query { field: .Size, op: 4, value: 1024 })
+    let recent = band(Query { field: .Modified, op: 6, value: 133_500_096_000_000_000 })
+    let skip = win.Names.new()
+    assert projected_misses(row, larger, mut skip) && skip.contains("Ω")
+    skip = win.Names.new()
+    assert projected_misses(row, recent, mut skip) && skip.is_empty()
+    for (field, n) in [(20u64, 1025u16), (28, 16), (28, 0x400), (36, 10)] {
+        let other = row
+        other[field] = n
+        assert projected_misses(other, larger, mut skip) && skip.is_empty()
+    }
+    for end in 0..41u64 { assert !projected_misses(row[0..end], larger, mut skip) }
+}
+
+test "a projected folder is listed by name until the journal supplies its own ID" {
+    let v = Volume.new("C:", 5)
+    let pending: Vec<Child> = []
+    let row: [u16; 41] = [0; 41]
+    row[28] = 16
+    row[30] = 2
+    for i in 36..40u64 { row[i] = 65535 }
+    row[40] = 'Q'
+    assert listing(mut v, 5, row, true, mut pending) && pending.is_empty()
+    assert v.search("Q", 1)[0].folder && v.revealed.is_empty()
+    assert directory(v, "c:/q/", 0) == .Some((PROJECTED, "C:\\Q"))
+    assert !v.put(100, PROJECTED, "Hidden")
+    for _ in 0..2u64 { assert v.put(26, 5, "Q", 0x1410) }
+    assert v.revealed == [26u64] && v.search("Q", 2).len() == 1
+    row[36] = 26
+    for i in 37..40u64 { row[i] = 0 }
+    assert listing(mut v, 5, row, true, mut pending) && pending.len() == 1
+    assert pending[0].id == 26 && parent_slot(v, 26).is_some()
+    assert directory(v, "c:/q/", 0) == .Some((26u64, "C:\\Q"))
+}
+
+test "directory walks enter synced folders and stop at links" {
+    let v = Volume.new("C:", 5)
+    let pending: Vec<Child> = []
+    let row: [u16; 41] = [0; 41]
+    row[28] = 0x410
+    row[30] = 2
+    row[36] = 26
+    row[40] = 'Q'
+    for (tag, count) in [(0x9000_001Au32, 1u64), (0x9000_601A, 2), (0xA000_000C, 2), (0xA000_0003, 2)] {
+        row[32] = tag.to_u16()
+        row[33] = (tag >> 16).to_u16()
+        assert listing(mut v, 5, row, true, mut pending) && pending.len() == count
+        assert parent_slot(v, 26).is_some() == (row[33] == 0x9000)
+    }
+    row[32] = 0x101A
+    row[33] = 0x9000
+    row[34] = 'Q'
+    let drive = Volume.new("D:", 0)
+    assert listing(mut drive, 0, row[0..35], false, mut pending) && pending.len() == 3
+    row[28] = 0x420
+    row[36] = 27
+    row[40] = 'R'
+    assert v.put(27, 5, "R", 0x420) && listing(mut v, 5, row, true, mut pending)
+    assert pending.len() == 3 && v.hints[1] == hint(0, 0, 0x420).data
+}
+
+test "projected names stay distinct until Windows assigns file numbers" {
+    let v = Volume.new("C:", 5)
+    assert v.put(16, 5, "Cache", 16)
+    for i in 0..400u64 { assert record(mut v, PROJECTED, 16, "Part $i.txt", 0, true) }
+    assert record(mut v, PROJECTED, 5, "Part 99.txt", 0, true)
+    assert record(mut v, PROJECTED, 16, "Part 99.txt", 0, true)
+    assert v.links.is_empty() && v.search("Part", 500).len() == 401
+    assert v.put(27, 16, "Part 99.txt")
+    assert v.search("\"Part 99\"", 10).len() == 2
+    v.remove(27)
+    assert v.search("\"Part 99\"", 10)[0].path == "C:\\Part 99.txt"
+}
+
+test "the name filter survives partial blocks, Unicode renames and deletions" {
+    let decoded = ""
+    let v = Volume.new("C:", 0)
+    for i in 1..138u64 { assert v.put(i, 0, "Café _$i.png") }
+    for i in [1u64, 64, 65, 128, 137] {
+        assert v.put(i, 0, "Note-$i.txt")
+        v.remove(i + 1)
+    }
+    for term in ["n", "note", "té", "É", ".txt", "ng", "12", "1", "0", "a", ".", "_", "-", ","] {
+        let expected: Vec<Hit> = []
+        for f in v.files {
+            if f.length == 0 { continue }
+            let name = file_name(v, f, mut decoded)
+            let score = rank(name, term.lower())
+            if score != MISS { expected.push(matched("C:\\$name", false, score, 0)) }
+        }
+        expected.sort()
+        assert v.search(term, 200) == expected
+    }
+    assert Query.names("a\0b").is_none()
+}
+
+test "denied matches cannot hide lower-ranked names or be checked twice" {
+    let v = Volume.new("D:", 0)
+    for i in 1..132u64 { assert v.put(i, 0, "Box-$i") }
+    assert v.put(132, 0, "Tool Box.txt")
+    assert v.put(133, 0, "box.txt")
+    let .Some(q) = Query.names("box") else { assert false; return }
+    let seen = Set.new<u64>()
+    let hits = v.find(q, 2, "D:", win.Words.new()) { _, id =>
+        assert seen.insert(id)
+        if id > 131 { .Some(Info {}) } else { .None }
+    }
+    assert seen.len() == 133 && hits.len() == 2
+    assert hits[0].path == "D:\\box.txt" && hits[1].path == "D:\\Tool Box.txt"
+}
+
+test "a folder scope follows moves and disambiguates equal leaf names" {
+    let v = Volume.new("C:", 5)
+    assert v.put(6, 5, "Draft", 16)
+    assert v.put(7, 5, "Final", 16)
+    assert v.put(8, 6, "Plans", 16)
+    assert v.put(9, 7, "Plans", 16)
+    assert v.put(10, 9, "Old", 16)
+    assert v.put(11, 8, "Notes.txt")
+    assert v.put(12, 10, "Notes.txt")
+    assert v.search("n", 1, "c:/FINAL/plans/")[0].path == "C:\\Final\\Plans\\Old\\Notes.txt"
+    assert v.search("*", 4, "D:\\Draft").is_empty()
+    assert v.search("n", 4, "C:\\Plans").is_empty()
+    assert v.put(10, 8, "Old", 16)
+    assert v.search("notes", 4, "C:\\Final").is_empty()
+    assert v.search("*.txt", 4, "C:\\Draft\\Plans").len() == 2
+    assert v.put(8, 6, "Plans", 0x410)
+    assert v.search("*", 4, "C:\\Draft\\Plans").is_empty()
+}
+
+test "moving one sibling splits the run on both sides, even at a group boundary" {
+    let v = Volume.new("C:", 0)
+    assert v.put(1, 0, "One", 16)
+    assert v.put(2, 0, "Two", 16)
+    for i in 3..145u64 { assert v.put(i, 1, "Report$i.txt") }
+    let fresh = v.compact()
+    for i in [31u64, 64, 65, 81, 129] { assert v.put(i, 2, "Report$i.txt") }
+    for text in ["report", "*.txt"] {
+        let hits = v.search(text, 256, "C:\\Two")
+        assert hits.len() == 5 && hits.all({ h => h.path.starts_with("C:\\Two\\") })
+        assert v.search(text, 256, "C:\\One").len() == 137
+    }
+    assert copy_names(v, mut fresh, 0, v.frozen)
+    assert fresh.search("report", 256, "C:\\One").len() == 142
+    assert v.put(1, 2, "One", 16)
+    assert v.search("report", 256, "C:\\Two").len() == 142
+    assert v.put(1, 0, "One", 16)
+    assert v.search("Report14", 32, "C:\\Two").is_empty()
+}
+
+test "the Windows Search scope is local and stays one quoted literal" {
+    assert folder_scope("d:/O'Brien/Maps") == .Some("d:\\O'Brien\\Maps\\")
+    assert restrictions("D:\\O'Brien\\Maps\\") == "AND SCOPE='file:D:/O''Brien/Maps'"
+    assert restrictions("D:\\") == "AND SCOPE='file:D:/'"
+    assert folder_scope("\\\\share\\path").is_none()
+    assert folder_scope("D:\\a\\..\\b").is_none()
+    assert folder_scope("D:\\a:b").is_none()
+}
+
+test "catalog URLs keep local paths distinct from localized display names" {
+    let scope = "c:\\users\\example\\documents\\"
+    let path = "C:\\Users\\Example\\Documents\\A + B #2\\Grün.txt"
+    assert catalog_path("file:C:/Users/Example/Documents/A + B #2/Grün.txt", scope) == .Some(path.clone())
+    assert catalog_path("file:///C:/Users/Example/Documents/A%20+%20B%20%232/Gr%C3%BCn.txt", scope) == .Some(path)
+    assert catalog_path("file:D:/notes/100%20.txt", "") == .Some("D:\\notes\\100%20.txt")
+    assert catalog_path("file:///D:/notes/100%2520.txt", "") == .Some("D:\\notes\\100%20.txt")
+    assert catalog_path("file:C:/Users/Example/Documents2/other.txt", scope).is_none()
+    for url in ["C:\\Benutzer\\Example\\Dokumente\\Blatt.txt", "file://host/a.txt", "file:////host/a.txt",
+        "file:C:/", "file:C:/one/../two", "file:C:/one:stream", "file:C:/a\0b", "file:///C:/%2E%2E/a",
+        "file:///C:/x%00y", "file:///C:/bad%FF", "https://example.invalid/a.txt"] {
+        assert catalog_path(url, "").is_none()
+    }
+}
+
+test "rank within the chosen types before opening any candidate" {
+    let v = Volume.new("C:", 0)
+    assert v.put(1, 0, "box", 16)
+    assert v.put(2, 0, "box.exe")
+    assert v.put(3, 0, "My Toolbox.png")
+    assert v.put(4, 0, "Blue Box.PDF")
+    assert v.put(5, 0, "Boxing.png")
+    assert v.put(6, 0, "Box.png")
+    let kinds = win.Words.new()
+    kinds.insert("png", "picture")
+    let types = Query { field: .Any, parts: [Query { field: .Kind, op: 1, text: "picture" }, Query { field: .Extension, op: 1, text: "pdf" }] }
+    let q = Query { field: .All, parts: [types, Query.names("box") ?? { assert false; return }] }
+    let opened: Vec<u64> = []
+    let hits = v.find(q, 2, "", kinds) { _, id =>
+        opened.push(id)
+        if id == 6 { .None } else { .Some(Info {}) }
+    }
+    assert opened == [6u64, 5, 4]
+    assert hits.len() == 2 && hits[0].path.ends_with("Boxing.png") && hits[1].path.ends_with("Blue Box.PDF")
+}
+
+test "suffix tests survive extension changes, long suffixes and dotted directories" {
+    let v = Volume.new("C:", 0)
+    let long = "longer-than-thirty-two-bytes-in-one-suffix"
+    let kinds = win.Words.new()
+    kinds.insert("png", "picture")
+    kinds.insert(long.clone(), "picture")
+    assert v.put(1, 0, "box.png", 16)
+    assert v.put(2, 1, "box.png")
+    assert v.put(3, 0, "box.PNG")
+    assert v.put(4, 0, "box.$long")
+    assert v.put(5, 0, "box.$long-extra")
+    assert v.put(6, 0, "box", 16)
+    assert v.put(7, 0, "box.p.g")
+    assert v.put(8, 0, "draft.g")
+    assert v.search("*.png", 8).len() == 3 && v.search("box *.png", 8).len() == 3
+    assert v.search("-*.png", 8).len() == 5 && v.search("*.p?g", 8).len() == 4
+    assert v.search("*.p.g", 8).len() == 1 && v.search("*.$long", 8).len() == 1
+    let pictures = Query { field: .Kind, op: 1, text: "picture" }
+    let before = v.find(pictures, 8, "", kinds) { _, _ => .Some(Info {}) }
+    assert before.len() == 3 && before.all({ h => !h.folder })
+    assert v.put(2, 1, "box.docx")
+    assert v.put(3, 0, "box")
+    let q = Query { field: .All, parts: [Query.names("b") ?? { assert false; return }, move pictures] }
+    let after = v.find(q, 8, "", kinds) { _, _ => .Some(Info {}) }
+    assert after.len() == 1 && after[0].path.ends_with(long)
+}
+
+test "single letters prefer word starts even after renames and rejected results" {
+    let v = Volume.new("C:", 0)
+    for i in 1..160u64 { assert v.put(i, 0, "Letter $i") }
+    assert v.put(63, 0, "test")
+    assert v.put(64, 0, "A Test")
+    assert v.put(128, 0, "B-Test")
+    assert v.put(159, 0, "Über.TXT")
+    v.remove(64)
+    let q = Query.names("T") ?? { assert false; return }
+    let hits = v.find(q, 3, "", win.Words.new()) { _, id => if id == 63 { .None } else { .Some(Info {}) } }
+    assert hits.len() == 3 && hits[0].path.ends_with("B-Test") && hits[1].path.ends_with("Über.TXT") && hits[2].path.contains("Letter")
+}
+
+test "renaming and removing the entire first batch leaves later matches reachable once" {
+    let v = Volume.new("C:", 0)
+    for i in 1..721u64 { assert v.put(i, 0, "box-$i") }
+    for i in 1..401u64 { v.remove(i) }
+    for i in 401..601u64 {
+        assert v.put(i, 0, "A Box-$i")
+        assert v.put(i, 0, "B-$i")
+        assert v.put(i, 0, "B $i")
+    }
+    for term in ["b", "-"] {
+        let q = Query.names(term) ?? { assert false; return }
+        let seen = Set.new<u64>()
+        let hits = v.find(q, 900, "", win.Words.new()) { _, id =>
+            assert id > 400 && seen.insert(id)
+            if id > 600 { .Some(Info {}) } else { .None }
+        }
+        assert hits.len() == 120 && seen.len() == (if term == "b" { 320u64 } else { 120u64 })
+    }
+}
+
+test "only a journalled volume can reclaim excess capacity by repacking" {
+    let v = Volume.new("C:", 5, 131072)
+    assert v.put(16, 5, "Letter")
+    assert !v.sparse()
+    v.checkpoint = .Some(Checkpoint { serial: 1, journal: 1, next: 1 })
+    assert v.sparse()
+    let fresh = v.compact()
+    assert copy_names(v, mut fresh, 0, v.frozen) && !fresh.sparse()
+}
+
+test "repacking drops obsolete records and preserves a consistent checkpoint across edits" {
+    let v = Volume.new("C:", 5)
+    for i in 16..80u64 { assert v.put(i, 5, "Draft $i") }
+    for i in 16..80u64 {
+        v.remove(i)
+        v.remove(i)
+    }
+    assert v.retired == 64 && v.wasted == v.name_end
+    assert v.put(16, 5, "Saved")
+    assert v.put(16, 5, "Readme")
+    assert v.retired == 63 && v.wasted + 6 == v.name_end
+    assert v.put(4200, 5, "Docs", 16)
+    assert v.put(4201, 4200, "One.md")
+    assert record(mut v, 4201, 5, "Alias.md", 0, true)
+    assert v.put(4202, 5, "Junction", 0x410)
+    assert v.put(4203, 4202, "Unreachable")
+    assert record(mut v, PROJECTED, 5, "Placeholder", 0, true)
+    let before = v.search("*", 8)
+    let fresh = v.compact()
+    assert copy_names(v, mut fresh, 0, 64)
+    assert v.put(4200, 5, "Docs", 0x410)
+    assert v.put(4200, 5, "New", 16)
+    v.remove(4201)
+    assert v.put(4201, 5, "After.txt")
+    assert v.put(4204, 5, "Placeholder")
+    assert v.put(4205, 5, "Added")
+    assert v.search("added", 1).len() == 1 && v.search("alias", 1).is_empty()
+    assert copy_names(v, mut fresh, 64, v.frozen)
+    assert fresh.files.len() == 7 && fresh.retired == 0 && fresh.wasted == 0
+    assert fresh.search("*", 8) == before && fresh.links.len() == 1 && fresh.projected
+    assert fresh.search("unreachable", 1).is_empty()
+    assert fresh.search("one", 1)[0].path == "C:\\Docs\\One.md"
+    fresh.remove(4201)
+    assert fresh.search("*.md", 2).is_empty()
+}
+
+test "the name table disambiguates directories without file IDs and survives reuse" {
+    let v = Volume.new("S:", 0)
+    v.named = true
+    assert v.put(1, 0, "First", 16)
+    assert v.put(2, 0, "Second", 16)
+    assert v.put(3, 1, "Notes")
+    assert v.put(4, 2, "Notes")
+    assert v.child(1, "Notes") == 3 && v.child(2, "Notes") == 4
+    v.remove(3)
+    assert v.child(1, "Notes") == 0
+    assert v.put(5, 1, "Notes")
+    for i in 6..130u64 { assert v.put(i, 2, "Other $i") }
+    assert v.child(0, "First") == 1 && v.child(1, "Notes") == 5 && v.child(2, "Notes") == 4
+    assert v.search("Notes", 4, "S:\\First")[0].path == "S:\\First\\Notes"
+    assert v.put(130, 1, "Sub", 16)
+    assert v.put(131, 130, "Notes")
+    assert !v.put(132, 130, "Notes")
+    assert !v.put(132, 133, "Cycle")
+    v.remove(1)
+    v.prune(1)
+    assert v.child(130, "Notes") == 0 && v.child(1, "Sub") == 0
+    assert v.search("notes", 4).len() == 1
+    assert v.put(132, 0, "First", 16)
+    assert v.search("notes", 4, "S:\\First").is_empty()
+}
+
+test "directory change lengths and offsets use bytes and the last record can be unaligned" {
+    let entry: [u16; 17] = [20, 0, 4, 0, 6, 0, 65, 92, 0xC4, 0, 0, 0, 5, 0, 2, 0, 66]
+    let .Some((step, action, name)) = notice(entry) else { assert false; return }
+    assert step == 10 && action == 4 && name == "A\\Ä"
+    let last = entry[step..17]
+    let .Some((n, other, path)) = notice(last) else { assert false; return }
+    assert n == 7 && other == 5 && path == "B"
+    for end in 0..7u64 { assert notice(last[0..end]).is_none() }
+    for (i, value) in [(0u64, 16u16), (0, 18), (0, 36), (2, 0), (2, 6), (4, 0), (4, 3), (4, 32), (8, 0xD800)] {
+        let broken = entry
+        broken[i] = value
+        assert notice(broken).is_none()
+    }
+}
+
+test "folder predicates reuse a parent only while it is the same directory" {
+    let v = Volume.new("S:", 5)
+    assert v.put(6, 5, "Draft", 16)
+    assert v.put(7, 5, "Final", 16)
+    assert v.put(8, 7, "Old", 16)
+    for i in 9..140u64 { assert v.put(i, 6, "Notes$i") }
+    assert v.put(140, 7, "Notes")
+    assert v.put(141, 8, "Notes-old")
+    assert v.put(142, 6, "Notes-copy")
+    assert v.put(143, 7, "Notes-more")
+    let final = Query { field: .Folder, op: CONTAINS, text: "final" }
+    let parent = Query { field: .Parent, op: 1, text: "final" }
+    let req = Request { query: parent, scope: "S:", limit: 8 }
+    let .Some(decoded) = Request.decode(encode_request(req) ?? std.bytes.Bytes.new()) else { assert false; return }
+    assert decoded.query.field == .Parent
+    let direct = v.find(decoded.query, 8, "", win.Words.new()) { _, _ => .Some(Info {}) }
+    assert direct.len() == 3 && direct[2].folder
+    let nested = Query { field: .All, parts: [final.clone(), Query { field: .Not, parts: [decoded.query] }] }
+    let deep = v.find(nested, 8, "", win.Words.new()) { _, _ => .Some(Info {}) }
+    assert deep.len() == 1 && deep[0].path == "S:\\Final\\Old\\Notes-old"
+    for field in [Field.Parent, .Folder] {
+        let root = Query { field, op: 1, text: "s:\\" }
+        let top = v.find(root, 8, "", win.Words.new()) { _, _ => .Some(Info {}) }
+        assert top.len() == 2 && top[0].folder && top[1].folder
+    }
+    let here = Query { field: .All, parts: [final.clone(), Query { field: .Not, parts: [Query { field: .Folder, op: 8, text: "old" }] }] }
+    let all = v.find(here, 8, "", win.Words.new()) { _, _ => .Some(Info {}) }
+    assert all.len() == 3 && all[2].folder
+    let q = Query { field: .All, parts: [Query.names("notes") ?? { assert false; return }, move here] }
+    let names = v.find(q, 4, "", win.Words.new()) { _, _ => .Some(Info {}) }
+    assert names.len() == 2 && names[0].path == "S:\\Final\\Notes" && names[1].path.ends_with("Notes-more")
+    assert v.put(79, 7, "Notes79")
+    assert v.find(q, 4, "", win.Words.new()) { _, _ => .Some(Info {}) }.len() == 3
+    assert v.put(7, 5, "Filed", 16)
+    assert v.find(final, 8, "", win.Words.new()) { _, _ => .Some(Info {}) }.is_empty()
+}
+
+test "names in folders left out make room for others, but not the folders themselves" {
+    let v = Volume.new("C:", 0)
+    assert v.put(1, 0, "Mouse", 16)
+    assert v.put(2, 0, "Mouse more", 16)
+    assert v.put(3, 1, "Drivers", 16)
+    for i in 4..70u64 { assert v.put(i, 3, "Mouse$i") }
+    assert v.put(70, 2, "Mouse and more")
+    assert v.put(71, 1, "Mouse")
+    for (text, count) in [("mouse", 3u64), ("mouse more", 2)] {
+        let q = Query { field: .All, parts: [Query.names(text) ?? { assert false; return }, elsewhere(["c:\\mouse\\"])] }
+        let req = Request { query: q, scope: "", limit: 8 }
+        let .Some(sent) = Request.decode(encode_request(req) ?? std.bytes.Bytes.new()) else { assert false; return }
+        let hits = v.find(sent.query, 8, "", win.Words.new()) { _, _ => .Some(Info {}) }
+        assert hits.len() == count && hits[hits.len() - 1].path == "C:\\Mouse more\\Mouse and more"
+    }
+}
+
+test "several matching folders select their own children or all descendants" {
+    let v = Volume.new("C:", 0)
+    assert v.put(1, 0, "Work", 16)
+    assert v.put(2, 0, "Old", 16)
+    assert v.put(3, 2, "Work", 16)
+    assert v.put(4, 3, "Notes", 16)
+    assert v.put(5, 1, "First.txt")
+    assert v.put(6, 4, "Second.txt")
+    let kinds = win.Words.new()
+    let q = Query { field: .Parent, op: 13, text: "wor" }
+    assert v.find(q, 9, "", kinds) { _, _ => .Some(Info {}) }.len() == 2
+    let scoped = v.find(q, 9, "C:\\Old", kinds) { _, _ => .Some(Info {}) }
+    assert scoped.len() == 1 && scoped[0].folder
+    q.field = .Folder
+    assert v.find(q, 9, "", kinds) { _, _ => .Some(Info {}) }.len() == 3
+    assert v.find(q, 9, "C:\\Old", kinds) { _, _ => .Some(Info {}) }.len() == 2
+}
+
+test "combine type and folder filters before checking the dates of the best names" {
+    let v = Volume.new("C:", 0)
+    assert v.put(1, 0, "Docs", 16)
+    assert v.put(2, 0, "Plan.txt")
+    assert v.put(3, 1, "Plan.md")
+    assert v.put(4, 1, "Old plan.txt")
+    assert v.put(5, 1, "Plan-4.txt")
+    assert v.put(6, 1, "Plan-3.txt")
+    assert v.put(7, 1, "Plan.txt")
+    let q = Query.names("plan *.txt") ?? { assert false; return }
+    q.parts.push(Query { field: .Folder, op: CONTAINS, text: "docs" })
+    q.parts.push(Query { field: .Modified, op: 6, value: 10 })
+    q.parts.push(Query { field: .Modified, op: 3, value: 20 })
+    let checked: Vec<u64> = []
+    let hits = v.find(q, 1, "", win.Words.new()) { _, id =>
+        checked.push(id)
+        .Some(Info { modified: if id == 7 { 20u64 } else if id == 5 { 9u64 } else { 10u64 } })
+    }
+    assert checked == [7u64, 5, 6]
+    assert hits.len() == 1 && hits[0].path.ends_with("Plan-3.txt")
+}
+
+test "size and day bounds include the edge buckets, saturated values and unknowns" {
+    let day: u64 = 133_500_096_000_000_000
+    let values = [0u64, 1, 2, 254, 255, 256, 257, 258, 511, 512, 2047, 2048, 2049, 20480, day - 1, day, day + 1, std.u64.MAX]
+    let hints = Vec.filled(64, 0u32)
+    for i in 0..values.len() { hints[i] = hint(values[i], values[i], 0x4022).data }
+    for field in [Field.Size, Field.Modified] {
+        for limit in values {
+            for op in 1..7u8 {
+                let b = band(Query { field, op, value: limit })
+                let mask = possible(b, hints, 0)
+                assert mask >> values.len() == std.u64.MAX >> values.len()
+                for i in 0..values.len() {
+                    if comparison(op, values[i], limit) { assert mask & (1u64 << i) != 0 }
+                }
+            }
+        }
+    }
+}
+
+test "midnight inside a UTC day only opens files from the overlapping groups" {
+    let v = Volume.new("C:", 0)
+    let midnight = 133_500_096_000_000_000u64 + 92 * 9_000_000_000
+    let today = Query { field: .Modified, op: 6, value: midnight }
+    let yesterday = Query { field: .Modified, op: 3, value: midnight }
+    for i in 1..129u64 {
+        let when = if i <= 64 { midnight - 1 } else { midnight }
+        assert record(mut v, i, 0, "Item$i", 0, false, hint(0, when))
+    }
+    let fresh = v.compact()
+    assert copy_names(v, mut fresh, 0, v.frozen)
+    let kinds = win.Words.new()
+    let hits = fresh.find(today, 64, "", kinds) { _, id => assert id > 64; .Some(Info { modified: midnight }) }
+    assert hits.len() == 64
+    let earlier = Query { field: .All, parts: [Query { field: .Name, text: "item", op: CONTAINS }, yesterday] }
+    let before = fresh.find(earlier, 64, "", kinds) { _, id => assert id <= 64; .Some(Info { modified: midnight - 1 }) }
+    assert before.len() == 64
+    assert record(mut fresh, 3, 0, "Item3", 0, false, hint(0, midnight))
+    assert !outside(band(today), fresh.file_hint(2))
+    assert !outside(band(earlier), fresh.file_hint(3))
+}
+
+test "attribute hints distinguish false from unknown and still require an open file" {
+    let v = Volume.new("C:", 0)
+    for (id, flags) in [(1u64, 128u32), (2, 2), (3, 32), (4, 34), (5, 0x4000), (6, 0x4022)] {
+        assert record(mut v, id, 0, "Item$id", flags, false, hint(0, 0, flags))
+    }
+    v.invalidate(1)
+    let hidden = Query { field: .Flag, op: 1, value: 2 }
+    let plain = Query { field: .Flag, op: 2, value: 0x4000 }
+    let exact = Query { field: .Attributes, op: 1, value: 34 }
+    assert possible(band(hidden), v.hints, 0) & 63 == 0b101011
+    assert possible(band(plain), v.hints, 0) & 63 == 0b001111
+    assert possible(band(exact), v.hints, 0) & 63 == 0b001001
+    let combined = Query { field: .All, parts: [plain, hidden, Query { field: .Size, op: 1, value: 0 }] }
+    assert possible(band(combined), v.hints, 0) & 63 == 0b001011
+    let directory = Query { field: .Attributes, op: 1, value: 16 }
+    assert v.find(directory, 4, "", win.Words.new()) { _, _ => assert false; .None }.is_empty()
+    let named = Query { field: .All, parts: [Query.names("item") ?? { assert false; return }, exact.clone()] }
+    for q in [exact, named] {
+        let checked: Vec<u64> = []
+        let hits = v.find(q, 4, "", win.Words.new()) { _, id =>
+            checked.push(id)
+            if id == 4 { .None } else { .Some(Info { attributes: 34 }) }
+        }
+        assert checked == [1u64, 4] && hits.len() == 1 && hits[0].path.ends_with("Item1")
+    }
+}
+
+test "packed sizes skip impossible files but never replace a live check" {
+    let v = Volume.new("C:", 0)
+    for id in 1..140u64 { assert record(mut v, id, 0, "Item$id", 0, false, hint(0, 0)) }
+    assert record(mut v, 70, 0, "Item70", 0, false, hint(2048, 0))
+    assert record(mut v, 79, 0, "Item79", 0, false, hint(4096, 0))
+    v.invalidate(139)
+    let size = Query { field: .Size, op: 4, value: 2048 }
+    let named = Query { field: .All, parts: [size.clone(), Query.names("item") ?? { assert false; return }] }
+    for query in [size, named] {
+        let checked: Vec<u64> = []
+        let hits = v.find(query, 4, "", win.Words.new()) { _, id =>
+            checked.push(id)
+            if id == 79 { .None } else { .Some(Info { size: if id == 70 { 2048u64 } else { 2050u64 } }) }
+        }
+        assert checked == [70u64, 79, 139]
+        assert hits.len() == 1 && hits[0].path.ends_with("Item139")
+    }
+}
+
+test "path terms can be split across ancestors and names in a block of siblings" {
+    let v = Volume.new("S:", 5)
+    assert v.put(6, 5, "Draft", 16)
+    assert v.put(7, 5, "März", 16)
+    for i in 8..180u64 { assert v.put(i, 6, "Notes$i") }
+    assert v.put(105, 7, "Notes105")
+    let kinds = win.Words.new()
+    let parent = Query { field: .Path, op: 13, text: "märz" }
+    let leaf = Query { field: .Path, op: CONTAINS, text: "notes105" }
+    let part = Query { field: .All, parts: [move parent, move leaf] }
+    let phrase = Query { field: .Path, op: CONTAINS, text: "ärz\\not" }
+    let glob = Query { field: .Path, op: GLOB, text: "*ärz?notes105" }
+    let or = Query { field: .Any, parts: [part.clone(), Query { field: .Path, op: 8, text: "105" }] }
+    for q in [part, phrase, glob, or] {
+        let hits = v.find(q, 4, "", kinds) { _, _ => .Some(Info {}) }
+        assert hits.len() == 1 && hits[0].path == "S:\\März\\Notes105"
+    }
+}
+
+test "path words have no name score, including after a long folder name" {
+    let v = Volume.new("D:", 0)
+    let segment = ""
+    for _ in 0..200 { segment.push("a") }
+    for i in 1..7u64 { assert v.put(i, i - 1, segment, 16) }
+    assert v.put(7, 6, "Final draft.txt")
+    assert v.put(8, 6, "Finalized.pdf")
+    let prefix = Query { field: .Path, op: 13, text: "fin" }
+    let word = Query { field: .Path, op: 12, text: "final" }
+    let q = Query { field: .All, parts: [move prefix, Query { field: .Not, parts: [move word] }, Query { field: .Size, op: 1 }] }
+    let hits = v.find(q, 4, "", win.Words.new()) { _, id => assert id == 8; .Some(Info {}) }
+    assert hits.len() == 1 && hits[0].score == 0 && hits[0].path.ends_with("\\Finalized.pdf")
+}
+
+test "repeated pairs keep every substring of a run searchable" {
+    let v = Volume.new("C:", 0)
+    assert v.put(1, 0, "AaaAA-99999")
+    assert v.put(2, 0, "A-99")
+    for term in ["aA", "Aaa", "AAaa", "a-999", "99", "99999"] {
+        let hits = v.search(term, 2)
+        assert hits.len() == (if term == "99" { 2u64 } else { 1u64 })
+    }
+}
+
+test "a word far into a long text stays before a part of one" {
+    let q = Query.names("cursor") ?? { assert false; return }
+    assert (q.name_score("${"mouse ".repeat(400)}cursor") ?? 0) < (q.name_score("megacursor") ?? 0)
+}

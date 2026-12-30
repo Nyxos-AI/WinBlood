@@ -1,0 +1,84 @@
+namespace index
+
+test "plain text keeps UTF-8 characters and UTF-16 pairs across reads" {
+    provide { std.Unsafe } { provide { win.Sys, win.Ordinals, std.sys.Host, Shell, Disk } {
+        let dir = std.r#test.TempDir.with_prefix("decode")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("read.txt")?
+        let f = Filters { library: 0, load: 0 }
+        for n in 1u64..4 {
+            let text = "${"x".repeat(65536 - 3 - n)}🍊é"
+            std.sys.write_text(path, "\u{FEFF}$text")?
+            let doc = f.read(path, .Plain, { _ => false }) ?? { assert false; return }
+            assert doc.body == text
+        }
+        for big in [false, true] {
+            let text = "${"x".repeat(32766)}🍊é"
+            let bytes: Vec<u8> = []
+            for u in std.utf16.utf8_to_utf16("\u{FEFF}$text") {
+                if big { bytes.push_u16_be(u) } else { bytes.push_u16_le(u) }
+            }
+            assert win.write_bytes(path, bytes)
+            let doc = f.read(path, .Plain, { _ => false }) ?? { assert false; return }
+            assert doc.body == text
+        }
+        std.sys.write_text(path, "binary\0data")?
+        let doc = f.read(path, .Plain, { _ => false }) ?? { assert false; return }
+        assert doc.body == ""
+    } }
+}
+
+test "Office preserves spaces across runs and ignores non-text elements" {
+    provide { std.Unsafe } { provide { win.Sys, win.Ordinals, std.sys.Host, Shell } {
+        let dir = std.r#test.TempDir.with_prefix("office")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("part.xml")?
+        let prefix = "x".repeat(4095)
+        let doc = Document { title: "Existing" }
+        let nodes = 0u32
+        for (core, xml) in [
+            (false, "<p><t>New</t><t> </t><t>York</t><br/><t>${prefix}🍊</t><ignored>Hidden</ignored></p>")
+            (true, "<properties><creator>Harper</creator><title>Other</title></properties>")
+        ] {
+            std.sys.write_text(path, xml)?
+            let stream = win.Object { at: 0 }
+            assert win.Sys.stream(win.wide(path), 64, 0, 0, 0, mut stream.at) == 0
+            defer stream.release()
+            assert doc.xml_part(stream, core, mut nodes, { _ => false })
+        }
+        assert doc.body.trim() == "New York ${prefix}🍊"
+        assert doc.author == "Harper" && doc.title == "Existing"
+    } }
+}
+
+test "the Windows PDF stream filter returns body and summary properties" {
+    provide { std.Unsafe } { provide { win.Sys, win.Ordinals, std.sys.Host, Shell } {
+        let com = win.Apartment.new()
+        defer com.close()
+        let filter = win.Object.new(PDF_FILTER, FILTER) ?? { return }
+        filter.release()
+        let dir = std.r#test.TempDir.with_prefix("pdf")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("page.pdf")?
+        let content = "BT /F1 14 Tf 50 600 Td (Nebula) Tj ET"
+        let objects = [
+            "<< /Type /Catalog /Pages 2 0 R >>"
+            "<< /Type /Pages /Kids [3 0 R] /Count 1 >>"
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 4 0 R >> >> /Contents 5 0 R >>"
+            "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>"
+            "<< /Length ${content.len()} >>\nstream\n$content\nendstream"
+            "<< /Title (Windmill) /Author (Harper) >>"
+        ]
+        let pdf = "%PDF-1.4\n"
+        let xref = "xref\n0 7\n0000000000 65535 f \n"
+        for i in 0..objects.len() {
+            let at = "0000000000${pdf.len()}"
+            xref.push("${at[at.len() - 10..]} 00000 n \n")
+            pdf.push("${i + 1} 0 obj\n${objects[i]}\nendobj\n")
+        }
+        std.sys.write_text(path, "$pdf${xref}trailer\n<< /Size 7 /Root 1 0 R /Info 6 0 R >>\nstartxref\n${pdf.len()}\n%%EOF\n")?
+        let doc = Document {}
+        assert Filters { library: 0, load: 0 }.contents(path, mut doc, { _ => false })
+        assert doc.body.contains("Nebula") && doc.title == "Windmill" && doc.author == "Harper"
+    } }
+}

@@ -1,0 +1,130 @@
+/// Keep Windows' choice of locations and exclusions when its catalog is
+/// available. Default roots refer to the current user, never all profiles.
+namespace index
+
+@derive(Eq)
+pub struct Locations { folders: Vec<str> = [], excluded: Vec<str> = [], extensions: Vec<str> = [] }
+
+priv fn folder_path(value: str) -> str {
+    let path = value.replace("/", "\\")
+    if path.ends_with("\\") { path = path[0..path.len() - 1].clone() }
+    move path
+}
+
+priv fn location(url: str) -> Option<str> needs { win.Sys } {
+    if !url.lower().starts_with("file:") { return .None }
+    let at = 5u64
+    while at < url.len() && url.byte(at) == '/' { at += 1 }
+    if at == 7 || at > 8 { return .None }
+    let path = win.expanded(url[at..url.len()].clone())
+    if at == 8 && path.contains("%") {
+        let decoded = ""
+        if (try std.url.decode_segment(path, mut decoded)).is_ok() { path = move decoded }
+    }
+    if path.len() < 3 || path.byte(1) != ':' || !(path.byte(2) is '\\' | '/') { return .None }
+    .Some(folder_path(path))
+}
+
+priv fn Locations.rules(mut places: Locations, crawl: win.Object) needs { Shell, win.Sys, win.Ordinals } {
+    let rules = win.Object { at: 0 }
+    if crawl.get(10, mut rules.at) < 0 { return }
+    defer rules.release()
+    let n = 0u32
+    let rule = win.Object { at: 0 }
+    while Shell.next(rules.method(3), rules.at, 1, mut rule.at, mut n) == 0 && n == 1 {
+        defer rule.release()
+        let url = 0u64
+        if rule.get(3, mut url) < 0 { continue }
+        defer win.Sys.task_free(url)
+        let path = location(win.text_at(url)) ?? { continue }
+        let included = 0u32
+        if Shell.number(rule.method(4), rule.at, mut included) != 0 { continue }
+        if included == 0 {
+            places.excluded.push(move path)
+        } else {
+            let default = 1u32
+            if Shell.number(rule.method(5), rule.at, mut default) == 0 && default == 0 { places.folders.push(move path) }
+        }
+    }
+}
+
+priv fn Locations.exclusions(mut places: Locations, catalog: win.Object) needs { Shell, win.Sys, win.Ordinals } {
+    let iter = win.Object { at: 0 }
+    if catalog.get(24, mut iter.at) != 0 { return }
+    defer iter.release()
+    let n = 0u32
+    let text = 0u64
+    while Shell.next(iter.method(3), iter.at, 1, mut text, mut n) == 0 && n == 1 {
+        defer win.Sys.task_free(text)
+        places.extensions.push(win.text_at(text))
+    }
+}
+
+/// Prefer the user's redirected folders. Never follow a network redirection.
+pub fn Locations.user() -> Locations needs { Shell, Disk, Ipc, win.Sys, win.Ordinals } {
+    let places = Locations {}
+    for id in [
+        [0x46AF238FFDD39AD0u64, 0xC7690348856CB4AD], [0x424CDB2CB4BFCC3A, 0x41C6879AE97F29B0],
+        [0x4565123F374DE290, 0x7B465E92C4396491], [0x46764E1E33E28130, 0xBBC33B5C39985A83],
+        [0x48D36D194BD8D571, 0x430E0820224297BE], [0x455B99B518989B1D, 0xFCDDE4747CAB1C84]
+    ] { places.folders.push(win.known_folder(id)) }
+    let crawl = win.Object { at: 0 }
+    if system_catalog() is .Some(catalog) {
+        defer catalog.release()
+        places.exclusions(catalog)
+        if catalog.get(28, mut crawl.at) == 0 { places.rules(crawl) }
+    }
+    defer { if crawl.at != 0 { crawl.release() } }
+    places.select(crawl)
+    move places
+}
+
+fn Locations.select(mut places: Locations, crawl: win.Object = win.Object { at: 0 }) needs { Shell, Disk, win.Sys, win.Ordinals } {
+    for ext in mut places.extensions {
+        ext = if ext.starts_with(".") { ext.lower() } else { ".$ext".lower() }
+    }
+    for rule in mut places.excluded {
+        rule = folder_path(rule).lower()
+        if !rule.ends_with("\\*") && (rule.contains("*") || rule.contains("?")) { rule.push("\\*") }
+    }
+    // A parent must come before its descendants, even with mixed drive casing.
+    let candidates = std.mem.replace(mut places.folders, [])
+    for path in mut candidates { path = folder_path(path) }
+    candidates.sort_by({ a, b => if a.len() == b.len() { a.cmp(b) } else { a.len().cmp(b.len()) } })
+    for path in move candidates {
+        if !absolute("$path\\") || !local_drive(path[0..2].upper()) || places.skips(path) { continue }
+        let key = "$path\\".lower()
+        if places.folders.any({ other => key.starts_with("$other\\".lower()) }) { continue }
+        if crawl.at != 0 {
+            let yes = 0u32
+            if Shell.includes(crawl.method(13), crawl.at, win.wide("file:///$path\\"), mut yes) != 0 || yes == 0 { continue }
+        }
+        if path.len() > 2 && !local_folder(path) { continue }
+        places.folders.push(move path)
+    }
+    let rules = std.mem.replace(mut places.excluded, [])
+    for rule in move rules {
+        if rule.ends_with("\\*") || places.folders.any({ root => rule.starts_with("$root\\".lower()) }) {
+            places.excluded.push(move rule)
+        }
+    }
+    places.extensions.sort()
+    places.excluded.sort()
+}
+
+fn local_folder(path: str, selected: u64 = std.u64.MAX) -> bool needs { Disk, win.Sys } {
+    let info = checked_info(path, selected) ?? { return false }
+    info.folder && searchable(info.attributes)
+}
+
+fn Locations.skips(places: Locations, path: str) -> bool {
+    if places.excluded.is_empty() { return false }
+    let key = "$path\\".lower()
+    for rule in places.excluded { if excluded(key, rule) { return true } }
+    false
+}
+
+priv fn excluded(key: str, rule: str) -> bool {
+    if rule.ends_with("\\*") { return wildcard(key, rule) }
+    key.len() > rule.len() && key.starts_with(rule) && key.byte(rule.len()) == '\\'
+}

@@ -1,0 +1,184 @@
+/// AQS is resolved on the calling thread. Only file predicates can go to the
+/// service. The user's own database handles word and property restrictions.
+namespace index
+
+fn column(key: str) -> Option<str> {
+    .Some(match key {
+        "" | "*" => ""
+        "System.Search.Contents" => "body"
+        "System.Title" => "title"
+        "System.Author" => "author"
+        "System.Keywords" => "tags"
+        "System.Subject" => "subject"
+        "System.Comment" => "comment"
+        "System.Music.Artist" => "artist"
+        "System.Music.AlbumTitle" => "album"
+        "System.Photo.CameraManufacturer" => "make"
+        "System.Photo.CameraModel" => "model"
+        _ => return .None
+    })
+}
+
+// Quote even single words. User text must never supply an FTS operator.
+fn word_query(column: str, op: u32, text: str) -> Option<Query> {
+    if text.is_empty() || !(op is 9 | 12 | 13) { return .None }
+    let field = if column.is_empty() { "" } else { "$column:" }
+    let literal = text.replace("\"", "\"\"")
+    let star = if op == 12 { "" } else { "*" }
+    .Some(Query { field: .Text, text: "$field\"$literal\"$star" })
+}
+
+fn Query.words(mut q: Query) {
+    if q.field == .Name && q.op != GLOB {
+        if word_query("", q.op.to_u32(), q.text) is .Some(term) { q = move term }
+    }
+    for part in mut q.parts { part.words() }
+}
+
+priv struct Expression { words: str = "", sections: str = "" }
+pub struct WordQuery { priv predicate: Expression, priv terms: Vec<str>, priv filter: Query }
+
+priv fn has_field(q: Query, field: Field) -> bool {
+    if q.field == field { return true }
+    for part in q.parts { if has_field(part, field) { return true } }
+    false
+}
+
+// Split only conjunctions. An OR between a file condition and a full-text
+// condition cannot be narrowed to the latter without losing results.
+priv fn separate(q: Query, mut filters: Vec<Query>, mut terms: Vec<str>) -> Option<Expression> {
+    if q.field == .Text {
+        terms.push(q.text.clone())
+        return .Some(Expression { words: q.text.clone(), sections: "max(term=${terms.len()})" })
+    }
+    if !has_field(q, .Text) { filters.push(q.clone()); return .Some(Expression {}) }
+    if q.field != .All && q.field != .Any { return .None }
+    let yes: Vec<Expression> = []
+    let no: Vec<Expression> = []
+    let before = filters.len()
+    for part in q.parts {
+        let negative = part.field == .Not && has_field(part, .Text)
+        let n = filters.len()
+        let term = if negative { separate(part.parts[0], mut filters, mut terms)? } else { separate(part, mut filters, mut terms)? }
+        if negative {
+            if filters.len() != n || q.field != .All { return .None }
+            no.push(move term)
+        } else if term.words != "" { yes.push(move term) }
+    }
+    if yes.is_empty() || q.field == .Any && before != filters.len() { return .None }
+    let op = if q.field == .Any { " OR " } else { " AND " }
+    let words = std.text.join([t.words.clone() for t in yes], op)
+    let sections = std.text.join([t.sections.clone() for t in yes], op)
+    if !no.is_empty() {
+        words.push(" NOT (${std.text.join([t.words.clone() for t in no], " OR ")})")
+        sections.push(" AND NOT (${std.text.join([t.sections.clone() for t in no], " OR ")})")
+    }
+    .Some(Expression { words: "($words)", sections: "($sections)" })
+}
+
+pub fn Parser.words(mut p: Parser, text: str, filter: str = "", without: [str] = []) -> Option<WordQuery> needs { Shell, win.Sys, win.Ordinals } {
+    let q = p.expression(text, .Documents)?
+    if !filter.is_empty() { q = Query { field: .All, parts: [move q, p.expression(filter, .Documents)?] } }
+    let filters: Vec<Query> = []
+    let terms: Vec<str> = []
+    let predicate = separate(q, mut filters, mut terms)?
+    if predicate.words == "" && !has_field(q, .Taken) { return .None }
+    if without.len != 0 { filters.push(elsewhere(without)) }
+    .Some(WordQuery { predicate, terms, filter: Query { field: .All, parts: filters } })
+}
+
+priv const WEIGHTS: str = " AND rank MATCH 'bm25(8,6,4,4,3,2,4,4,2,2,1)'"
+
+// Keep the direct FTS path for a normal index. When a file spans several
+// sections, MATCH finds each phrase and HAVING combines them per file. An
+// excluded word in the last section must reject a match in the first.
+priv fn WordQuery.matches(q: WordQuery, ranked: bool) -> str {
+    let rank = if ranked { ",rank" } else { "" }
+    let weight = if ranked { WEIGHTS } else { "" }
+    let sql = "SELECT rowid AS id$rank FROM words WHERE words MATCH ?1 AND rowid>0$weight
+        UNION ALL SELECT file"
+    if ranked { sql.push(",min(rank)") }
+    sql.push(" FROM (")
+    for i in 0..q.terms.len() {
+        if i != 0 { sql.push(" UNION ALL ") }
+        sql.push("SELECT file,${i + 1} AS term$rank FROM words JOIN parts ON parts.id=-words.rowid
+            WHERE words MATCH ?${i + 4} AND words.rowid<0$weight")
+    }
+    sql.push(") GROUP BY file HAVING ${q.predicate.sections}")
+    move sql
+}
+
+priv fn WordQuery.rows(q: WordQuery, d: Documents, folder: str, ranked: bool) -> Option<Statement> needs { Sql } {
+    let sql = "SELECT path,modified,created,bytes,taken FROM files"
+    let split = false
+    if !q.terms.is_empty() {
+        let check = d.prepare("SELECT 1 FROM parts LIMIT 1")?
+        defer check.close()
+        let rc = check.step()
+        if rc != ROW && rc != DONE { return .None }
+        split = rc == ROW
+        if split { sql.push(" JOIN (${q.matches(ranked)}) m ON m.id=files.id") }
+        else {
+            sql.push(" JOIN words ON words.rowid=files.id WHERE words MATCH ?1")
+            if ranked { sql.push(WEIGHTS) }
+        }
+    } else { sql.push(" WHERE taken<>0") }
+    if folder != "" { sql.push(" AND key>=?2 AND key<?3") }
+    if !q.terms.is_empty() && ranked { sql.push(" ORDER BY rank") }
+    let s = d.prepare(sql)?
+    if !q.terms.is_empty() && !s.text(1, q.predicate.words) || folder != "" && (!s.text(2, folder) || !s.text(3, "${folder[0..folder.len() - 1]}]")) {
+        s.close()
+        return .None
+    }
+    if split {
+        for i in 0..q.terms.len() { if !s.text((i + 4).to_i32(), q.terms[i]) { s.close(); return .None } }
+    }
+    .Some(move s)
+}
+
+priv fn document_hit(row: Statement, filter: Query, kinds: win.Words, folder: str, deep: bool, order: u32) -> Option<Hit> needs { Sql, Disk, win.Sys } {
+    let path = win.text_at(Sql.string(row.at, 0))
+    let key = path.lower()
+    if !key.starts_with(folder) || !deep && key[folder.len()..key.len()].contains("\\") { return .None }
+    let info = checked_info(path)?
+    if !searchable(info.attributes) || info.folder || info.modified != row.get(1) ||
+        info.created != row.get(2) || info.size != row.get(3) { return .None }
+    let name = win.file_name(path)
+    if cost(filter, name, false, kinds, path, .Some(info), row.get(4)) >= PENDING { return .None }
+    .Some(Hit { path, folder: false, info, score: 0xFF00_0000 + std.num.min(order, 0xFF_FFFFu32) })
+}
+
+/// Return all current matches, or just the most relevant ones if limit is
+/// positive. A reader never creates a database on a machine without a writer.
+pub fn WordQuery.scan(q: WordQuery, database: str, scope: str, deep: bool, limit: u64,
+    receive: (move Vec<Hit>) -> bool) -> bool needs { Sql, Disk, win.Sys } {
+    let folder = (folder_scope(scope) ?? { return false }).lower()
+    let d = Documents.open(database, false) ?? { return false }
+    defer d.close()
+    // Keep scope and hits in one snapshot. A new walk can withdraw a root
+    // or an exclusion while a client is finishing its name search.
+    if !d.run("BEGIN") || !d.covered(folder) { return false }
+    let row = q.rows(d, folder, limit != 0) ?? { return false }
+    defer row.close()
+    let kinds = if has_field(q.filter, .Kind) { file_kinds() } else { win.Words.new() }
+    let hits: Vec<Hit> = []
+    let count = 0u64
+    let scanned = 0u64
+    loop {
+        let rc = row.step()
+        if rc == DONE { break }
+        if rc != ROW { return false }
+        if document_hit(row, q.filter, kinds, folder, deep, count.to_u32()) is .Some(hit) {
+            hits.push(move hit)
+            count += 1
+            if count == limit { break }
+        }
+        scanned += 1
+        if scanned % LIMIT == 0 {
+            if !receive(move hits) { return true }
+            hits = []
+        }
+    }
+    if !hits.is_empty() { let _ = receive(move hits) }
+    true
+}

@@ -1,0 +1,142 @@
+/// Changes on a drive without a journal. Resolve each component from the
+/// volume root and never follow a directory reparse point as the service.
+namespace index
+
+// Names, attributes, size and last write. Never watch access times on a
+// drive we read ourselves.
+priv const WATCH: u32 = 31
+
+struct Changes { file: AsyncFile, buf: Vec<u16>, filter: u32, active: bool = false }
+
+fn Changes.open(root: str, documents: bool = false) -> Option<Changes> needs { Disk, Ipc, win.Sys } {
+    let h = win.Sys.open_file(win.wide("\\\\?\\$root\\"), 1, 7, 0, 3, 0x42200000, 0)
+    // Document stamps include creation time. A permission change may grant
+    // or revoke the user's access without changing the last write time.
+    let filter = if documents { WATCH | 0x140 } else { WATCH }
+    let w = Changes { file: AsyncFile.attach(h)?, buf: Vec.filled(32768, 0u16), filter }
+    if !w.listen() { w.close(); return .None }
+    .Some(move w)
+}
+
+priv fn Changes.listen(mut w: Changes) -> bool needs { Disk, win.Sys } {
+    let op = w.file.begin()
+    w.active = Disk.changes(w.file.handle, mut w.buf, 65536, 1, w.filter, 0, op, 0) != 0
+    w.active
+}
+
+fn Changes.close(move w: Changes) needs { Ipc, win.Sys } {
+    defer win.keep(w.buf)
+    if w.active { w.file.cancel() }
+    w.file.close()
+}
+
+// The kernel queues changes between calls. A zero-byte completion means
+// the queue overflowed. Reconcile the whole tree in that case.
+fn Changes.read(mut w: Changes, mut v: Volume, mut work: Work) -> Progress needs { Disk, Ipc, win.Sys } {
+    let bytes = w.file.finish(0) ?? 0
+    let current = !(work is .Tree) && bytes != 0 && bytes <= 65536 && bytes % 2 == 0 &&
+        update(mut v, mut work, w.buf[0..bytes.to_u64() / 2]) && !v.sparse()
+    if !w.listen() { return .Failed }
+    if current { .Done } else { .More }
+}
+
+priv fn notice(buf: [u16]) -> Option<(u64, u32, str)> {
+    if buf.len < 7 { return .None }
+    let next = dword(buf, 0).to_u64()
+    let action = dword(buf, 2)
+    let bytes = dword(buf, 4).to_u64()
+    if action < 1 || action > 5 || bytes == 0 || bytes % 2 != 0 || bytes + 12 > buf.len * 2 { return .None }
+    if next != 0 && (next % 4 != 0 || next < 12 + bytes || next >= buf.len * 2) { return .None }
+    let name = std.sys.utf16_slice_to_utf8(buf[6..6 + bytes / 2]) ?? { return .None }
+    .Some((if next == 0 { buf.len } else { next / 2 }, action, name))
+}
+
+// For the per-user index it suffices to revisit the final state of each
+// changed path. Re-arm before opening any document or invoking a filter.
+fn Changes.paths(mut w: Changes) -> Option<win.Names> needs { Disk, Ipc, win.Sys } {
+    let paths = win.Names.new()
+    // Saving through a temporary file usually spans several completions.
+    let until = win.now() + 150
+    loop {
+        let bytes = w.file.finish(0) ?? 0
+        w.active = false
+        if bytes == 0 || bytes > 65536 || bytes % 2 != 0 { return .None }
+        let size = bytes.to_u64() / 2
+        let at = 0u64
+        while at < size {
+            let (step, _, path) = notice(w.buf[at..size])?
+            at += step
+            paths.insert(move path)
+        }
+        if !w.listen() { return .None }
+        if win.now() >= until || paths.len() >= 4096 || win.Sys.wait(w.file.event, 15) != 0 { break }
+    }
+    .Some(move paths)
+}
+
+priv fn update(mut v: Volume, mut work: Work, buf: [u16]) -> bool needs { Disk, win.Sys } {
+    let prune = v.files.len()
+    let at: u64 = 0
+    let count: u64 = 0
+    while at < buf.len {
+        let .Some((step, action, path)) = notice(buf[at..buf.len]) else { return false }
+        at += step
+        count += 1
+        if count > 128 { return false }
+        let dirs = path.split("\\")
+        let name = dirs.pop() ?? { return false }
+        if !component(name) { return false }
+        let parent: u64 = 0
+        for part in dirs {
+            if !component(part) { return false }
+            let slot = v.child(parent, part)
+            if slot == 0 || v.files[slot - 1].format != DIRECTORY { return false }
+            parent = slot
+        }
+        let slot = v.child(parent, name)
+        v.invalidate(parent)
+        v.invalidate(slot)
+        if action == 2 || action == 4 {
+            if slot == 0 { continue }
+            if v.files[slot - 1].format == DIRECTORY { prune = std.num.min(prune, slot) }
+            v.remove(slot)
+        } else if slot == 0 || v.files[slot - 1].format <= REPARSE_DIR {
+            if !refresh_entry(mut v, mut work, dirs, parent, name, slot) { return false }
+        }
+    }
+    v.prune(prune)
+    true
+}
+
+// Read the directory entry, even if a writer has the new file open exclusively.
+priv fn refresh_entry(mut v: Volume, mut work: Work, dirs: [str], parent: u64, name: str, slot: u64) -> bool needs { Disk, win.Sys } {
+    let .Some(h) = open_root(v.root) else { return false }
+    defer { let _ = win.Sys.close_handle(h) }
+    for part in dirs {
+        let .Some((child, _)) = open_dir(h, part) else { return false }
+        let _ = win.Sys.close_handle(h)
+        h = child
+    }
+    let text = std.utf16.utf8_to_utf16(name)
+    defer win.keep(text)
+    let bytes = text.len() * 2
+    let filter: [u64; 2] = [bytes | bytes << 16, win.Sys.address(text, 0, 0)]
+    defer win.keep(filter)
+    let status: [u64; 2] = [0; 2]
+    let entry: [u16; 292] = [0; 292]
+    if Disk.directory(h, 0, 0, 0, mut status, mut entry, 584, 2, 1, Disk.address(filter, 0, 0), 1) != 0 { return false }
+    if status[1] < 68 + bytes || bytes > 510 || dword(entry, 30).to_u64() != bytes { return false }
+    for i in 0..text.len() { if entry[34 + i] != text[i] { return false } }
+    let attributes = plain(dword(entry, 28), dword(entry, 32))
+    if slot != 0 { return file_attributes(v.files[slot - 1]) == attributes & 0x410 }
+    let id = v.files.len() + 1
+    if !record(mut v, id, parent, name, attributes, false, entry_hint(entry, 0)) { return false }
+    if attributes & 0x410 != 16 { return true }
+    // A folder moved into the tree can already have children.
+    let .Some((child, _)) = open_dir(h, name) else { return false }
+    let w = if std.mem.replace(mut work, .Idle) is .Scan(scan) { move scan } else { Walk.new(false) }
+    w.dirs.push(Directory { handle: child, id, base: w.pending.len() })
+    let bounded = w.dirs.len() <= 128
+    work = .Scan(move w)
+    bounded
+}

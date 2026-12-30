@@ -1,0 +1,81 @@
+/// File reads, IFilter and XmlLite feed the same bounded text buffer. Keep
+/// complete words on both sides of a cut so MATCH sees phrases crossing it.
+namespace index
+
+priv const SECTION: u64 = 256 * 1024
+enum Fragment { Text(str), Restart, Poll }
+
+priv fn separator(text: str, i: u64) -> bool needs { win.Sys } {
+    if text.byte(i) < 128 { !std.text.is_ascii_alnum(text.byte(i)) }
+    else { !win.is_letter(text[i..text.len()]) }
+}
+
+// Queries fit in 4096 bytes. Count a run of separators as a single space,
+// including a paragraph break or a long stretch of blank lines.
+priv fn overlap(text: str) -> str needs { win.Sys } {
+    let words: Vec<(u64, u64)> = []
+    let at = text.len()
+    let size = 0u64
+    while at > 0 && size < 4096 {
+        while at > 0 {
+            let i = text.floor_char_boundary(at - 1)
+            if !separator(text, i) { break }
+            at = i
+        }
+        let end = at
+        while at > 0 {
+            let i = text.floor_char_boundary(at - 1)
+            if separator(text, i) { break }
+            at = i
+        }
+        if end == at || end - at > SECTION / 4 { break }
+        words.push((at, end))
+        size += end - at + 1
+    }
+    let tail = ""
+    while (try words.pop()).ok() is .Some((a, b)) {
+        tail.push(text[a..b])
+        tail.push(" ")
+    }
+    move tail
+}
+
+fn Document.append(mut d: Document, value: str, send: (Fragment) -> bool) -> bool needs { win.Sys } {
+    let start = 0u64
+    if d.skip_word {
+        while start < value.len() && !separator(value, start) { start += std.text.decode_char(value, start).len }
+        if start == value.len() { return send(.Poll) }
+        d.skip_word = false
+    }
+    d.body.push(value[start..value.len()])
+    if d.body.len() < SECTION { return true }
+    let end = d.body.len()
+    while end > SECTION / 2 {
+        let i = d.body.floor_char_boundary(end - 1)
+        if separator(d.body, i) { break }
+        end = i
+    }
+    d.split = true
+    if end <= SECTION / 2 {
+        // A single unbroken token can itself exceed the buffer. Do not
+        // turn arbitrary suffixes of it into new searchable words.
+        if !send(.Text(std.mem.replace(mut d.body, ""))) { return false }
+        d.skip_word = true
+        return true
+    }
+    if !send(.Text(d.body[0..end].clone())) { return false }
+    let tail = overlap(d.body[0..end])
+    tail.push(d.body[end..d.body.len()])
+    d.body = move tail
+    true
+}
+
+// A decoder can fail late. Discard its pending sections before letting
+// another reader try the same file.
+fn Document.restart(mut d: Document, send: (Fragment) -> bool) -> bool {
+    if d.split && !send(.Restart) { return false }
+    d.body = ""
+    d.skip_word = false
+    d.split = false
+    true
+}

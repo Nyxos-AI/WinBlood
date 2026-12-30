@@ -1,0 +1,374 @@
+namespace index
+
+// The operations are CONDITION_OPERATION values from StructuredQueryCondition.h.
+priv const CONTAINS: u8 = 9
+priv const GLOB: u8 = 11
+
+@derive(Copy, Eq)
+priv enum Field { All, Any, Not, Name, Extension, Kind, ItemType, Folder, Parent, Path, Leaf, Size, Modified, Created, Accessed, Attributes, Flag, Text, Taken }
+
+priv fn metadata(f: Field) -> bool { f is .Size | .Modified | .Created | .Accessed | .Attributes | .Flag }
+
+pub struct Query {
+    priv field: Field, priv op: u8 = 0, priv text: str = "", priv value: u64 = 0,
+    priv parts: Vec<Query> = []
+}
+
+/// Plain typing stays off the COM path. Keep a quoted phrase together even
+/// while the user is still typing its closing quote.
+pub fn Query.names(text: str) -> Option<Query> {
+    plain_query(text, .Substrings)
+}
+
+fn plain_query(text: str, mode: Terms) -> Option<Query> {
+    if text.len() > 4096 || std.bytes.find_byte(text, 0, text.len(), 0) != text.len() { return .None }
+    let parts: Vec<Query> = []
+    let nodes: u64 = 1
+    let i: u64 = 0
+    while i < text.len() {
+        let c = text.byte(i)
+        if std.text.is_ascii_space(c) { i += 1; continue }
+        let negative = c == '-' && i + 1 < text.len() && !std.text.is_ascii_space(text.byte(i + 1))
+        if negative { i += 1 }
+        let phrase = text.byte(i) == '"'
+        if phrase { i += 1 }
+        let at = i
+        while i < text.len() {
+            if text.byte(i) == '"' || (!phrase && std.text.is_ascii_space(text.byte(i))) { break }
+            i += 1
+        }
+        let value = text[at..i].lower()
+        if phrase && i < text.len() { i += 1 }
+        if value.is_empty() { continue }
+        let op = if !phrase && (value.contains("*") || value.contains("?")) { GLOB }
+            else if mode == .Substrings { CONTAINS } else if phrase { 12u8 } else { 13u8 }
+        // Explorer requires whole words for a quoted name. Only a content
+        // search requires those words to occur in that order, side by side.
+        let term = if phrase && mode == .Words && value.contains(" ") {
+            let words = [Query { field: .Name, op, text: word.clone() } for word in value.split(" ") if word != ""]
+            if words.is_empty() { continue }
+            nodes += words.len()
+            Query { field: .All, parts: words }
+        } else { Query { field: .Name, op, text: value } }
+        if negative { parts.push(Query { field: .Not, parts: [move term] }) } else { parts.push(move term) }
+        nodes += if negative { 2u64 } else { 1u64 }
+        if nodes > 64 { return .None }
+    }
+    if parts.is_empty() { return .None }
+    if parts.len() == 1 { return (try parts.pop()).ok() }
+    .Some(Query { field: .All, parts })
+}
+
+/// Rank a display name against the words and exclusions of [[Query.names]].
+pub fn Query.name_score(q: Query, name: str) -> Option<u32> {
+    let score = cost(q, name, false, win.Words.new(), "", .None)
+    if score >= PENDING { .None } else { .Some(score) }
+}
+
+/// Let the caller refine required name words with its own word breaker.
+/// Other conditions have already been checked when producing a hit.
+pub fn Query.check_words(q: Query, accept: (str, bool) -> bool) -> bool {
+    match q.field {
+        .All => q.parts.all({ p => p.check_words(accept) })
+        .Any => q.parts.any({ p => p.check_words(accept) })
+        .Name if q.op is 12 | 13 => accept(q.text, q.op == 12)
+        _ => true
+    }
+}
+
+// With no separator a literal term lies wholly in the parent or the leaf.
+priv fn in_path(q: Query, field: Field = .Path) -> bool {
+    q.field == field && (q.op == 9 || q.op == 12 || q.op == 13) && !q.text.contains("\\")
+}
+
+// What lies in none of these folders, nor anywhere below them.
+priv fn elsewhere(folders: [str]) -> Query {
+    let parts: Vec<Query> = []
+    for folder in folders {
+        parts.push(Query { field: .Folder, op: 1, text: folder[0..folder.len() - 1].clone() })
+        parts.push(Query { field: .Folder, op: 7, text: folder.clone() })
+    }
+    Query { field: .Not, parts: [Query { field: .Any, parts }] }
+}
+
+priv fn has_paths(q: Query) -> bool {
+    in_path(q) || q.parts.any({ part => has_paths(part) })
+}
+
+// A term matched in the directory is true for every child. Test the
+// others on just the last component, without giving them a name score.
+priv fn below(q: Query, parent: str) -> Query {
+    if in_path(q) {
+        if test_text(q, parent) == 0 { return Query { field: .All } }
+        return Query { field: .Leaf, op: q.op, text: q.text.clone() }
+    }
+    if q.parts.is_empty() { return q.clone() }
+    Query { field: q.field, parts: [below(p, parent) for p in q.parts] }
+}
+
+priv fn required(q: Query) -> u64 {
+    match q.field {
+        .All | .Any => {
+            let bits = if q.field == .All { 0u64 } else { std.u64.MAX }
+            for p in q.parts {
+                if q.field == .All { bits |= required(p) } else { bits &= required(p) }
+            }
+            bits
+        }
+        .Name | .Extension | .Leaf => {
+            if q.op >= 2 && q.op <= 6 || q.op == 10 { return 0 }
+            let bits: u64 = 0
+            let start: u64 = 0
+            for i in 0..q.text.len() + 1 {
+                if i < q.text.len() && q.text.byte(i) != '*' && q.text.byte(i) != '?' { continue }
+                if i > start {
+                    let (_, run) = pairs(q.text[start..i])
+                    bits |= run
+                }
+                start = i + 1
+            }
+            bits
+        }
+        _ => 0
+    }
+}
+
+/// In bytes and UTC FILETIME ticks, as reported by an open file handle.
+@derive(Copy, Eq, Ord)
+pub struct Info { folder: bool = false, attributes: u32 = 0, size: u64 = 0, modified: u64 = 0, created: u64 = 0, accessed: u64 = 0 }
+
+priv const PENDING: u32 = 0xFFFF_FFFE
+
+// Evaluate names before building paths, then check paths before opening files.
+// Keep an unresolved condition distinct from a miss, including under NOT.
+priv fn cost(q: Query, name: str, folder: bool, kinds: win.Words, path: str, info: Option<Info>, taken: u64 = 0) -> u32 {
+    match q.field {
+        .Text => PENDING
+        .Taken => if taken != 0 && comparison(q.op, taken, q.value) { 0 } else { MISS }
+        .All | .Any => {
+            let all = q.field == .All
+            let score = if all { 0u32 } else { MISS }
+            let pending = false
+            for part in q.parts {
+                let x = cost(part, name, folder, kinds, path, info, taken)
+                if x == PENDING { pending = true; continue }
+                if all {
+                    if x == MISS { return MISS }
+                    score += x
+                } else {
+                    if x == 0 { return 0 }
+                    score = std.num.min(score, x)
+                }
+            }
+            if pending { PENDING } else { score }
+        }
+        .Not => {
+            let x = cost(q.parts[0], name, folder, kinds, path, info, taken)
+            if x == PENDING { PENDING } else if x == MISS { 0 } else { MISS }
+        }
+        .Name | .Leaf => {
+            if q.op == CONTAINS || q.op == 13 && !boundary(q.text.byte(0)) {
+                let score = rank(name, q.text)
+                if q.field == .Name && q.op == CONTAINS { return score }
+                return if score < (if q.op == 13 { INNER } else { MISS }) { 0 } else { MISS }
+            }
+            if q.op == GLOB && std.text.is_ascii(name) { test_text(q, name) } else { test_text(q, name.lower()) }
+        }
+        .Extension | .Kind | .ItemType => {
+            let at = std.bytes.rfind_byte(name, '.') ?? name.len()
+            let ext = if folder || at == name.len() { "" } else { name[at + 1..name.len()].lower() }
+            if q.field == .Extension { return test_text(q, ext) }
+            // The shell can classify a ZIP as kind:folder. Its item type is still .zip.
+            if q.field == .ItemType { return test_text(q, if folder { "directory" } else { ".$ext" }) }
+            if folder { return test_text(q, "folder") }
+            let labels = kinds.get(ext) ?? "unknown"
+            if !labels.contains(";") { return test_text(q, labels) }
+            let negative = q.op == 2 || q.op == 10
+            for label in labels.split(";") {
+                let score = test_text(q, label)
+                if (score == MISS) == negative { return score }
+            }
+            if negative { 0 } else { MISS }
+        }
+        .Path | .Folder | .Parent => {
+            if path.is_empty() { return PENDING }
+            let n = if q.field == .Path { path.len() } else { path.len() - name.len() - 1 }
+            // Both parent properties include the slash on a drive root.
+            if n == 2 && path.byte(1) == ':' { return test_text(q, path[0..3].lower()) }
+            if q.field == .Parent && std.bytes.rfind_byte(path[0..n], '\\') is .Some(i) {
+                return test_text(q, path[i + 1..n].lower())
+            }
+            test_text(q, path[0..n].lower())
+        }
+        .Size | .Modified | .Created | .Accessed | .Attributes | .Flag => {
+            if q.field == .Size && folder { return MISS }
+            if q.field == .Attributes && q.op == 1 && folder != (q.value & 16 != 0) { return MISS }
+            let .Some(details) = info else { return PENDING }
+            if q.field == .Flag {
+                let set = details.attributes.to_u64() & q.value != 0
+                return if set == (q.op == 1) { 0 } else { MISS }
+            }
+            let value = match q.field {
+                .Attributes => details.attributes.to_u64(), .Size => details.size,
+                .Created => details.created, .Accessed => details.accessed, _ => details.modified
+            }
+            if comparison(q.op, value, q.value) { 0 } else { MISS }
+        }
+    }
+}
+
+priv fn comparison<T: Ord + Eq>(op: u8, value: T, expected: T) -> bool {
+    match op {
+        1 => value == expected, 2 => value != expected, 3 => value < expected,
+        4 => value > expected, 5 => value <= expected, 6 => value >= expected, _ => false
+    }
+}
+
+priv fn test_text(q: Query, s: str) -> u32 {
+    let ok = match q.op {
+        7 => s.starts_with(q.text),
+        8 => s.ends_with(q.text),
+        9 => s.contains(q.text),
+        10 => !s.contains(q.text),
+        11 => wildcard(s, q.text),
+        12 | 13 => word(s, q.text, q.op == 13),
+        _ => comparison(q.op, s, q.text)
+    }
+    if ok { 0 } else { MISS }
+}
+
+priv fn boundary(c: u8) -> bool { c < 128 && !std.text.is_ascii_alnum(c) }
+
+priv fn word(s: str, term: str, prefix: bool) -> bool {
+    let at: u64 = 0
+    while at < s.len() {
+        let start = std.bytes.find(s, at, s.len(), term)
+        if start == s.len() { return false }
+        let end = start + term.len()
+        if (start == 0 || boundary(s.byte(start - 1)) || boundary(term.byte(0))) &&
+            (prefix || end == s.len() || boundary(s.byte(end))) { return true }
+        at = start + 1
+    }
+    false
+}
+
+// One retry point for the last star, even for patterns with many stars.
+// '?' consumes a Unicode character, not one byte of its UTF-8 encoding.
+priv fn wildcard(name: str, pattern: str) -> bool {
+    if pattern == "*.*" { return true }
+    // Anchor the suffix once, even when it contains '?' or spans dots.
+    let end = name.len()
+    let last = pattern.len()
+    while last > 0 && pattern.byte(last - 1) != '*' {
+        if end == 0 { return false }
+        last -= 1
+        end -= 1
+        if pattern.byte(last) == '?' {
+            while !name.is_char_boundary(end) { end -= 1 }
+        } else if pattern.byte(last) != std.text.ascii_lower(name.byte(end)) { return false }
+    }
+    if last == 0 { return end == 0 }
+    if last == 1 { return true }
+    let n: u64 = 0
+    let p: u64 = 0
+    let star: u64 = 0
+    let retry: u64 = 0
+    while n < end {
+        if p < last && pattern.byte(p) == '*' {
+            p += 1
+            star = p
+            retry = n
+        } else if p < last && pattern.byte(p) == '?' {
+            p += 1
+            n += 1
+            while !name.is_char_boundary(n) { n += 1 }
+        } else if p < last && pattern.byte(p) == std.text.ascii_lower(name.byte(n)) {
+            n += 1
+            p += 1
+        } else if star != 0 {
+            p = star
+            retry += 1
+            while !name.is_char_boundary(retry) { retry += 1 }
+            n = retry
+        } else { return false }
+    }
+    while p < last && pattern.byte(p) == '*' { p += 1 }
+    p == last
+}
+
+// Four bytes per name. Size is exact through 255, then keeps seven fractional
+// bits. The next three bits are hidden, encrypted and archive. The high half is
+// UTC days since 1970, clamped at both ends. An all-zero entry is unknown.
+priv fn size_code(bytes: u64) -> u32 {
+    let shift = 56u64.saturating_sub(bytes.leading_zeros())
+    ((bytes >> shift) + (shift << 7) + 1).to_u32()
+}
+
+priv fn attribute_code(flags: u32) -> u32 {
+    (flags & 2) << 12 | (flags & 0x4000) | (flags & 32) << 10
+}
+
+// A local midnight often falls inside a UTC day. Two quarter-hour
+// bounds per group of 64 files can rule out the previous day's files.
+@derive(Copy, Eq)
+priv struct Hours { first: u8 = 0, last: u8 = 95 }
+
+@derive(Copy)
+priv struct Hint { data: u32 = 0, hours: Hours = Hours {} }
+
+priv fn time_code(ticks: u64) -> u32 {
+    let count = ticks.saturating_sub(116_444_736_000_000_000) / 9_000_000_000
+    let at = std.num.min(count, 65535u64 * 96 - 1).to_u32()
+    ((at / 96 + 1) << 16) | (at % 96)
+}
+
+priv fn hint(bytes: u64, ticks: u64, flags: u32 = 0) -> Hint {
+    let time = time_code(ticks)
+    let at = (time & ~DAY_BITS).to_u8()
+    Hint { data: size_code(bytes) | attribute_code(flags) | (time & DAY_BITS), hours: Hours { first: at, last: at } }
+}
+
+priv const SIZE_BITS: u32 = 0x1FFF
+priv const DAY_BITS: u32 = 0xFFFF_0000
+
+@derive(Copy, Eq)
+priv struct Bounds { low: u32 = 0, high: u32 = std.u32.MAX }
+
+@derive(Copy, Eq)
+priv struct Band { size: Bounds = Bounds {}, day: Bounds = Bounds {}, mask: u32 = 0, flags: u32 = 0 }
+
+priv fn outside(b: Band, h: Hint) -> bool {
+    let data = h.data
+    if data == 0 { return false }
+    let bytes = data & SIZE_BITS
+    let day = data & DAY_BITS
+    data & b.mask != b.flags || bytes < b.size.low || bytes > b.size.high ||
+        day + h.hours.last.to_u32() < b.day.low || day + h.hours.first.to_u32() > b.day.high
+}
+
+// Round inclusive endpoints outwards so the packed values never exclude
+// part of a time or size class. Only a live handle can establish a match.
+priv fn Bounds.narrow(mut b: Bounds, op: u8, code: u32) {
+    if op == 1 || op == 4 || op == 6 { b.low = std.num.max(b.low, code) }
+    if op == 1 || op == 3 || op == 5 { b.high = std.num.min(b.high, code) }
+}
+
+priv fn Band.narrow(mut b: Band, q: Query) {
+    if q.field == .All {
+        for p in q.parts { b.narrow(p) }
+    } else if q.field == .Flag || q.field == .Attributes && q.op == 1 {
+        let flags = attribute_code(q.value.to_u32())
+        b.mask |= if q.field == .Flag { flags } else { 0xE000u32 }
+        if q.op == 1 { b.flags |= flags }
+    } else if q.op != 2 && q.field is .Size | .Modified {
+        let x = if q.op == 3 { q.value.saturating_sub(1) } else if q.op == 4 { q.value.saturating_add(1) } else { q.value }
+        if q.field == .Size { b.size.narrow(q.op, size_code(x)) }
+        else { b.day.narrow(q.op, time_code(x)) }
+    }
+}
+
+priv fn band(q: Query) -> Band {
+    let b = Band {}
+    b.narrow(q)
+    b
+}

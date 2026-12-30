@@ -1,0 +1,211 @@
+/// Watch before reading the first directory or journal position. Leave the
+/// current table searchable while building its replacement on a volume with
+/// no journal.
+namespace index
+
+pub struct Drive {
+    volume: Volume, event: u64,
+    /// Until this time in monotonic nanoseconds the event can wait. A journal gives many changes at once for little more than one.
+    calm: u64 = 0
+    priv changes: Option<Changes> = .None, priv dirty: bool = false,
+    priv ntfs: Option<Ntfs>, priv work: Work, priv cache: str, priv saved: u64 = 0
+}
+
+priv enum Work {
+    Idle, Mft(Table), Scan(Walk), Write(Writer),
+    Tree { fresh: Volume, walk: Walk, again: bool },
+    Pack { fresh: Volume, at: u64 },
+    Load { fresh: Volume, reader: Reader }
+}
+
+/// The cache path must be in a private directory owned by the service.
+pub fn Drive.open(root: str, move cache: str) -> Option<Drive> needs { Disk, Ipc, win.Sys } {
+    if !local_drive(root) { return .None }
+    let event = Disk.watch(win.wide("$root\\"), 1, WATCH)
+    if event == std.u64.MAX { return .None }
+    let d = Drive { event, cache, volume: Volume.new(root.clone(), 0), ntfs: Ntfs.open(root), work: .Idle }
+    if d.ntfs is .Some(n) && reading(n, d.cache) is .Some((fresh, reader)) {
+        d.work = .Load { fresh, reader }
+    } else if !d.build() { d.close(); return .None }
+    .Some(move d)
+}
+
+pub fn Drive.busy(d: Drive) -> bool { !(d.work is .Idle) }
+
+/// Earliest time in monotonic nanoseconds for the next step, or zero.
+pub fn Drive.resume_at(d: Drive) -> u64 {
+    if d.work is .Scan(w) { w.resume } else { 0 }
+}
+
+pub fn Drive.complete(d: Drive) -> bool { d.volume.revealed.is_empty() && d.work is .Idle | .Pack | .Write }
+
+priv fn Drive.position(d: Drive) -> u64 {
+    if d.volume.checkpoint is .Some(c) { c.next } else { 0 }
+}
+
+priv fn stop(move work: Work) needs { Disk, win.Sys } {
+    match move work {
+        .Scan(w) => w.close(),
+        .Load { reader, .. } => reader.close(),
+        .Write(w) => { let _ = w.finish(false) }
+        .Tree { walk, .. } => walk.close(),
+        _ => {}
+    }
+}
+
+pub fn Drive.close(move d: Drive) needs { Disk, Ipc, win.Sys } {
+    if d.changes.take() is .Some(w) { w.close() } else { let _ = Disk.unwatch(d.event) }
+    let save = d.work is .Write || d.complete() && d.saved != 0 && d.position() != d.saved
+    stop(move d.work)
+    if save { let _ = d.volume.save(d.cache) }
+    if move d.ntfs is .Some(n) { n.close() }
+}
+
+priv fn Drive.build(mut d: Drive) -> bool needs { Disk, Ipc, win.Sys } {
+    stop(std.mem.replace(mut d.work, .Idle))
+    d.dirty = false
+    if d.ntfs is .Some(n) && begin(n) is .Some((v, t)) {
+        d.volume = move v
+        d.work = .Mft(move t)
+        d.saved = 0
+        return true
+    }
+    d.list()
+}
+
+priv fn Drive.list(mut d: Drive) -> bool needs { Disk, Ipc, win.Sys } {
+    if std.mem.replace(mut d.ntfs, .None) is .Some(n) {
+        n.close()
+        d.volume = Volume.new(d.volume.root.clone(), 0)
+        d.saved = 0
+    }
+    if d.changes.is_none() && Changes.open(d.volume.root) is .Some(w) {
+        let _ = Disk.unwatch(d.event)
+        d.event = w.file.event
+        d.changes = .Some(move w)
+    }
+    let fresh = Volume.new(d.volume.root.clone(), 0)
+    fresh.named = d.changes.is_some()
+    let .Some(walk) = Walk.start(fresh) else { return false }
+    d.work = .Tree { fresh, walk, again: false }
+    true
+}
+
+priv fn Drive.maintain(mut d: Drive) needs { Disk, win.Sys } {
+    if d.ntfs is .Some(n) && n.revealed(mut d.volume) is .Some(w) { d.work = .Scan(move w); return }
+    d.volume.common = []
+    let next = d.position()
+    if d.volume.sparse() {
+        d.work = .Pack { fresh: d.volume.compact(), at: 0 }
+    } else if next != 0 && (d.saved == 0 || next >= d.saved + 8_388_608) {
+        // Failed writes can also signal the watcher. Retry at the next checkpoint.
+        d.saved = next
+        if writing(d.volume, d.cache) is .Some(w) {
+            d.volume.frozen = w.end
+            d.work = .Write(move w)
+        }
+    }
+}
+
+/// Rearm first. A table scan replays the journal at EOF. A directory walk
+/// needs another pass if anything changed while it was reading.
+pub fn Drive.changed(mut d: Drive) -> bool needs { Disk, Ipc, win.Sys } {
+    if d.changes.take() is .Some(w) {
+        let state = w.read(mut d.volume, mut d.work)
+        d.changes = .Some(move w)
+        if state is .Failed { return false }
+        if state is .Done { return true }
+    } else {
+        if Disk.rearm(d.event) == 0 { return false }
+        if d.work is .Mft | .Load { return true }
+        if d.ntfs is .Some(n) {
+            // A directory listing can span several buffers. Apply changes
+            // after its last buffer, before reading any other directory.
+            if d.work is .Scan(w) && w.reading() { d.dirty = true; return true }
+            d.calm = std.perf.now_ns() + 100_000_000
+            if !n.refresh(mut d.volume) { return d.build() }
+            if !d.busy() { d.maintain() }
+            return true
+        }
+    }
+    match std.mem.replace(mut d.work, .Idle) {
+        .Tree { fresh, walk, .. } => {
+            d.work = .Tree { fresh, walk, again: true }
+            return true
+        }
+        .Scan(w) => w.close(),
+        _ => {}
+    }
+    d.list()
+}
+
+/// One buffer per turn. On failure close the drive and rediscover its letter.
+pub fn Drive.step(mut d: Drive) -> bool needs { Disk, Ipc, win.Sys } {
+    match std.mem.replace(mut d.work, .Idle) {
+        .Idle => {}
+        .Mft(t) => {
+            let .Some(n) = d.ntfs else { return false }
+            match scan_block(mut t, n, mut d.volume) {
+                .More => d.work = .Mft(move t),
+                .Done => {
+                    let .Some(w) = Walk.start(d.volume) else { return false }
+                    d.work = .Scan(move w)
+                }
+                .Failed => return d.list()
+            }
+        }
+        .Scan(w) => {
+            let state = w.step(mut d.volume, d.dirty, d.ntfs.is_some())
+            if d.ntfs is .Some(n) && (state is .Done || d.dirty && !w.reading()) {
+                d.dirty = false
+                if !n.refresh(mut d.volume) { w.close(); return d.build() }
+            }
+            match state {
+                .More => d.work = .Scan(move w),
+                .Done => { w.close(); if d.ntfs.is_some() { d.maintain() } }
+                .Failed => { w.close(); return d.ntfs.is_none() && d.list() }
+            }
+        }
+        .Load { fresh, reader } => {
+            let .Some(n) = d.ntfs else { reader.close(); return false }
+            match reader.step(n, mut fresh) {
+                .More => d.work = .Load { fresh, reader },
+                .Done => {
+                    d.saved = reader.next
+                    reader.close()
+                    d.volume = move fresh
+                    d.maintain()
+                }
+                .Failed => { reader.close(); return d.build() }
+            }
+        }
+        .Write(w) => {
+            let state = w.step(d.volume)
+            if state is .More { d.work = .Write(move w) } else {
+                let _ = w.finish(state is .Done)
+                d.volume.thaw()
+                d.maintain()
+            }
+        }
+        .Pack { fresh, at } => {
+            let end = std.num.min(d.volume.frozen, at + 4096)
+            if !copy_names(d.volume, mut fresh, at, end) { return d.build() }
+            if end < d.volume.frozen { d.work = .Pack { fresh, at: end } } else {
+                let .Some(n) = d.ntfs else { return false }
+                if !n.refresh(mut fresh) { return d.build() }
+                d.volume = move fresh
+                d.maintain()
+            }
+        }
+        .Tree { fresh, walk, again } => match walk.step(mut fresh) {
+            .More => d.work = .Tree { fresh, walk, again },
+            .Done => {
+                walk.close()
+                d.volume = move fresh
+                if again { return d.list() }
+            }
+            .Failed => { walk.close(); return false }
+        }
+    }
+    true
+}

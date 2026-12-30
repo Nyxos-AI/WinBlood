@@ -1,0 +1,137 @@
+/// A single writer watches the selected trees before it starts walking them.
+/// Reopening only reads changed documents. Any overflow starts a new walk.
+namespace index
+
+bundle Indexing = { Sql, Shell, Disk, Ipc, win.Sys, win.Ordinals }
+
+pub struct DocumentIndex {
+    locations: Locations
+    events: Vec<u64> = []
+    priv store: Documents, priv filters: Filters, priv watches: Vec<Changes> = []
+    priv commit: u64 = 0, priv changed: u32 = 0
+}
+
+pub fn DocumentIndex.open(database: str, move locations: Locations) -> Option<DocumentIndex> needs { Indexing } {
+    let store = Documents.open(database, true)?
+    locations.select()
+    let paths = std.mem.replace(mut locations.folders, [])
+    let w = DocumentIndex { locations, store, filters: Filters.open() }
+    for path in move paths {
+        // A disappearing drive must not disable the other locations.
+        let changes = Changes.open(path, true) ?? { continue }
+        w.locations.folders.push(move path)
+        w.events.push(changes.file.event)
+        w.watches.push(move changes)
+    }
+    .Some(move w)
+}
+
+pub fn DocumentIndex.close(move w: DocumentIndex) needs { Indexing } {
+    for watch in move w.watches { watch.close() }
+    w.filters.close()
+    w.store.close()
+}
+
+priv fn DocumentIndex.begin(mut w: DocumentIndex) -> bool needs { Sql } {
+    w.commit = win.now() + 200
+    w.changed = 0
+    w.store.run("BEGIN")
+}
+
+priv fn DocumentIndex.batch(mut w: DocumentIndex, keep: () -> bool) -> bool needs { Sql } {
+    if w.changed < 64 && win.now() < w.commit { return true }
+    keep() && w.store.run("COMMIT") && w.begin()
+}
+
+priv fn DocumentIndex.file(mut w: DocumentIndex, path: str, info: Info, selected: u64, walking: bool, keep: () -> bool) -> bool needs { Indexing } {
+    let kind = Format.of(path)
+    if kind == .Skip || w.locations.extensions.contains(win.extension(path).lower()) { return true }
+    // A replacement may preserve all three stamps. A direct notification
+    // always warrants reading the file, even when a walk would reuse it.
+    let before = info
+    if walking {
+        if w.store.current(path, info, true) ?? { return false } { return true }
+        before = checked_info(path, selected) ?? { return true }
+        if before.folder || !searchable(before.attributes) { return true }
+    }
+    let ok = true
+    let pending = false
+    let read = w.filters.read(path, kind) { fragment =>
+        ok = ok && keep() && match fragment {
+            .Poll => true
+            .Restart => { pending = false; w.store.discard(0) }
+            .Text(part) => { pending = true; w.store.section("", Document {}, part) }
+        }
+        ok
+    }
+    if !ok { return false }
+    let after = checked_info(path, selected)
+    if read is .Some(doc) && after is .Some(now) && !now.folder && searchable(now.attributes) &&
+        now.modified == before.modified && now.created == before.created && now.size == before.size {
+        w.changed += 1
+        return w.store.put(path, before, doc, walking)
+    }
+    (!pending || w.store.discard(0)) && (walking || w.store.remove(path))
+}
+
+priv fn DocumentIndex.tree(mut w: DocumentIndex, root: str, selected: u64, keep: () -> bool) -> bool needs { Indexing } {
+    let todo: Vec<str> = [root.clone()]
+    while (try todo.pop()).ok() is .Some(base) {
+        if !w.batch(keep) { return false }
+        if base.len() > 2 && !local_folder(base, selected) {
+            if base == root { return false }
+            continue
+        }
+        let dir = win.Directory.open("\\\\?\\$base\\") ?? { if base == root { return false }; continue }
+        defer dir.close()
+        while dir.next() is .Some(entry) {
+            if !w.batch(keep) { return false }
+            if !searchable(entry.attributes) { continue }
+            let path = "$base\\${entry.name}"
+            if !component(entry.name) || w.locations.skips(path) { continue }
+            if entry.attributes & 16 != 0 { todo.push(move path) }
+            else {
+                let info = Info { modified: entry.modified, created: entry.created, size: entry.size }
+                if !w.file(path, info, selected, true, keep) { return false }
+            }
+        }
+        if !dir.complete { return false }
+    }
+    true
+}
+
+pub fn DocumentIndex.walk(mut w: DocumentIndex, keep: () -> bool) -> bool needs { Indexing } {
+    if !keep() || !w.store.begin_walk() || !w.begin() { return false }
+    let done = false
+    defer { if !done { let _ = w.store.run("ROLLBACK") } }
+    let roots = w.locations.folders.clone()
+    for path in roots { if !w.tree(path, path.len(), keep) { return false } }
+    done = keep() && w.store.finish_walk(roots, w.locations.excluded) && w.store.run("COMMIT")
+    done
+}
+
+/// Call for a signalled event. A false result requires reopening the watches.
+pub fn DocumentIndex.update(mut w: DocumentIndex, i: u64, keep: () -> bool) -> bool needs { Indexing } {
+    if i >= w.watches.len() || !keep() { return false }
+    let names = w.watches[i].paths() ?? { return false }
+    if !w.begin() { return false }
+    let done = false
+    defer { if !done { let _ = w.store.run("ROLLBACK") } }
+    let selected = w.locations.folders[i].len()
+    for j in 0..names.len() {
+        if !w.batch(keep) { return false }
+        let path = "${w.locations.folders[i]}\\${names.name(j)}"
+        if !absolute(path) { return false }
+        if w.locations.skips(path) { continue }
+        if checked_info(path, selected) is .Some(info) && searchable(info.attributes) {
+            if info.folder {
+                if !w.store.begin_walk(path) || !w.tree(path, selected, keep) || !w.store.finish_walk() { return false }
+            } else if !w.file(path, info, selected, false, keep) { return false }
+        } else {
+            if !w.store.remove(path) { return false }
+            w.changed += 1
+        }
+    }
+    done = keep() && w.store.run("COMMIT")
+    done
+}

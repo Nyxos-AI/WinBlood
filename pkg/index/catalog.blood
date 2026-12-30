@@ -1,0 +1,111 @@
+/// Supplement name matches with contents and properties in the user's Windows Search catalog.
+namespace index
+
+// Rows read for each hit wanted. The catalog keeps files long after their folder is deleted, and they can come first.
+priv const STALE: u64 = 8
+
+priv fn restrictions(scope: str) -> str {
+    if scope.is_empty() { return "AND System.ItemUrl LIKE 'file:%'" }
+    let end = if scope.len() == 3 { 3u64 } else { scope.len() - 1 }
+    let folder = scope[0..end].clone().replace("\\", "/").replace("'", "''")
+    "AND SCOPE='file:$folder'"
+}
+
+fn system_catalog() -> Option<win.Object> needs { Shell, Ipc, win.Sys, win.Ordinals } {
+    if service_pid("WSearch").is_none() { return .None }
+    let manager = win.Object { at: 0 }
+    if win.Sys.create([0x4F1FAC087D096C5F, 0x39CE17C5225CB7BE], 0, 5, [0x11D1AC80AB310581, 0x69EFB64FC000F38D], mut manager.at) != 0 { return .None }
+    defer manager.release()
+    let catalog = win.Object { at: 0 }
+    if Shell.text(manager.method(10), manager.at, win.wide("SystemIndex"), mut catalog.at) != 0 { return .None }
+    .Some(catalog)
+}
+
+/// Run on the caller's worker, separately from the fast results from [[Parser.files]].
+/// Return None if Windows Search is unavailable. Nothing here runs in the service.
+pub fn Parser.indexed(mut p: Parser, text: str, limit: u64, scope: str = "") -> Option<Vec<Hit>> needs { Shell, Disk, Ipc, win.Sys, win.Ordinals } {
+    if limit == 0 || limit > LIMIT || !valid_text(text) || text.trim().is_empty() { return .None }
+    let folder = folder_scope(scope)?
+    if !initialize(mut p) { return .None }
+    let catalog = system_catalog()?
+    defer catalog.release()
+    let helper = win.Object { at: 0 }
+    if catalog.get(25, mut helper.at) != 0 { return .None }
+    defer helper.release()
+    // Locale of the content and of the keywords, prefix matching, AQS, row limit.
+    let lang = win.language().to_u32()
+    for (i, option) in [(4u64, lang), (6, lang), (8, 1), (10, 1), (22, (limit * STALE).to_u32())] {
+        if helper.call(i, option.to_u64()) != 0 { return .None }
+    }
+    for (i, clause) in [(14u64, "System.ItemUrl"), (16, restrictions(folder)), (18, "System.Search.Rank DESC, System.DateModified DESC")] {
+        if helper.tell(i, clause) != 0 { return .None }
+    }
+    // Only the helper translates user input into SQL.
+    let (source, sql) = (0u64, 0u64)
+    if helper.get(3, mut source) != 0 || source == 0 { return .None }
+    defer win.Sys.task_free(source)
+    if Shell.text(helper.method(20), helper.at, win.wide(canonical(text)), mut sql) != 0 || sql == 0 { return .None }
+    defer win.Sys.task_free(sql)
+    let (query, connection) = (Shell.bstr(sql), Shell.bstr(source))
+    defer { Shell.free(query); Shell.free(connection) }
+    if query == 0 || connection == 0 { return .None }
+    let records = win.Object { at: 0 }
+    if win.Sys.create([0x0010000000000535, 0xA42E6D00AA000080], 0, 1, [0x001000000000150E, 0xA42E6D00AA000080], mut records.at) != 0 { return .None }
+    defer records.release()
+    // Open a read-only, forward-only cursor on the generated command.
+    if Shell.open(records.method(40), records.at, win.Variant { tag: 8, data: query }, win.Variant { tag: 8, data: connection }, 0, 1, 1) < 0 { return .None }
+    defer { let _ = records.call(32) }
+    read_catalog(records, limit, folder.lower())
+}
+
+priv fn read_catalog(records: win.Object, limit: u64, scope: str) -> Option<Vec<Hit>> needs { Shell, Disk, win.Sys, win.Ordinals } {
+    let hits: Vec<Hit> = []
+    for order in 0..limit * STALE {
+        if hits.len() == limit { break }
+        let done: i16 = 0
+        if Shell.end(records.method(20), records.at, mut done) < 0 { return .None }
+        if done != 0 { break }
+        let value = win.Variant {}
+        defer { let _ = Shell.clear_value(mut value) }
+        if Shell.field(records.method(63), records.at, win.Variant { tag: 3 }, mut value) < 0 { return .None }
+        if value.tag.to_u16() == 8 && catalog_hit(value.data, scope, order.to_u32()) is .Some(hit) { hits.push(move hit) }
+        if records.call(36) < 0 { return .None }
+    }
+    .Some(move hits)
+}
+
+// ItemPathDisplay localizes folder names. The index's file:C:/... paths
+// are literal, unlike escaped file:/// URLs.
+priv fn catalog_path(url: str, scope: str) -> Option<str> {
+    let path = if url.starts_with("file:///") {
+        let text = ""
+        (try std.url.decode_segment(url[8..url.len()], mut text)).ok()?
+        text.replace("/", "\\")
+    } else if url.starts_with("file:") {
+        url[5..url.len()].clone().replace("/", "\\")
+    } else { return .None }
+    if !absolute(path) || path.ends_with("\\") || !path.lower().starts_with(scope) { return .None }
+    .Some(move path)
+}
+
+// A catalog can be stale. Check each local path with the caller's rights.
+priv fn catalog_hit(value: u64, scope: str, order: u32) -> Option<Hit> needs { Shell, Disk, win.Sys } {
+    let n = Shell.length(value).to_u64()
+    if n < 4 || n > 4096 { return .None }
+    let item = shell_string(value)
+    if std.utf16.utf8_to_utf16(item).len() != n { return .None }
+    let path = catalog_path(item, scope)?
+    let info = checked_info(path)?
+    .Some(Hit { path, folder: info.folder, score: 0xFF00_0000 + order, info })
+}
+
+// Neither a catalog nor a saved document row is evidence of current access.
+fn checked_info(path: str, selected: u64 = std.u64.MAX) -> Option<Info> needs { Disk, win.Sys } {
+    if !absolute(path) || path.ends_with("\\") { return .None }
+    let root = path[0..2].upper()
+    if !local_drive(root) { return .None }
+    let h = open_root(root)?
+    let parents: Vec<Ancestor> = [Ancestor { dir: h, end: 3 }]
+    defer close_ancestors(parents)
+    inspect(descend(mut parents, path, selected)?, path, 0)
+}

@@ -1,0 +1,240 @@
+namespace index
+
+test "crawl rules distinguish escaped local URLs from literal paths and network locations" {
+    provide { std.Unsafe } { provide { win.Sys } {
+        assert location("file:///C:/Project%20notes/") == .Some("C:\\Project notes")
+        assert location("file:C:/Project%20notes/") == .Some("C:\\Project%20notes")
+        assert location("file://server/share/").is_none() && location("file:////server/share/").is_none()
+    } }
+}
+
+test "a watched folder picks up edits, directory renames and deletions without reopening" {
+    provide { std.Unsafe } { provide { win.Sys, win.Ordinals, std.sys.Host, Sql, Shell, Disk, Ipc } {
+        let dir = std.r#test.TempDir.with_prefix("watch")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let db = dir.join("search.db")?
+        let root = dir.join("Documents")?
+        let before = "$root\\Notes"
+        let after = "$root\\Archive"
+        let path = "$before\\Readme.txt"
+        assert win.make_folder(before) && win.make_folder("$root\\Private")
+        std.sys.write_text(path, "Orchid")?
+        std.sys.write_text("$root\\Private\\Other.txt", "Orchid")?
+        std.sys.write_text("$root\\personal.md", "Orchid")?
+        let p = Parser.new()
+        defer p.close()
+        assert initialize(mut p)
+        let places = Locations {
+            folders: [before.clone(), "$root\\", root.clone(), "$root\\Missing"]
+            excluded: ["$root\\PRIVATE\\", "$root\\*\\Cache"], extensions: ["MD"]
+        }
+        let w = DocumentIndex.open(db, places.clone()) ?? { assert false; return }
+        assert w.events.len() == 1 && w.walk({ => true })
+        assert covered(db, "$root\\PrivateNotes") && !covered(db, "$root\\Private\\A")
+        assert !covered(db, "$before\\Cache") && !covered(db, dir.path())
+        assert p.count(db, "orchid") == 1
+        std.sys.write_text("$root\\save.tmp", "Wild tulip")?
+        assert win.Sys.move_file(win.wide("$root\\save.tmp"), win.wide(path), 1) != 0
+        // Simulate an editor preserving the indexed file's timestamps and size.
+        let info = checked_info(path) ?? { assert false; return }
+        assert w.store.put(path, info, Document { body: "Orchid" })
+        assert win.Sys.wait(w.events[0], 2000) == 0 && w.update(0, { => true })
+        assert p.count(db, "orchid") == 0 && p.count(db, "tulip") == 1
+        assert win.Sys.move_file(win.wide(before), win.wide(after), 0) != 0
+        assert win.Sys.wait(w.events[0], 2000) == 0 && w.update(0, { => true })
+        assert p.count(db, "tulip", before) == 0 && p.count(db, "tulip", after) == 1
+        assert win.Sys.delete_file(win.wide("$after\\Readme.txt")) != 0
+        assert win.Sys.wait(w.events[0], 2000) == 0 && w.update(0, { => true })
+        assert p.count(db, "tulip") == 0
+        w.close()
+        std.sys.write_text("$after\\Later.txt", "Clover")?
+        let reopened = DocumentIndex.open(db, move places) ?? { assert false; return }
+        defer reopened.close()
+        assert reopened.walk({ => true }) && p.count(db, "clover") == 1
+    } }
+}
+
+test "a cancelled walk can resume without publishing stale or locked documents" {
+    provide { std.Unsafe } { provide { win.Sys, win.Ordinals, std.sys.Host, Sql, Shell, Disk, Ipc } {
+        let dir = std.r#test.TempDir.with_prefix("resume")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let db = dir.join("search.db")?
+        let root = dir.join("Documents")?
+        let hidden = "$root\\Hidden"
+        let path = "$root\\Draft.txt"
+        assert win.make_folder(hidden) && win.Sys.set_attributes(win.wide(hidden), 2) != 0
+        defer { let _ = win.Sys.set_attributes(win.wide(hidden), 128) }
+        std.sys.write_text(path, "Orchid")?
+        let w = DocumentIndex.open(db, Locations { folders: [root.clone()] }) ?? { assert false; return }
+        defer w.close()
+        let lock = win.Sys.open_file(win.wide(path), 0x80000000, 0, 0, 3, 0, 0)
+        assert lock != std.u64.MAX
+        let walked = w.walk({ => true })
+        assert win.Sys.close_handle(lock) != 0 && walked
+        let p = Parser.new()
+        defer p.close()
+        assert p.count(db, "orchid") == 0
+        assert w.walk({ => true }) && p.count(db, "orchid") == 1
+        std.sys.write_text("$hidden\\Other.txt", "Orchid")?
+        assert win.Sys.wait(w.events[0], 2000) == 0 && w.update(0, { => true })
+        assert p.count(db, "orchid") == 1
+        let old = checked_info(path) ?? { assert false; return }
+        std.sys.write_text(path, "Wild tulip")?
+        let calls = 0u32
+        assert !w.walk({ => calls += 1; calls == 1 })
+        assert !covered(db) && w.store.current(path, old, false) == .Some(true)
+        assert w.walk({ => true }) && p.count(db, "tulip") == 1
+        w.locations.extensions.push(".txt")
+        assert w.walk({ => true }) && p.count(db, "tulip") == 0
+    } }
+}
+
+fn Parser.count(mut p: Parser, database: str, text: str, scope: str = "", deep: bool = true, limit: u64 = 10) -> u64 needs { Sql, Shell, Disk, win.Sys, win.Ordinals } {
+    let q = p.words(text) ?? { return std.u64.MAX }
+    let count = 0u64
+    let ok = q.scan(database, scope, deep, limit) { move hits => count += hits.len(); true }
+    if ok { count } else { std.u64.MAX }
+}
+
+test "a full text search streams every page and can stop after the first" {
+    provide { std.Unsafe } { provide { win.Sys, win.Ordinals, std.sys.Host, Sql, Shell, Disk, Ipc } {
+        let dir = std.r#test.TempDir.with_prefix("pages")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let db = dir.join("search.db")?
+        let folder = dir.join("Notes")?
+        assert win.make_folder(folder)
+        let p = Parser.new()
+        defer p.close()
+        assert initialize(mut p)
+        for i in 0..=LIMIT { std.sys.write_text("$folder\\$i.txt", "yellow tulips")? }
+        let w = DocumentIndex.open(db, Locations { folders: [folder.clone()] }) ?? { assert false; return }
+        defer w.close()
+        assert w.walk({ => true })
+        let q = p.words("content:tulip") ?? { assert false; return }
+        let paths = win.Names.new()
+        assert q.scan(db, folder, true, 0) { move page =>
+            for hit in move page { paths.insert(move hit.path) }
+            true
+        }
+        assert paths.len() == LIMIT + 1
+        let received = 0u64
+        assert q.scan(db, folder, true, 0) { move page => received += page.len(); false }
+        assert received == LIMIT
+        assert p.count(db, "tulip", folder, true, 8) == 8
+    } }
+}
+
+test "a large document matches across sections once and replaces every section together" {
+    provide { std.Unsafe } { provide { win.Sys, win.Ordinals, std.sys.Host, Sql, Shell, Disk, Ipc } {
+        let dir = std.r#test.TempDir.with_prefix("sections")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let db = dir.join("search.db")?
+        let root = dir.join("Notes")?
+        assert win.make_folder(root)
+        let path = "$root\\Field.txt"
+        let text = "Clematis "
+        text.push(".".repeat(SECTION - text.len() - 5))
+        text.push("wild iris ")
+        text.push("pomegranate ".repeat(700000))
+        text.push("starwort")
+        std.sys.write_text(path, text)?
+        let p = Parser.new()
+        defer p.close()
+        let w = DocumentIndex.open(db, Locations { folders: [root.clone()] }) ?? { assert false; return }
+        defer w.close()
+        let polls = 0u32
+        assert !w.walk({ => polls += 1; polls < 4 }) && !covered(db)
+        assert w.walk({ => true })
+        assert p.count(db, "\"wild iris\"") == 1
+        assert p.count(db, "clematis starwort", root, false, 0) == 1
+        assert p.count(db, "clematis -starwort") == 0
+        assert p.count(db, "clematis OR starwort") == 1
+        assert p.count(db, "field clematis") == 1
+        assert p.count(db, "pomegranate", root, true, 0) == 1
+        assert p.count(db, "pomegranate -violet") == 1
+        std.sys.write_text(path, "violet")?
+        assert win.Sys.wait(w.events[0], 2000) == 0 && w.update(0, { => true })
+        assert p.count(db, "starwort") == 0 && p.count(db, "clematis") == 0 && p.count(db, "violet") == 1
+        // A late NUL invalidates even sections sent before the decoder
+        // discovered binary data. They cannot leak into the next document.
+        std.sys.write_text(path, "${"hidden ".repeat(40000)}\0binary")?
+        assert win.Sys.wait(w.events[0], 2000) == 0 && w.update(0, { => true })
+        let parts = w.store.prepare("SELECT count(*) FROM parts") ?? { assert false; return }
+        defer parts.close()
+        assert parts.step() == ROW && parts.get(0) == 0
+    } }
+}
+
+test "a prefix-only cache cannot reuse an unchanged document" {
+    provide { std.Unsafe } { provide { win.Sys, win.Ordinals, std.sys.Host, Sql, Shell, Disk, Ipc } {
+        let dir = std.r#test.TempDir.with_prefix("upgrade")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let db = dir.join("search.db")?
+        let root = dir.join("Documents")?
+        assert win.make_folder(root)
+        let path = "$root\\Report.txt"
+        std.sys.write_text(path, "Summary Appendix")?
+        let info = checked_info(path) ?? { assert false; return }
+        let old = Documents.open(db, true) ?? { assert false; return }
+        assert old.put(path, info, Document { body: "Summary" }) && old.finish_walk([root.clone()])
+        assert old.run("DROP TABLE parts; PRAGMA user_version=0")
+        old.close()
+        let w = DocumentIndex.open(db, Locations { folders: [root.clone()] }) ?? { assert false; return }
+        defer w.close()
+        assert !covered(db) && w.walk({ => true })
+        let p = Parser.new()
+        defer p.close()
+        assert p.count(db, "appendix") == 1
+    } }
+}
+
+test "full text and properties share file restrictions without crossing into the service" {
+    provide { std.Unsafe } { provide { win.Sys, win.Ordinals, std.sys.Host, Sql, Shell, Disk } {
+        let dir = std.r#test.TempDir.with_prefix("words")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let db = dir.join("search.db")?
+        let folder = dir.join("L'été")?
+        assert win.make_folder(folder)
+        let path = "$folder\\Notiz.txt"
+        std.sys.write_text(path, "Eine schöne Welt")?
+        let info = checked_info(path) ?? { assert false; return }
+        let d = Documents.open(db, true) ?? { assert false; return }
+        defer d.close()
+        let p = Parser.new()
+        defer p.close()
+        let doc = Document {
+            title: "Ferien", author: "Søren", tags: "Reise", subject: "Italien", body: "Eine schöne Welt",
+            album: "Symphony", artist: "Alice", model: "Prisma", taken: 133485408000000000
+        }
+        let roots = [dir.path().clone()]
+        assert d.run("BEGIN") && d.put(path, info, doc) && d.finish_walk(roots) && d.run("COMMIT")
+        assert p.count(db, "schön") == 1
+        assert p.count(db, "notiz welt") == 1
+        assert p.count(db, "content:\"schöne Welt\"") == 1
+        assert p.count(db, "content:Welt ext:txt") == 1
+        assert p.count(db, "content:Welt ext:jpg") == 0
+        assert p.count(db, "author:Søren") == 1
+        assert p.count(db, "title:Ferien tags:Reise") == 1
+        assert p.count(db, "artist:Alice album:Symphony") == 1
+        assert p.count(db, "datetaken:>2020") == 1
+        assert p.count(db, "cameramodel:Prisma datetaken:<2020") == 0
+        assert p.count(db, "cameramodel:Prisma datetaken:>2020") == 1
+        assert p.count(db, "subject:Italien OR title:Other") == 1
+        assert p.count(db, "content:Ferien") == 0
+        assert p.count(db, "welt -ferien") == 0
+        assert p.count(db, "welt", dir.path(), false) == 0
+        assert p.count(db, "welt", folder, false, 0) == 1
+        assert p.parse("artist:Alice").is_none()
+        assert p.words("name:Notiz").is_none()
+        assert p.words("name:Notiz OR author:Alice").is_none()
+        assert d.begin_walk()
+        assert d.current(path, info, true) == .Some(true)
+        assert d.finish_walk(roots)
+        assert d.put(path, info, Document { body: "Orchid" })
+        assert p.count(db, "welt") == 0 && p.count(db, "orchid") == 1
+        std.sys.write_text(path, "changed")?
+        assert p.count(db, "orchid") == 0
+        assert d.remove(folder)
+        assert d.current(path, info, false) == .Some(false)
+    } }
+}

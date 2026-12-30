@@ -1,0 +1,191 @@
+/// Enumerate the master file table, then keep up from the point at which
+/// enumeration began. Both controls return a cursor followed by USN records.
+namespace index
+
+@derive(Copy)
+priv struct Checkpoint { serial: u64, journal: u64, next: u64 }
+
+pub struct Ntfs {
+    priv root: str, priv root_id: u64, priv device: u64, priv serial: u64, priv expected: u64
+}
+
+/// An elevated, read-only volume handle for a local drive letter such as C:.
+pub fn Ntfs.open(root: str) -> Option<Ntfs> needs { Disk, win.Sys } {
+    if !local_drive(root) { return .None }
+    let dir = win.Sys.open_file(win.wide("\\\\?\\$root\\"), 0x80, 7, 0, 3, 0x02200000, 0)
+    if dir == std.u64.MAX { return .None }
+    defer { let _ = win.Sys.close_handle(dir) }
+    let info: [u32; 13] = [0; 13]
+    if Disk.info(dir, mut info) == 0 { return .None }
+    let device = win.Sys.open_file(win.wide("\\\\.\\$root"), 0x80000000, 7, 0, 3, 0, 0)
+    if device == std.u64.MAX { return .None }
+    let data: [u16; 64] = [0; 64]
+    let used: u32 = 0
+    // FSCTL_GET_NTFS_VOLUME_DATA. The MFT includes free slots too.
+    if Disk.control(device, 0x90064, [0], 0, mut data, 128, mut used, 0) == 0 || used < 96 || dword(data, 24) == 0 {
+        let _ = win.Sys.close_handle(device)
+        return .None
+    }
+    let expected = qword(data, 28) / dword(data, 24).to_u64()
+    .Some(Ntfs { root: root.clone(), root_id: file_id(info), device, serial: qword(data, 0), expected })
+}
+
+pub fn Ntfs.close(move n: Ntfs) needs { win.Sys } { let _ = win.Sys.close_handle(n.device) }
+
+priv fn Ntfs.position(n: Ntfs) -> Option<(Checkpoint, u64)> needs { Disk } {
+    let data: [u16; 40] = [0; 40]
+    let used: u32 = 0
+    if Disk.control(n.device, 0x900F4, [0], 0, mut data, 80, mut used, 0) == 0 || used < 56 { return .None }
+    let first = std.num.max(qword(data, 4), qword(data, 12))
+    .Some((Checkpoint { serial: n.serial, journal: qword(data, 0), next: qword(data, 8) }, first))
+}
+
+priv struct Table { start: u64 = 0, buf: Vec<u16> }
+
+priv fn begin(n: Ntfs) -> Option<(Volume, Table)> needs { Disk } {
+    let (saved, _) = n.position()?
+    let v = Volume.new(n.root.clone(), n.root_id, n.expected)
+    v.checkpoint = .Some(saved)
+    .Some((move v, Table { buf: Vec.filled(262144, 0u16) }))
+}
+
+priv fn scan_block(mut t: Table, n: Ntfs, mut v: Volume) -> Progress needs { Disk, win.Sys } {
+    let used: u32 = 0
+    let request: [u64; 3] = [t.start, 0, 0x7FFF_FFFF_FFFF_FFFF]
+    if Disk.control(n.device, 0x900B3, request, 24, mut t.buf, 524288, mut used, 0) == 0 {
+        if win.Sys.last_error() == 38 && n.refresh(mut v) { return .Done }
+        return .Failed
+    }
+    let links = Map.new<u64, u64>()
+    let .Some(next) = records(mut v, t.buf, used, false, mut links) else { return .Failed }
+    for id in links.keys_view() { n.reveal(mut v, id) }
+    if next <= t.start { return .Failed }
+    t.start = next
+    .More
+}
+
+priv fn resume(n: Ntfs, saved: Checkpoint) -> Option<Checkpoint> needs { Disk } {
+    let (current, first) = n.position()?
+    if saved.serial != current.serial || saved.journal != current.journal || saved.next < first || saved.next > current.next { return .None }
+    .Some(current)
+}
+
+/// False means the journal changed, wrapped or could not be read. Discard
+/// this volume and rescan before serving any further results from it.
+pub fn Ntfs.refresh(n: Ntfs, mut v: Volume) -> bool needs { Disk, win.Sys } {
+    let .Some(saved) = v.checkpoint else { return false }
+    let .Some(current) = resume(n, saved) else { return false }
+    if saved.next == current.next { return true }
+    let cursor = saved.next
+    let buf: Vec<u16> = Vec.filled(32768, 0u16)
+    // A changed hard link needs all names (0), a reparse directory its tag (1).
+    let links = Map.new<u64, u64>()
+    while cursor < current.next {
+        // Names, basic information, encryption, links, reparse points and writes to any stream.
+        let request: [u64; 5] = [cursor, 0x15B377, 0, 0, current.journal]
+        let used: u32 = 0
+        if Disk.control(n.device, 0x900BB, request, 40, mut buf, 65536, mut used, 0) == 0 { return false }
+        let .Some(next) = records(mut v, buf, used, true, mut links) else { return false }
+        if next <= cursor { return false }
+        cursor = next
+    }
+    for (id, folder) in links.entries() { if folder == 1 { n.reveal(mut v, id) } else if !n.relink(mut v, id) { return false } }
+    v.checkpoint = .Some(Checkpoint { next: cursor, ..current })
+    true
+}
+
+// USN_RECORD_V2 stores offsets and lengths in bytes. Treat a short read or
+// an unknown layout as a gap. Never advance the checkpoint across one.
+priv fn records(mut v: Volume, buf: [u16], used: u32, changes: bool, mut links: Map<u64, u64>) -> Option<u64> {
+    let end = used.to_u64() / 2
+    if used < 8 || used % 8 != 0 || end > buf.len { return .None }
+    let at: u64 = 4
+    while at < end {
+        let row = buf[at..end]
+        if row.len < 30 || row[2] != 2 { return .None }
+        let length = dword(row, 0).to_u64()
+        let offset = row[29].to_u64()
+        let bytes = row[28].to_u64()
+        if length % 8 != 0 || length > row.len * 2 || offset < 60 || offset % 2 != 0 || bytes % 2 != 0 || bytes == 0 || bytes > 510 || offset + bytes > length { return .None }
+        at += length / 2
+        let id = qword(row, 4)
+        if id & 0xFFFF_FFFF_FFFF < 16 { continue }
+        if changes {
+            let reason = dword(row, 20)
+            // Repeated writes to the same open handle can share one record.
+            if reason & 0x11B300 == 0 { v.invalidate(id); continue }
+            if reason & 0x13300 != 0 { v.invalidate(qword(row, 8)) }
+            if reason & 0x1200 != 0 && v.projected {
+                let old = std.sys.utf16_slice_to_utf8(row[offset / 2..(offset + bytes) / 2]) ?? ""
+                materialized(mut v, qword(row, 8), old, if reason & 0x200 == 0 { id } else { 0u64 })
+            }
+            // A final deletion supersedes pending link changes. The MFT
+            // slot may already have been reused when replay reaches EOF.
+            if reason & 0x200 != 0 {
+                let _ = links.remove(id)
+                v.remove(id)
+                continue
+            }
+            if reason & 0x3000 == 0x1000 { continue }
+            if reason & 0x10000 != 0 || v.links.contains(id) { links.insert(id, 0); continue }
+        }
+        let name = std.sys.utf16_slice_to_utf8(row[offset / 2..(offset + bytes) / 2]) ?? ""
+        if name.is_empty() { v.remove(id); continue }
+        let attributes = dword(row, 26)
+        if !v.put(id, qword(row, 8), name, attributes) { return .None }
+        if attributes & 0x410 == 0x410 { links.insert(id, 1) }
+    }
+    .Some(qword(buf, 0))
+}
+
+// A record has no reparse tag. What can't be asked stays a link.
+priv fn Ntfs.reveal(n: Ntfs, mut v: Volume, id: u64) needs { Disk, win.Sys } {
+    let slot = number(v, id)
+    if slot == 0 { return }
+    let h = Disk.by_id(n.device, [24, id, 0], 0x80, 7, 0, 0x02200000)
+    if h == std.u64.MAX { return }
+    defer { let _ = win.Sys.close_handle(h) }
+    if folder_flags(h) & 0x410 == 16 { v.files[slot - 1].format = DIRECTORY }
+}
+
+// A hard-link change identifies the file but not which names survived.
+// Query the file ID once after replaying the batch. No paths are followed.
+priv fn Ntfs.relink(n: Ntfs, mut v: Volume, id: u64) -> bool needs { Disk, win.Sys } {
+    let h = Disk.by_id(n.device, [24, id, 0], 0x80, 7, 0, 0x02200000)
+    if h == std.u64.MAX {
+        let error = win.Sys.last_error()
+        if error != 2 && error != 3 { return false }
+        v.remove(id)
+        return true
+    }
+    defer { let _ = win.Sys.close_handle(h) }
+    let file: [u32; 13] = [0; 13]
+    if Disk.info(h, mut file) == 0 || file_id(file) != id { return false }
+    let status: [u64; 2] = [0; 2]
+    let buf: Vec<u16> = Vec.filled(2048, 0u16)
+    let result = Disk.information(h, mut status, mut buf, 4096, 46).to_u32()
+    if result == 0x80000005 {
+        let bytes = dword(buf, 0)
+        if bytes <= 4096 || bytes > 1048576 { return false }
+        buf = Vec.filled((bytes.to_u64() + 1) / 2, 0u16)
+        result = Disk.information(h, mut status, mut buf, bytes, 46).to_u32()
+    }
+    if result != 0 || status[1] > buf.len() * 2 { return false }
+    let end = status[1] / 2
+    let at: u64 = 4
+    v.remove(id)
+    while at + 10 <= end {
+        let next = dword(buf, at).to_u64()
+        let parent = qword(buf, at + 4)
+        // FILE_LINK_ENTRY_INFORMATION counts characters, unlike a USN record.
+        let len = dword(buf, at + 8).to_u64()
+        if len == 0 || len > 255 || at + 10 + len > end { return false }
+        let name = std.sys.utf16_slice_to_utf8(buf[at + 10..at + 10 + len]) ?? ""
+        v.invalidate(parent)
+        if !record(mut v, id, parent, name, folder_flags(h, file[0]), true) { return false }
+        if next == 0 { return true }
+        if next < 20 + len * 2 || next % 8 != 0 { return false }
+        at += next / 2
+    }
+    false
+}

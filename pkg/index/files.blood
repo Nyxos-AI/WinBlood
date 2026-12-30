@@ -1,0 +1,440 @@
+/// Directory enumeration and permission checks share the same handle-relative walk.
+namespace index
+
+pub shareable extern service Disk {
+    fn fold(flags: u32, @ptr from: [u16], length: i32, @ptr mut out: [u16], size: i32) -> i32 = "FoldStringW";
+    fn types(kind: u32, @ptr from: [u16], length: i32, @ptr mut out: [u16]) -> i32 = "GetStringTypeW";
+    fn watch(@ptr root: [u16], subtree: i32, filter: u32) -> u64 = "FindFirstChangeNotificationW";
+    fn rearm(event: u64) -> i32 = "FindNextChangeNotification";
+    fn unwatch(event: u64) -> i32 = "FindCloseChangeNotification";
+    fn changes(file: u64, @ptr mut buf: [u16], bytes: u32, subtree: i32, filter: u32, written: u64, op: u64, done: u64) -> i32 = "ReadDirectoryChangesW";
+    fn info(handle: u64, @ptr mut info: [u32]) -> i32 = "GetFileInformationByHandle";
+    fn control(handle: u64, code: u32, @ptr input: [u64], size: u32, @ptr mut out: [u16], bytes: u32, mut written: u32, overlapped: u64) -> i32 = "DeviceIoControl";
+    fn by_id(device: u64, @ptr id: [u64], access: u32, share: u32, security: u64, flags: u32) -> u64 = "OpenFileById";
+    fn information(file: u64, @ptr mut status: [u64], @ptr mut buf: [u16], bytes: u32, kind: u32) -> i32 = "NtQueryInformationFile";
+    fn size(file: u64, mut bytes: u64) -> i32 = "GetFileSizeEx";
+    fn write(file: u64, @ptr buf: [u8], bytes: u32, mut used: u32, overlapped: u64) -> i32 = "WriteFile";
+    fn address(@ptr buf: [u64], from: u64, bytes: u64) -> u64 = "memmove";
+    fn relative(mut file: u64, access: u32, @ptr attributes: [u64], @ptr mut status: [u64], share: u32, flags: u32) -> i32 = "NtOpenFile";
+    fn directory(file: u64, event: u64, apc: u64, context: u64, @ptr mut status: [u64], @ptr mut buf: [u16], bytes: u32, kind: u32, one: u8, filter: u64, restart: u8) -> i32 = "NtQueryDirectoryFile";
+}
+
+priv fn dword(data: [u16], at: u64) -> u32 {
+    data[at].to_u32() | data[at + 1].to_u32() << 16
+}
+
+priv fn qword(data: [u16], at: u64) -> u64 {
+    dword(data, at).to_u64() | dword(data, at + 2).to_u64() << 32
+}
+
+priv fn local_drive(root: str) -> bool needs { win.Sys } {
+    if root.len() != 2 || !std.text.is_ascii_upper(root.byte(0)) || root.byte(1) != ':' { return false }
+    let kind = win.Sys.drive_type(win.wide("$root\\"))
+    kind == 2 || kind == 3 || kind == 5 || kind == 6
+}
+
+priv fn file_id(data: [u32]) -> u64 { data[11].to_u64() << 32 | data[12].to_u64() }
+
+// OneDrive marks even local files and folders as reparse points.
+priv fn plain(attributes: u32, tag: u32) -> u32 {
+    if tag & 0xFFFF_0FFF == 0x9000_001A { attributes & ~0x400 } else { attributes }
+}
+
+priv fn folder_flags(h: u64, attributes: u32 = 0x410) -> u32 needs { Disk } {
+    if attributes & 0x410 != 0x410 { return attributes }
+    // FileAttributeTagInformation can hide a cloud tag from the service.
+    // Use its attributes too, never the journal's reparse bit with a hidden tag.
+    tagged(h, attributes & ~0x410) ?? attributes
+}
+
+// Before reading a document, retain offline/recall flags from either
+// handle query. Only an identified cloud tag can clear the reparse bit.
+fn local_flags(h: u64, attributes: u32) -> u32 needs { Disk } {
+    if attributes & 0x400 == 0 { return attributes }
+    tagged(h, attributes) ?? attributes
+}
+
+priv fn tagged(h: u64, keep: u32) -> Option<u32> needs { Disk } {
+    let status: [u64; 2] = [0; 2]
+    let tag: [u16; 4] = [0; 4]
+    if Disk.information(h, mut status, mut tag, 8, 35) != 0 { return .None }
+    .Some(plain(keep | dword(tag, 0), dword(tag, 2)))
+}
+
+priv enum Access { List, Attributes, Read }
+
+// Use the global drive, even when impersonating a client with local DOS devices.
+// Each subsequent open names a single component relative to a checked handle.
+// FILE_OPEN_REPARSE_POINT opens a link itself, never its target.
+priv fn open_at(parent: u64, name: str, mode: Access) -> Option<u64> needs { Disk, win.Sys } {
+    let path = std.utf16.utf8_to_utf16(name)
+    defer win.keep(path)
+    let bytes = path.len() * 2
+    let unicode: [u64; 2] = [bytes | bytes << 16, win.Sys.address(path, 0, 0)]
+    defer win.keep(unicode)
+    let attributes: [u64; 6] = [48, parent, Disk.address(unicode, 0, 0), 0, 0, 0]
+    let status: [u64; 2] = [0; 2]
+    let h: u64 = 0
+    // List directories. For a result ask only for attributes, since
+    // requesting FILE_READ_DATA on a cloud placeholder can fail in a service.
+    let access = if mode is .Attributes { 0x100080u32 } else { 0x100081u32 }
+    // Do not recall offline data or wait on another program's oplock.
+    // STATUS_OPLOCK_BREAK_IN_PROGRESS is a success code with a live handle.
+    let flags = if mode is .List { 0x200021u32 } else { 0x600120u32 }
+    let opened = Disk.relative(mut h, access, attributes, mut status, 7, flags)
+    if opened != 0 {
+        if opened > 0 && h != 0 { let _ = win.Sys.close_handle(h) }
+        return .None
+    }
+    .Some(h)
+}
+
+priv fn open_dir(parent: u64, name: str) -> Option<(u64, [u32; 13])> needs { Disk, win.Sys } {
+    let h = open_at(parent, name, .List)?
+    let data: [u32; 13] = [0; 13]
+    if Disk.info(h, mut data) == 0 || folder_flags(h, data[0]) & 0x410 != 0x10 {
+        let _ = win.Sys.close_handle(h)
+        return .None
+    }
+    .Some((h, data))
+}
+
+priv fn open_root(root: str) -> Option<u64> needs { Disk, win.Sys } {
+    if root.len() != 2 || !std.text.is_ascii_upper(root.byte(0)) || root.byte(1) != ':' { return .None }
+    let (h, _) = open_dir(0, "\\GLOBAL??\\$root\\")?
+    .Some(h)
+}
+
+priv struct Child { id: u64, name: str }
+priv struct Directory { handle: u64, id: u64, base: u64, first: bool = true, done: bool = false }
+
+/// One buffer per step, so a service can answer queries between reads. With
+/// an MFT index, use file IDs to find the other names of hard-linked files.
+pub struct Walk {
+    priv dirs: Vec<Directory>, priv pending: Vec<Child>, priv buf: Vec<u16>, priv ntfs: bool,
+    priv stalled: Vec<Directory> = [], priv delay: u64 = 0, priv resume: u64 = 0
+}
+
+fn Walk.new(ntfs: bool) -> Walk {
+    Walk { dirs: [], pending: [], buf: Vec.filled(32768, 0u16), ntfs }
+}
+
+pub fn Walk.start(v: Volume) -> Option<Walk> needs { Disk, win.Sys } {
+    let h = open_root(v.root)?
+    let w = Walk.new(v.checkpoint.is_some())
+    w.dirs.push(Directory { handle: h, id: v.root_id, base: 0 })
+    .Some(move w)
+}
+
+// Open only the directory named by the journal, without following a link.
+fn Ntfs.revealed(n: Ntfs, mut v: Volume) -> Option<Walk> needs { Disk, win.Sys } {
+    loop () {
+        let id = v.revealed.pop() ?? { return .None }
+        let slot = number(v, id)
+        if slot == 0 || v.files[slot - 1].length == 0 || v.files[slot - 1].format > REPARSE_DIR { continue }
+        let h = Disk.by_id(n.device, [24, id, 0], 0x81, 7, 0, 0x02300000)
+        if h == std.u64.MAX { continue }
+        let data: [u32; 13] = [0; 13]
+        if Disk.info(h, mut data) == 0 || folder_flags(h, data[0]) & 0x410 != 16 || file_id(data) != id {
+            let _ = win.Sys.close_handle(h)
+            continue
+        }
+        // The journal can flag a projected directory as an offline
+        // reparse point. Trust the checked handle for the visible type.
+        v.files[slot - 1].format = DIRECTORY
+        v.set_hint(slot - 1, hint(0, modified(data), data[0]))
+        let w = Walk.new(true)
+        w.dirs.push(Directory { handle: h, id, base: 0 })
+        break .Some(move w)
+    }
+}
+
+pub fn Walk.close(move w: Walk) needs { win.Sys } {
+    for d in w.dirs { let _ = win.Sys.close_handle(d.handle) }
+    for d in w.stalled { let _ = win.Sys.close_handle(d.handle) }
+}
+
+pub enum Progress { More, Done, Failed }
+
+fn Walk.reading(w: Walk) -> bool {
+    if w.dirs.is_empty() { return false }
+    let d = w.dirs[w.dirs.len() - 1]
+    !d.first && !d.done
+}
+
+// A virtual file system can temporarily refuse directory reads. Keep
+// the open handles and retry just those folders with backoff.
+priv fn Walk.later(mut w: Walk) {
+    w.delay = if w.delay == 0 { 1_000_000_000u64 } else { std.num.min(64_000_000_000u64, w.delay * 4) }
+    w.resume = std.perf.now_ns() + w.delay
+}
+
+pub fn Walk.step(mut w: Walk, mut v: Volume, pause: bool = false, retry: bool = false) -> Progress needs { Disk, win.Sys } {
+    w.resume = 0
+    while !w.dirs.is_empty() {
+        let top = w.dirs.len() - 1
+        let d = w.dirs[top]
+        if v.named && d.id != 0 && v.files[d.id - 1].length == 0 {
+            w.pending.truncate(d.base)
+            let _ = win.Sys.close_handle(d.handle)
+            w.dirs.truncate(top)
+            continue
+        }
+        if !d.done {
+            let status: [u64; 2] = [0; 2]
+            let kind = if w.ntfs { 38u32 } else { 2u32 }
+            let restart = if d.first { 1u8 } else { 0u8 }
+            let result = Disk.directory(d.handle, 0, 0, 0, mut status, mut w.buf, 65536, kind, 0, 0, restart).to_u32()
+            if result == 0 {
+                if status[1] > 65536 || !listing(mut v, d.id, w.buf[0..status[1] / 2], w.ntfs, mut w.pending) { return .Failed }
+                w.dirs[top].first = false
+                return .More
+            }
+            if result == 0xC000009A && retry {
+                // End the listing so the journal can advance during the wait.
+                // Restart it on the same handle. NTFS entries are idempotent.
+                w.pending.truncate(d.base)
+                if w.stalled.len() >= 16 { w.dirs[top].first = true; w.later(); return .More }
+                w.stalled.push(Directory { handle: d.handle, id: d.id, base: 0 })
+                w.dirs.truncate(top)
+                if pause { return .More }
+                continue
+            }
+            if result != 0x80000006 && result != 0xC000000F { return .Failed }
+            w.dirs[top].done = true
+            if pause { return .More }
+            continue
+        }
+        if w.pending.len() == d.base {
+            let _ = win.Sys.close_handle(d.handle)
+            w.dirs.truncate(top)
+            continue
+        }
+        let target = w.pending.pop() ?? { return .Failed }
+        if v.named && v.files[target.id - 1].length == 0 { continue }
+        let .Some((child, data)) = open_dir(d.handle, target.name) else { continue }
+        let id = if w.ntfs { file_id(data) } else { target.id }
+        if target.id != id { let _ = win.Sys.close_handle(child); continue }
+        if parent_slot(v, id) is .Some(i) { v.set_hint(i, hint(0, modified(data), data[0])) }
+        w.dirs.push(Directory { handle: child, id, base: w.pending.len() })
+    }
+    if !w.stalled.is_empty() {
+        w.dirs = std.mem.replace(mut w.stalled, [])
+        w.later()
+        return .More
+    }
+    .Done
+}
+
+// FileFullDirectoryInformation has a 68-byte header. FileIdFullDirectoryInformation
+// adds alignment padding and the file reference number.
+priv fn entries(buf: [u16], ntfs: bool, visit: (u64, [u16]) -> ()) -> bool {
+    let header = if ntfs { 40u64 } else { 34u64 }
+    loop (at: u64 = 0) {
+        if at + header > buf.len { return false }
+        let next = dword(buf, at).to_u64()
+        let len = dword(buf, at + 30).to_u64()
+        let start = at + header
+        if len % 2 != 0 || start + len / 2 > buf.len { return false }
+        if next != 0 && (next < header * 2 + len || next % 8 != 0) { return false }
+        visit(at, buf[start..start + len / 2])
+        if next == 0 { break true }
+        continue(at + next / 2)
+    }
+}
+
+// Most NTFS entries repeat the MFT name. Compare ASCII in the directory
+// buffer to avoid allocating a second copy just to update the metadata.
+priv fn listed(v: Volume, parent: u64, id: u64, raw: [u16], mut decoded: str) -> Option<u64> {
+    let n = number(v, id)
+    if n == 0 || raw.len == 0 { return .None }
+    let f = v.files[n - 1]
+    if f.format <= REPARSE_DIR || name_size(f).to_u64() != raw.len || v.parent(n - 1) != parent { return .None }
+    let name = file_name(v, f, mut decoded)
+    for i in 0..raw.len { if raw[i] >= 128 || raw[i] != name.byte(i).to_u16() { return .None } }
+    .Some(n - 1)
+}
+
+priv fn listing(mut v: Volume, parent: u64, buf: [u16], ntfs: bool, mut pending: Vec<Child>) -> bool {
+    let decoded = ""
+    entries(buf, ntfs) { at, raw =>
+        let id = if ntfs { qword(buf, at + 36) } else { v.files.len() + 1 }
+        // A reparse point has its tag in the place of the EA size.
+        let attributes = plain(dword(buf, at + 28), dword(buf, at + 32))
+        if ntfs && !v.projected && id != PROJECTED && attributes & 0x410 == 0 && listed(v, parent, id, raw, mut decoded) is .Some(i) {
+            if !v.links.contains(id) { v.set_hint(i, entry_hint(buf, at)) }
+            return
+        }
+        let name = std.sys.utf16_slice_to_utf8(raw) ?? ""
+        let folder = attributes & 0x410 == 16
+        // Opening a virtual directory just to list it can give it a real
+        // MFT record. Index its name and wait for the journal to announce it.
+        let details = if folder { Hint {} } else { entry_hint(buf, at) }
+        let known = record(mut v, id, parent, name, attributes, ntfs, details)
+        if folder && id != PROJECTED && known { pending.push(Child { id, name }) }
+    }
+}
+
+priv fn entry_hint(buf: [u16], at: u64) -> Hint {
+    hint(qword(buf, at + 20), qword(buf, at + 12), dword(buf, at + 28))
+}
+
+priv fn modified(data: [u32]) -> u64 { data[6].to_u64() << 32 | data[5].to_u64() }
+
+// A handle to a projected file can materialize it. Consult the live
+// directory under the caller's token before opening candidates for a
+// metadata test. Never use another hard link's copy of those fields.
+priv struct Projection {
+    range: Band, deadline: u64,
+    dir: u64 = 0, buf: Vec<u16> = [], skip: win.Names
+}
+
+priv fn Projection.rejects(mut p: Projection, dir: u64, name: str) -> bool needs { Disk } {
+    if (p.range == Band {}) { return false }
+    if p.dir == dir { return p.skip.contains(name) }
+    p.dir = dir
+    p.skip = win.Names.new()
+    if p.buf.is_empty() { p.buf = Vec.filled(32768, 0u16) }
+    let status: [u64; 2] = [0; 2]
+    // Bound a query to one MiB of directory records per parent. Entries
+    // beyond that still take the normal file check.
+    for part in 0..16u64 {
+        if p.deadline != 0 && std.perf.now_ns() >= p.deadline { break }
+        let restart = if part == 0 { 1u8 } else { 0u8 }
+        if Disk.directory(dir, 0, 0, 0, mut status, mut p.buf, 65536, 38, 0, 0, restart) != 0 || status[1] > 65536 { break }
+        let valid = projected_misses(p.buf[0..status[1] / 2], p.range, mut p.skip)
+        if !valid { p.skip = win.Names.new(); break }
+    }
+    p.skip.contains(name)
+}
+
+priv fn projected_misses(data: [u16], range: Band, mut skip: win.Names) -> bool {
+    entries(data, true) { at, raw =>
+        if qword(data, at + 36) != PROJECTED || dword(data, at + 28) & 0x410 != 0 { return }
+        if (range.day != Bounds {}) && qword(data, at + 12) == 0 { return }
+        if outside(range, entry_hint(data, at)) && (try std.sys.utf16_slice_to_utf8(raw)).ok() is .Some(s) {
+            skip.insert(move s)
+        }
+    }
+}
+
+priv struct Ancestor { dir: u64, end: u64 }
+
+priv fn close_ancestors(parents: [Ancestor]) needs { win.Sys } { for p in parents { let _ = win.Sys.close_handle(p.dir) } }
+
+/// Run while impersonating the caller, including the scope lookup.
+pub fn Drive.search(d: Drive, req: Request, kinds: win.Words, deadline: u64) -> Reply needs { Disk, win.Sys } {
+    // Echo the initial cursor while the drive is still loading. Once a scan
+    // has started, a rebuild invalidates it instead of replaying old slots.
+    if req.cursor is .Some(c) && !d.complete() {
+        return Reply { hits: [], complete: false, cursor: if c.generation == 0 { .Some(c) } else { .None } }
+    }
+    let reply = d.volume.readable(req, kinds, deadline)
+    if !d.complete() { reply.complete = false }
+    move reply
+}
+
+/// Search a table populated with Volume.put, verifying each result under
+/// the caller's permissions. Use zero for no deadline, otherwise a monotonic
+/// timestamp from std.perf.now_ns. A listing may include a folder visible
+/// in its parent even if the caller cannot enumerate that folder itself.
+pub fn Volume.readable(v: Volume, req: Request, kinds: win.Words, deadline: u64 = 0) -> Reply needs { Disk, win.Sys } {
+    let reply = Reply { hits: [], complete: true }
+    let .Some((root, folder)) = directory(v, req.scope, deadline) else { return move reply }
+    let .Some(h) = open_root(v.root) else { return move reply }
+    let parents: Vec<Ancestor> = [Ancestor { dir: h, end: 3 }]
+    defer close_ancestors(parents)
+    // An explicit scope can be the first open of a projected directory.
+    // Ask for a retry only if this caller can list it. The journal will
+    // supply the file number for the scan.
+    if root == PROJECTED {
+        if descend(mut parents, folder) is .Some(parent) && inspect(parent, folder, root) is .Some(info) && info.attributes & 0x410 == 16 {
+            reply.complete = false
+        }
+        return move reply
+    }
+    let filter = Projection { range: if v.projected { band(req.query) } else { Band {} }, deadline, skip: win.Names.new() }
+    let previous = ""
+    gather(v, req, root, kinds, deadline) { path, id =>
+        let shared = std.bytes.common_prefix_len(previous, path)
+        previous = path.clone()
+        while parents.len() > 1 && parents[parents.len() - 1].end > shared {
+            filter.dir = 0
+            let _ = win.Sys.close_handle(parents[parents.len() - 1].dir)
+            parents.truncate(parents.len() - 1)
+        }
+        let parent = descend(mut parents, path)?
+        if id == PROJECTED && filter.rejects(parent.dir, path[parent.end..path.len()]) { return .None }
+        let expected = if v.checkpoint.is_some() { id } else { 0u64 }
+        let found = inspect(parent, path, expected)
+        if found.is_some() || req.cursor.is_none() || id == PROJECTED { return found }
+        let slot = number(v, id)
+        if slot == 0 || v.files[slot - 1].format != DIRECTORY { return .None }
+        folder_entry(parent.dir, path[parent.end..path.len()], expected)
+    }
+}
+
+// Query only the already accessible parent, under the caller's token.
+// The name filter belongs to the directory handle, so use a fresh one.
+priv fn folder_entry(parent: u64, name: str, id: u64) -> Option<Info> needs { Disk, win.Sys } {
+    let dir = open_at(parent, "", .List)?
+    defer { let _ = win.Sys.close_handle(dir) }
+    let raw = std.utf16.utf8_to_utf16(name)
+    let size = raw.len() * 2
+    let filter = [size | size << 16, win.Sys.address(raw, 0, 0)]
+    defer win.keep(filter)
+    let status = [0u64; 2]
+    let buf = [0u16; 304]
+    let kind = if id == 0 { 2u32 } else { 38u32 }
+    let rc = Disk.directory(dir, 0, 0, 0, mut status, mut buf, 608, kind, 1, Disk.address(filter, 0, 0), 1)
+    if rc != 0 || status[1] > 608 { return .None }
+    let found = false
+    if !entries(buf[0..status[1] / 2], id != 0, { at, current =>
+        found = at == 0 && current == raw && (id == 0 || qword(buf, 36) == id)
+    }) || !found { return .None }
+    let attributes = dword(buf, 28)
+    if attributes & 0x410 != 16 { return .None }
+    .Some(Info { folder: true, attributes, created: qword(buf, 4), accessed: qword(buf, 8), modified: qword(buf, 12) })
+}
+
+priv fn descend(mut parents: Vec<Ancestor>, path: str, selected: u64 = std.u64.MAX) -> Option<Ancestor> needs { Disk, win.Sys } {
+    loop {
+        let parent = parents[parents.len() - 1]
+        let end = std.bytes.find_byte(path, parent.end, path.len(), '\\')
+        if end == path.len() { break .Some(parent) }
+        let (h, data) = open_dir(parent.dir, path[parent.end..end])?
+        parents.push(Ancestor { dir: h, end: end + 1 })
+        // A notification can name a child of a hidden or offline directory.
+        if end >= selected && !searchable(folder_flags(h, data[0])) { return .None }
+    }
+}
+
+priv fn inspect(parent: Ancestor, path: str, id: u64) -> Option<Info> needs { Disk, win.Sys } {
+    let name = path[parent.end..path.len()]
+    let h = open_at(parent.dir, name, .Attributes)?
+    defer { let _ = win.Sys.close_handle(h) }
+    // FileStatInformation includes EffectiveAccess for the caller. Require
+    // FILE_READ_DATA (FILE_LIST_DIRECTORY on folders) on the same handle.
+    let status: [u64; 2] = [0; 2]
+    let data: [u16; 36] = [0; 36]
+    let result = Disk.information(h, mut status, mut data, 72, 68).to_u32()
+    // Filesystems without FileStatInformation (including exFAT) must
+    // grant a read handle before we return anything.
+    if result is 0xC0000003 | 0xC000000D | 0xC00000BB {
+        let file = open_at(parent.dir, name, .Read)?
+        defer { let _ = win.Sys.close_handle(file) }
+        let info: [u32; 13] = [0; 13]
+        if Disk.info(file, mut info) == 0 || id != 0 && id != PROJECTED && file_id(info) != id { return .None }
+        return .Some(Info {
+            folder: info[0] & 16 != 0, attributes: local_flags(file, info[0]), size: info[8].to_u64() << 32 | info[9].to_u64(),
+            created: info[2].to_u64() << 32 | info[1].to_u64(),
+            accessed: info[4].to_u64() << 32 | info[3].to_u64(), modified: modified(info)
+        })
+    }
+    if result != 0 || data[34] & 1 == 0 { return .None }
+    if id != 0 && id != PROJECTED && qword(data, 0) != id { return .None }
+    .Some(Info {
+        folder: data[28] & 16 != 0, attributes: plain(dword(data, 28), dword(data, 30)), size: qword(data, 24),
+        created: qword(data, 4), accessed: qword(data, 8), modified: qword(data, 12)
+    })
+}

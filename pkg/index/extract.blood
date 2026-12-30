@@ -1,0 +1,208 @@
+/// Read local documents on the signed-in user's indexing thread. Do not
+/// follow shortcuts, expand archives or fetch remote or embedded resources.
+namespace index
+
+struct Filters { library: u64, load: u64 }
+
+fn Filters.open() -> Filters needs { win.Sys } {
+    let library = win.Sys.load_library(win.wide("query.dll"), 0, 0x800)
+    Filters { library, load: if library == 0 { 0 } else { win.symbol(library, "LoadIFilterEx") } }
+}
+
+fn Filters.close(move f: Filters) needs { win.Sys } {
+    if f.library != 0 { let _ = win.Sys.unload(f.library) }
+}
+
+priv const FILTER: [u64; 2] = [0x101A611989BCB740, 0xAF550601DD00B7BC]
+priv const PDF_FILTER: [u64; 2] = [0x4F983E386C337B26, 0xF564AB8BA1FB3B81]
+
+fn Filters.contents(f: Filters, path: str, mut doc: Document, send: (Fragment) -> bool) -> bool needs { Shell, win.Sys, win.Ordinals } {
+    let obj = win.Object { at: 0 }
+    // LIFF_LOAD_DEFINED_FILTER excludes the default binary-as-text fallback.
+    if f.load != 0 && Shell.filter(f.load, win.wide(path), 1, FILTER, mut obj.at) >= 0 && obj.at != 0 {
+        defer obj.release()
+        if filtered_text(obj, mut doc, send) && (doc.split || !doc.body.is_empty()) { return true }
+        if !doc.restart(send) { return false }
+    }
+    // The Windows PDF filter implements IPersistStream but not IPersistFile.
+    if win.extension(path).lower() != ".pdf" { return false }
+    let stream = win.Object { at: 0 }
+    if win.Sys.stream(win.wide(path), 64, 0, 0, 0, mut stream.at) < 0 { return false }
+    defer stream.release()
+    let pdf = win.Object.new(PDF_FILTER, FILTER) ?? { return false }
+    defer pdf.release()
+    let persist = pdf.cast([0x109, 0x46000000000000C0]) ?? { return false }
+    defer persist.release()
+    if persist.call(5, stream.at) < 0 { return false }
+    filtered_text(pdf, mut doc, send)
+}
+
+// Some filters (notably PDF) return summary properties only through
+// IFilter::GetValue. The property store takes precedence when available.
+priv fn Document.summary(mut doc: Document, obj: win.Object, stat: [u64]) needs { win.Sys, win.Ordinals } {
+    let id = stat[5].to_u32()
+    let key = summary_key(id.to_u64())
+    if stat[4].to_u32() != 1 || stat[2] != key[0] || stat[3] != key[1] || id < 2 || id > 6 { return }
+    let ptr = 0u64
+    if obj.get(6, mut ptr) != 0 || ptr == 0 { return }
+    defer win.Sys.task_free(ptr)
+    let value = [0u64; 3]
+    let _ = win.Sys.read(mut value, ptr, 24)
+    defer { let _ = win.Sys.clear_variant(mut value) }
+    match id {
+        2 if doc.title == "" => doc.title = win.variant_text(value)
+        3 if doc.subject == "" => doc.subject = win.variant_text(value)
+        4 if doc.author == "" => doc.author = win.variant_text(value)
+        5 if doc.tags == "" => doc.tags = win.variant_text(value)
+        6 if doc.comment == "" => doc.comment = win.variant_text(value)
+        _ => {}
+    }
+}
+
+priv fn filtered_text(obj: win.Object, mut doc: Document, send: (Fragment) -> bool) -> bool needs { Shell, win.Sys, win.Ordinals } {
+    let flags = 0u32
+    if Shell.init_filter(obj.method(3), obj.at, 0x85D, 0, 0, mut flags) < 0 { return false }
+    let stat = [0u64; 9] // STAT_CHUNK
+    let chunks = 0u32
+    let last = 0u32
+    loop {
+        chunks += 1
+        if chunks == 4096 {
+            // Chunk IDs must increase. A broken filter must not spin
+            // forever if it keeps returning the same item or error.
+            if stat[0].to_u32() <= last || !send(.Poll) { return false }
+            last = stat[0].to_u32()
+            chunks = 0
+        }
+        let rc = Shell.chunk(obj.method(4), obj.at, mut stat)
+        if rc.to_u32() == 0x80041700 { break } // FILTER_E_END_OF_CHUNKS
+        if rc.to_u32() is 0x80041707 | 0x80041708 { continue } // Unavailable embedding or link.
+        if rc < 0 { return false }
+        if stat[1] & 6 == 2 { doc.summary(obj, stat) } // Caller-owned CHUNK_VALUE.
+        if stat[1] & 1 == 0 { continue }
+        if stat[0] >> 32 != 0 && (doc.split || !doc.body.is_empty()) && !doc.append(" ", send) { return false }
+        if !append_text(obj, false, { text => doc.append(text, send) }) { return false }
+    }
+    true
+}
+
+// Neither IFilter nor XmlLite has to fit a whole text node in one call.
+// Keep a trailing high surrogate for the next buffer.
+fn append_text(obj: win.Object, xml: bool, accept: (str) -> bool) -> bool needs { Shell, win.Sys } {
+    let read = obj.method(if xml { 17 } else { 5 })
+    let buf = [0u16; 4097]
+    let carry = 0u64
+    loop {
+        let n = 4096u32
+        let rc = if xml { Shell.xml_chunk(read, obj.at, mut buf[carry..carry + 4096], 4096, mut n) }
+            else { Shell.chunk_text(read, obj.at, mut n, mut buf[carry..carry + 4096]) }
+        if !xml && rc.to_u32() == 0x80041701 { break }
+        if rc < 0 || n > 4096 { return false }
+        if n == 0 { break }
+        let end = n.to_u64() + carry
+        carry = if buf[end - 1] & 0xFC00 == 0xD800 { 1 } else { 0 }
+        let part = win.narrow(buf[0..end - carry])
+        if part == "" && end != carry { return false }
+        if !accept(part) { return false }
+        if carry != 0 { buf[0] = buf[end - 1] }
+        if rc == 0x41709 { break } // FILTER_S_LAST_TEXT
+    }
+    true
+}
+
+// The next read starts with the incomplete character, if any. Some(false)
+// asks the system filter to decode a legacy text encoding instead.
+priv fn Document.plain(mut d: Document, file: u64, size: u64, send: (Fragment) -> bool) -> Option<bool> needs { win.Sys } {
+    let chunk = std.num.min(size, 65536u64)
+    let bytes = Vec.filled(chunk + 4, 0u8)
+    let left = size
+    let carry = 0u64
+    let utf16 = false
+    let big = false
+    while left > 0 {
+        let count = std.num.min(left, chunk)
+        let n = 0u32
+        if win.Sys.read_file(file, mut bytes[carry..carry + count], count.to_u32(), mut n, 0) == 0 || n.to_u64() != count { return .None }
+        let start = 0u64
+        if left == size {
+            utf16 = count >= 2 && (bytes[0..2] == [255, 254] || bytes[0..2] == [254, 255])
+            big = bytes[0] == 254
+            if utf16 { start = 2 }
+            else if count >= 3 && bytes[0..3] == [0xEF, 0xBB, 0xBF] { start = 3 }
+        }
+        left -= count
+        let end = count + carry
+        carry = 0
+        if utf16 {
+            if left > 0 && bytes[if big { end - 2 } else { end - 1 }] & 0xFC == 0xD8 { carry = 2 }
+            if !d.append(win.utf16(bytes[start..end - carry], big), send) { return .None }
+        } else {
+            if std.bytes.find_byte(bytes, start, end, 0) != end { return if d.restart(send) { .Some(true) } else { .None } }
+            if left > 0 && bytes[end - 1] >= 128 {
+                let i = end - 1
+                while i > end - 4 && bytes[i] & 0xC0 == 0x80 { i -= 1 }
+                let width = if bytes[i] >= 240 { 4u64 } else if bytes[i] >= 224 { 3u64 } else { 2u64 }
+                if end - i < width { carry = end - i }
+            }
+            let text = (try std.text.from_utf8_slice(bytes[start..end - carry])).ok() ?? { return .Some(false) }
+            if !d.append(text, send) { return .None }
+        }
+        for i in 0..carry { bytes[i] = bytes[end - carry + i] }
+    }
+    .Some(true)
+}
+
+priv fn summary_key(id: u64) -> [u64; 3] { [0x10684FF9F29F85E0, 0xD9B3272B000891AB, id] }
+priv fn music(id: u64) -> [u64; 3] { [0x11D2CE9C56A3372E, 0xF686C69760000E9F, id] }
+priv fn photo(id: u64) -> [u64; 3] { [0x4D31013514B81DA1, 0x991A67C9BF6CD996, id] }
+
+priv fn properties(path: str) -> Document needs { win.Sys, win.Ordinals } {
+    let store = win.property_store(path) ?? { return Document {} }
+    defer store.release()
+    Document {
+        title: store.property_text(summary_key(2)), subject: store.property_text(summary_key(3)),
+        author: store.property_text(summary_key(4)), tags: store.property_text(summary_key(5)), comment: store.property_text(summary_key(6)),
+        artist: store.property_text(music(2)), album: store.property_text(music(4)), make: store.property_text(photo(271)),
+        model: store.property_text(photo(272)), taken: store.property_number(photo(36867))
+    }
+}
+
+@derive(Copy, Eq)
+enum Format { Skip, Plain, Filter, Office, Properties }
+
+fn Format.of(path: str) -> Format {
+    match win.extension(path).lower() {
+        ".txt" | ".md" | ".csv" | ".tsv" | ".log" | ".ini" | ".json" | ".yaml" | ".yml" | ".xml" |
+        ".css" | ".js" | ".ts" | ".py" | ".java" | ".cs" | ".cpp" | ".h" | ".c" | ".rs" | ".blood" => .Plain
+        ".docx" | ".docm" | ".xlsx" | ".xlsm" | ".pptx" | ".pptm" | ".ppsx" | ".ppsm" => .Office
+        ".pdf" | ".doc" | ".xls" | ".ppt" | ".rtf" | ".odt" |
+        ".ods" | ".odp" | ".htm" | ".html" | ".xps" | ".eml" => .Filter
+        ".jpg" | ".jpeg" | ".png" | ".gif" | ".tif" | ".tiff" | ".bmp" | ".heic" | ".webp" | ".dng" |
+        ".mp3" | ".m4a" | ".aac" | ".ogg" | ".wav" | ".wma" | ".flac" | ".mp4" | ".mov" | ".mkv" | ".wmv" | ".avi" => .Properties
+        _ => .Skip
+    }
+}
+
+// A sharing violation must not mark the file as indexed with empty text.
+// Check the opened file without following links or recalling offline data.
+fn Filters.read(f: Filters, path: str, kind: Format, send: (Fragment) -> bool) -> Option<Document> needs { Shell, Disk, win.Sys, win.Ordinals } {
+    if kind == .Skip { return .None }
+    let mode = win.Sys.placeholders(2)
+    defer { let _ = win.Sys.placeholders(mode) }
+    let file = win.Sys.open_file(win.wide(path), 0x80000000, 7, 0, 3, 0x300000, 0)
+    if file == std.u64.MAX { return .None }
+    defer { let _ = win.Sys.close_handle(file) }
+    let info = [0u32; 13]
+    if win.Sys.file_identity(file, mut info) == 0 || !searchable(local_flags(file, info[0])) { return .None }
+    let doc = if kind == .Plain { Document {} } else { properties(path) }
+    if kind == .Plain {
+        let size = info[8].to_u64() << 32 | info[9].to_u64()
+        if doc.plain(file, size, send)? { return .Some(move doc) }
+        if !doc.restart(send) { return .None }
+    }
+    if kind != .Properties && !f.contents(path, mut doc, send) {
+        if !doc.restart(send) { return .None }
+        if kind == .Office { doc.office(path, send) }
+    }
+    .Some(move doc)
+}

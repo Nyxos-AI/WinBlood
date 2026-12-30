@@ -1,0 +1,158 @@
+/// A single request per connection. Both ends can cancel a slow peer.
+namespace index
+
+pub shareable extern service Ipc {
+    fn services(machine: u64, database: u64, access: u32) -> u64 = "OpenSCManagerW";
+    fn service(manager: u64, @ptr name: [u16], access: u32) -> u64 = "OpenServiceW";
+    fn status(service: u64, level: u32, @ptr mut state: [u32], bytes: u32, mut needed: u32) -> i32 = "QueryServiceStatusEx";
+    fn start(service: u64, count: u32, arguments: u64) -> i32 = "StartServiceW";
+    fn close_service(service: u64) -> i32 = "CloseServiceHandle";
+    fn server(pipe: u64, mut pid: u32) -> i32 = "GetNamedPipeServerProcessId";
+    fn available(@ptr name: [u16], ms: u32) -> i32 = "WaitNamedPipeW";
+    fn result(file: u64, @ptr op: [u64], mut bytes: u32, ms: u32, alertable: i32) -> i32 = "GetOverlappedResultEx";
+    fn cancel(file: u64, @ptr op: [u64]) -> i32 = "CancelIoEx";
+}
+
+pub struct AsyncFile { handle: u64, event: u64, priv op: Vec<u64> }
+
+pub fn AsyncFile.attach(handle: u64) -> Option<AsyncFile> needs { win.Sys } {
+    if handle == std.u64.MAX { return .None }
+    let event = win.Sys.event(0, 1, 0, 0)
+    if event == 0 { let _ = win.Sys.close_handle(handle); return .None }
+    .Some(AsyncFile { handle, event, op: [0, 0, 0, event] })
+}
+
+pub fn AsyncFile.close(move p: AsyncFile) needs { win.Sys } {
+    let _ = win.Sys.close_handle(p.handle)
+    let _ = win.Sys.close_handle(p.event)
+}
+
+// Keep the OVERLAPPED at a stable address until the kernel has finished
+// with both it and the data buffer, including after CancelIoEx.
+pub fn AsyncFile.begin(mut p: AsyncFile) -> u64 needs { Disk, win.Sys } {
+    let _ = win.Sys.reset(p.event)
+    for i in 0..3u64 { p.op[i] = 0 }
+    Disk.address(p.op, 0, 0)
+}
+
+pub fn AsyncFile.cancel(p: AsyncFile) needs { Ipc } {
+    let _ = Ipc.cancel(p.handle, p.op)
+    let used: u32 = 0
+    let _ = Ipc.result(p.handle, p.op, mut used, 0xFFFF_FFFF, 0)
+}
+
+pub fn AsyncFile.finish(p: AsyncFile, ms: u32) -> Option<u32> needs { Ipc, win.Sys } {
+    let used: u32 = 0
+    if Ipc.result(p.handle, p.op, mut used, ms, 0) != 0 { return .Some(used) }
+    let err = win.Sys.last_error()
+    if err == 258 || err == 996 { p.cancel() }
+    .None
+}
+
+pub fn AsyncFile.read(mut p: AsyncFile, mut data: [u8], ms: u32) -> Option<u64> needs { Disk, Ipc, win.Sys } {
+    let addr = p.begin()
+    let size = data.len.to_u32()
+    let used: u32 = 0
+    if win.Sys.read_file(p.handle, mut data, size, mut used, addr) == 0 && win.Sys.last_error() != 997 { return .None }
+    let n = p.finish(ms)?.to_u64()
+    if n == 0 || n > data.len { .None } else { .Some(n) }
+}
+
+pub fn AsyncFile.write(mut p: AsyncFile, data: [u8], ms: u32) -> bool needs { Disk, Ipc, win.Sys } {
+    let addr = p.begin()
+    let used: u32 = 0
+    if Disk.write(p.handle, data, data.len.to_u32(), mut used, addr) == 0 && win.Sys.last_error() != 997 { return false }
+    p.finish(ms) == .Some(data.len.to_u32())
+}
+
+/// Both ends use the service name as the local pipe name.
+pub fn pipe_name(service: str) -> str { "\\\\.\\pipe\\$service" }
+
+/// Starts the service unless it runs, for it only has to while somebody searches. It answers a moment later.
+pub fn wake(name: str) needs { Ipc } {
+    let manager = Ipc.services(0, 0, 1)
+    if manager == 0 { return }
+    defer { let _ = Ipc.close_service(manager) }
+    let service = Ipc.service(manager, win.wide(name), 0x10)
+    if service == 0 { return }
+    let _ = Ipc.start(service, 0, 0)
+    let _ = Ipc.close_service(service)
+}
+
+priv fn service_pid(name: str) -> Option<u32> needs { Ipc } {
+    let manager = Ipc.services(0, 0, 1)
+    if manager == 0 { return .None }
+    defer { let _ = Ipc.close_service(manager) }
+    let service = Ipc.service(manager, win.wide(name), 4)
+    if service == 0 { return .None }
+    defer { let _ = Ipc.close_service(service) }
+    let status: [u32; 9] = [0; 9]
+    let needed: u32 = 0
+    if Ipc.status(service, 0, mut status, 36, mut needed) == 0 || status[1] != 4 || status[7] == 0 { return .None }
+    .Some(status[7])
+}
+
+/// Verify the running service's PID before writing. Dynamic security tracking
+/// gives the server the writer's effective token when it reads the message.
+pub fn Request.send(req: Request, service: str) -> Option<Reply> needs { Disk, Ipc, win.Sys } {
+    let msg = encode_request(req)?
+    let pid = service_pid(service) ?? { wake(service); return .None }
+    let name = win.wide(pipe_name(service))
+    // WaitNamedPipe does not reserve the instance. Another window can
+    // connect before CreateFile, so retry within the same time budget.
+    let until = std.perf.now_ns() + 100_000_000
+    let h = loop () {
+        let handle = win.Sys.open_file(name, 0x100083, 0, 0, 3, 0x401E0000, 0)
+        if handle != std.u64.MAX { break handle }
+        if win.Sys.last_error() != 231 { return .None }
+        let left = until.saturating_sub(std.perf.now_ns())
+        if left == 0 || Ipc.available(name, ((left + 999999) / 1000000).to_u32()) == 0 { return .None }
+        continue()
+    }
+    let p = AsyncFile.attach(h)?
+    defer p.close()
+    let server: u32 = 0
+    if Ipc.server(h, mut server) == 0 || server != pid || !p.write(msg, 100) { return .None }
+    let buf: Vec<u8> = Vec.filled(REPLY_BYTES.to_u64(), 0u8)
+    let n = p.read(mut buf, 1000)?
+    decode_reply(buf[0..n], req.limit)
+}
+
+/// Stream every readable match below one local directory. Stop when the
+/// receiver returns false. An unavailable or rebuilt table needs a fallback.
+pub fn Query.scan(q: Query, service: str, scope: str, deep: bool, receive: (move Vec<Hit>) -> bool, wait_ms: u64 = 0) -> bool needs { Disk, Ipc, win.Sys } {
+    let path = folder_scope(scope) ?? { return false }
+    if path.is_empty() { return false }
+    let req = Request { query: q.clone(), scope: path, limit: LIMIT, cursor: .Some(Cursor { deep }) }
+    let until = win.now() + wait_ms
+    loop (start: u64 = 0) {
+        let reply = req.send(service) ?? { return false }
+        let next = reply.cursor ?? { return false }
+        // An empty page lets the caller cancel while the drive warms up.
+        if next.generation == 0 && !reply.complete && start == 0 && reply.hits.is_empty() {
+            if win.now() >= until { return false }
+            if !receive([]) { return true }
+            win.Sys.sleep(100)
+            continue(0)
+        }
+        if !reply.complete && next.next <= start { return false }
+        if !receive(move reply.hits) || reply.complete { return true }
+        req.cursor = .Some(next)
+        continue(next.next)
+    }
+}
+
+/// Run on the caller's search worker. An unavailable service or an unsupported
+/// predicate returns None, distinct from a successful search with no hits.
+/// A separate filter narrows the matches before applying the limit, without
+/// changing how the words in the search box are parsed or ranked. Nothing
+/// comes from `without`, folders in lower case that end with a backslash.
+pub fn Parser.files(mut p: Parser, service: str, text: str, limit: u64, scope: str = "", filter: str = "", without: [str] = []) -> Option<Reply> needs { Shell, Disk, Ipc, win.Sys, win.Ordinals } {
+    let query = p.parse(text)?
+    if !filter.is_empty() {
+        let condition = p.parse(filter)?
+        query = Query { field: .All, parts: [move query, move condition] }
+    }
+    if without.len != 0 { query = Query { field: .All, parts: [move query, elsewhere(without)] } }
+    Request { query, scope: scope.clone(), limit }.send(service)
+}

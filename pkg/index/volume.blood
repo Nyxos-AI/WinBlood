@@ -1,0 +1,543 @@
+/// Store the name once. A directory move changes one parent link.
+namespace index
+
+pub struct Volume {
+    root: str, root_id: u64,
+    priv generation: u64,
+    priv checkpoint: Option<Checkpoint> = .None, priv links: Map<u64, Vec<u32>>,
+    priv projected: bool = false, priv revealed: Vec<u64> = [],
+    priv named: bool = false, priv retired: u64 = 0, priv wasted: u64 = 0,
+    priv frozen: u64 = 0, priv prior: Map<u64, u64>, priv saved: Vec<(File, u64)> = [],
+    priv leaders: Vec<Leaders>,
+    priv suffix: Vec<u8> = [], priv extensions: win.Names, priv groups: Vec<Group>, priv hints: Vec<u32>,
+    priv wide: Vec<u64> = [], priv files: Vec<File>, priv slots: Vec<u32>, priv marks: Vec<u64>, priv prefix: Vec<u16>,
+    priv runs: Vec<Run>, priv extras: u64 = 0,
+    priv common: Vec<u64>, priv anchors: [u32; 128] = [0; 128], priv names: Vec<str> = [], priv name_end: u64 = 0
+}
+
+@derive(Copy)
+priv struct File { id: u32, start: u32, length: u16, format: u16 }
+
+// A name has at most 765 bytes. The other six bits summarize word
+// starts between the initial prefix and the final extension.
+priv fn name_size(f: File) -> u16 { f.length & 1023 }
+
+priv fn word_mark(a: u8, b: u8) -> u16 {
+    let code = std.text.ascii_lower(a).to_u16() * 5 + std.text.ascii_lower(b).to_u16()
+    1024u16 << (code % 6)
+}
+
+// Pack the first letter or digit and five bits of the next byte into
+// eleven bits. The next bit marks a single dot after a letter or digit.
+// The high nibble is the first noninitial word position, capped at 15.
+priv const SINGLE_DOT: u16 = 0x800
+
+priv fn prefix_bits(first: u16) -> u16 {
+    let c = first & 255
+    let start = if c >= 'a' && c <= 'z' { c & 31 } else { 32 | (c & 31) }
+    start | ((first >> 8 & 31) << 6)
+}
+
+priv fn name_bits(v: Volume, name: str, tag: u16) -> (u16, u16) {
+    let n = name.len().to_u16()
+    let end = name.len()
+    if tag > REPARSE_DIR && tag != std.u16.MAX { end -= v.suffix[(tag - 2).to_u64()].to_u64() }
+    let at = 0u16
+    let dots = 0u64
+    for i in 0..end {
+        let c = name.byte(i)
+        if c == '.' { dots += 1 }
+        if i + 1 == name.len() || !boundary(c) { continue }
+        if at == 0 { at = std.num.min(i + 1, 15u64).to_u16() }
+        if i + 2 < name.len() && i + 1 < end { n |= word_mark(name.byte(i + 1), name.byte(i + 2)) }
+    }
+    let word = at << 12
+    if dots == 1 && end > 1 && name.byte(end - 1) == '.' && !boundary(name.byte(end - 2)) { word |= SINGLE_DOT }
+    (n, word)
+}
+
+priv const RESERVE: u64 = 8_000_000
+
+pub fn Volume.new(move root: str, root_id: u64, expected: u64 = 0) -> Volume {
+    let capacity = (std.num.min(expected, RESERVE) + 63) / 64 * 64
+    Volume {
+        generation: std.perf.now_ns(),
+        prior: Map.new<u64, u64>(), extensions: win.Names.new(), groups: Vec.with_capacity<Group>(capacity / 64),
+        hints: Vec.with_capacity<u32>(capacity), common: Vec.filled(std.num.min(capacity / 2, 262144u64), 0u64),
+        leaders: [Leaders { best: std.BinaryHeap.new<u64>() } for _ in 0..128u64],
+        root, root_id, links: Map.new<u64, Vec<u32>>(), files: Vec.with_capacity<File>(capacity), slots: Vec.filled(16, 0u32),
+        runs: Vec.filled(capacity / 64, Run {}),
+        marks: Vec.with_capacity<u64>(capacity), prefix: Vec.with_capacity<u16>(capacity)
+    }
+}
+
+// A virtual file can have no reference number yet. Until it materializes,
+// its parent and exact name identify it. Never merge all such names as links.
+priv const PROJECTED: u64 = 0xFFFF_FFFF_FFFF_FFFF
+
+// An NTFS reference is a 48-bit record number with a 16-bit sequence.
+// Keep the usual 24 + 7 bits in the slot, the rest in a separate table.
+priv const WIDE: u32 = 0x80000000
+
+priv fn Volume.short(mut v: Volume, id: u64) -> u32 {
+    if v.named { return id.to_u32() }
+    if id & 0xFF80_FFFF_FF00_0000 == 0 { return (id & 0xFFFFFF | id >> 24).to_u32() }
+    if id == PROJECTED { return std.u32.MAX }
+    let slot = number(v, id)
+    if slot != 0 { return v.files[slot - 1].id }
+    let code = WIDE | v.wide.len().to_u32()
+    v.wide.push(id)
+    code
+}
+
+fn Volume.full(v: Volume, code: u32) -> u64 {
+    let n = code.to_u64()
+    if v.named { return n }
+    if code < WIDE { return n & 0xFFFFFF | (n & 0x7F000000) << 24 }
+    if code == std.u32.MAX { PROJECTED } else { v.wide[(code - WIDE).to_u64()] }
+}
+
+// Include the NTFS sequence number, so a reused directory slot cannot inherit children.
+priv fn Volume.slot(v: Volume, id: u64, parent: u64 = 0, name: str = "") -> u64 {
+    let mask = v.slots.len() - 1
+    let named = v.named || id == PROJECTED
+    let hash = if named { std.hash.xxh64(name, parent) } else { id.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 32 }
+    let at = hash & mask
+    while v.slots[at] != 0 {
+        let i = v.slots[at].to_u64() - 1
+        let f = v.files[i]
+        if (v.named || v.full(f.id) == id) && (!named || v.parent(i) == parent && same_name(v, f, name)) { break }
+        at = (at + 1) & mask
+    }
+    at
+}
+
+// Without file IDs, the slot number is the ID and the lookup table maps
+// (parent, name) to it. The journal instead needs lookups by file reference.
+fn Volume.child(v: Volume, parent: u64, name: str) -> u64 {
+    v.slots[v.slot(0, parent, name)].to_u64()
+}
+
+// Consecutive MFT records share one offset. Only primary slots set a bit.
+// A hard-link alias can land where a skipped record would have been.
+@derive(Copy)
+priv struct Run { base: u64 = 0, members: u64 = 0 }
+
+priv fn segment(id: u64) -> u64 { (id & 0xFFFF_FFFF_FFFF) / 64 }
+
+priv fn number(v: Volume, id: u64) -> u64 {
+    if v.named { return if id <= v.files.len() { id } else { 0 } }
+    let page = segment(id)
+    if page < v.runs.len() && v.runs[page].members & (1u64 << (id % 64)) != 0 {
+        let i = v.runs[page].base + id % 64 - 64
+        if v.full(v.files[i].id) == id { return i + 1 }
+    }
+    if v.extras == 0 { 0 } else { v.slots[v.slot(id)].to_u64() }
+}
+
+priv fn assign(mut v: Volume, id: u64, parent: u64, name: str) {
+    let i = v.files.len()
+    let page = segment(id)
+    if !v.named && page < v.runs.len() {
+        let base = i + 64 - id % 64
+        if v.runs[page].base == 0 { v.runs[page].base = base }
+        if v.runs[page].base == base {
+            v.runs[page].members |= 1u64 << (id % 64)
+            return
+        }
+    }
+    if v.extras * 4 >= v.slots.len() * 3 {
+        let capacity = v.slots.len() * 2
+        let decoded = ""
+        let old = std.mem.replace(mut v.slots, Vec.filled(capacity, 0u32))
+        v.extras = 0
+        for slot in old {
+            if slot == 0 { continue }
+            let i = slot.to_u64() - 1
+            let f = v.files[i]
+            if f.length == 0 { continue }
+            let key = v.full(f.id)
+            let at = if v.named || key == PROJECTED { v.slot(key, v.parent(i), file_name(v, f, mut decoded)) } else { v.slot(key) }
+            v.slots[at] = slot
+            v.extras += 1
+        }
+    }
+    let at = v.slot(id, parent, name)
+    v.slots[at] = (i + 1).to_u32()
+    v.extras += 1
+}
+
+// The offset of a literal within its page fits in two seven-bit bytes.
+priv const PAGE: u64 = 16384
+
+// A zero byte is never legal in a name. It marks a prefix shared with
+// a literal in the same page. The next three bytes give the count and
+// offset. The literal stays put even after a move or deletion.
+@inline
+priv fn prefix_size(page: str, at: u64, size: u64) -> u64 {
+    if size >= 8 && page.byte(at) == 0 { page.byte(at + 1).to_u64() } else { 0 }
+}
+
+@inline
+priv fn file_name(v: Volume, f: File, mut scratch: str) -> view str {
+    let at = f.start.to_u64()
+    let within = at % PAGE
+    let size = name_size(f).to_u64()
+    let names = v.names[at / PAGE]
+    let count = prefix_size(names, within, size)
+    if count == 0 { return names[within..within + size] }
+    let start = names.byte(within + 2).to_u64() + names.byte(within + 3).to_u64() * 128
+    scratch.clear()
+    scratch.push(names[start..start + count])
+    scratch.push(names[within + 4..within + 4 + size - count])
+    scratch
+}
+
+priv fn same_name(v: Volume, f: File, name: str) -> bool {
+    let decoded = ""
+    name_size(f).to_u64() == name.len() && file_name(v, f, mut decoded) == name
+}
+
+priv fn stored_size(v: Volume, f: File) -> u64 {
+    let at = f.start.to_u64()
+    let size = name_size(f).to_u64()
+    let count = prefix_size(v.names[at / PAGE], at % PAGE, size)
+    if count == 0 { size } else { size + 4 - count }
+}
+
+// Remember one literal per bucket. Its length sits above its page offset.
+priv fn store_name(mut v: Volume, name: str, offset: u64) {
+    let page = offset / PAGE
+    let at = offset % PAGE
+    if at == 0 {
+        v.names.push(std.text.with_capacity(PAGE))
+        v.anchors = [0; 128]
+    }
+    if name.len() >= 8 {
+        let hash = std.bytes.load_u64_le(name, 0).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 57
+        let anchor = v.anchors[hash].to_u64()
+        if anchor != 0 {
+            let from = anchor % PAGE
+            let shared = std.bytes.common_prefix_len(v.names[page][from..from + anchor / PAGE], name)
+            let count = name.floor_char_boundary(std.num.min(shared, 127u64))
+            if count >= 8 {
+                v.names[page].push_ascii(0)
+                v.names[page].push_ascii(std.text.Ascii(count.to_u8()))
+                v.names[page].push_ascii(std.text.Ascii((from % 128).to_u8()))
+                v.names[page].push_ascii(std.text.Ascii((from / 128).to_u8()))
+                v.names[page].push(name[count..name.len()])
+                v.name_end = offset + 4 + name.len() - count
+                return
+            }
+        }
+        v.anchors[hash] = (name.len() * PAGE + at).to_u32()
+    }
+    v.names[page].push(name)
+    v.name_end = offset + name.len()
+}
+
+// Keep one candidate per hash bucket while building a volume. The upper
+// half rejects collisions before touching the file or its name.
+priv fn shared(mut v: Volume, name: str, i: u64) -> Option<u32> {
+    if v.common.is_empty() { return .None }
+    let h = std.hash.xxh64(name, 0)
+    let at = h % v.common.len()
+    let old = v.common[at]
+    if old != 0 && (old ^ h) >> 32 == 0 {
+        let f = v.files[(old & 0xFFFF_FFFF) - 1]
+        if same_name(v, f, name) { return .Some(f.start) }
+    }
+    v.common[at] = (h & 0xFFFF_FFFF_0000_0000) | (i + 1)
+    .None
+}
+
+priv fn component(s: str) -> bool {
+    if s.is_empty() || s.len() > 765 || s == "." || s == ".." { return false }
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c == 0 || c == '\\' || c == '/' || c == ':' { return false }
+    }
+    true
+}
+
+priv fn materialized(mut v: Volume, parent: u64, name: str, folder: u64) {
+    if !v.projected { return }
+    let slot = v.slots[v.slot(PROJECTED, parent, name)].to_u64()
+    if slot == 0 { return }
+    if folder != 0 && v.files[slot - 1].format == DIRECTORY { v.revealed.push(folder) }
+    v.clear_slot(slot - 1)
+}
+
+pub fn Volume.put(mut v: Volume, id: u64, parent: u64, name: str, attributes: u32 = 0) -> bool {
+    record(mut v, id, parent, name, attributes, false)
+}
+
+// Two values stand for folders. The rest identify suffixes, so the
+// properties of the same extension need only be tested once per query.
+priv const DIRECTORY: u16 = 0
+priv const REPARSE_DIR: u16 = 1
+
+priv fn file_attributes(f: File) -> u32 {
+    if f.format == DIRECTORY { 16 } else if f.format == REPARSE_DIR { 0x410 } else { 0 }
+}
+
+// Bit 0 covers folders. Bit 63 covers suffixes too long or numerous to intern.
+priv fn format_bit(tag: u16) -> u64 {
+    if tag <= REPARSE_DIR { return 1 }
+    if tag == std.u16.MAX { 1u64 << 63 } else { 2u64 << ((tag.to_u64() - 2) % 62) }
+}
+
+priv fn format(mut v: Volume, name: str, attributes: u32) -> u16 {
+    if attributes & 16 != 0 { return if attributes & 0x400 != 0 { REPARSE_DIR } else { DIRECTORY } }
+    let from = if std.bytes.rfind_byte(name, '.') is .Some(i) { i + 1 } else { name.len() }
+    let suffix = name[from..name.len()]
+    if suffix.len() > 32 { return std.u16.MAX }
+    if v.extensions.get(suffix) is .Some(id) { return id.to_u16() }
+    let id = v.extensions.len() + 2
+    if id >= std.u16.MAX.to_u64() { return std.u16.MAX }
+    v.extensions.insert(suffix.clone(), id)
+    v.suffix.push(suffix.len().to_u8())
+    id.to_u16()
+}
+
+// Within each group, store one parent per run of siblings. Count the
+// boundaries up to the file to find its parent without scanning the group.
+priv struct Group {
+    breaks: u64 = 0, formats: u64 = 0, first: u32,
+    hours: Hours = Hours { first: 95, last: 0 }, rest: Vec<u32> = []
+}
+
+fn Volume.file_hint(v: Volume, i: u64) -> Hint {
+    if v.hints[i] == 0 { return Hint {} }
+    Hint { data: v.hints[i], hours: v.groups[i / 64].hours }
+}
+
+// Widen on each change. A stale bound can only admit extra candidates.
+fn Volume.set_hint(mut v: Volume, i: u64, h: Hint) {
+    v.hints[i] = h.data
+    if h.data == 0 { return }
+    let at = i / 64
+    let old = v.groups[at].hours
+    v.groups[at].hours = Hours { first: std.num.min(old.first, h.hours.first), last: std.num.max(old.last, h.hours.last) }
+}
+
+priv fn Group.run(g: Group, at: u64) -> u64 { (g.breaks & (std.u64.MAX >> (63 - at))).popcount() }
+
+priv fn Group.code(g: Group, run: u64) -> u32 { if run == 0 { g.first } else { g.rest[run - 1] } }
+
+fn Volume.parent(v: Volume, i: u64) -> u64 {
+    let group = i / 64
+    v.full(v.groups[group].code(v.groups[group].run(i % 64)))
+}
+
+priv fn Group.place(mut g: Group, at: u64, parent: u32, next: bool, tag: u16) -> bool {
+    g.formats |= format_bit(tag)
+    let run = g.run(at)
+    let old = g.code(run)
+    if old == parent { return true }
+    // A move inside a run must leave the following siblings in place.
+    if next && g.breaks & (2u64 << at) == 0 {
+        g.rest.insert_copy(run, old) ?? { return false }
+        g.breaks |= 2u64 << at
+    }
+    if at == 0 { g.first = parent }
+    else if g.breaks & (1u64 << at) != 0 { g.rest[run - 1] = parent }
+    else {
+        g.rest.insert_copy(run, parent) ?? { return false }
+        g.breaks |= 1u64 << at
+    }
+    true
+}
+
+priv fn group_file(mut v: Volume, i: u64, parent: u32) -> bool {
+    let at = i % 64
+    let next = at != 63 && i + 1 < v.files.len()
+    v.groups[i / 64].place(at, parent, next, v.files[i].format)
+}
+
+// A directory listing can reveal more than one name for the same NTFS file.
+// Only those files pay for a list of extra slots.
+priv fn record(mut v: Volume, id: u64, parent: u64, name: str, attributes: u32, link: bool, hint: Hint = Hint {}, cached: Option<(u16, u64)> = .None) -> bool {
+    let used = v.name_end % PAGE
+    let start = if used + name.len() > PAGE { v.name_end + PAGE - used } else { v.name_end }
+    if id == 0 || id == v.root_id || id == parent || parent == PROJECTED || !component(name) || start + name.len() > 0xFFFF_FFFF { return false }
+    if id == PROJECTED {
+        v.projected = true
+    } else if cached.is_none() { materialized(mut v, parent, name, if link { 0u64 } else { id }) }
+    let details = if id == PROJECTED || attributes & 0x400 != 0 { Hint {} } else { hint }
+    let slot = if v.named || id == PROJECTED { v.slots[v.slot(id, parent, name)].to_u64() } else { number(v, id) }
+    if v.named && (id != v.files.len() + 1 || parent >= id || slot != 0) { return false }
+    if v.files.len() >= 0xFFFF_FFFF || v.wide.len() > 0x7FFF_FFFD { return false }
+    let tag = format(mut v, name, attributes)
+    let code = v.short(parent)
+    let (length, word) = name_bits(v, name, tag)
+    let f = File { id: v.short(id), start: start.to_u32(), length, format: tag }
+    let i = v.files.len()
+    if slot == 0 {
+        assign(mut v, id, parent, name)
+    } else {
+        let saved = slot - 1
+        let old = v.files[saved]
+        let same = same_name(v, old, name)
+        if link && attributes & 16 == 0 && old.length != 0 && (v.parent(saved) != parent || !same) {
+            if v.links.get_view(id) is .Some(other_names) {
+                for slot in other_names.view_of() {
+                    let other = v.files[slot.to_u64()]
+                    if v.parent(slot.to_u64()) == parent && same_name(v, other, name) { return true }
+                }
+            }
+            // Windows can leave obsolete size and time in the other directory entries.
+            v.hints[saved] = 0
+            details = Hint {}
+            v.links.push_entry(id, i.to_u32())
+        } else {
+            v.preserve(saved)
+            if same {
+                v.set_hint(saved, if v.links.contains(id) { Hint {} } else { details })
+                v.files[saved] = File { start: old.start, ..f }
+                return group_file(mut v, saved, code)
+            }
+            if old.length == 0 { v.retired -= 1 }
+            v.wasted += stored_size(v, old)
+            i = saved
+        }
+    }
+    f.start = shared(mut v, name, i) ?? f.start
+    let (first, bits) = cached ?? mark(name)
+    // Transpose each group of 64 marks. Zero prefixes flag both spare slots
+    // in the last group and removed files.
+    let base = i / 64 * 64
+    let mask = 1u64 << (i % 64)
+    if i == v.files.len() {
+        if i == base {
+            v.groups.push(Group { first: code })
+            for _ in 0..64u64 { v.prefix.push(0); v.marks.push(0); v.hints.push(0) }
+        }
+        v.files.push(f)
+    } else {
+        for j in base..base + 64 { v.marks[j] &= ~mask }
+        v.files[i] = f
+    }
+    v.set_hint(i, details)
+    if !group_file(mut v, i, code) { return false }
+    if bits & (1u64 << 63) == 0 { remember(mut v, name, i) } else { remember(mut v, name.lower(), i) }
+    v.prefix[i] = prefix_bits(first) | word
+    let rest = bits
+    while rest != 0 {
+        v.marks[base + rest.trailing_zeros()] |= mask
+        rest &= rest - 1
+    }
+    if f.start.to_u64() == start { store_name(mut v, name, start) }
+    true
+}
+
+fn Volume.invalidate(mut v: Volume, id: u64) {
+    let n = number(v, id)
+    if n != 0 { v.hints[n - 1] = 0 }
+}
+
+priv fn Volume.clear_slot(mut v: Volume, i: u64) {
+    if v.files[i].length == 0 { return }
+    v.preserve(i)
+    v.retired += 1
+    v.wasted += stored_size(v, v.files[i])
+    v.files[i].length = 0
+    v.prefix[i] = 0
+}
+
+pub fn Volume.remove(mut v: Volume, id: u64) {
+    let slot = number(v, id)
+    if slot == 0 { return }
+    v.clear_slot(slot - 1)
+    if v.links.remove(id) is .Some(extra) { for i in extra { v.clear_slot(i.to_u64()) } }
+}
+
+// A directory walk always numbers a parent before its children. Propagate
+// every removal in this batch in a single forward pass.
+fn Volume.prune(mut v: Volume, from: u64) {
+    for i in from..v.files.len() {
+        let f = v.files[i]
+        let parent = v.parent(i)
+        if f.length != 0 && parent != 0 && v.files[parent - 1].length == 0 { v.clear_slot(i) }
+    }
+}
+
+// Names are append-only. Keep the first version of each slot overwritten
+// while a copy of the table at the previous journal position is in progress.
+priv fn Volume.preserve(mut v: Volume, i: u64) {
+    if i >= v.frozen || v.prior.contains(i) { return }
+    v.prior.insert(i, v.saved.len())
+    v.saved.push((v.files[i], v.parent(i)))
+}
+
+fn Volume.original(v: Volume, i: u64) -> (File, u64) {
+    if !v.prior.is_empty() && v.prior.lookup(i) is .Some(at) { return v.saved[at] }
+    (v.files[i], v.parent(i))
+}
+
+fn Volume.thaw(mut v: Volume) {
+    v.frozen = 0
+    v.prior = Map.new<u64, u64>()
+    v.saved = []
+}
+
+fn Volume.sparse(v: Volume) -> bool {
+    // A growing vector can double in size. Only a journalled volume
+    // can reserve the live count on its next pass.
+    let live = v.files.len() - v.retired
+    let capacity = if v.checkpoint.is_some() && live <= RESERVE { v.files.cap() } else { v.files.len() }
+    let unused = capacity - live
+    v.wasted + unused * std.mem.size_of<File>() >= 1048576 &&
+        (unused * 5 >= capacity || v.wasted * 5 >= v.name_end)
+}
+
+fn Volume.compact(mut v: Volume) -> Volume {
+    v.frozen = v.files.len()
+    let count = v.frozen - v.retired
+    let fresh = Volume.new(v.root.clone(), v.root_id, count + count / 8)
+    fresh.checkpoint = v.checkpoint
+    move fresh
+}
+
+priv fn copy_names(v: Volume, mut fresh: Volume, from: u64, end: u64) -> bool {
+    let decoded = ""
+    for i in from..end {
+        let (f, parent) = v.original(i)
+        if f.length == 0 { continue }
+        let name = file_name(v, f, mut decoded)
+        if !record(mut fresh, v.full(f.id), parent, name, file_attributes(f), true, v.file_hint(i), .Some(mark(name))) { return false }
+    }
+    true
+}
+
+priv fn parent_slot(v: Volume, id: u64) -> Option<u64> {
+    let n = number(v, id)
+    if n == 0 { return .None }
+    let f = v.files[n - 1]
+    if f.length == 0 || f.format != DIRECTORY { return .None }
+    .Some(n - 1)
+}
+
+priv fn full_path(v: Volume, i: u64) -> str {
+    // A missing, cyclic or redirected parent chain has no usable path.
+    let parts: Vec<u64> = []
+    let child = i
+    let n = v.root.len()
+    while true {
+        let f = v.files[child]
+        n += name_size(f).to_u64() + 1
+        if n > 98_301 || f.length == 0 || parts.len() >= v.files.len() { return "" }
+        parts.push(child)
+        let parent = v.parent(child)
+        if parent == v.root_id { break }
+        child = parent_slot(v, parent) ?? { return "" }
+    }
+    let decoded = ""
+    let path = std.text.with_capacity(n)
+    path.push(v.root)
+    for k in 0..parts.len() {
+        path.push("\\")
+        path.push(file_name(v, v.files[parts[parts.len() - 1 - k]], mut decoded))
+    }
+    path
+}
