@@ -1,0 +1,267 @@
+/// The graphics adapters and the NPUs, which Windows also treats as such, read from the graphics kernel as the original does.
+namespace taskmgr
+
+/// A part of an adapter that works on its own.
+pub struct Engine {
+    node: u32
+    name: str
+    /// As `DXGK_ENGINE_TYPE`.
+    kind: u32
+    /// Percent of the time it was working.
+    active: Series = Series {}
+    priv last: u64 = 0
+}
+
+pub struct Gpu {
+    /// Whether it is an NPU, and how many of its kind come before it.
+    npu: bool
+    number: u64
+    priv handle: u32
+    priv luid: u64
+    /// Which segments are memory the adapter shares with the processor.
+    priv shares: Vec<bool>
+    engines: Vec<Engine>
+    /// Those with a chart.
+    shown: Vec<u64> = []
+    /// Percent of its busiest engine.
+    active: Series = Series {}
+    /// Bytes in use.
+    dedicated: Series = Series {}
+    shared: Series = Series {}
+    /// Degrees Celsius, `0` when unknown.
+    temperature: f64 = 0.0
+    about: GpuFacts
+}
+
+pub struct GpuFacts {
+    name: str
+    /// Bytes.
+    dedicated: u64 = 0
+    shared: u64 = 0
+    reserved: u64 = 0
+    driver: str = ""
+    driver_date: str = ""
+    /// The `D3D_FEATURE_LEVEL` a graphics adapter offers.
+    level: u64 = 0
+    place: str = ""
+}
+
+/// Whether graphics or neural processors are available.
+pub fn Monitor.has_gpu(m: Monitor, npu: bool) -> bool { m.gpus.any({ g => g.npu == npu }) }
+
+/// CurrentViewResource uses hexadecimal LUIDs, unlike the accessibility tree.
+fn Gpu.resource(g: Gpu) -> str { "${g.number}_${hex(low(g.luid))}_${hex(high(g.luid))}" }
+
+priv fn hex(v: u32) -> str {
+    let digits = "${win.hex4((v >> 16).to_u16())}${win.hex4((v & 65535).to_u16())}"
+    let i: u64 = 0
+    while i < 7 && digits[i..i + 1] == "0" { i += 1 }
+    digits[i..].clone()
+}
+
+/// Task Manager identifies a graph by its adapter number and LUID, or by LUID and engine.
+fn Gpu.chart_id(g: Gpu, node: Option<u32> = .None) -> str {
+    let luid = "${g.luid >> 32}_${g.luid & 0xFFFFFFFF}"
+    if node is .Some(i) { "${luid}_$i" } else { "${g.number}_$luid" }
+}
+
+pub fn Gpu.title(g: Gpu, t: Texts) -> str { t.word(if g.npu { 45002 } else { 41007 }).replace("%d", "${g.number}") }
+
+pub fn gpus(texts: win.Resources) -> Vec<Gpu> needs { Kernel, Rare, win.Sys, win.Ordinals } {
+    let out: Vec<Gpu> = []
+    let infos: Vec<u32> = Vec.filled(5 * 64, 0u32)
+    let list: [u64; 2] = [64, Kernel.address32(infos, 0, 0)]
+    if Kernel.gpu_adapters(mut list) != 0 { return out }
+    for i in 0..low(list[0]).to_u64() {
+        let handle = infos[i * 5]
+        let luid = infos[i * 5 + 1].to_u64() | infos[i * 5 + 2].to_u64() << 32
+        let kind = gpu_query(handle, 15, 4)
+        let computes = kind[0] & 0x800 != 0
+        // Renders or computes, and is neither software nor a remote display.
+        if kind[0] & 0x44 != 0 || kind[0] & 1 == 0 && !computes {
+            let _ = Kernel.gpu_close([handle])
+            continue
+        }
+        let npu = computes && is_npu(luid)
+        let number: u64 = 0
+        for g in out { if g.npu == npu { number += 1 } }
+        let counts = statistics(luid, 0, 0)
+        let engines: Vec<Engine> = []
+        for node in 0..high(counts[0]) {
+            let data: [u64; 10] = [0; 10]
+            data[0] = node.to_u64()
+            let q = [handle.to_u64() | 25u64 << 32, Kernel.address(data, 0, 0), 78]
+            let _ = Kernel.gpu_info(mut q)
+            let kind = high(data[0])
+            let name = text(data, 16, 8, 32)
+            if name == "" {
+                name = match kind {
+                    1 => "3D", 2 => "Video Decode", 3 => "Video Encode", 4 => "Video Processing", 5 => "Scene Assembly", 6 => "Copy", 7 => "Overlay", 8 => "Security", _ => texts.text(41065).replace("%u", "$node")
+                }
+                let copies: u64 = 0
+                for e in engines { if e.kind == kind { copies += 1 } }
+                if kind != 0 && copies > 0 { name = "$name $copies" }
+            }
+            engines.push(Engine { node, kind, name })
+        }
+        order_engines(mut engines)
+        let sizes = gpu_query(handle, 3, 24)
+        out.push(Gpu { npu, number, handle, luid, shares: Vec.filled(low(counts[0]).to_u64(), false), shown: [i for i in 0..std.num.min(4, engines.len())], engines, about: GpuFacts { name: "", dedicated: sizes[0] + sizes[1], shared: sizes[2] } })
+    }
+    out
+}
+
+/// Both the charts and the menu put 3D, copy, video encode and decode first, then follow the driver.
+priv fn order_engines(mut all: Vec<Engine>) {
+    let at: u64 = 0
+    for kind in [1u32, 6u32, 3u32, 2u32] {
+        for i in at..all.len() {
+            if all[i].kind != kind { continue }
+            let e = all.remove(i) ?? { break }
+            all.insert(at, e) ?? {}
+            at += 1
+            break
+        }
+    }
+}
+
+/// Whether DXCore counts an adapter among the NPUs.
+priv fn is_npu(luid: u64) -> bool needs { Kernel, Rare, win.Sys, win.Ordinals } {
+    // An `IDXCoreAdapterFactory`, then an `IDXCoreAdapter`.
+    let at: u64 = 0
+    if Kernel.adapter_factory([0x4B13C36E78EE5945, 0x060F1CD15D0069A6], mut at) != 0 { return false }
+    let factory = win.Object { at }
+    defer factory.release()
+    if Rare.adapter(factory.method(4), factory.at, [luid], [0x42A2FE5AF0DB4C7F, 0x3EC86FCFA6F262BD], mut at) != 0 { return false }
+    let adapter = win.Object { at }
+    defer adapter.release()
+    Rare.has(adapter.method(4), adapter.at, [0x451BADD7D46140C4, 0xED583B8CFE06569E]) & 0xFF != 0
+}
+
+/// What the graphics kernel knows about an adapter, up to 8 words.
+priv fn gpu_query(handle: u32, kind: u64, bytes: u64) -> [u64; 8] needs { Kernel } {
+    let data: [u64; 8] = [0; 8]
+    let q = [handle.to_u64() | kind << 32, Kernel.address(data, 0, 0), bytes]
+    let _ = Kernel.gpu_info(mut q)
+    data
+}
+
+/// The first words of the `D3DKMT_QUERYSTATISTICS` result for the adapter, or for its segment or node `of`, if there is one.
+/// Some kinds are about a process, given by its handle.
+priv fn query(luid: u64, kind: u64, of: u32, process: u64) -> Option<[u64; 8]> needs { Kernel } {
+    let q: [u64; 101] = [0; 101]
+    q[0] = kind | luid << 32
+    q[1] = luid >> 32
+    q[2] = process
+    q[100] = of.to_u64()
+    if Kernel.gpu_statistics(mut q) != 0 { return .None }
+    .Some([q[3], q[4], q[5], q[6], q[7], q[8], q[9], q[10]])
+}
+
+priv fn statistics(luid: u64, kind: u64, of: u32) -> [u64; 8] needs { Kernel } { query(luid, kind, of, 0) ?? [0; 8] }
+
+/// Adds how long each engine has worked for a process to `worked`. The bytes it uses, the adapter's own and shared ones, unless it does not use the adapter.
+pub fn Gpu.use_of(g: Gpu, process: u64, mut worked: Vec<u64>) -> Option<[u64; 2]> needs { Kernel } {
+    if query(g.luid, 2, 0, process) is .None { return .None }
+    for e in g.engines { worked.push((query(g.luid, 6, e.node, process) ?? [0; 8])[0]) }
+    let out: [u64; 2] = [0; 2]
+    for i in 0..g.shares.len() { out[if g.shares[i] { 1 } else { 0 }] += (query(g.luid, 4, i.to_u32(), process) ?? [0; 8])[0] }
+    .Some(out)
+}
+
+pub fn Gpu.sample(mut g: Gpu, seconds: f64) needs { Kernel } {
+    let first = g.active.values.len() == 0
+    let busiest: f64 = 0.0
+    for i in 0..g.engines.len() {
+        let now = statistics(g.luid, 5, g.engines[i].node)[0]
+        let active = if first { 0.0 } else { std.num.min(now.saturating_sub(g.engines[i].last).to_f64() / seconds / 100000.0, 100.0) }
+        g.engines[i].last = now
+        g.engines[i].active.push(active)
+        busiest = std.num.max(busiest, active)
+    }
+    g.active.push(busiest)
+    let dedicated: u64 = 0
+    let shared: u64 = 0
+    for i in 0..g.shares.len() {
+        let s = statistics(g.luid, 3, i.to_u32())
+        g.shares[i] = low(s[5]) != 0
+        if g.shares[i] { shared += s[2] } else { dedicated += s[2] }
+    }
+    g.dedicated.push(dedicated.to_f64())
+    g.shared.push(shared.to_f64())
+}
+
+/// The tiles show the current temperature. No chart needs its history.
+fn Gpu.measure(mut g: Gpu) needs { Kernel } {
+    g.temperature = low(gpu_query(g.handle, 62, 64)[7]).to_f64() / 10.0
+}
+
+/// A value the driver has set for an adapter, a text or a number: a `D3DDDI_QUERYREGISTRY_INFO`, where the answer starts at word 68.
+priv fn driver_value(handle: u32, name: str, number: bool) -> [u64; 256] needs { Kernel } {
+    let data: [u64; 256] = [0; 256]
+    data[0] = 1
+    let units = win.wide(name)
+    for i in 0..units.len() { data[1 + i / 4] |= units[i].to_u64() << (i % 4 * 16).to_u32() }
+    data[66] = if number { 11 } else { 1 }
+    let q = [handle.to_u64() | 48u64 << 32, Kernel.address(data, 0, 0), 2048]
+    let _ = Kernel.gpu_info(mut q)
+    data
+}
+
+/// The present devices in the Display or ComputeAccelerator setup class.
+priv fn adapter_devices(npu: bool) -> Vec<u32> needs { Kernel } {
+    let class = win.wide(if npu { "{f01a9d53-3ff6-48d2-9f97-c8a7004be10c}" } else { "{4d36e968-e325-11ce-bfc1-08002be10318}" })
+    let n: u32 = 0
+    if Kernel.device_list_size(mut n, class, 0x300) != 0 || n < 2 { return [] }
+    let names = Vec.filled(n.to_u64(), 0u16)
+    if Kernel.device_list(class, mut names, n, 0x300) != 0 { return [] }
+    let out: Vec<u32> = []
+    let first: u64 = 0
+    for i in 0..names.len() {
+        if names[i] != 0 { continue }
+        if i == first { break }
+        let device: u32 = 0
+        if Kernel.find_device(mut device, names[first..i + 1], 0) == 0 { out.push(device) }
+        first = i + 1
+    }
+    out
+}
+
+priv fn number64(out: [u16]) -> u64 {
+    out[0].to_u64() | out[1].to_u64() << 16 | out[2].to_u64() << 32 | out[3].to_u64() << 48
+}
+
+/// Virtual adapters may lack DEVPKEY_Device_AdapterLuid. Their driver describes the host, Plug and Play the guest.
+priv fn Gpu.device(g: Gpu, devices: [u32]) -> Option<u32> needs { Kernel } {
+    let found: Option<u32> = .None
+    for d in devices {
+        let luid = number64(device_property(d, [0x4247AA5CC50A3F10, 0x10A3EAF8A6D630B8, 3]))
+        if luid == g.luid { return .Some(d) }
+        if luid == 0 && device_text(d, 2) == text(driver_value(g.handle, "DriverDesc", false), 544, 0, 256) { found = .Some(d) }
+    }
+    found
+}
+
+const DIRECTX: str = "SOFTWARE\\Microsoft\\DirectX"
+
+/// Reads what the Performance page tells about each adapter.
+pub fn describe_gpus(mut gpus: Vec<Gpu>) needs { Kernel, win.Sys } {
+    let ids = win.registry_keys(DIRECTX)
+    for i in 0..gpus.len() {
+        let handle = gpus[i].handle
+        if gpus[i].device(adapter_devices(gpus[i].npu)) is .Some(d) {
+            gpus[i].about.name = device_text(d, 2)
+            gpus[i].about.place = device_text(d, 15)
+            gpus[i].about.driver = win.narrow(device_property(d, [0x40942E3DA8B865DD, 0xD6750CA793E597AD, 3]))
+            let date = number64(device_property(d, [0x40942E3DA8B865DD, 0xD6750CA793E597AD, 2]))
+            if date != 0 { gpus[i].about.driver_date = day(date, false) }
+        }
+        let reserved = driver_value(handle, "HardwareInformation.qwMemorySize", true)[68].saturating_sub(gpus[i].about.dedicated)
+        gpus[i].about.reserved = reserved
+        gpus[i].about.dedicated += reserved
+        for id in ids {
+            let key = "$DIRECTX\\$id"
+            if win.registry_number(key, "AdapterLuid") == gpus[i].luid { gpus[i].about.level = win.registry_number(key, "MaxD3D12FeatureLevel") }
+        }
+    }
+}

@@ -1,0 +1,170 @@
+/// The disks and how busy they are.
+namespace taskmgr
+
+/// The last 60 samples of a value, the newest at the end.
+pub struct Series { values: Vec<f64> = [] }
+
+pub const SAMPLES: u64 = 60
+
+pub fn Series.push(mut s: Series, value: f64) {
+    if s.values.len() == SAMPLES { s.values.drop_front(1) }
+    s.values.push(value)
+}
+
+pub fn Series.last(s: Series) -> f64 { if s.values.len() == 0 { 0.0 } else { s.values[s.values.len() - 1] } }
+
+pub fn Series.max(s: Series) -> f64 {
+    let out: f64 = 0.0
+    for x in s.values { out = std.num.max(out, x) }
+    out
+}
+
+pub struct Disk {
+    index: u32
+    priv handle: u64
+    /// Percent of the time it was working.
+    active: Series = Series {}
+    /// Bytes per second.
+    read: Series = Series {}
+    write: Series = Series {}
+    /// Milliseconds an access took on average.
+    response: f64 = 0.0
+    priv last: [u64; 11] = [0; 11]
+    about: DiskFacts = DiskFacts {}
+}
+
+/// What does not change while the disk is connected.
+pub struct DiskFacts {
+    model: str = ""
+    /// Such as `C: D:`.
+    letters: str = ""
+    /// Text ids of its kind and its connection, `0` for an unknown one.
+    kind: u32 = 0
+    bus: u32 = 0
+    /// Bytes.
+    capacity: u64 = 0
+    formatted: u64 = 0
+    system: bool = false
+    page_file: bool = false
+}
+
+pub fn disks() -> Vec<Disk> needs { Kernel, win.Sys } {
+    let out: Vec<Disk> = []
+    for index in 0..16u32 {
+        let handle = open_device("PhysicalDrive$index")
+        if handle == std.u64.MAX { continue }
+        let d = Disk { index, handle }
+        d.last = d.counters()
+        out.push(d)
+    }
+    out
+}
+
+/// Opens a device without reading from it, which needs no rights.
+priv fn open_device(name: str) -> u64 needs { win.Sys } { win.Sys.open_file(win.wide("\\\\.\\$name"), 0, 3, 0, 3, 0, 0) }
+
+/// `DISK_PERFORMANCE`: bytes read and written, then the time spent reading, writing and idle, the number of reads and writes, and at word 7 the current time.
+priv fn Disk.counters(d: Disk) -> [u64; 11] needs { Kernel } {
+    let out: [u64; 11] = [0; 11]
+    let bytes: u32 = 0
+    let _ = Kernel.control(d.handle, 0x70020, [], 0, mut out, 88, mut bytes, 0)
+    out
+}
+
+pub fn Disk.sample(mut d: Disk) needs { Kernel } {
+    let now = d.counters()
+    let last = d.last
+    let time = now[7].saturating_sub(last[7]).to_f64()
+    if time <= 0.0 { return }
+    d.active.push(std.num.clamp(100.0 * (1.0 - now[4].saturating_sub(last[4]).to_f64() / time), 0.0, 100.0))
+    d.read.push(now[0].saturating_sub(last[0]).to_f64() * 10000000.0 / time)
+    d.write.push(now[1].saturating_sub(last[1]).to_f64() * 10000000.0 / time)
+    let accesses = low(now[5]).wrapping_sub(low(last[5])) + high(now[5]).wrapping_sub(high(last[5]))
+    let busy = (now[2] + now[3]).saturating_sub(last[2] + last[3])
+    d.response = if accesses == 0 { 0.0 } else { busy.to_f64() / 10000.0 / accesses.to_f64() }
+    d.last = now
+}
+
+/// Reads what the Performance page tells about each disk.
+pub fn describe(mut disks: Vec<Disk>) needs { Kernel, win.Sys } {
+    let volumes = win.Drives.load()
+    let page_files = win.registry_text("SYSTEM\\CurrentControlSet\\Control\\Session Manager\\Memory Management", "ExistingPageFiles").upper()
+    let system = win.registry_text("SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion", "SystemRoot")
+    for i in 0..disks.len() {
+        let bytes: u32 = 0
+        let shape: [u64; 32] = [0; 32]
+        let _ = Kernel.control(disks[i].handle, 0x700A0, [], 0, mut shape, 256, mut bytes, 0)
+        // `STORAGE_DEVICE_DESCRIPTOR` with offsets to its texts, then whether seeking takes time.
+        let about: [u64; 128] = [0; 128]
+        let _ = Kernel.control(disks[i].handle, 0x2D1400, [0, 0, 0], 12, mut about, 1024, mut bytes, 0)
+        let seek: [u64; 2] = [0; 2]
+        let flash = Kernel.control(disks[i].handle, 0x2D1400, [7, 0, 0], 12, mut seek, 16, mut bytes, 0) != 0 && seek[1] & 0xFF == 0
+        let bus = high(about[3])
+        let facts = DiskFacts {
+            model: disk_name(disks[i].index, "${ascii(about, high(about[1]).to_u64())} ${ascii(about, low(about[2]).to_u64())}".trim())
+            capacity: shape[3]
+            kind: match bus { 7 => 34474, 12 => 34473, 18 => 34471, _ => if flash { 34470 } else { 34469 } }
+            bus: match bus {
+                n if n >= 1 && n <= 14 => 48271 + n
+                n if n >= 15 && n <= 19 => 48270 + n
+                _ => 0
+            }
+        }
+        for letter in volumes.letters {
+            let volume = open_device(letter)
+            if volume == std.u64.MAX { continue }
+            let number: [u64; 2] = [0; 2]
+            let found = Kernel.control(volume, 0x2D1080, [], 0, mut number, 16, mut bytes, 0) != 0 && low(number[0]) == 7 && high(number[0]) == disks[i].index
+            // Asking the file system for its size could wake a disk that sleeps, which takes seconds.
+            let partition: [u64; 18] = [0; 18]
+            let _ = Kernel.control(volume, 0x70048, [], 0, mut partition, 144, mut bytes, 0)
+            let _ = win.Sys.close_handle(volume)
+            if !found { continue }
+            facts.letters = "${facts.letters} $letter".trim()
+            facts.formatted += partition[2]
+            facts.system = facts.system || system.starts_with(letter)
+            facts.page_file = facts.page_file || page_files.contains(letter)
+        }
+        disks[i].about = facts
+    }
+}
+
+priv fn disk_path(index: u32) -> str needs { win.Sys } { win.registry_text("SYSTEM\\CurrentControlSet\\Services\\disk\\Enum", "$index") }
+
+/// The device interface path the Task Manager keeps in CurrentViewResource.
+fn Disk.resource(d: Disk) -> str needs { win.Sys } {
+    let path = disk_path(d.index).replace("\\", "#")
+    if path == "" { "" } else { "\\\\?\\$path#{53f56307-b6bf-11d0-94f2-00a0c91efb8b}" }
+}
+
+/// Windows' own disks have a translated name.
+priv fn disk_name(index: u32, move model: str) -> str needs { Kernel, win.Sys } {
+    let path = disk_path(index)
+    if !model.starts_with("Msft") || !path.contains("Ven_Msft") { return model }
+    let device: u32 = 0
+    if Kernel.find_device(mut device, win.wide(path), 0) != 0 { return model }
+    let name = device_text(device, 14)
+    if name == "" { model } else { name }
+}
+
+/// A property of a Plug and Play device, as UTF-16 units or bytes in pairs.
+fn device_property(device: u32, key: [u64]) -> [u16; 256] needs { Kernel } {
+    let (kind, bytes) = (0u32, 512u32)
+    let value: [u16; 256] = [0; 256]
+    if Kernel.device_fact(device, key, mut kind, mut value, mut bytes, 0) == 0 { value } else { [0; 256] }
+}
+
+/// `DEVPKEY_Device`: description (2), friendly name (14) or location (15).
+fn device_text(device: u32, id: u64) -> str needs { Kernel } { win.narrow(device_property(device, [0x4EFDDF1CA45C254E, 0xE050A846D1672080, id])) }
+
+/// The text at byte `at`, or `""` at `0`, where a descriptor has none.
+priv fn ascii(words: [u64], at: u64) -> str {
+    if at == 0 { return "" }
+    let units: Vec<u16> = []
+    for i in at..words.len * 8 {
+        let c = (words[i / 8] >> (i % 8 * 8).to_u32() & 0xFF).to_u16()
+        if c == 0 { break }
+        units.push(c)
+    }
+    win.narrow(units).trim()
+}

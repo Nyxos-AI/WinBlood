@@ -1,0 +1,1217 @@
+/// The window and everything it shows.
+namespace taskmgr
+
+/// What the user can do something with.
+@derive(Copy, Eq)
+pub enum Spot {
+    Go(Page), Navigation, Pages(fluent.BarPart)
+    /// The search box, and what empties it.
+    Query, Find, ClearQuery, ResetFilter, Edit(fluent.MenuPart)
+    /// Runs a command, by its id.
+    Run(u32)
+    /// The menu behind `…`, and the item that opens its submenu.
+    More, View
+    /// Everything around what lies above the page, and the gaps in that.
+    Away, Sheet
+    /// A row of the page's table, by its place, the room below the last, the room beside the titles, and a column's title and right edge.
+    Rows, Row(u64), Below, Titles, Title(u64), Edge(u64)
+    /// A grid row in UI Automation, by its stable key even when its branch is closed.
+    GridRow(u64)
+    /// Scroll bars of the page and of the devices.
+    Bar(Grip), DeviceBar(Grip)
+    /// The answer to the question of the open dialog, and whether that is asked again next time.
+    Answer(bool), Forget
+    /// Boxes in a dialog's list.
+    Pick(u64), PickAll, DialogBar(fluent.BarPart, u64)
+    /// A thread, its checkbox, and the scroll bar of the wait chain.
+    Thread(u64), ThreadArrow(u64), ThreadPick(u64)
+    /// On the Settings page: a choice, one of its values, a card that unfolds, a switch and the scroll bar.
+    Choice(u64), Value(fluent.ChoicePart), Fold(u64), Switch(u64), Scroller(fluent.BarPart)
+    /// On the Performance page: a device, its charts and the title of an engine's chart.
+    Device(Device), Divider, Chart, Engine(u64)
+}
+
+pub struct State {
+    theme: fluent.Theme
+    settings: Settings
+    settings_texts: SettingsTexts = SettingsTexts {}
+    /// The choice of the Settings page whose list is open, and its folded cards.
+    choosing: u64 = 0
+    choices: fluent.Choices
+    folded: [bool; 3] = [false; 3]
+    scroll: fluent.Scroll = fluent.Scroll {}
+    elevated: bool
+    texts: Texts
+    buttons: Vec<Button>
+    monitor: Monitor
+    width: f32 = 0.0
+    height: f32 = 0.0
+    zoomed: bool = false
+    scale: f32 = 1.0
+    /// Whether the user is working in the window.
+    focused: bool = true
+    /// Whether the program should end.
+    over: bool = false
+    page: Page = .Processes
+    /// The page before, and when it was left, by `Kernel.uptime`.
+    left: Page = .Processes
+    turned: u64 = 0
+    /// Whether the navigation bar covers the page in a narrow window.
+    navigating: bool = false
+    page_scroll: fluent.Scroll = fluent.Scroll {}
+    query: pane.Field
+    edit: fluent.Menus<u32>
+    reset_filter: bool = false
+    typing: bool = false
+    /// Whether the user worked last with the list of the page, and whether the keyboard belongs to it.
+    listing: bool = false
+    keyed: bool = false
+    /// The name being typed in the list, as UTF-16 units, and when its last letter arrived.
+    prefix: Vec<u16> = []
+    typed: u64 = 0
+    /// One for each page.
+    tables: Vec<Table>
+    /// Scrolls the devices of the Performance page.
+    devices: Table = Table { fields: [] }
+    /// Windows leaves a point above and below Details until the window changes size.
+    details_inset: f32 = 1.0
+    /// Items or groups on the current page, in sort order.
+    rows: Vec<u64> = []
+    groups: Vec<Group> = []
+    lines: Vec<Line> = []
+    /// Unfolded groups, by `Group.pid`.
+    open: Vec<u32> = []
+    startups: Vec<Startup> = []
+    /// Milliseconds the firmware took to start.
+    bios_time: u64 = 0
+    history: History = History {}
+    history_cleared: bool = false
+    /// When to read it again, by `Kernel.uptime`.
+    history_due: u64 = 0
+    /// About each of `Monitor.processes`, while a column tells it.
+    facts: Vec<Facts> = []
+    live: Vec<Live> = []
+    more_items: Vec<Button> = []
+    /// Where Alt or Escape returns the keyboard while the command bar shows its keys.
+    tips: Option<Spot> = .None
+    /// Whether the menu behind `…` is open, and its submenu.
+    more: bool = false
+    view_menu: bool = false
+    /// When the menu began to open or close, and when the submenu opens, or 0.
+    slid: u64 = 0
+    view_due: u64 = 0
+    dialog: Option<Dialog> = .None
+    /// A native dialog which Windows draws and gives the keyboard to.
+    native: u64 = 0
+    own_session: u32 = 0
+    recipient: Option<u32> = .None
+    /// The command approved, and whether its warning covered critical processes.
+    approved: Option<(u32, bool)> = .None
+    forget: bool = false
+    context: Option<MenuOf> = .None
+    picks: Picks = Picks {}
+    waits: Waits = Waits {}
+    dump: Dumps = Dumps {}
+    /// What another thread should do next.
+    errand: Option<Errand> = .None
+    /// Milliseconds since Windows started, for what moves by itself.
+    now: u64 = 0
+    device: Device = .Cpu
+    /// The width the list of devices had when a drag began.
+    held_width: f32 = 0.0
+    compact: Compact = .No
+    /// Samples taken so far and the last one shown on the page.
+    ticks: u64 = 0
+    priv listed: u64 = 0
+}
+
+/// What a context menu is about.
+@derive(Copy, Eq)
+pub enum MenuOf {
+    /// What is chosen on the page.
+    Selection
+    Device
+    Devices
+    /// The titles of a table, on one or right of the last.
+    Titles(Option<u64>)
+    Engine(u64)
+}
+
+/// Work that takes long, and what comes of it.
+pub enum Errand { History(Question), Dump(Dump), Analyze { pid: u32, threads: Vec<u32> }, Look(Lookup) }
+pub enum Report { History(History), Dump(Written), Chains { pid: u32, nodes: Vec<WaitNode> }, Found(Found) }
+
+/// The original's window class, by which other programs find it.
+const CLASS: str = "TaskManagerWindow"
+/// The only argument of the original that ours has a use for. It opens the page about programs that start with Windows.
+const STARTUP: str = "/startup"
+
+pub fn main() -> u8 {
+    provide { std.Unsafe } { provide { win.Sys, win.Ordinals, pane.Gdi, pane.Write, Kernel, Rare, Planner, std.sys.Host, std.tasks.PoolTasks } {
+        if suite.passes_on("taskmgr") || hands_over() { return 0 }
+        let source = win.Resources.open(TASKMGR)
+        let title = source.text(32420)
+        if forbidden() {
+            let _ = Kernel.message_box(0, win.wide(source.text(31505)), win.wide(title), 0x10)
+            return 0
+        }
+        let others = win.siblings(CLASS)
+        if !others.is_empty() {
+            win.show_window(others[0])
+            return 0
+        }
+        reach_all()
+        let file = read_settings()
+        let settings = Settings.load(file)
+        let start = if suite.arguments().contains(STARTUP) { Page.Startup } else { PAGES[std.num.min(settings.choices[START_PAGE], 6)].0 }
+        let theme = settings.theme()
+        let (w, p, monitor, (texts, buttons)) = scope {
+            let labels = fork { (Texts.load(source, title.clone()), buttons(start)) }
+            let monitor = fork { Monitor.new(source, guards(file), start) }
+            let w = win.Window.open(win.Start { class: CLASS, title: title.clone(), place: settings.place, w: 1200.0, h: 700.0, dark: theme.dark })
+            let p: pane.Pane<Spot> = pane.Pane.new(fluent.faces())
+            p.rises = false
+            w.keep_above(LEAST_SIZE.0, LEAST_SIZE.1)
+            w.watch_taskbar(true)
+            w.prepare()
+            if win.Resources.current().icon(1) is .Some(i) { p.keep(APP_ICON, i) }
+            if dimmed(source.icon(30653)) is .Some(i) { p.keep(SERVICE_ICON, i) }
+            for (id, resource) in [(HOST_ICON, 30654u64), (GONE_ICON, 30665u64), (PLAIN_ICON, 30652u64)] {
+                if source.icon(resource) is .Some(i) { p.keep(id, i) }
+            }
+            arrows(mut p, theme.dark)
+            (w, p, std.tasks.Task.join_ok(move monitor), std.tasks.Task.join_ok(move labels))
+        }
+        let s = State {
+            theme
+            settings, buttons
+            tables: tables(file, monitor.has_gpu(false), monitor.has_gpu(true))
+            monitor
+            texts
+            query: pane.Field.new()
+            edit: fluent.Menus.new<u32>()
+            choices: fluent.Choices.new()
+            elevated: is_elevated()
+        }
+        s.device = s.saved_device()
+        let wlan = Wlan {}
+        s.go(start, true)
+        s.focus_page(mut p)
+        if p.focus is .Some(.Title(_)) { p.lead() }
+        s.show(mut p, w)
+        p.opened(w.by_mouse())
+        w.present()
+        s.now = Kernel.uptime()
+        let dark = theme.dark
+        let top = false
+        win.theme_menus(dark)
+        let compact: Compact = .No
+        let writes = true
+        let (modal, before): (Option<Spot>, Option<Spot>) = (.None, .None)
+        let due: u64 = s.now + s.settings.choices[RATE]
+        let summary = (0u64, [0u64; 4])
+        let measured = 0u64
+        let hwnd = w.hwnd
+        let errands: win.Worker<Errand, Report> = win.Worker.new(0, 0)
+        defer win.Worker.close(move errands)
+        let lookups: win.Worker<Errand, Report> = win.Worker.new(0, 0)
+        defer win.Worker.close(move lookups)
+        scope {
+            let runner = fork { run(errands, hwnd) }
+            let finder = fork { run(lookups, hwnd) }
+            win.rest()
+            while !s.over {
+                if dark != s.theme.dark {
+                    dark = s.theme.dark
+                    w.dress(dark)
+                    win.theme_menus(dark)
+                    arrows(mut p, dark)
+                }
+                if top != s.settings.switches[ON_TOP] {
+                    top = s.settings.switches[ON_TOP]
+                    w.stay_on_top(top)
+                }
+                if s.compact != compact {
+                    compact = s.compact
+                    w.keep_above(if compact == .No { LEAST_SIZE.0 } else { 0.0 }, if compact == .No { LEAST_SIZE.1 } else { 0.0 })
+                    if compact == .No { w.grow() } else {
+                        let (cw, ch) = s.compact_size()
+                        w.shrink(cw, ch)
+                    }
+                    s.fit(w)
+                }
+                let shown = !w.minimized()
+                let live = shown && (s.page.shows_processes() || s.page is .Services | .Performance)
+                let rate = s.settings.choices[RATE]
+                due = std.num.min(due, s.now + rate)
+                if s.now >= due && rate != PAUSED {
+                    due = s.now + rate
+                    s.tick(live)
+                    if live { p.stale = true }
+                } else if live && (s.listed != s.ticks || s.needs_processes() && s.monitor.behind()) {
+                    s.refresh()
+                    p.stale = true
+                }
+                if measured != s.ticks || summary.0 == 0 {
+                    measured = s.ticks
+                    let next = s.monitor.summary()
+                    if next != summary {
+                        w.tray(source, next.0, s.texts.tray_tip(next.1), s.texts.app, next.0 == summary.0)
+                        summary = next
+                    }
+                }
+                if shown && s.page == .History && s.now >= s.history_due && s.errand.is_none() {
+                    s.history_due = s.now + READ_HISTORY
+                    s.errand = .Some(.History(Question { from: s.history.from, texts: s.texts.source, first: s.history.list.len() == 0 }))
+                }
+                if s.errand.take() is .Some(x) { let _ = errands.ask(move x) }
+                if errands.take() is .Some(x) {
+                    match move x {
+                        .History(h) => if h.from == s.history.from {
+                            s.take_history(move h)
+                            if s.page == .History { s.list_history() }
+                        }
+                        .Dump(result) => s.dumped(move result)
+                        .Chains { pid, nodes } => s.show_waits(pid, move nodes)
+                        .Found(_) => {}
+                    }
+                    p.stale = true
+                }
+                s.monitor.ask(lookups)
+                while lookups.take() is .Some(.Found(x)) {
+                    if s.monitor.take(move x) {
+                        if s.page.shows_processes() { s.list() }
+                        p.stale = true
+                    }
+                }
+                let first: Option<Spot> = if s.dialog is .Some(d) { .Some(d.first()) } else { .None }
+                if first != modal {
+                    if modal.is_none() { before = p.focus }
+                    p.focus = if first.is_some() { first } else { before }
+                    modal = first
+                    p.cover()
+                    p.stale = true
+                }
+                if s.reach(p.hot) { p.stale = true }
+                if shown && p.stale && !w.has_next() {
+                    wlan.update(mut s)
+                    s.show(mut p, w)
+                }
+                let wait = if rate == PAUSED { 0 } else { (due - s.now).to_u32() }
+                let own = if shown { p.blink(w) } else { 0 }
+                if own > 0 { wait = sooner(wait, own) }
+                if s.view_due > 0 { wait = sooner(wait, s.view_due.saturating_sub(s.now).to_u32()) }
+                w.wake_in(wait)
+                let e = w.next(s.native)
+                s.now = Kernel.uptime()
+                match e {
+                    .Close | .End => break
+                    .Alt => {
+                        s.alt(mut p)
+                        p.stale = true
+                    }
+                    .Answer(yes) => if s.native != 0 {
+                        if yes && s.recipient is .Some(session) { s.send_message(session) }
+                        s.recipient = .None
+                        win.close_dialog(s.native)
+                        s.native = 0
+                    }
+                    .Look => {
+                        s.theme = s.settings.theme()
+                        p.stale = true
+                    }
+                    .Changed => if w.minimized() { if s.settings.switches[HIDE] { win.hide(w.hwnd) } } else if !w.zoomed() { s.settings.place = w.place() }
+                    .Taskbar => summary.0 = 0
+                    .Tray(.Open) => win.show_window(w.hwnd)
+                    .Tray(.Menu) => w.pick(s.tray_menu(s.settings.switches[HIDE] && w.minimized()))
+                    .Picked(id) => {
+                        s.picked(id, w.hwnd)
+                        p.stale = true
+                    }
+                    .Key { code, keys } => {
+                        p.stale = true
+                        writes = !s.is_covered()
+                        if s.edit.is_open() {
+                            if s.edit.key(code) is .Some(k) { s.edit_query(k, w.hwnd) }
+                            continue
+                        }
+                        if s.choices.is_open() {
+                            let _ = p.on(e)
+                            if s.choices.active.is_some() || code == 27 { p.lead() }
+                            match s.choices.key(code, keys) {
+                                .Take(i) => s.finish_choice(.Some(i), mut p)
+                                .Cancel => {
+                                    s.finish_choice(.None, mut p)
+                                    if code == 9 { p.step(keys.shift); s.focus_item(mut p) }
+                                }
+                                .Stay => {}
+                            }
+                            continue
+                        }
+                        s.key(code, keys, mut p, w)
+                    }
+                    .Char(unit) => if writes && !s.is_covered() {
+                        if s.typing {
+                            if s.query.type(unit) {
+                                s.search()
+                                p.stale = true
+                            }
+                        } else if s.listing && unit >= 32 && unit != 127 {
+                            s.type_name(unit)
+                            p.stale = true
+                        }
+                    }
+                    _ => {}
+                }
+                if p.on(e) is .Some(t) {
+                    if e is .Key { code, .. } && code == 13 && t.id is .Pick(_) | .PickAll | .Forget | .ThreadPick(_) { continue }
+                    s.touch(t, mut p, w)
+                    p.stale = true
+                } else if e is .Access { action: .Focus, .. } {
+                    if !s.is_covered() { s.focus_item(mut p) }
+                    else if p.focus is .Some(.Thread(i) | .ThreadPick(i)) { s.waits.current = i }
+                }
+            }
+            if s.dump.cancel != 0 { let _ = win.Sys.signal(s.dump.cancel) }
+            errands.stop()
+            lookups.stop()
+            std.tasks.Task.join_ok(move runner)
+            if s.dump.cancel != 0 { let _ = win.Sys.close_handle(s.dump.cancel) }
+            std.tasks.Task.join_ok(move finder)
+        }
+        wlan.shut()
+        s.save_settings()
+        w.close()
+        0
+    } }
+}
+
+/// Runs errands until the worker stops.
+priv fn run(worker: win.Worker<Errand, Report>, hwnd: u64) needs { Kernel, Rare, win.Sys, win.Ordinals } {
+    worker.stream(hwnd) { move errand, batch =>
+        let _ = worker.reply(batch, match move errand {
+            .History(q) => .History(read_history(q, { apps => let _ = worker.reply(batch, .History(apps.clone())) }))
+            .Dump(d) => .Dump(d.write())
+            .Analyze { pid, threads } => .Chains { pid, nodes: wait_chains(threads) }
+            .Look(x) => .Found(look_up(x))
+        })
+    }
+}
+
+/// The least size of the window's content.
+const LEAST_SIZE: (f32, f32) = (500.0, 320.0)
+
+/// The earlier of two times to wait, of which 0 means for ever.
+priv fn sooner(a: u32, b: u32) -> u32 { if a == 0 { std.num.max(b, 1) } else { std.num.min(a, std.num.max(b, 1)) } }
+
+/// Draws the window as it is now.
+priv fn State.show(mut s: State, mut p: pane.Pane<Spot>, w: win.Window) needs { Kernel, win.Sys, win.Ordinals, std.sys.Env, pane.Ink, std.Unsafe } {
+    s.fit(w)
+    if s.page == .Users { s.load_faces() }
+    while s.monitor.new_icons.try_pop() is .Some(x) { p.keep(x.id, x.icon) }
+    let t = s.table()
+    let tall = t.style == .Grid && t.mark_heading && t.columns.len() > 0 && p.marks(.Title(t.heading)) && (s.page != .Processes && s.page != .Users || t.fields[t.heading].heat)
+    if tall != t.tall {
+        s.tables[s.page.index()].tall = tall
+        s.fit_page()
+    }
+    let scale = w.scale()
+    if s.compact != .No || s.edit.is_open() { w.layout(0, []) } else {
+        w.layout(win.px(s.bar(), scale), [win.Rect { left: win.px(r.x, scale), top: win.px(r.y, scale), right: win.px(r.x + r.w, scale), bottom: win.px(r.y + r.h, scale) } for r in s.controls()])
+    }
+    p.frame(w, s.theme.dark, { mut p => draw(mut s, mut p) })
+    w.point_with(match p.held ?? p.hot ?? Spot.Away {
+        .Edge(_) | .Divider => 32644
+        .Query => 32513
+        .Run(ABOUT_WAITS) | .Run(ABOUT_DUMPS) | .Run(CLEAR_HISTORY) => 32649
+        _ => 32512
+    })
+}
+
+/// Adapts the layout to the window.
+priv fn State.fit(mut s: State, w: win.Window) needs { win.Sys } {
+    let ((wide, high), scale) = (w.size(), w.scale())
+    let now = (wide.to_f32() / scale, high.to_f32() / scale, w.zoomed())
+    if now != (s.width, s.height, s.zoomed) || scale != s.scale {
+        s.scale = scale
+        for i in 0..s.tables.len() {
+            s.tables[i].rescale(scale)
+            if s.tables[i].style == .List { s.tables[i].fill(s.tables[i].rows()) }
+        }
+        if s.tables[Page.Details.index()].room.w > 0.0 { s.details_inset = 0.0 }
+        s.width = now.0
+        s.height = now.1
+        s.zoomed = now.2
+        s.navigating = false
+        s.slide(false, 0)
+        if s.compact == .No { s.reveal_page(s.page) }
+        s.fit_page()
+    }
+    s.focused = w.focused()
+    if !s.focused {
+        s.edit.close()
+        s.tips = .None
+    }
+    let live = s.focused && s.listing && s.dialog.is_none()
+    if live != s.keyed {
+        s.keyed = live
+        s.position_rows()
+    }
+}
+
+pub const APP_ICON: u32 = 1
+pub const SERVICE_ICON: u32 = 2
+pub const HOST_ICON: u32 = 3
+pub const GONE_ICON: u32 = 4
+/// That of programs without one.
+pub const PLAIN_ICON: u32 = 5
+pub const ERROR_ICON: u32 = 6
+/// The arrow of a folded row, and after it that of an unfolded one.
+pub const FOLDED: u32 = 7
+/// The arrow of a `List` that rises, and after it that of one that falls.
+pub const RISING: u32 = 9
+/// Ten icons for the tasks of a browser, in light then in dark.
+const ROLE_ICON: u32 = RISING + 2
+/// The first of the five wireless signal icons.
+const SIGNAL: u32 = ROLE_ICON + 20
+/// Scroll bar arrows in the visual style, twenty states for each mode.
+const ARROWS: u32 = SIGNAL + 5
+/// The first of twelve icons that show how busy the processor is.
+const METER: u64 = 38600
+
+priv fn arrows(mut p: pane.Pane<Spot>, dark: bool) needs { pane.Ink } {
+    let style = if dark { "DarkMode_" } else { "" }
+    for (id, class, part) in [(FOLDED, "Explorer::TreeView", 2i32), (RISING, "ItemsView::Header", 4i32)] { for i in 0..2u32 { p.keep_part(id + i, "$style$class", part, i.to_i32() + 1) } }
+}
+
+pub fn State.table(s: State) -> view Table from { s } { s.tables[s.page.index()] }
+
+pub fn State.fit_page(mut s: State) {
+    if s.page == .Settings { return s.list_settings() }
+    if s.page == .Performance { return s.list_performance() }
+    let (w, h) = (s.width - s.side(), s.height - s.bar() - COMMANDS)
+    let header = s.table().header(s.page == .Processes || s.page == .Users)
+    s.tables[s.page.index()].fit(w, h - header - match s.page { .Startup => above_startups(s.scale), .History => above_history(s.scale), .Details => 2.0 * s.details_inset, _ => 0.0 })
+}
+
+/// Whether something lies above the page that closes before the page can be used again.
+pub fn State.is_covered(s: State) -> bool { s.dialog.is_some() || s.more || s.choices.is_open() || s.navigating || s.edit.is_open() }
+
+/// Does what the user wants from something in the window.
+priv fn State.touch(mut s: State, t: pane.Touch<Spot>, mut p: pane.Pane<Spot>, w: win.Window) needs { Kernel, Rare, win.Sys, win.Ordinals, std.sys.Env, pane.Ink, std.Unsafe } {
+    let page = s.page.index()
+    let click = t.kind == .Click
+    let twice = t.kind == .Twice
+    let press = t.kind == .Press || twice
+    if press || t.kind == .Right { s.tips = .None }
+    if press && s.dialog.is_some() {
+        match t.id {
+            .Thread(i) | .ThreadPick(i) => {
+                s.waits.current = i
+                p.focus = .Some(t.id)
+            }
+            .Pick(_) | .PickAll | .Forget | .Answer(_) | .Run(_) => p.focus = .Some(t.id)
+            _ => {}
+        }
+    }
+    if s.dialog.is_none() && !s.edit.is_open() && !s.choices.is_open() && (press || t.kind == .Right) && t.id != .ClearQuery && t.id != .Find {
+        s.focus(mut p, match t.id {
+            .Title(_) if s.table().style == .Grid => t.id
+            .Row(_) | .Below | .Title(_) | .Titles | .Edge(_) | .Bar(_) => .Rows
+            _ => t.id
+        })
+    }
+    match t.id {
+        .Go(to) => if click {
+            let returns = to == .Processes && s.page != to
+            s.go(to)
+            if s.is_narrow() { s.focus(mut p, .Navigation) } else if returns && !s.finds_nothing() {
+                s.focus_page(mut p)
+                p.lead()
+            }
+        }
+        .Pages(part) => s.page_scroll.touch(part, t.kind, s.page_room().h, PAGE_LIST, s.now)
+        .Navigation => if click {
+            if s.is_narrow() {
+                s.navigating = !s.navigating
+                // In a wider window it then stands open beside the page, unless this button closed it.
+                s.settings.switches[NAV_OPEN] = s.navigating
+                if s.navigating {
+                    s.reveal_page(s.page)
+                    s.focus(mut p, .Go(s.page))
+                }
+            } else {
+                s.settings.switches[NAV_OPEN] = !s.settings.switches[NAV_OPEN]
+                s.fit_page()
+            }
+        }
+        .Find => if click { s.focus(mut p, .Query) }
+        .Query => if t.kind == .Menu {
+            s.edit.show_field(mut p, .Query, s.query, { key => key })
+        } else { fluent.touch_text(mut s.query, mut p, t, win.Keys.now().shift, 47.0) }
+        .Edit(part) => if s.edit.touch(0, part, t.kind, s.now) is .Some(k) { s.edit_query(k, w.hwnd) }
+        .ClearQuery | .ResetFilter => if click {
+            s.query.replace_all("")
+            s.search()
+            s.reset_filter = t.id == .ResetFilter
+            s.focus(mut p, if s.width < NARROWER { .Find } else { .Query })
+        }
+        .Run(id) => if click {
+            if s.more {
+                s.slide(false, s.now)
+                s.focus(mut p, .More)
+            }
+            s.run(id, w.hwnd)
+        }
+        .More => if click {
+            if s.more_items.len() == 0 { s.more_items = more_items() }
+            s.slide(!s.more, s.now)
+            if s.more && p.marks(.More) { p.focus = .Some(s.first_item(mut p)) }
+        }
+        .View => if click { s.open_view(mut p) }
+        .Away => if (press || t.kind == .Right) && s.dialog.is_none() { s.close_all() }
+        .Sheet => {}
+        .Rows => if click && s.has_groups() {
+            s.tables[page].reading = 0
+            s.toggle()
+            s.show_group()
+        }
+        .GridRow(key) => if twice {
+            s.toggle_branch(key.to_u32())
+            s.list()
+            s.reveal_row(key)
+        } else if click {
+            s.focus(mut p, .Rows)
+            s.select(key)
+        }
+        .Row(row) => match t.kind {
+            .Press | .Twice | .Right => s.press(.Some(row), t.x + s.table().aside, t.kind == .Right, twice)
+            .Menu => if s.table().selected.is_some() || s.page == .Details { s.show_menu(.Selection, w, .None, p.finger) }
+            _ => {}
+        }
+        .Below => match t.kind {
+            .Press | .Right => s.press(.None, 0.0, true, false)
+            .Menu => if s.page == .Details { s.show_menu(.Selection, w, .None, p.finger) }
+            .Wheel { dx, dy, finger, .. } => s.tables[page].turn(dx, dy, finger)
+            _ => {}
+        }
+        .Titles => if t.kind == .Menu && s.page != .Services { s.show_menu(.Titles(.None), w, .None, p.finger) }
+        .Title(column) => match t.kind {
+            .Press | .Twice => {
+                s.tables[page].hold(column, true)
+                if p.focus == .Some(t.id) {
+                    s.tables[page].heading = column
+                    s.tables[page].mark_heading = false
+                    p.lead()
+                }
+            }
+            .Drag { dx, .. } => {
+                let x = s.header_x(p)
+                s.tables[page].drag_title(column, x, dx)
+            }
+            .Click | .Drop => if s.tables[page].moved.take().is_some() {
+                if s.table().style == .List && s.near_titles(p) {
+                    let x = s.header_x(p)
+                    s.tables[page].move_to(column, x)
+                }
+            } else if click || s.table().style == .Grid && column == 0 {
+                s.tables[page].sort_by(column)
+                s.list()
+                if s.table().style == .List && s.table().selected is .Some(key) { s.reveal_row(key) }
+            }
+            .Menu => if s.page != .Services { s.show_menu(.Titles(.Some(column)), w, .None, p.finger) }
+            _ => {}
+        }
+        .Edge(column) => {
+            match t.kind {
+                .Press => s.tables[page].hold(column)
+                .Twice => s.size_column(column, mut p)
+                .Drag { dx, .. } => s.tables[page].resize(column, dx)
+                .Click | .Drop => s.tables[page].release_edge(column)
+                _ => {}
+            }
+            // Details and Services share a single AutoAdjustColumns setting.
+            if s.table().style == .List && !s.table().auto { for tab in COUNTED { s.tables[tab.index()].auto = false } }
+        }
+        .Bar(grip) => s.tables[page].scroll(grip, t.kind)
+        .DeviceBar(grip) => s.devices.scroll(grip, t.kind)
+        .Divider => match t.kind {
+            .Press => s.held_width = s.device_width()
+            .Drag { dx, .. } => {
+                let width = std.f32.round(s.held_width + dx)
+                if width >= 40.0 && width <= s.width - s.side() {
+                    s.settings.choices[SIDEBAR] = width.to_u64()
+                    s.list_performance()
+                }
+            }
+            _ => {}
+        }
+        .Answer(yes) => if click { s.answer(yes, w.hwnd) }
+        .Forget => if click { s.forget = !s.forget }
+        .Pick(i) => if click { s.picks.chosen ^= 1 << i }
+        .PickAll => if click {
+            s.picks.chosen = if s.picks.chosen == s.picks.all { 0 } else { s.picks.all }
+            p.focus = .Some(.Answer(false))
+        }
+        .Thread(i) => if twice { s.waits.expand(i) } else if click { s.waits.selected = .Some(i); s.waits.current = i }
+        .ThreadArrow(i) => if click {
+            s.waits.expand(i)
+            if p.focus is .Some(.Thread(k) | .ThreadPick(k)) && k != s.waits.current { p.focus = .Some(.Thread(s.waits.current)) }
+        }
+        .ThreadPick(i) => if click { s.waits.nodes[i].checked = !s.waits.nodes[i].checked }
+        .DialogBar(part, above) => if s.dialog is .Some(d) && d.extra == .Chains {
+            let (view, all) = s.waits.heights(above)
+            s.waits.scroll.touch(part, t.kind, view, all, s.now)
+        } else {
+            let (view, all) = s.picks.heights(above)
+            s.picks.scroll.touch(part, t.kind, view, all, s.now)
+        }
+        .Choice(i) => if click {
+            if s.choices.is_open() { s.finish_choice(.None, mut p) } else { s.open_choice(i, mut p) }
+        }
+        .Value(part) => if s.choices.is_open() {
+            if part == .Around && (press || click || t.kind == .Right) { s.finish_choice(.None, mut p) }
+            else if s.choices.touch(part, t.kind, s.now) is .Some(k) { s.finish_choice(.Some(k), mut p) }
+        }
+        .Fold(card) => if click {
+            s.folded[card] = !s.folded[card]
+            s.list_settings()
+        }
+        .Switch(i) => if click {
+            s.settings.switches[i] = !s.settings.switches[i]
+            s.save_settings()
+        }
+        .Scroller(part) => s.scroll.touch(part, t.kind, s.settings_view(), s.settings_height(), s.now)
+        .Device(device) => {
+            if (press || t.kind == .Right || click && p.marks(t.id)) && device != s.device {
+                s.device = device
+                s.list()
+            }
+            s.touch_charts(t.kind, .Devices, mut p, w)
+        }
+        .Chart => if t.kind == .Press && s.compact == .No { s.reveal_charts(t.y) } else { s.touch_charts(t.kind, .Charts, mut p, w) }
+        .Engine(n) => if click {
+            s.show_menu(.Engine(n), w, p.corner(t.id))
+        }
+    }
+}
+
+/// On the Performance page two clicks change what the window shows, and without a caption it can be moved everywhere.
+priv fn State.touch_charts(mut s: State, kind: pane.TouchKind, part: Compact, mut p: pane.Pane<Spot>, w: win.Window) needs { Kernel, win.Sys, std.Unsafe } {
+    match kind {
+        .Press => if s.compact != .No {
+            p.held = .None
+            w.drag()
+        }
+        .Twice => s.toggle_compact(part)
+        .Menu => s.show_menu(if part == .Devices { .Devices } else { .Device }, w)
+        _ => {}
+    }
+}
+
+/// What a key does, by its `VK_` number.
+priv fn State.key(mut s: State, code: u32, keys: win.Keys, mut p: pane.Pane<Spot>, w: win.Window) needs { Kernel, Rare, win.Sys, win.Ordinals, std.sys.Env, std.Unsafe, pane.Ink } {
+    let hwnd = w.hwnd
+    if s.dialog is .Some(d) {
+        if code == 0x1B {
+            if d.extra == .Wait && s.dump.command != DUMP { let _ = win.Sys.signal(s.dump.cancel) }
+            else { s.answer(false, hwnd) }
+        } else if code == 9 || code >= 0x21 && code <= 0x28 {
+            if code == 9 { p.step(keys.shift) }
+            if d.extra == .Picks && code == 9 { s.picks.reveal(p.focus, p.wrap(d.text, fluent.BODY, fluent.DIALOG_TEXT).len()) }
+            if d.extra == .Chains { s.waits.key(code, mut p, d.text) }
+        }
+        return
+    }
+    if p.focus is .Some(.GridRow(key)) {
+        p.focus = .Some(.Rows)
+        if code == 13 || code == 32 || code >= 0x21 && code <= 0x28 { s.select(key) }
+    }
+    if code == 0x12 { return }
+    if code == 0x1B && s.tips.is_some() { return s.alt(mut p) }
+    let tipped = s.tips.take()
+    if s.page != .Settings && s.compact == .No && (keys.alt || tipped.is_some()) && code >= 'A' && code <= 'Z' {
+        if s.more { s.slide(false, s.now) }
+        if code == 'N' { return s.run(RUN, hwnd) }
+        let (own, _, _) = s.bar_buttons(mut p)
+        for i in own {
+            let b = s.buttons[i]
+            if b.key == code && s.enabled(b.command) { return s.run(b.command, hwnd) }
+        }
+        return
+    }
+    if s.more { return s.more_key(code, keys.shift, mut p) }
+    if keys.ctrl {
+        match code {
+            // The pages from top to bottom, and back.
+            0x09u32 if s.compact == .No => {
+                // The settings, which are the last, are left out.
+                let (from, others) = (if s.page == .Settings { s.left } else { s.page }, PAGES.len - 1)
+                s.go(PAGES[(from.index() + if keys.shift { others - 1 } else { 1 }) % others].0)
+                return s.focus_page(mut p)
+            }
+            0x46u32 if s.searchable() => return s.focus(mut p, .Query)
+            0x43u32 if s.page == .Performance => return s.run(30445, hwnd)
+            _ => {}
+        }
+    }
+    if code == 9 {
+        p.step(keys.shift)
+        return s.focus_item(mut p)
+    }
+    if code == 0x1B && s.navigating {
+        s.navigating = false
+        return s.focus(mut p, .Navigation)
+    }
+    if code == 0x74 && s.page != .Settings { return s.tick() }
+    if s.page == .Settings {
+        if !s.navigation_key(mut p, code) { s.settings_key(code, keys, mut p) }
+        return
+    }
+    if keys.alt { return }
+    if s.navigation_key(mut p, code) || s.navigating { return }
+    if s.typing {
+        let before = s.query.text.clone()
+        let used = s.query.press(code, keys, hwnd)
+        if s.query.text != before { s.search() }
+        if used { return }
+        if code == 0x1B && s.reset_filter {
+            s.query.step_back()
+            s.query.anchor = s.query.caret
+            return s.search()
+        }
+        if keys.menu(code) {
+            return s.edit.show_field(mut p, .Query, s.query, { key => key }, true, 47.0)
+        }
+        if code == 0x28 {
+            if s.finds_nothing() { s.focus(mut p, .ResetFilter) } else {
+                s.focus(mut p, .Rows)
+                s.step(.End(false))
+            }
+        }
+        return
+    }
+    let menu = keys.menu(code)
+    let side = code == 0x25 || code == 0x27
+    match p.focus {
+        .Some(.Title(column)) => {
+            if side { p.focus = .Some(s.tables[s.page.index()].title_key(code == 0x27)) }
+            if menu && s.page != .Services && p.corner(.Title(column)) is .Some(at) { s.show_menu(.Titles(.Some(column)), w, .Some(at)) }
+            if code == 0x28 && s.table().style == .Grid {
+                s.focus(mut p, .Rows)
+                s.step(.Row(true))
+            }
+            return
+        }
+        .Some(.Device(d)) => {
+            if code == 0x26 || code == 0x28 {
+                p.step(code == 0x26)
+                if p.focus is .Some(.Device(next)) { s.reveal_device(next) } else { p.focus = .Some(.Device(d)) }
+            }
+            if menu && p.corner(.Device(d)) is .Some(at) { s.show_menu(.Devices, w, .Some(at)) }
+            return
+        }
+        .Some(.More | .Run(_)) => {
+            if side && p.focus != .Some(.Run(CLEAR_HISTORY)) { s.bar_key(mut p, code == 0x27) }
+            return
+        }
+        .Some(.Rows) => s.listing = true
+        _ => return
+    }
+    match code {
+        0x28u32 => s.step(.Row(true))
+        0x26u32 => s.step(.Row(false))
+        0x22u32 => s.step(.Page(true))
+        0x21u32 => s.step(.Page(false))
+        0x23u32 => s.step(.End(true))
+        0x24u32 => s.step(.End(false))
+        0x25u32 | 0x27u32 => s.side_key(code == 0x27)
+        0x2Eu32 if s.page == .Processes || s.page == .Details => {
+            let end = s.end_command(s.targets())
+            if s.enabled(end) { s.run(end, hwnd) }
+        }
+        // The key for context menus.
+        _ if menu => for row in 0..s.table().rows() {
+            if s.key_of(row) is .Some(key) && s.table().selected == .Some(key) && p.corner(.Row(row)) is .Some(at) { return s.show_menu(.Selection, w, .Some(at)) }
+        }
+        _ => {}
+    }
+}
+
+/// Closes what lies above the page, except a dialog.
+priv fn State.close_all(mut s: State) {
+    s.slide(false, s.now)
+    s.choices.close()
+    s.navigating = false
+}
+
+priv fn State.alt(mut s: State, mut p: pane.Pane<Spot>) {
+    if s.compact != .No || s.dialog.is_some() || s.choices.is_open() || s.edit.is_open() || s.navigating { return }
+    if s.tips.take() is .Some(id) {
+        s.focus(mut p, id)
+        // The row regains focus, but the outline waits for the next key.
+        s.listing = false
+        return
+    }
+    if s.page == .Settings {
+        s.focus(mut p, .Choice(THEME))
+        return s.show_setting(.Choice(THEME))
+    }
+    s.tips = p.focus
+    if !s.more { s.focus(mut p, .Run(RUN)) }
+}
+
+priv fn State.focus_page(mut s: State, mut p: pane.Pane<Spot>) {
+    let id: Spot = if s.page == .Performance { .Device(s.device) } else if s.finds_nothing() || s.table().columns.len() == 0 { .Navigation } else if s.table().style == .List { .Rows } else { .Title(s.table().heading) }
+    s.focus(mut p, id)
+}
+
+/// Tab and UI Automation reveal the newly focused item, even in a scrolled list.
+priv fn State.focus_item(mut s: State, mut p: pane.Pane<Spot>) {
+    let id = p.focus ?? { return }
+    if id is .Row(i) {
+        s.focus(mut p, .Rows)
+        if i < s.table().rows() && s.key_of(i) is .Some(key) { s.select(key) }
+        return
+    }
+    s.focus(mut p, id)
+    if id is .GridRow(key) { s.reveal_row(key) }
+    if id == .Rows && s.table().selected.is_none() { s.step(.End(false)) }
+    if id is .Title(i) { s.tables[s.page.index()].heading = i }
+    if s.page == .Settings { s.show_setting(id) }
+    if id is .Device(d) { s.reveal_device(d) }
+    if id is .Go(page) { s.reveal_page(page) }
+}
+
+priv fn State.focus(mut s: State, mut p: pane.Pane<Spot>, id: Spot) {
+    p.focus = .Some(id)
+    s.typing = id == .Query
+    s.listing = id is .Rows | .GridRow(_)
+    s.tables[s.page.index()].mark_heading = true
+    if !s.listing { s.tables[s.page.index()].reading = 0 }
+    s.prefix.clear()
+}
+
+priv fn State.edit_query(mut s: State, command: u32, hwnd: u64) needs { Kernel, win.Sys } {
+    let _ = s.query.press(command, win.Keys { ctrl: true, ..win.NO_KEYS }, hwnd)
+    if command != 0x41 && command != 0x43 { s.search() }
+}
+
+/// Lists what fits the search text.
+priv fn State.search(mut s: State) needs { Kernel, win.Sys } {
+    s.reset_filter = false
+    s.tables[s.page.index()].offset = 0.0
+    // Keep a branch open while at least one of its visible children still matches.
+    if s.open.len() > 0 && s.query.text != "" {
+        let q = s.query.text.lower()
+        for i in 0..s.groups.len() {
+            let pid = s.groups[i].pid
+            if s.open.contains(pid) && !s.groups[i].filter(s.monitor, q) { s.fold(pid) }
+        }
+    }
+    s.list()
+}
+
+/// Opens the submenu when the pointer rests on its item, and closes it when it is on another. Whether it did.
+priv fn State.reach(mut s: State, hot: Option<Spot>) -> bool {
+    let before = s.view_menu
+    match hot {
+        .Some(.View) => if !s.view_menu && s.view_due == 0 { s.view_due = s.now + REACH }
+        .Some(.Run(id)) if id < GROUP_BY_TYPE || id > COLLAPSE_ALL => {
+            s.view_menu = false
+            s.view_due = 0
+        }
+        _ => s.view_due = 0
+    }
+    if s.view_due != 0 && s.now >= s.view_due {
+        s.view_menu = true
+        s.view_due = 0
+    }
+    s.view_menu != before
+}
+
+/// Runs the command of a question if the user agrees.
+priv fn State.answer(mut s: State, yes: bool, hwnd: u64) needs { Kernel, Rare, win.Sys, win.Ordinals, std.sys.Env } {
+    let d = s.dialog.take() ?? { return }
+    let command = d.command
+    if d.extra == .Wait { let _ = win.Sys.signal(s.dump.cancel) }
+    if yes && command != 0 {
+        if d.processes != s.subjects(command) { s.refuse(command, 1168) } else {
+            if s.forget {
+                s.settings.switches[ASK_EFFICIENCY] = false
+                s.save_settings()
+            }
+            s.approved = .Some((command, d.critical))
+            s.run(command, hwnd)
+            s.approved = .None
+        }
+    }
+    if s.waits.pid != 0 && !(s.dialog is .Some(d) && d.command == END_WAITS) {
+        s.waits.close()
+    }
+    s.forget = false
+}
+
+/// Runs what the user has chosen in a context menu, `0` for nothing.
+priv fn State.picked(mut s: State, id: u32, hwnd: u64) needs { Kernel, Rare, win.Sys, win.Ordinals, std.sys.Env } {
+    let about = s.context.take()
+    // A grid takes the line off its row until the next key.
+    if about.is_some() && s.table().style == .Grid { s.listing = false }
+    match about {
+        .Some(.Engine(n)) => if s.device is .Gpu(i) && id >= ENGINE && (id - ENGINE).to_u64() < s.monitor.gpus[i].engines.len() {
+            s.monitor.gpus[i].shown[n] = (id - ENGINE).to_u64()
+        }
+        .Some(.Titles(.Some(c))) if id == HIDE_COLUMN => s.run(COLUMN + c.to_u32(), hwnd)
+        _ => if id != 0 { s.run(id, hwnd) }
+    }
+}
+
+pub fn State.toggle_compact(mut s: State, to: Compact) { s.compact = if s.compact == .No { to } else { .No } }
+
+/// The tray icon and the values as shown, so an unchanged tip costs no formatting.
+fn Monitor.summary(m: Monitor) -> (u64, [u64; 4]) {
+    let values = [m.cpu.active.last(), m.memory.active.last(), m.disk_active, m.net_active]
+    let tip = [0u64; 4]
+    for i in 0..4u64 { tip[i] = (values[i] + 0.5).to_u64() }
+    (METER + std.num.min((values[0] * 0.12).to_u64(), 11), tip)
+}
+
+fn Texts.tray_tip(t: Texts, values: [u64]) -> str {
+    let tip = t.word(38612)
+    for i in 0..values.len {
+        let place = i * 2 + 1
+        tip = tip.replace("%$place!d!%${place + 1}!s!", t.fill(37035, t.numbers.whole(values[i])))
+    }
+    tip
+}
+
+fn State.tray_menu(s: State, hidden: bool) -> win.Menu needs { win.Sys } {
+    let menu = s.texts.source.menu(30215, [QUIT, STAY_ON_TOP, if hidden { RESTORE } else { 0 }])
+    menu.check(STAY_ON_TOP, s.settings.switches[ON_TOP])
+    if hidden { menu.default(RESTORE) }
+    menu
+}
+
+/// Takes the next sample.
+fn State.tick(mut s: State, live: bool = true) needs { Kernel, win.Sys, win.Ordinals } {
+    s.monitor.sample(live && s.needs_processes(), live && s.tells_gpus())
+    s.ticks += 1
+    if s.native != 0 && s.page == .Performance { s.update_network() }
+    if live { s.refresh() }
+}
+
+fn Page.shows_processes(p: Page) -> bool { p is .Processes | .Users | .Details }
+
+/// The CPU page counts the handles and threads in the snapshot. Memory needs it only without store statistics.
+priv fn State.needs_processes(s: State) -> bool {
+    s.page.shows_processes() || s.page == .Performance && (s.device == .Cpu || s.device == .Memory && s.monitor.memory.stored == 0)
+}
+
+priv fn State.refresh(mut s: State) needs { Kernel, win.Sys, win.Ordinals } {
+    s.listed = s.ticks
+    if s.needs_processes() && s.monitor.behind() { s.monitor.resume(s.tells_gpus()) }
+    read_services(mut s.monitor.services, s.texts.source, s.page)
+    s.list()
+}
+
+/// Whether a column tells what processes do with the graphics.
+priv fn State.tells_gpus(s: State) -> bool {
+    let t = s.table()
+    for c in t.order {
+        if !t.uses(c) { continue }
+        match s.page {
+            .Details => if c >= 45 && c <= 48 || c >= 52 && c <= 55 { return true }
+            .Processes | .Users => if s.cell(c) is .Gpu | .Npu | .Engine(_) | .Power | .Trend { return true }
+            _ => {}
+        }
+    }
+    false
+}
+
+pub fn State.go(mut s: State, page: Page, initial: bool = false) needs { Kernel, win.Sys, win.Ordinals } {
+    if page != s.page && s.table().style == .Grid {
+        // The original builds these pages anew each time.
+        let left = s.page.index()
+        s.tables[left].choose(.None)
+        s.tables[left].offset = 0.0
+        s.tables[left].aside = 0.0
+        if s.tables[left].columns.len() > 0 { s.tables[left].heading = s.tables[left].columns[0] }
+        s.open = []
+    }
+    if page != s.page {
+        if !s.buttons.any({ b => b.page == page }) { s.buttons.append_move(buttons(page)) }
+        if page == .Settings { s.scroll = fluent.Scroll {} }
+        s.prefix.clear()
+        s.left = s.page
+        s.turned = if s.theme.animated { Kernel.uptime() } else { 0 }
+    }
+    s.page = page
+    s.choices.close()
+    if !s.searchable() { s.typing = false }
+    s.slide(false, 0)
+    s.navigating = false
+    if s.width > 0.0 && s.table().fields.len() > 0 { s.fit_page() }
+    if page == .Startup {
+        s.load_startups()
+        s.bios_time = win.registry_number("SYSTEM\\CurrentControlSet\\Control\\Session Manager\\Power", "FwPOSTTime")
+    }
+    if page == .Users { s.own_session = current_session() }
+    if page == .History && s.history.from == 0 {
+        s.history.from = history_start()
+        s.history.since = day(s.history.from)
+        s.history.everyone = s.elevated
+    }
+    if page == .Settings && s.settings_texts.heads.len() == 0 { s.settings_texts = SettingsTexts.load(s.texts.pages) }
+    if initial { s.list() } else { s.refresh() }
+}
+
+/// Rebuilds the rows of the page from the latest sample.
+fn State.list(mut s: State) needs { Kernel, win.Sys } {
+    match s.page {
+        .Processes | .Users => s.list_groups()
+        .History => s.list_history()
+        .Startup => s.list_startups()
+        .Settings => s.list_settings()
+        .Performance => {
+            s.monitor.describe()
+            if s.settings.choices[CPU_CHARTS] == 3 { s.settings.choices[CPU_CHARTS] = s.monitor.cpu.logical_mode() }
+            if s.graph() == .Nodes && s.monitor.cpu.node_list().len() < 2 { s.settings.choices[CPU_CHARTS] = 0 }
+            s.list_performance()
+        }
+        .Details => s.list_details()
+        .Services => s.list_services()
+    }
+}
+
+/// Selects the row with `key` and scrolls to it.
+pub fn State.select(mut s: State, key: u64) {
+    let page = s.page.index()
+    s.tables[page].choose(.Some(key))
+    s.position_rows()
+    s.reveal_row(key)
+}
+
+priv fn State.reveal_row(mut s: State, key: u64) {
+    let page = s.page.index()
+    for i in 0..s.tables[page].rows() { if s.key_of(i) == .Some(key) { return s.tables[page].reveal(i) } }
+}
+
+/// The key of a row that can be chosen.
+fn State.key_of(s: State, row: u64) -> Option<u64> {
+    match s.page {
+        .Processes | .Users => s.line_key(row)
+        .History => .Some(s.history.list[s.rows[row]].id)
+        .Startup => .Some(s.startups[s.rows[row]].id)
+        .Details => .Some(s.monitor.processes[s.rows[row]].pid.to_u64())
+        .Services => .Some(s.monitor.services[s.rows[row]].id)
+        _ => .None
+    }
+}
+
+/// Typing starts after the chosen row. Each new letter narrows the search, or cycles through names that start alike.
+priv fn State.type_name(mut s: State, unit: u16) {
+    if s.now.saturating_sub(s.typed) >= 1000 { s.prefix.clear() }
+    s.typed = s.now
+    s.prefix.push(unit)
+    let t = s.table()
+    let current: Option<u64> = .None
+    if t.selected.is_some() {
+        for i in 0..t.rows() { if s.key_of(i) == t.selected { current = .Some(i); break } }
+    }
+    let row = by_name(t.rows(), current, s.prefix, { i => s.cell_text(i, 0) }) ?? { return }
+    let key = s.key_of(row) ?? { return }
+    if t.style == .Grid { return s.select(key) }
+    // A native list puts a match outside the view at the top.
+    let top = t.tops[row]
+    let away = top < t.offset || t.tops[row + 1] > t.offset + t.view
+    let page = s.page.index()
+    s.tables[page].choose(.Some(key))
+    if away { s.tables[page].scroll_to(top) }
+}
+
+fn by_name(n: u64, current: Option<u64>, prefix: [u16], title: (u64) -> str) -> Option<u64> {
+    let name = win.narrow(prefix).lower()
+    if name == "" { return .None }
+    let names: Vec<str> = [name]
+    let first = prefix[0]
+    if prefix.len > 1 && prefix.all({ ch => ch == first }) { names.push(win.narrow([first]).lower()) }
+    for k in 0..names.len() {
+        let start = if current is .Some(i) { if prefix.len == 1 || k > 0 { i + 1 } else { i } } else { 0u64 }
+        for i in 0..n {
+            let row = (start + i) % n
+            if title(row).lower().starts_with(names[k]) { return .Some(row) }
+        }
+    }
+    .None
+}
+
+/// A click chooses a row; on an arrow, or twice, it unfolds a group.
+priv fn State.press(mut s: State, row: Option<u64>, x: f32, right: bool, twice: bool) needs { Kernel, win.Sys } {
+    let key = if row is .Some(r) { s.key_of(r) } else { Option<u64>.None }
+    let page = s.page.index()
+    s.tables[page].choose(key)
+    let toggle = s.has_groups() && !right && (twice || x < 34.0)
+    if toggle { s.toggle(x < 34.0) }
+    s.keyed = s.focused && s.listing
+    s.show_group(true, toggle)
+}
+
+priv fn State.show_group(mut s: State, mouse: bool = false, toggle: bool = true) needs { Kernel, win.Sys } {
+    if toggle { s.list() } else { s.position_rows() }
+    let page = s.page.index()
+    let t = s.tables[page]
+    if t.outlined is .Some((first, last)) && first < last && (mouse || t.tops[last + 1] - t.tops[first] <= t.view) { s.tables[page].reveal(first) }
+}
+
+/// The name column folds and unfolds a group before the arrows visit its other columns.
+priv fn State.side_key(mut s: State, right: bool) needs { Kernel, win.Sys } {
+    let key = s.table().selected ?? { return }
+    if s.table().style != .Grid || s.table().columns.len() == 0 { return }
+    let page = s.page.index()
+    let column = s.tables[page].reading
+    if column == 0 && s.has_groups() {
+        if s.selected_part() != 0 {
+            if !right { return s.select(key & 0xFFFFFFFF) }
+        } else if s.fold_command() == if right { 30437 } else { 30438 } {
+            s.toggle()
+            return s.show_group()
+        }
+    }
+    let next = s.tables[page].adjacent(column, right)
+    if next == column { return }
+    s.tables[page].reading = next
+    s.tables[page].aside = 0.0
+    s.position_rows()
+}
+
+/// Where a key moves the selection, down or up.
+pub enum Step { Row(bool), Page(bool), End(bool) }
+
+priv fn State.step(mut s: State, to: Step) {
+    s.prefix.clear()
+    let page = s.page.index()
+    let rows: Vec<u64> = [i for i in 0..s.tables[page].rows() if s.key_of(i).is_some()]
+    if rows.len() == 0 { return }
+    s.listing = true
+    let last = rows.len() - 1
+    let now: Option<u64> = .None
+    for i in 0..rows.len() { if s.key_of(rows[i]) == s.tables[page].selected { now = .Some(i) } }
+    let next = match to {
+        .Row(down) => if now is .Some(i) { if down { std.num.min(i + 1, last) } else { i.saturating_sub(1) } } else { 0 }
+        .End(down) => if down { last } else if s.page == .Users && s.selected_part() != 0 && now is .Some(i) {
+            // Home inside a session goes to its first process.
+            let first = i
+            while first > 0 && s.lines[rows[first - 1]] is .Part { .. } { first -= 1 }
+            first
+        } else { 0 }
+        .Page(down) => {
+            // To the edge of what is in view, and from there by as much.
+            let t = s.table()
+            let near = t.edge(rows, t.offset, down)
+            let i = now ?? near
+            if down && i < near || !down && i > near { near } else { t.edge(rows, if down { t.tops[rows[i]] } else { t.tops[rows[i] + 1] - t.view }, down) }
+        }
+    }
+    if s.key_of(rows[next]) is .Some(key) { s.select(key) }
+    if next == 0 && to is .End(false) { s.tables[page].scroll_to(0.0) }
+}

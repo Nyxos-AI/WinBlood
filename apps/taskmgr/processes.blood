@@ -1,0 +1,510 @@
+/// The Processes page, and the list the Users page shares with it.
+namespace taskmgr
+
+/// One line of the list.
+@derive(Copy, Eq)
+pub enum Line {
+    Heading { kind: Kind, n: u64 }
+    Group(u64)
+    Part { group: u64, part: u64 }
+}
+
+/// Rebuilds the list from the latest sample, keeping the scroll position.
+pub fn State.list_groups(mut s: State) needs { Kernel, win.Sys } {
+    s.monitor.learn_roles(s.texts.source)
+    s.groups = if s.page == .Users { s.users() } else {
+        s.monitor.learn_window_icons(s.open)
+        let t = s.table()
+        if t.order.any({ c => s.cell(c) is .Command | .Isolation && t.uses(c) }) { s.load_facts() }
+        groups(s.monitor)
+    }
+    s.list_lines()
+}
+
+priv fn State.list_lines(mut s: State) {
+    let page = s.page.index()
+    let q = s.query.text.lower()
+    let order = std.mem.take(mut s.rows)
+    order.clear()
+    for i in 0..s.groups.len() {
+        if s.groups[i].filter(s.monitor, q) { order.push(i) } else { s.fold(s.groups[i].pid) }
+    }
+    // A closed branch retains a selected child. A filtered or ended process leaves the grid.
+    if s.tables[page].selected is .Some(key) && !order.any({ i =>
+        let g = s.groups[i]
+        g.pid == low(key) && (high(key) == 0 || g.part(high(key)).is_some())
+    }) { s.tables[page].choose(.None) }
+    let column = s.tables[page].sort
+    let all = s.groups
+    let (cell, down) = (s.cell(column), s.tables[page].down)
+    order.sort_by({ (a: u64, b: u64) -> std.Ordering =>
+        if cell != .Name { s.compare(cell, down, s.subject(a, .None), s.subject(b, .None), all[a].order, all[b].order) }
+        else if down { all[b].order.cmp(all[a].order) } else { all[a].order.cmp(all[b].order) }
+    })
+    let lines = std.mem.take(mut s.lines)
+    lines.clear()
+    if column == 0 && s.settings.switches[BY_TYPE] && s.page == .Processes {
+        for kind in [Kind.Apps, Kind.Background, Kind.Windows] {
+            let n: u64 = 0
+            for g in order { if all[g].kind == kind { n += 1 } }
+            lines.push(.Heading { kind, n })
+            for g in order { if all[g].kind == kind { s.unfold(mut lines, g) } }
+        }
+    } else {
+        for g in order { s.unfold(mut lines, g) }
+    }
+    s.lines = lines
+    s.fill_rows(move order)
+}
+
+/// The key of a line: the group's process id, for parts with their id above it.
+pub fn State.line_key(s: State, row: u64) -> Option<u64> {
+    s.line_id(s.lines[row])
+}
+
+priv fn State.line_id(s: State, line: Line) -> Option<u64> {
+    match line {
+        .Heading { .. } => .None
+        .Group(g) => .Some(s.groups[g].pid.to_u64())
+        .Part { group, part } => .Some(s.groups[group].pid.to_u64() | s.groups[group].parts[part].id.to_u64() << 32)
+    }
+}
+
+pub fn State.selected_group(s: State) -> Option<u64> {
+    let key = s.table().selected ?? { return .None }
+    for i in 0..s.groups.len() { if s.groups[i].pid.to_u64() == key & 0xFFFFFFFF { return .Some(i) } }
+    .None
+}
+
+/// The id of the selected part, `0` for the group itself.
+pub fn State.selected_part(s: State) -> u32 { ((s.table().selected ?? 0) >> 32).to_u32() }
+
+/// Where the part with this id is.
+pub fn Group.part(g: Group, id: u32) -> Option<u64> {
+    for i in 0..g.parts.len() { if g.parts[i].id == id { return .Some(i) } }
+    .None
+}
+
+/// Whether the selection is a group of processes as a whole, so that much can only be done with one of them.
+pub fn State.selects_many(s: State) -> bool {
+    let g = s.selected_group() ?? { return false }
+    s.selected_part() == 0 && s.groups[g].is_many()
+}
+
+/// The window of the selected part.
+pub fn State.selected_window(s: State) -> Option<u64> {
+    let g = s.selected_group() ?? { return .None }
+    let part = s.groups[g].part(s.selected_part()) ?? { return .None }
+    let hwnd = s.groups[g].parts[part].hwnd
+    if hwnd == 0 { .None } else { .Some(hwnd) }
+}
+
+/// Whether the page has groups that unfold.
+pub fn State.has_groups(s: State) -> bool { s.page is .Processes | .Users | .Startup }
+
+/// The command that unfolds or folds the selected group, or `0` if the selection is none.
+pub fn State.fold_command(s: State) -> u32 {
+    let parts = if s.selected_part() > 0 { 0 }
+        else if s.page == .Startup { if s.selected_startup() is .Some(i) { s.startups[i].parts } else { 0 } }
+        else if s.selected_group() is .Some(g) { s.groups[g].parts.len() } else { 0 }
+    if parts == 0 { 0 } else if s.open.contains(low(s.table().selected ?? 0)) { 30438 } else { 30437 }
+}
+
+/// Unfolds the selected group, or folds it.
+pub fn State.toggle(mut s: State, arrow: bool = false) {
+    if s.fold_command() == 0 { return }
+    // A click on the arrow selects the group without outlining it.
+    if arrow { s.listing = false }
+    s.toggle_branch(low(s.table().selected ?? 0))
+}
+
+fn State.toggle_branch(mut s: State, pid: u32) {
+    if s.open.contains(pid) { s.fold(pid) } else { s.open.push(pid) }
+}
+
+fn State.fold(mut s: State, pid: u32) { s.open.retain({ x => x != pid }) }
+
+priv fn State.unfold(s: State, mut lines: Vec<Line>, group: u64) {
+    lines.push(.Group(group))
+    if s.open.contains(s.groups[group].pid) { s.append_parts(mut lines, group) }
+}
+
+priv fn State.append_parts(s: State, mut lines: Vec<Line>, group: u64) {
+    let g = s.groups[group]
+    if g.parts.len() < 2 || !g.is_many() && g.parts[0].hwnd == 0 {
+        for part in 0..g.parts.len() { lines.push(.Part { group, part }) }
+        return
+    }
+    let order = [part for part in 0..g.parts.len()]
+    let (cell, down) = (s.cell(s.table().sort), s.table().down)
+    order.sort_by({ (a: u64, b: u64) -> std.Ordering =>
+        s.compare(cell, down, s.subject(group, .Some(a)), s.subject(group, .Some(b)), g.parts[a].order, g.parts[b].order)
+    })
+    for part in order { lines.push(.Part { group, part }) }
+}
+
+/// A group or one of its parts, and what its cells are about.
+@derive(Copy)
+struct Subject {
+    group: u64
+    nested: bool
+    /// The process it is named after, and whether it stands for more.
+    process: Option<u64>
+    many: bool
+    usage: Usage
+    status: Status
+}
+
+priv fn State.subject(s: State, group: u64, part: Option<u64>) -> Subject {
+    let g = s.groups[group]
+    let p = part ?? { return Subject { group, nested: false, process: .Some(g.members[0]), many: g.is_many(), usage: g.usage, status: g.status } }
+    let i = g.parts[p].process ?? { return Subject { group, nested: true, process: .None, many: false, usage: g.usage, status: .Running } }
+    let process = s.monitor.processes[i]
+    Subject { group, nested: true, process: .Some(i), many: false, usage: process.usage, status: if process.suspended { .Suspended } else if process.efficient { .Efficient } else { .Running } }
+}
+
+/// By the column the page is sorted by, and else by the titles `x` and `y` sort by.
+priv fn State.compare(s: State, cell: Cell, down: bool, a: Subject, b: Subject, x: str, y: str) -> std.Ordering {
+    let o = match cell {
+        // In an ascending list of parts, those with a status come last.
+        .Name => if s.page == .Processes && !down { a.status.cmp(b.status) } else { std.Ordering.Equal }
+        .Status => a.status.word().cmp(b.status.word())
+        .Cpu => tenths(a.usage.cpu).cmp(tenths(b.usage.cpu))
+        .Memory => a.usage.memory.cmp(b.usage.memory)
+        .Disk => tenths(a.usage.disk / 1048576.0).cmp(tenths(b.usage.disk / 1048576.0))
+        .Net => tenths(a.usage.net / 1000000.0).cmp(tenths(b.usage.net / 1000000.0))
+        .Gpu => tenths(a.usage.gpu).cmp(tenths(b.usage.gpu))
+        .Npu => tenths(a.usage.npu).cmp(tenths(b.usage.npu))
+        .Power | .Trend => a.usage.power().cmp(b.usage.power())
+        .Pid => pid_order(s.id(a)).cmp(pid_order(s.id(b)))
+        .Session => s.groups[a.group].pid.cmp(s.groups[b.group].pid)
+        _ => s.about(a, cell).lower().cmp(s.about(b, cell).lower())
+    }
+    let tied = if o == .Equal { x.cmp(y) } else { o }
+    if down { tied.reverse() } else { tied }
+}
+
+/// As exact as the cells show it, so that what looks equal is.
+priv fn tenths(x: f64) -> i64 { (x * 10.0).round().to_i64() }
+
+/// The id of the process a line stands for, `0` if there is not just one.
+priv fn State.id(s: State, x: Subject) -> u32 {
+    let i = x.process ?? { return 0 }
+    if x.many || s.page == .Users && !x.nested { 0 } else { s.monitor.processes[i].pid }
+}
+
+/// What a cell tells about a line in words.
+priv fn State.about(s: State, x: Subject, cell: Cell) -> str {
+    let g = s.groups[x.group]
+    let whole = s.page == .Users && !x.nested
+    let i = x.process ?? { return "" }
+    let p = s.monitor.processes[i]
+    match cell {
+        .Type => s.texts.word(match g.kind { .Apps => 37165, .Background => 37166, .Windows => 37167 })
+        .Publisher => s.monitor.images[p.image].publisher.clone()
+        .Pid => if x.many { "" } else if p.pid >= PASSING { "-" } else { "${p.pid}" }
+        .Process => if x.many { "" } else { p.name.clone() }
+        .Command => if x.many || i >= s.facts.len() { "" } else { s.facts[i].command.clone() }
+        .Isolation => if x.many || i >= s.facts.len() || !s.facts[i].contained { "" } else { s.texts.word(48384) }
+        .Engine(npu) => if x.usage.activity(npu) < 0.05 { "" } else {
+            s.engine_name(if x.nested || !x.many && !whole { p.engine[if npu { 1u64 } else { 0u64 }] } else { s.busiest(g, npu) })
+        }
+        .Session => if whole { "${g.pid ^ SESSION}" } else { "" }
+        .Station => if whole { g.station.clone() } else { "" }
+        .Client => if whole { g.client.clone() } else { "" }
+        _ => ""
+    }
+}
+
+/// The engine of this kind a group uses most.
+priv fn State.busiest(s: State, g: Group, npu: bool) -> Option<(u64, u64)> {
+    let most: f64 = 0.0
+    let out: Option<(u64, u64)> = .None
+    for i in g.members {
+        let p = s.monitor.processes[i]
+        let active = p.usage.activity(npu)
+        if active > most {
+            most = active
+            out = p.engine[if npu { 1u64 } else { 0u64 }]
+        }
+    }
+    out
+}
+
+/// Such as `GPU 0 - 3D`.
+pub fn State.engine_name(s: State, engine: Option<(u64, u64)>) -> str {
+    let (gpu, i) = engine ?? { return "" }
+    let g = s.monitor.gpus[gpu]
+    "${g.title(s.texts)} - ${g.engines[i].name}"
+}
+
+/// The sign of a status and its colour in light and dark mode.
+priv fn Status.sign(s: Status) -> Option<(str, u32, u32)> {
+    match s {
+        .Efficient => .Some(("\u{F1E8}", 0xFF0F7B0F, 0xFF6CCB5F))
+        .Suspended => .Some(("\u{F2D9}", 0xFF9D5D00, 0xFFFCE100))
+        _ => .None
+    }
+}
+
+/// The text id of a status, `0` for none.
+priv fn Status.word(s: Status) -> u32 { match s { .Running => 0, .Hung => 36004, .Suspended => 36005, .Disconnected => 36008, .Efficient => 32213 } }
+
+priv fn Monitor.matches(m: Monitor, i: u64, title: str, q: str) -> bool {
+    let p = m.processes[i]
+    title.lower().contains(q) || p.name.lower().contains(q) || m.images[p.image].publisher.lower().contains(q) || matches_pid(p.pid, q)
+}
+
+/// The count and status follow the visible processes, the totals always cover the whole group.
+fn Group.filter(mut g: Group, m: Monitor, q: str) -> bool {
+    if q == "" { return true }
+    if !g.is_many() { return m.matches(g.members[0], g.title, q) }
+    let status = Status.Running
+    g.parts.retain({ part =>
+        let i = part.process ?? { return false }
+        if !m.matches(i, part.title, q) { return false }
+        status = status.including(m.processes[i])
+        true
+    })
+    if g.status is .Efficient | .Suspended { g.status = status }
+    g.parts.len() > 0
+}
+
+priv fn Group.caption(g: Group, part: Option<u64>) -> (str, u32) {
+    if part is .Some(i) { return (g.parts[i].title.clone(), g.parts[i].icon) }
+    let title = g.title.clone()
+    if g.parts.len() > 1 { title.push(" (${g.parts.len()})") }
+    (title, g.icon)
+}
+
+pub fn draw_processes(s: State, mut p: pane.Pane<Spot>) needs { pane.Ink } {
+    let m = s.monitor
+    let total = m.total
+    let part = s.query.text != "" || s.page == .Users
+    if part {
+        total = Usage {}
+        for l in s.lines { if l is .Group(g) { total.add(s.groups[g].usage) } }
+    }
+    let share = s.shares(total)
+    if !part {
+        share[0] = m.cpu.active.last()
+        for g in m.gpus {
+            let k: u64 = if g.npu { 5 } else { 4 }
+            share[k] = std.num.max(share[k], g.active.last().ceil())
+        }
+    } else {
+        // The original rounds up what a page with only some of the processes shows.
+        for i in 0..share.len { share[i] = share[i].ceil() }
+    }
+    s.draw_table(mut p, s.below(0.0), true, { c => if s.cell(c).measure() is .Some(i) { s.texts.whole_percent(share[i]) } else { "" } }, { (i: u64, mut p: pane.Pane<Spot>) -> () => draw_line(s, i, mut p) })
+}
+
+/// Percent of the whole computer that `u` stands for, by [[Cell.measure]]. The processes divide all the memory in use among them.
+priv fn State.shares(s: State, u: Usage) -> [f64; 6] {
+    let m = s.monitor
+    [
+        u.cpu, m.memory.active.last() * u.memory.to_f64() / std.num.max(m.total.memory, 1).to_f64()
+        m.disk_active * u.disk / std.num.max(m.total.disk, 1.0), m.net_active * u.net / std.num.max(m.total.net, 1.0), std.num.min(u.gpu, 100.0), std.num.min(u.npu, 100.0)
+    ]
+}
+
+/// The place of a value that has a total.
+priv fn Cell.measure(c: Cell) -> Option<u64> { match c { .Cpu => .Some(0), .Memory => .Some(1), .Disk => .Some(2), .Net => .Some(3), .Gpu => .Some(4), .Npu => .Some(5), _ => .None } }
+
+priv fn Line.item(line: Line) -> (u64, Option<u64>) {
+    match line { .Group(at) => (at, Option<u64>.None), .Part { group, part } => (group, Option<u64>.Some(part)), .Heading { .. } => (0u64, Option<u64>.None) }
+}
+
+fn State.line_text(s: State, line: Line, k: u64) -> str {
+    if line is .Heading { .. } { return "" }
+    let (at, part) = line.item()
+    if k == 0 { return s.groups[at].caption(part).0 }
+    let x = s.subject(at, part)
+    let cell = s.cell(k)
+    if cell == .Status { return s.texts.word(x.status.word()) }
+    if s.table().fields[k].heat { if x.process.is_some() { s.amount(x.usage, s.shares(x.usage), cell) } else { "" } } else { s.about(x, cell) }
+}
+
+priv fn State.heading(s: State, kind: Kind) -> str {
+    s.texts.word(match kind { .Apps => 37153, .Background => 37154, .Windows => 37155 })
+}
+
+/// A category spans all of its rows. Closed branches still own their children, stacked above their last row.
+fn State.read_lines(s: State, mut p: pane.Pane<Spot>) needs { pane.Ink } {
+    let t = s.table()
+    let (section, branch) = (0u64, 0u64)
+    let hidden: Vec<Line> = []
+    for i in 0..s.lines.len() {
+        let line = s.lines[i]
+        let top = t.tops[i]
+        let row = t.grid_row(i)
+        match line {
+            .Heading { kind, n } => {
+                let j = i + 1
+                while j < s.lines.len() && !(s.lines[j] is .Heading { .. }) { j += 1 }
+                let name = s.heading(kind)
+                let category = match kind { .Apps => "Apps", .Background => "Background", .Windows => "Windows" }
+                let control = win.Control { role: .Group, class_name: "TmGroupHeader", automation_id: "TmGroupHeader_$category", value: "$name ($n)", name, read_only: true }
+                section = p.node(pane.Rect { h: t.tops[j] - top, ..row }, move control)
+            }
+            .Group(g) => {
+                let open = s.open.contains(s.groups[g].pid)
+                let n = s.groups[g].parts.len()
+                let height = if open { t.tops[i + n + 1] - top - 2.0 * row.x } else { row.h }
+                branch = s.read_line(mut p, section, line, pane.Rect { h: height, ..row })
+                if !open && n > 0 {
+                    hidden.clear()
+                    s.append_parts(mut hidden, g)
+                    row.y += (1.0 - n.to_f32()) * row.h
+                    for part in hidden {
+                        let _ = s.read_line(mut p, branch, part, row, true)
+                        row.y += row.h
+                    }
+                }
+            }
+            .Part { .. } => { let _ = s.read_line(mut p, branch, line, row) }
+        }
+    }
+}
+
+priv fn State.read_line(s: State, mut p: pane.Pane<Spot>, parent: u64, line: Line, row: pane.Rect, hidden: bool = false) -> u64 needs { pane.Ink } {
+    let (at, part) = line.item()
+    let group = s.groups[at]
+    let key = s.line_id(line) ?? 0
+    let nested = part.is_some()
+    let branch = !nested && group.parts.len() > 0
+    let name = if branch && group.parts.len() > 1 { "${group.title}. ${group.parts.len()}${s.texts.source.text(48352)}" } else { group.caption(part).0 }
+    let id = if !nested && s.page == .Users { "268435457:${group.pid ^ SESSION}" }
+        else if !nested && group.is_many() { "2147483650:${group.pid}" }
+        else if s.subject(at, part).process is .Some(n) {
+            let proc = s.monitor.processes[n]
+            let kind: u32 = if proc.session != 0 { 4194306 } else if branch { 1026 } else { 2 }
+            "$kind:${proc.pid}"
+        } else if part is .Some(n) && group.parts[n].hwnd != 0 { "536870976:${group.parts[n].hwnd}" } else { "1536:${key >> 32}" }
+    let left = if nested { 30.0f32 } else { 0.0f32 }
+    let area = pane.Rect { x: row.x + left, w: row.w - left, ..row }
+    let item = s.grid_item(mut p, parent, area, key, move id, move name, branch, branch && s.open.contains(group.pid), hidden)
+    let indent = if nested && s.page == .Processes { 24.0f32 } else { 0.0f32 }
+    s.read_cells(mut p, pane.Rect { h: ROW, ..row }, { k => s.line_text(line, k) }, item, hidden, indent)
+    item
+}
+
+priv fn draw_line(s: State, i: u64, mut p: pane.Pane<Spot>) needs { pane.Ink } {
+    let c = s.theme
+    let line = s.lines[i]
+    let t = s.table()
+    let h = t.tops[i + 1] - t.tops[i]
+    let row = pane.rect(0.0, 0.0, t.width(), h)
+    let _ = p.spot(row, .Row(i), false)
+    if line is .Heading { kind, n } {
+        let title = "${s.heading(kind)} ($n)"
+        p.text(title, fluent.classic(16.0), c.ink(), pane.rect(16.0, 10.0, 600.0, 22.0))
+        t.separate(mut p, h, c)
+        return
+    }
+    let (at, part) = line.item()
+    let group = s.groups[at]
+    let x = s.subject(at, part)
+    let lit = s.light(mut p, i, t.width() + 2.0, h)
+    let nested = part.is_some()
+    let indent: f32 = if nested && s.page == .Processes { 24.0 } else { 0.0 }
+    let (dx, dy) = t.inset(i)
+    let edge: f32 = if nested && t.selected != .Some(group.pid.to_u64()) { 30.0 } else { 0.0 }
+    let end = t.width() + if nested && edge > 0.0 { 1.0f32 } else { 2.0f32 }
+    let (title, icon) = group.caption(part)
+    let sign = x.status.sign()
+    // A group of processes leaves the words, and fading its values, to them.
+    let whole = !nested && group.is_many() && sign.is_some()
+    let ink = if sign.is_some() && !whole { c.ink_secondary() } else { c.ink() }
+    if !nested && group.parts.len() > 0 {
+        p.image(if s.open.contains(group.pid) { FOLDED + 1 } else { FOLDED }, t.fold_at(dx, dy))
+    }
+    let shares = s.shares(x.usage)
+    let left: f32 = 0.0
+    for k in t.columns {
+        let f = t.fields[k]
+        match s.cell(k) {
+            .Name => p.text(title, fluent.classic(12.0), c.ink(), pane.rect(58.0 + indent + dx, t.words() + dy, f.w - 65.0 - indent, 16.0))
+            .Status => {
+                if !whole { p.text(s.texts.word(x.status.word()), fluent.classic(12.0), ink, pane.rect(left + beside(t.scale, 5.0), t.words() + dy, f.w - if sign.is_some() { 60.0f32 } else { 13.0f32 }, 16.0)) }
+                if sign is .Some((glyph, light, dark)) { p.text(glyph, fluent.glyphs(16.0), c.pick(light, dark), pane.rect(left + f.w - 27.0, 7.0 + dy, 17.0, 16.0)) }
+            }
+            cell => {
+                // Windows and services have no values of their own, only the group's colour.
+                if f.heat { s.draw_heat(mut p, left, f.w, h, s.heat(x.usage, shares, cell)) }
+                f.write(mut p, if !f.heat { s.about(x, cell) } else if x.process.is_some() { s.amount(x.usage, shares, cell) } else { "" }, ink, left, t.words() + dy)
+            }
+        }
+        left += f.w
+    }
+    t.separate(mut p, h, c, lit)
+    t.draw_outline(mut p, i, edge, end - edge, c)
+    if icon >= ROLE_ICON && icon < SIGNAL {
+        if c.dark { icon += 10 }
+        if p.kept(icon).is_none() && s.texts.source.icon(30750 + (icon - ROLE_ICON).to_u64()) is .Some(handle) { p.keep(icon, handle) }
+    }
+    p.image(icon, t.icon_at(indent + dx, dy))
+}
+
+/// Lights up a line that is selected or under the pointer. A group lights up with any of its parts, and that part once more. Whether it did.
+fn State.light(s: State, mut p: pane.Pane<Spot>, row: u64, w: f32, h: f32) -> bool needs { pane.Ink } {
+    let key = s.key_of(row) ?? { return false }
+    let groups = s.has_groups()
+    let group = if groups { low(key).to_u64() } else { key }
+    let t = s.table()
+    let over = if p.hot is .Some(.Row(i)) && i < t.rows() { s.key_of(i) } else { Option<u64>.None }
+    let all = t.selected == .Some(group) || over is .Some(k) && (k == key || groups && low(k).to_u64() == group)
+    let own = key != group && (t.selected == .Some(key) || over == .Some(key))
+    if s.theme.contrast is .Some(c) {
+        let at = pane.rect(0.0, 0.0, w, h)
+        if t.selected == .Some(key) || t.selected == .Some(group) { p.fill(at, c.mark) } else if all || own { p.ring(at, 0.0, c.text) }
+        return all || own
+    }
+    if all { p.fill(pane.rect(0.0, 0.0, w, h), s.theme.hover()) }
+    if own { p.fill(pane.rect(30.0, 0.0, t.width() - 29.0, h), s.theme.hover()) }
+    all || own
+}
+
+/// What a value cell says.
+priv fn State.amount(s: State, u: Usage, shares: [f64; 6], cell: Cell) -> str {
+    let t = s.texts
+    if cell == .Power { return t.word(36011 + power_level(u.power()).to_u32()) }
+    if cell == .Trend { return t.word(36011 + power_level(u.power() / TREND).to_u32()) }
+    let i = cell.measure() ?? { return "" }
+    if i == 0 || i >= 4 || s.settings.switches[PERCENT + i - 1] { return t.amount(37035, shares[i]) }
+    match cell { .Memory => t.amount(37032, u.memory.to_f64() / 1048576.0), .Disk => t.amount(37033, u.disk / 1048576.0), _ => t.amount(37034, u.net / 1000000.0) }
+}
+
+/// What makes the original call the consumption low, medium, high and very high, in percent of the processor and the graphics.
+priv fn power_level(power: f64) -> u64 {
+    let level: u64 = 0
+    for limit in [0.65f64, 2.2f64, 3.7f64, 6.3f64] { if power >= limit { level += 1 } }
+    level
+}
+/// The trend counts only this part of it.
+const TREND: f64 = 16.0
+
+/// How strongly the accent colour fills a value cell, in five steps.
+priv fn State.heat(s: State, u: Usage, shares: [f64; 6], cell: Cell) -> u64 {
+    let percent = match cell {
+        .Power => return power_level(u.power())
+        .Trend => return power_level(u.power() / TREND)
+        // Memory counts only from 2 % on.
+        .Memory => shares[1] / 2.0
+        _ => shares[cell.measure() ?? { return 0 }]
+    }
+    if percent < 1.0 { 0 } else if percent < 25.0 { 1 } else if percent < 34.0 { 2 } else if percent < 80.0 { 3 } else { 4 }
+}
+
+/// Fills a cell with the accent colour.
+pub fn State.draw_heat(s: State, mut p: pane.Pane<Spot>, x: f32, w: f32, h: f32, step: u64) {
+    let c = s.theme
+    if c.contrast is .Some(k) {
+        // Its shades of blue are dark, whatever the accent colour is.
+        if k.dark() { p.as_is({ mut p => p.fill(pane.rect(x, 0.0, w, h), [0xFF486A93u32, 0xFF405E83, 0xFF385273, 0xFF304763, 0xFF283B53][step]) }) }
+        return
+    }
+    let accent = c.accents[if c.dark { if step == 4 { 4u64 } else { 5u64 } } else if step == 4 { 2u64 } else { 1u64 }]
+    let alpha: [u32; 5] = if c.dark { [78, 178, 237, 255, 255] } else { [58, 141, 204, 255, 255] }
+    p.fill(pane.rect(x, 0.0, w, h), accent & 0xFFFFFF | alpha[step] << 24)
+}

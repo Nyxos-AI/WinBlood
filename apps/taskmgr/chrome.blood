@@ -1,0 +1,472 @@
+/// What surrounds the pages: title bar, navigation bar, command bar and the menu behind `…`.
+namespace taskmgr
+
+const TITLE: f32 = 44.0
+/// The width of the navigation bar with the names of the pages.
+const OPEN: f32 = 240.0
+/// Below these widths the navigation bar is hidden, and the search box is only a button.
+const NARROW: f32 = 641.0
+const NARROWER: f32 = 566.0
+/// What the title of a page keeps to itself, however many buttons there are.
+const TITLE_ROOM: f32 = 216.0
+/// The height of the command bar with the lines above and below it.
+pub const COMMANDS: f32 = 52.0
+pub const CORNER: f32 = 8.0
+
+/// A command of a page's command bar.
+pub struct Button {
+    page: Page
+    command: u32
+    /// The key that runs it with Alt.
+    key: u32 = 0
+    glyph: str
+    /// What its texts are called.
+    name: str
+    label: str
+    /// Whether a line separates it from the button before.
+    apart: bool
+}
+
+/// The buttons after `Run new task`, which every page has; `…` always follows.
+pub fn buttons(active: Page) -> Vec<Button> needs { win.Sys } {
+    let out: Vec<Button> = []
+    let end: u32 = 'E'
+    for (page, command, key, glyph, name, apart) in [
+        (Page.Processes, END, end, "\u{E733}", "ProcessesPage_EndTaskButton", true)
+        (Page.Processes, RESTART, 'R', "\u{E777}", "ProcessesPage_RestartTaskButton", true)
+        (Page.Processes, EFFICIENCY, 'M', "\u{F1E8}", "ProcessesPage_EfficiencyModeButton", false)
+        (Page.Startup, ENABLE, 'E', "\u{F78C}", "StartupAppsPage_EnableRunOnStartupButton", true)
+        (Page.Startup, DISABLE, 'D', "\u{E733}", "StartupAppsPage_DisableRunOnStartupButton", false)
+        (Page.Startup, 30457u32, 'I', "\u{E679}", "StartupAppsPage_PropertiesButton", false)
+        (Page.Users, DISCONNECT, 'D', "\u{F69B}", "UsersPage_DisconnectUserButton", true)
+        (Page.Users, MANAGE_USERS, 'M', "\u{E716}", "UsersPage_ManageUserAccountsButton", false)
+        (Page.Details, END_PROCESS, end, "\u{F140}", "ProcessesPage_EndTaskButton", true)
+        (Page.Services, START_SERVICE, 'S', "\u{E768}", "ServicesPage_StartButton", true)
+        (Page.Services, STOP_SERVICE, 'T', "\u{E71A}", "ServicesPage_StopButton", false)
+        (Page.Services, RESTART_SERVICE, 'R', "\u{E777}", "ServicesPage_RestartButton", false)
+        (Page.Services, OPEN_SERVICES, 'O', "\u{E7C5}", "ServicesPage_OpenServicesAppButton", true)
+    ] {
+        if page == active { out.push(Button { page, command, key, glyph: glyph.clone(), name: name.clone(), label: label("$name/Label"), apart }) }
+    }
+    out
+}
+
+/// The text that explains what the original calls `name`.
+fn hint(name: str) -> str needs { win.Sys } { label("$name/[using:Windows.UI.Xaml.Controls]ToolTipService/ToolTip") }
+
+/// Whether the selection allows a command.
+pub fn State.enabled(s: State, command: u32) -> bool {
+    if s.page == .Services && command != OPEN_SERVICES {
+        let i = s.selected_service() ?? { return false }
+        return s.monitor.services[i].state == if command == START_SERVICE { Running.Stopped } else { Running.Started }
+    }
+    if s.page == .Startup {
+        let i = s.selected_startup() ?? { return false }
+        return command != ENABLE && command != DISABLE || s.startups[i].enabled == (command == DISABLE)
+    }
+    if command == EFFICIENCY && (s.selects_many() || !s.can_throttle(s.targets())) { return false }
+    if s.page == .Users { command == MANAGE_USERS || s.can_disconnect() } else { command == OPEN_SERVICES || s.within_reach(s.targets()) }
+}
+
+/// The height of the title bar.
+pub fn State.bar(s: State) -> f32 { if s.zoomed { TITLE } else { TITLE + 8.0 } }
+/// Whether there is no room for the navigation bar.
+pub fn State.is_narrow(s: State) -> bool { s.width < NARROW }
+/// The width of the navigation bar.
+pub fn State.navigation(s: State) -> f32 { if s.is_narrow() { 0.0 } else if s.settings.switches[NAV_OPEN] { OPEN } else { 48.0 } }
+
+/// Where the page starts, two pixels behind the navigation.
+pub fn State.side(s: State) -> f32 { s.navigation() + 2.0 / s.scale }
+
+/// Whether the page has something to search.
+pub fn State.searchable(s: State) -> bool { s.page != .Settings && s.page != .Performance }
+
+pub fn State.search_box(s: State) -> pane.Rect {
+    let y = (s.bar() - 32.0) / 2.0
+    if s.is_search_button() { return pane.rect(83.0, y, 32.0, 32.0) }
+    if s.width < NARROWER { return pane.rect(84.0, y, s.width - 270.0, 32.0) }
+    let w = std.num.min(s.width / 3.0 + 5.0, 600.0)
+    let center = s.width / 2.0 - if s.is_narrow() { 0.0 } else { 15.0 }
+    pane.rect(center - w / 2.0, y, w, 32.0)
+}
+
+/// Where the title bar has something to click, instead of moving the window.
+pub fn State.controls(s: State) -> Vec<pane.Rect> {
+    let out: Vec<pane.Rect> = if s.searchable() { [s.search_box()] } else { [] }
+    if s.is_narrow() { out.push(pane.rect(0.0, 0.0, if s.navigating { OPEN } else { 44.0 }, s.bar())) }
+    out
+}
+
+/// Whether the search box waits as a button, which it does in a very narrow window.
+priv fn State.is_search_button(s: State) -> bool { s.width < NARROWER && s.query.text == "" && !s.typing }
+
+pub fn draw(mut s: State, mut p: pane.Pane<Spot>) needs { pane.Ink } {
+    if s.compact != .No { return draw_performance(s, mut p) }
+    let _ = p.spot(pane.rect(0.0, 0.0, s.width, s.height), .Away, false)
+    if !s.is_narrow() { navigation(s, mut p, s.settings.switches[NAV_OPEN]) }
+    title_bar(mut s, mut p)
+    if s.page == .Settings { draw_settings(s, mut p) } else {
+        let c = s.theme
+        // Between the command bar and the page a gap shows what is behind the window.
+        for (from, h) in [(0.0f32, COMMANDS - 1.0), (COMMANDS, s.height)] {
+            p.area(pane.rect(s.navigation(), s.bar() + from, s.width, h), { mut p =>
+                let at = pane.rect(0.0, -from, s.width + CORNER, s.height + CORNER)
+                p.ring(at, CORNER, c.card_line())
+                p.inside(at, CORNER, c.pane())
+            })
+        }
+        command_bar(s, mut p)
+        if p.reading && !s.finds_nothing() {
+            let (x, y) = (s.side(), s.bar() + COMMANDS)
+            p.named(pane.rect(x, y, s.width - x, s.height - y), .Pane, "TaskManagerMain")
+        }
+        if s.finds_nothing() { nothing(s, mut p) } else { match s.page {
+            .Processes | .Users => draw_processes(s, mut p)
+            .History => draw_history(s, mut p)
+            .Startup => draw_startup(s, mut p)
+            .Performance => draw_performance(s, mut p)
+            .Details => draw_details(s, mut p)
+            .Services => draw_services(s, mut p)
+            .Settings => {}
+        } }
+    }
+    if s.tips.is_some() {
+        p.float(pane.rect(s.navigation(), s.bar(), s.width - s.navigation(), COMMANDS + 24.0), { mut p =>
+            access(s, mut p, RUN, 'N')
+            for b in s.buttons { if b.page == s.page { access(s, mut p, b.command, b.key) } }
+        })
+    }
+    if s.dialog.is_some() { return dialog(mut s, mut p) }
+    if s.choices.is_open() {
+        let owner = p.owner(.Choice(s.choosing))
+        p.cover(true)
+        return s.choices.draw(mut p, s.theme, owner, { part => .Value(part) })
+    }
+    if s.is_covered() {
+        p.cover()
+        let _ = p.spot(pane.rect(0.0, 0.0, s.width, s.height), .Away, false)
+    }
+    if s.navigating {
+        let at = pane.rect(0.0, 0.0, OPEN, s.height)
+        p.round(at, 8.0, s.theme.base())
+        p.ring(at, 8.0, s.theme.divider())
+        navigation(s, mut p, true)
+    }
+    if s.more || s.moves_menu() { more_menu(s, mut p) }
+    s.edit.draw(mut p, s.theme, { _depth, part => .Edit(part) }, { mut p, item, at, ink => p.text(win.narrow([item.icon.to_u16()]), fluent.glyphs(16.0), ink, at, .Middle) })
+}
+
+priv fn title_bar(mut s: State, mut p: pane.Pane<Spot>) needs { pane.Ink } {
+    let c = s.theme
+    let narrow = s.is_narrow()
+    let middle = s.bar() / 2.0
+    if narrow && !s.navigating { menu_button(s, mut p, pane.rect(4.0, middle - 20.0, 40.0, 36.0)) }
+    p.image(APP_ICON, pane.rect(if narrow { 56.0 } else { 18.0 }, middle - 10.0, 16.0, 16.0))
+    let box = s.search_box()
+    if s.width >= NARROWER || !s.searchable() {
+        let title = pane.rect(if narrow { 84.0 } else { 56.0 }, middle - 8.0, 300.0, 16.0)
+        if p.reading { p.named(pane.Rect { w: p.width(s.texts.app, fluent.CAPTION), ..title }, .Text, "", "FilterControl_AppTitleTextBlock") }
+        p.text(s.texts.app, fluent.CAPTION, if s.focused { c.ink() } else { c.text_tertiary() }, title)
+    }
+    if !s.searchable() { return }
+    if s.is_search_button() {
+        let at = box.within(1.0)
+        let lit = p.spot(at, .Find)
+        if p.reading { p.identify(.Find, "FilterControl_SearchButton", label("TaskManager_Filter_SearchButton_AutomationProperties_Name_V2")) }
+        if lit.over { c.control(mut p, at, lit) }
+        if p.explains(.Find) is .Some(seen) { c.tip(mut p, .Find, seen, .Under, hint("TaskManager_Filter_SearchButton")) }
+        p.text("\u{E721}", fluent.glyphs(16.0), if lit.over { c.text_of(lit) } else { c.ink() }, pane.rect(box.x + 8.0, box.y + 8.0, 18.0, 16.0))
+        c.stop(mut p, at, .Find)
+        return
+    }
+    let name = if p.reading { label("TaskManager_Filter_AutoSuggestBox_AutomationProperties_Name_V2") } else { "" }
+    if p.reading {
+        p.element(box, win.Control { role: .Group, automation_id: "FilterControl_AutoSuggestBox", class_name: "AutoSuggestBox",
+                                    name: name.clone(), focusable: false }, .Some(.Find))
+    }
+    let lit = p.spot(box, .Query)
+    if p.reading { p.describe(.Query, win.Control { role: .Edit, automation_id: "TextBox", name, value: s.query.text.clone() }) }
+    let _ = p.stop(.Query)
+    let typing = s.typing && s.dialog.is_none() && s.focused
+    if p.explains(.Query) is .Some(seen) { c.tip(mut p, .Query, seen, .Under, hint("TaskManager_Filter_AutoSuggestBox"), if typing { 12.0 } else { 0.0 }) }
+    c.field(mut p, box, lit, typing)
+    let find = pane.rect(box.x + 6.0, box.y + 3.0, 30.0, 26.0)
+    let lens = p.spot(find, .Find, false)
+    if p.explains(.Find) is .Some(seen) { c.tip(mut p, .Find, seen, .Under, hint("TaskManager_Filter_SearchButton"), 7.0) }
+    c.subtle(mut p, find, lens)
+    p.text("\u{E721}", fluent.glyphs(12.0), c.text_secondary(), pane.rect(box.x + 15.0, box.y + 10.0, 14.0, 12.0))
+    let text = s.text_box()
+    if s.query.text == "" { p.text(s.texts.search, fluent.BODY, if typing { c.text_tertiary() } else { c.text_secondary() }, text) }
+    let caret = !s.edit.is_open() || s.query.caret != s.query.anchor
+    c.typed(mut p, text, mut s.query, typing && caret, typing || lit.over)
+    if s.query.text != "" && !s.edit.is_open() {
+        let at = pane.rect(box.x + box.w - 35.0, box.y + 4.0, 30.0, 24.0)
+        let lit = p.spot(at, .ClearQuery)
+        if p.reading { p.identify(.ClearQuery, "DeleteButton", label("TaskManager_Filter_DeleteButton_AutomationProperties_Name_V2")) }
+        c.subtle(mut p, pane.rect(at.x + 8.0, at.y + 5.0, 14.0, 14.0), lit)
+        p.text("\u{E711}", fluent.glyphs(12.0), c.text_secondary(), pane.rect(at.x + 9.0, at.y + 6.0, 14.0, 12.0))
+        if p.explains(.ClearQuery) is .Some(seen) { c.tip(mut p, .ClearQuery, seen, .Under, win.system_text("Windows.UI.Xaml.dll", 5286), 8.0) }
+    }
+}
+
+/// Where the search text is.
+pub fn State.text_box(s: State) -> pane.Rect {
+    let box = s.search_box()
+    pane.rect(box.x + 47.0, box.y + 6.0, box.w - if s.query.text == "" { 55.0 } else { 83.0 }, 19.0)
+}
+
+/// The button that opens and closes the navigation bar.
+priv fn menu_button(s: State, mut p: pane.Pane<Spot>, at: pane.Rect) needs { pane.Ink } {
+    let lit = p.spot(at, .Navigation)
+    if p.reading { p.identify(.Navigation, "TogglePaneButton") }
+    s.theme.subtle(mut p, at, lit)
+    if !s.navigating { navigation_stop(s.theme, mut p, at, .Navigation) }
+    s.theme.menu_sign(mut p, at.x + 12.0, at.y + 10.0, lit)
+    if p.explains(.Navigation) is .Some(seen) { s.theme.tip(mut p, .Navigation, seen, .Above, win.system_text("Windows.UI.Xaml.Controls.dll", if s.settings.switches[NAV_OPEN] || s.navigating { 1102 } else { 1101 })) }
+}
+
+priv fn navigation_stop(c: fluent.Theme, mut p: pane.Pane<Spot>, at: pane.Rect, id: Spot) {
+    c.stop(mut p, pane.rect(at.x - 1.0, at.y + 1.0, at.w + 2.0, at.h - 2.0), id, 1.0)
+}
+
+/// Milliseconds the mark of the chosen page takes to move, and which part of them it spends in the button of the page before.
+const TURN: f32 = 600.0
+const TURN_AWAY: f32 = 0.333
+
+/// Where the mark is in button `i`, from top to bottom: it grows towards the new page and shrinks after it has reached it.
+priv fn State.mark(s: State, i: u64) -> Option<(f32, f32)> {
+    let (old, new) = (s.left.index(), s.page.index())
+    let t = std.num.min(s.now.saturating_sub(s.turned).to_f32() / TURN, 1.0)
+    let away = t < TURN_AWAY
+    if i != if away { old } else { new } { return .None }
+    let more = s.page_top(std.num.max(old, new)) - s.page_top(std.num.min(old, new))
+    more *= if away { pane.ease(t / TURN_AWAY, 0.9, 0.1, 1.0, 0.2) } else { 1.0 - pane.ease((t - TURN_AWAY) / (1.0 - TURN_AWAY), 0.1, 0.9, 0.2, 1.0) }
+    if (new > old) == away { .Some((10.0, std.num.min(26.0 + more, 35.0))) } else { .Some((std.num.max(10.0 - more, 1.0), 26.0)) }
+}
+
+/// The seven pages between the menu button and Settings.
+const PAGE_LIST: f32 = 280.0
+
+fn State.page_room(s: State) -> pane.Rect {
+    let y = if s.navigating { 44.0 } else { s.bar() + 44.0 }
+    let h = s.height - y - 48.0
+    pane.rect(0.0, y, if s.navigating { OPEN } else { s.navigation() }, if h < PAGE_LIST { h - 10.0 } else { h })
+}
+
+fn State.reveal_page(mut s: State, page: Page) {
+    let h = s.page_room().h
+    let y = page.index().to_f32() * 40.0
+    let to = s.page_scroll.to
+    if page != .Settings { to = std.num.clamp(to, y + 40.0 - h, y) }
+    s.page_scroll.jump(to, h, PAGE_LIST)
+}
+
+/// How far down the navigation bar the button of page `i` is.
+priv fn State.page_top(s: State, i: u64) -> f32 {
+    if PAGES[i].0 == .Settings { return std.f32.round((s.height - 42.0) * s.scale) / s.scale }
+    s.page_room().y + 2.0 + i.to_f32() * 40.0 - std.f32.round(s.page_scroll.place(s.now))
+}
+
+/// The navigation bar, with the names of the pages when it is `wide`.
+priv fn navigation(s: State, mut p: pane.Pane<Spot>, wide: bool) needs { pane.Ink } {
+    let c = s.theme
+    if p.reading {
+        let y = if s.navigating { 0.0 } else { s.bar() }
+        p.named(pane.rect(0.0, y, if wide { OPEN } else { s.navigation() }, s.height - y), .Custom, "", "NavigationMenu")
+    }
+    menu_button(s, mut p, pane.rect(4.0, if s.navigating { 6.0 } else { s.bar() + 6.0 }, 40.0, 36.0))
+    if s.now.saturating_sub(s.turned).to_f32() < TURN { p.moves = true }
+    let current = if p.focus is .Some(.Go(page)) && page != .Settings { page } else if s.page == .Settings { s.left } else { s.page }
+    let room = s.page_room()
+    let items = win.Control { role: .Pane, class_name: "ScrollViewer", automation_id: "MenuItemsScrollViewer" }
+    p.viewer(room, move items, { mut p =>
+        p.named(pane.Rect { h: std.num.min(PAGE_LIST, room.h), ..room }, .Group, "", "MenuItemsHost")
+        for i in 0..Page.Settings.index() { page_button(s, mut p, wide, current, i) }
+    })
+    if room.h < PAGE_LIST {
+        let offset = s.page_scroll.place(s.now)
+        if offset != s.page_scroll.to { p.moves = true }
+        p.wheel(room, .Pages(.Thumb))
+        c.scroll_bar(mut p, pane.Rect { y: room.y + 1.0, h: room.h - 2.0, ..room }, PAGE_LIST - 2.0, offset, { part => .Pages(part) })
+        p.fill(pane.rect(0.0, s.height - 55.0, room.w, 1.0), c.divider())
+    }
+    let foot = pane.rect(0.0, s.height - 44.0, room.w, 40.0)
+    let footer = win.Control { role: .Pane, class_name: "ScrollViewer", automation_id: "FooterItemsScrollViewer" }
+    p.viewer(foot, move footer, { mut p =>
+        p.named(foot, .Group, "", "FooterMenuItemsHost")
+        page_button(s, mut p, wide, current, Page.Settings.index())
+    })
+}
+
+priv fn page_button(s: State, mut p: pane.Pane<Spot>, wide: bool, current: Page, i: u64) needs { pane.Ink } {
+    let c = s.theme
+    let (page, glyph, _name) = PAGES[i]
+    let at = pane.rect(4.0, s.page_top(i), if wide { OPEN - 8.0 } else { 40.0 }, 36.0)
+    let inset = p.snap(10.0)
+    let lit = p.spot(at, .Go(page))
+    if p.reading {
+        let ids = ["ProcessesItem", "PerformanceItem", "App HistoryItem", "Startup AppsItem", "UsersItem", "DetailsItem", "ServicesItem", "SettingsItem"]
+        p.describe(.Go(page), win.Control { role: .ListItem, class_name: "Microsoft.UI.Xaml.Controls.NavigationViewItem", automation_id: ids[i].clone(), name: s.texts.pages[i].clone(), selected: s.page == page, invoke: false })
+    }
+    if s.page == page { p.round(at, 4.0, if lit.over && !lit.down { c.hover() } else { c.pressed() }) } else { c.subtle(mut p, at, lit) }
+    if page == current || page == .Settings { navigation_stop(c, mut p, at, .Go(page)) }
+    if s.mark(i) is .Some((from, to)) { p.round(pane.rect(at.x, at.y + from + inset - 10.0, 3.0, to - from), 1.5, c.accent()) }
+    if page == .Settings { c.cog(mut p, at.x + 12.0, at.y + inset, lit) } else { p.text(glyph, fluent.glyphs(16.0), c.text_of(lit), pane.rect(at.x + 12.0, at.y + inset, 18.0, 16.0)) }
+    // A hair less than 9, so that half a pixel goes down at 150 %.
+    if wide { p.text(s.texts.pages[i], fluent.BODY, c.text_of(lit), pane.rect(at.x + 44.0, at.y + 8.9, 180.0, 20.0)) } else if p.explains(.Go(page)) is .Some(seen) { c.tip(mut p, .Go(page), seen, if page == .Settings { .Above } else { .Right }, s.texts.pages[i]) }
+}
+
+/// Whether nothing on the page fits the search text.
+pub fn State.finds_nothing(s: State) -> bool {
+    if s.query.text == "" || !s.searchable() { return false }
+    if s.page != .Processes && s.page != .Users { return s.rows.len() == 0 }
+    for l in s.lines { if l is .Group(_) { return false } }
+    true
+}
+
+/// What the page says then.
+priv fn nothing(s: State, mut p: pane.Pane<Spot>) needs { pane.Ink } {
+    let c = s.theme
+    let (left, top) = (s.side(), s.bar() + COMMANDS)
+    let w = s.width - left
+    let y = std.f32.round(top + (s.height - top - 50.0 - 2.0 * fluent.BODY_LINE) / 2.0)
+    p.text(s.texts.nothing[0], fluent.BODY, c.text(), pane.rect(left, y + 1.0, w, 20.0), .Middle)
+    p.text(s.texts.nothing[1], fluent.BODY, c.text_secondary(), pane.rect(left, y + 20.0, w, 20.0), .Middle)
+    let wide = std.f32.ceil(p.width(s.texts.nothing[2], fluent.BODY)) + 24.0
+    let at = pane.rect(std.f32.round(left + (w - wide) / 2.0), y + 55.0, wide, 32.0)
+    let lit = p.spot(at, .ResetFilter)
+    if p.reading { p.describe(.ResetFilter, win.Control { role: .Link, name: label("TaskManager_EmptyListExperience_ResetFilterBoxActionWithFullDescription/[using:Windows.UI.Xaml.Automation]AutomationProperties/Name") }) }
+    c.subtle(mut p, at, lit)
+    c.stop(mut p, at, .ResetFilter)
+    p.text(s.texts.nothing[2], fluent.BODY, c.accent_text(), pane.Rect { y: at.y + 7.0, ..at }, .Middle)
+}
+
+/// The page's title and its buttons.
+priv fn command_bar(s: State, mut p: pane.Pane<Spot>) needs { pane.Ink } {
+    let c = s.theme
+    let (left, top) = (s.side(), s.bar())
+    let title = pane.rect(s.navigation() + 17.0, top + 16.45, 400.0, 20.0)
+    if p.reading {
+        if s.page == .Processes { p.named(pane.Rect { w: p.width(s.texts.pages[0], fluent.BODY_STRONG), ..title }, .Text, "", "ProcessesPage_CommandBarTitle") }
+        p.element(pane.rect(left + TITLE_ROOM, top + 1.0, s.width - left - TITLE_ROOM, 48.0), win.Control { role: .AppBar, toggle: true, expandable: true, expanded: s.more })
+    }
+    p.text(s.texts.pages[s.page.index()], fluent.BODY_STRONG, c.text(), title)
+    let (own, shown, x) = s.bar_buttons(mut p)
+    let first = true
+    if p.focus is .Some(.Run(id)) {
+        for k in own[0..shown] { if s.buttons[k].command == id && s.enabled(id) { first = false } }
+    }
+    x += button(s, mut p, x, RUN, "\u{EFDA}", "TaskManager_RunNewTaskButton", s.texts.run, true, first)
+    for k in own[0..shown] {
+        let b = s.buttons[k]
+        if b.apart {
+            separator(mut p, x, top, c)
+            x += p.snap(5.0)
+        }
+        let current = p.focus == .Some(.Run(b.command))
+        x += button(s, mut p, x, b.command, b.glyph, b.name, b.label, s.enabled(b.command), current)
+    }
+    if x < s.width - 48.0 { separator(mut p, x, top, c) }
+    x = s.width - 48.0
+    let more = pane.rect(x + 2.0, top + 7.0, 40.0, 36.0)
+    let lit = p.spot(more, .More)
+    if p.reading { p.identify(.More, "MoreButton", win.system_text("Windows.UI.Xaml.dll", if s.more { 5332 } else { 5305 })) }
+    c.subtle(mut p, more, if s.more { pane.Lit { over: p.is_over(more), down: false } } else { lit })
+    p.text("\u{E712}", fluent.glyphs(20.0), c.text_of(lit), pane.rect(x + 12.0, top + 16.0, 22.0, 20.0))
+    if p.explains(.More) is .Some(seen) { c.tip(mut p, .More, seen, .Above, win.system_text("Windows.UI.Xaml.dll", 5102)) }
+    if !s.more { c.stop(mut p, more, .More) }
+    p.fill(pane.rect(left - 1.0, top + COMMANDS - 2.0, s.width, 1.0), c.pick(0x0F000000, 0x15FFFFFF))
+}
+
+/// The commands, how many fit, and the left edge of the first button.
+fn State.bar_buttons(s: State, mut p: pane.Pane<Spot>) -> (Vec<u64>, u64, f32) needs { pane.Ink } {
+    let end = if s.page == .Processes { s.end_command(s.targets()) } else { END_PROCESS }
+    let own: Vec<u64> = []
+    let apart = p.snap(5.0)
+    let x = s.width - button_width(mut p, s.texts.run) - 48.0
+    let n: u64 = 0
+    for i in 0..s.buttons.len() {
+        let b = s.buttons[i]
+        if b.page != s.page || (b.command == END || b.command == RESTART) && b.command != end { continue }
+        if n == own.len() {
+            let from = x - button_width(mut p, b.label) - if b.apart { apart } else { 0.0 }
+            if from >= s.navigation() + TITLE_ROOM {
+                x = from
+                n += 1
+            }
+        }
+        own.push(i)
+    }
+    if own.len() == 0 || s.page == .Users && n == own.len() || n < own.len() && s.buttons[own[n]].apart { x -= apart }
+    (own, n, x)
+}
+
+priv fn button_width(mut p: pane.Pane<Spot>, label: str) -> f32 needs { pane.Ink } { std.f32.ceil(p.width(label, fluent.CAPTION) * p.scale) / p.scale + 48.0 }
+
+priv fn separator(mut p: pane.Pane<Spot>, x: f32, top: f32, c: fluent.Theme) { p.fill(pane.rect(x + 2.0, top + 9.0, 1.0, 32.0), c.divider()) }
+
+priv fn button(s: State, mut p: pane.Pane<Spot>, x: f32, command: u32, glyph: str, name: str, label: str, enabled: bool, current: bool) -> f32 needs { pane.Ink } {
+    let c = s.theme
+    let at = pane.rect(x, s.bar() + 7.0, button_width(mut p, label) - 2.0, 36.0)
+    let ink = if enabled { c.text() } else { c.text_disabled() }
+    if enabled {
+        let lit = p.spot(at, .Run(command))
+        c.subtle_button(mut p, at, lit)
+        if current { c.stop(mut p, pane.Rect { x: x + 2.0, w: at.w - 2.0, ..at }, .Run(command)) }
+        if p.explains(.Run(command)) is .Some(seen) { c.tip(mut p, .Run(command), seen, .Below, hint(name)) }
+    }
+    if p.reading {
+        let control = win.Control { name: label.clone(), automation_id: if command == EFFICIENCY { "EfficiencyModeButton" } else { "" }, disabled: !enabled }
+        if enabled { p.describe(.Run(command), move control) } else { p.element(at, move control) }
+    }
+    p.text(glyph, fluent.glyphs(16.0), ink, pane.rect(x + 12.0, at.y + 10.0, 18.0, 16.0))
+    p.text(label, fluent.CAPTION, ink, pane.rect(x + 36.0, at.y + 10.0, at.w, 16.0))
+    at.w + 2.0
+}
+
+priv fn access(s: State, mut p: pane.Pane<Spot>, command: u32, key: u32) needs { win.Sys, pane.Ink } {
+    let box = p.place(.Run(command)) ?? { return }
+    let at = pane.rect(box.x + 0.5, s.bar() + 1.0, box.w + 2.0, 48.0)
+    s.theme.key_tip(mut p, at, key, .Below)
+}
+
+/// The pages form one Tab stop, with Settings below them at a stop of its own.
+fn State.navigation_key(mut s: State, mut p: pane.Pane<Spot>, code: u32) -> bool {
+    if p.focus == .Some(.Navigation) {
+        if !s.is_narrow() && code == 0x28 {
+            s.reveal_page(.Processes)
+            p.focus = .Some(.Go(.Processes))
+        }
+        return true
+    }
+    if p.focus is .Some(.Go(page)) {
+        let i = page.index()
+        if page == .Settings && code != 0x26 { return true }
+        match code {
+            0x24u32 => p.focus = .Some(.Go(.Processes))
+            0x23u32 => p.focus = .Some(.Go(.Services))
+            0x26u32 => p.focus = .Some(if i > 0 { .Go(PAGES[i - 1].0) } else { .Navigation })
+            0x28u32 => if i + 1 < PAGES.len { p.focus = .Some(.Go(PAGES[i + 1].0)) }
+            _ => {}
+        }
+        if p.focus is .Some(.Go(next)) && next != page { s.reveal_page(next) }
+        return true
+    }
+    false
+}
+
+/// The arrows reach the other enabled buttons between Run and More.
+fn State.bar_key(s: State, mut p: pane.Pane<Spot>, right: bool) needs { pane.Ink } {
+    let (own, shown, _) = s.bar_buttons(mut p)
+    let previous = Spot.Run(RUN)
+    for i in own[0..shown] {
+        let id = s.buttons[i].command
+        if !s.enabled(id) { continue }
+        if p.focus == .Some(if right { previous } else { .Run(id) }) {
+            p.focus = .Some(if right { .Run(id) } else { previous })
+            return
+        }
+        previous = .Run(id)
+    }
+    if p.focus == .Some(if right { previous } else { .More }) { p.focus = .Some(if right { .More } else { previous }) }
+}

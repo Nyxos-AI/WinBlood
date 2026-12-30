@@ -1,0 +1,122 @@
+/// What packaged apps say about themselves in their manifests.
+namespace taskmgr
+
+/// `Name_PublisherId` of a package called `Name_1.0.0.0_x64__PublisherId`.
+fn family(package: str) -> str { "${split(package, "_").0}_${last_part(package, "_")}" }
+
+pub struct Package {
+    priv root: str
+    /// Use the package identity so Windows also searches installed language packs.
+    priv full: str
+    priv manifest: str
+}
+
+pub fn Package.of(family: str) -> Option<Package> needs { win.Sys } {
+    if family == "" { return .None }
+    let pack = win.Package.find(family) ?? { return .None }
+    Package.open(pack.name, pack.path)
+}
+
+fn Package.installed(full: str) -> Option<Package> needs { win.Sys } {
+    let root = win.registry_text("$APPS\\Repository\\Packages\\$full", "PackageRootFolder", win.USER)
+    let installed = Package.open(full, root)
+    if installed.is_some() || root == "" { return installed }
+    // A sparse package keeps its manifest in WindowsApps and its executable elsewhere.
+    let package = Package.of(family(full)) ?? { return .None }
+    if package.full != full { return .None }
+    package.root = root
+    .Some(package)
+}
+
+priv fn Package.open(full: str, root: str) -> Option<Package> needs { win.Sys } {
+    if root == "" { return .None }
+    let manifest = win.file_text("$root\\AppxManifest.xml", std.u32.MAX) ?? { return .None }
+    .Some(Package { root: root.clone(), full: full.clone(), manifest })
+}
+
+/// The registered id identifies hosted apps even when several share a program file.
+priv fn Package.app(p: Package, path: str, id: str) -> view str from { p } {
+    let apps = std.text.split_views(p.manifest, "<Application ")
+    for i in 1..apps.len() {
+        if id != "" {
+            if application_id(apps[i]) == id { return apps[i] }
+        } else if path.lower() == "${p.root}\\${between(apps[i], "Executable=\"", "\"")}".lower() { return apps[i] }
+    }
+    ""
+}
+
+priv fn application_id(app: str) -> str { between(app, if app.starts_with("Id=\"") { "Id=\"" } else { " Id=\"" }, "\"") }
+
+/// What the program at `path` is called.
+pub fn Package.title(p: Package, path: str, id: str = "") -> str needs { win.Sys } { p.text(between(p.app(path, id), " DisplayName=\"", "\"")) }
+
+/// The picture file with the logo of the program at `path`.
+pub fn Package.logo(p: Package, path: str, id: str) -> str needs { win.Sys } {
+    let icon = if path == p.root { between(p.manifest, "<Logo>", "<") } else { between(p.app(path, id), "Square44x44Logo=\"", "\"") }
+    let logo = icon.replace("\\", "/")
+    if logo == "" { "" } else { p.text("ms-resource:/Files/$logo") }
+}
+
+/// Whether the program at `path` is a desktop program.
+pub fn Package.is_desktop(p: Package, path: str, id: str) -> bool { p.app(path, id).contains("\"Windows.FullTrustApplication\"") }
+
+/// The first of its apps the start menu shows: the app's id and its program.
+pub fn Package.listed(p: Package) -> Option<(str, str)> {
+    let apps = std.text.split_views(p.manifest, "<Application ")
+    for i in 1..apps.len() { if !apps[i].contains("AppListEntry=\"none\"") { return .Some((application_id(apps[i]), "${p.root}\\${between(apps[i], "Executable=\"", "\"")}")) } }
+    .None
+}
+
+/// Whether the start menu shows several of its apps.
+pub fn Package.is_suite(p: Package) -> bool {
+    let apps = std.text.split_views(p.manifest, "<Application ")
+    let n: u64 = 0
+    for i in 1..apps.len() { if !apps[i].contains("AppListEntry=\"none\"") { n += 1 } }
+    n > 1
+}
+
+/// What the package as a whole is called.
+pub fn Package.label(p: Package) -> str needs { win.Sys } { p.text(between(p.manifest, "<DisplayName>", "<")) }
+
+pub fn Package.publisher(p: Package) -> str needs { win.Sys } { p.text(between(p.manifest, "<PublisherDisplayName>", "<")) }
+
+/// The program that the startup task `id` runs, or `""` when there is no such task.
+pub fn Package.task(p: Package, id: str) -> str {
+    let at = p.manifest.find("TaskId=\"$id\"") ?? { return "" }
+    let before = p.manifest[0..at]
+    "${p.root}\\${between(last_part(before, "<Application "), "Executable=\"", "\"")}"
+}
+
+/// A text of the manifest, which may refer to the resources of the package.
+priv fn Package.text(p: Package, value: str) -> str needs { win.Sys } {
+    if !value.starts_with("ms-resource:") { return win.unescape(value) }
+    let key = value[12..value.len()].clone()
+    if key.starts_with("/") { return win.resource(p.full, value) }
+    // The first part of a name can be the group it is in.
+    let own = win.resource(p.full, "ms-resource:/Resources/$key")
+    if own == "" { win.resource(p.full, "ms-resource:/$key") } else { own }
+}
+
+/// `s` without its first `by`: what is before and after it.
+fn split(s: str, by: str) -> (str, str) {
+    let at = s.find(by) ?? { return (s.clone(), "") }
+    (s[0..at].clone(), s[at + by.len()..s.len()].clone())
+}
+
+/// The text after the first `from` up to the next `to`.
+fn between(s: str, from: str, to: str) -> str {
+    let at = (s.find(from) ?? { return "" }) + from.len()
+    s[at..s.find_from(to, at) ?? s.len()].clone()
+}
+
+/// The name of a program file without its folder and `.exe`.
+pub fn stem(path: str) -> str {
+    let name: view str = path[win.name_start(path)..path.len()]
+    if name.lower().ends_with(".exe") { name[0..name.len() - 4].clone() } else { name.to_owned() }
+}
+
+/// The text after the last `from`.
+fn last_part(s: str, from: str) -> view str from { s } {
+    let at = std.text.rfind(s, from) ?? { return s }
+    s[at + from.len()..s.len()]
+}

@@ -1,0 +1,118 @@
+/// The Windows services and the processes that host them.
+namespace taskmgr
+
+/// The original, which has the texts and menus in every language.
+pub const TASKMGR: str = "C:\\Windows\\System32\\Taskmgr.exe"
+
+@derive(Copy, Eq)
+pub enum Running { Stopped, Starting, Stopping, Started, Continuing, Pausing, Paused }
+
+pub struct Service {
+    /// Made from the name.
+    id: u64
+    /// Sorts by name.
+    order: str
+    name: str
+    title: str
+    /// `0` while it does not run.
+    pid: u32
+    state: Running
+    /// The host process group it shares, such as `netsvcs`, or `""`.
+    group: str
+    /// What a process hosting this group is called, and its sort key.
+    host: str
+    host_order: str
+}
+
+/// Service groups whose host has a name of its own, by the id of that text in `Taskmgr.exe`.
+const HOSTS: [(str, u32); 33] = [
+    ("axinstsvgroup", 33556), ("bthsvcs", 33557), ("dcomlaunch", 33558), ("defragsvc", 33559), ("imgsvc", 33560), ("localservice", 33561)
+    ("localserviceandnoimpersonation", 33562), ("localservicenetworkrestricted", 33563), ("localservicenonetwork", 33564)
+    ("localservicepeernet", 33565), ("localsystemnetworkrestricted", 33566), ("netsvcs", 33567), ("networkservice", 33568)
+    ("networkserviceandnoimpersonation", 33569), ("networkservicenetworkrestricted", 33570), ("peerdist", 33571), ("regsvc", 33572)
+    ("rpcss", 33573), ("sdrsvc", 33574), ("secsvcs", 33575), ("swprv", 33576), ("wbiosvcgroup", 33577), ("wcssvc", 33578)
+    ("wersvcgroup", 33579), ("icservice", 33580), ("apphost", 33581), ("iissvcs", 33582), ("print", 33583), ("smbsvcs", 33584)
+    ("gpsvcgroup", 33585), ("unistacksvcgroup", 33586), ("utcsvc", 33587), ("wsappx", 48464)
+]
+
+priv fn host_title(group: str, texts: win.Resources) -> str needs { win.Sys } {
+    let key = group.lower()
+    for h in HOSTS {
+        if h.0 != key { continue }
+        let name = texts.text(h.1)
+        // Older language packs can lack the group's display name.
+        if name.starts_with(texts.text(33588)) { return name }
+        break
+    }
+    group.clone()
+}
+
+/// Reuses each service's names while it stays in place. Only the Services page needs stopped services.
+fn read_services(mut list: Vec<Service>, texts: win.Resources, page: Page) needs { Kernel, win.Sys } {
+    if !(page is .Processes | .Users | .Services) { return }
+    let manager = Kernel.open_services(0, 0, 4)
+    if manager == 0 { list.clear(); return }
+    defer { let _ = Kernel.close_service(manager) }
+    // EnumServicesStatusEx returns where to continue when a batch fills the buffer.
+    let buf: [u64; 8192] = [0; 8192]
+    let (hosts, orders) = (win.Words.new(), win.Words.new())
+    let resume: u32 = 0
+    let count: u64 = 0
+    while true {
+        let (needed, n) = (0u32, 0u32)
+        let done = Kernel.services(manager, 0, 0x30, if page == .Services { 3 } else { 1 }, mut buf, 65536, mut needed, mut n, mut resume, 0) != 0
+        if !done && (win.Sys.last_error() != 234 || n == 0) { break }
+        for k in 0..n.to_u64() {
+            let at = k * 7
+            let i = count + k
+            let name = win.text_at(buf[at])
+            let pid = high(buf[at + 5])
+            let state = match high(buf[at + 2]) { 2u32 => Running.Starting, 3u32 => Running.Stopping, 4u32 => Running.Started, 1u32 => Running.Stopped, 5u32 => Running.Continuing, 6u32 => Running.Pausing, _ => Running.Paused }
+            if i < list.len() && list[i].name == name && list[i].pid == pid {
+                list[i].state = state
+                continue
+            }
+            let group = host_group(name)
+            let title = win.text_at(buf[at + 1])
+            // A service split out with -s takes its own name. Protected hosts keep the group name.
+            let (host, host_order) = if pid != 0 && group != "" && command_line(pid, 0x400).contains(" -s ") {
+                let label = "${texts.text(33588)}$title"
+                (label.clone(), win.sort_key(label, true))
+            } else {
+                if !hosts.contains(group) {
+                    let label = host_title(group, texts)
+                    orders.insert(group.clone(), win.sort_key(label, true))
+                    hosts.insert(group.clone(), label)
+                }
+                (hosts.get(group) ?? "", orders.get(group) ?? "")
+            }
+            let service = Service {
+                id: hash(name)
+                order: name.upper()
+                pid, state, name, title, group, host, host_order
+            }
+            if i < list.len() { list[i] = service } else { list.push(service) }
+        }
+        count += n.to_u64()
+        if done { break }
+    }
+    list.truncate(count)
+}
+
+priv fn hash(s: str) -> u64 {
+    let h: u64 = 14695981039346656037
+    for i in 0..s.len() { h = (h ^ s.byte(i).to_u64()).wrapping_mul(1099511628211) }
+    h
+}
+
+/// The group in a service's command line, `svchost.exe -k netsvcs -p`.
+priv fn host_group(service: str) -> str needs { win.Sys } {
+    group_of(win.registry_text("SYSTEM\\CurrentControlSet\\Services\\$service", "ImagePath", win.MACHINE, 0x10000006))
+}
+
+fn group_of(command: str) -> str {
+    let at = command.find(" -k ") ?? { return "" }
+    let rest = command[at + 4..command.len()].trim()
+    let end = rest.find(" ") ?? rest.len()
+    rest[0..end].clone()
+}

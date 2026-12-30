@@ -1,0 +1,453 @@
+namespace taskmgr
+
+priv fn first_snapshot() -> Vec<Process> needs { Kernel } {
+    let buf: Vec<u64> = []
+    let previous: Vec<Process> = []
+    snapshot(mut buf, mut previous, std.Map.new<u64, u64>())
+}
+
+test "a snapshot names and measures the processes" {
+    provide { Kernel } {
+        let all = first_snapshot()
+        assert all[0].pid == 0
+        assert all[1].pid == 4 && all[1].name == "System" && all[1].used.disk > 0
+        let explorer = [p.memory for p in all if p.name == "explorer.exe"]
+        assert explorer.len() > 0 && explorer[0] > 10_000_000
+        for p in all { if p.pid > 4 { assert p.name.len() > 0 } }
+    }
+}
+
+test "a process command rejects an id from another instance" {
+    provide { Kernel, win.Sys } {
+        let all = first_snapshot()
+        for i in 0..all.len() {
+            if !all[i].is_real() { continue }
+            let h = all[i].open(0)
+            if h == 0 { continue }
+            let _ = win.Sys.close_handle(h)
+            all[i].started += 1
+            assert all[i].open(0) == 0
+            return
+        }
+        assert false
+    }
+}
+
+test "services know their host" {
+    assert group_of("C:\\Windows\\system32\\svchost.exe -k netsvcs -p") == "netsvcs"
+    assert group_of("C:\\Windows\\System32\\spoolsv.exe") == ""
+    provide { Kernel, win.Sys } {
+        let texts = win.Resources.open(TASKMGR)
+        let list: Vec<Service> = []
+        read_services(mut list, texts, .Services)
+        assert list.any({ s => s.state == .Stopped })
+        read_services(mut list, texts, .Processes)
+        assert !list.any({ s => s.state == .Stopped })
+        let rpc = [s.group.clone() for s in list if s.name == "RpcSs" && s.pid > 0 && s.state == .Started]
+        assert rpc.len() == 1 && rpc[0].starts_with("rpcss")
+    }
+}
+
+test "sampling measures what happened since the last sample" {
+    provide { std.Unsafe } { provide { Kernel, Rare, win.Sys, win.Ordinals, std.sys.Host } {
+        let m = Monitor.new(win.Resources.open(TASKMGR), [], .Processes)
+        let lookups: win.Worker<Errand, Report> = win.Worker.new(0, 0)
+        defer win.Worker.close(move lookups)
+        m.ask(lookups)
+        while lookups.requests.take() is .Some(x) { if x.value is .Look(what) { let _ = m.take(look_up(what)) } }
+        lookups.stop()
+        m.sample()
+        let busy = m.total.cpu
+        assert busy >= 0.0 && busy <= 101.0
+        assert m.total.memory < m.memory.size
+        let titled = [m.images[p.image].title.clone() for p in m.processes if p.name == "explorer.exe"]
+        assert titled[0].contains("Explorer")
+        let idle = m.processes[0].used.cpu
+        m.sample(false)
+        assert m.processes[0].used.cpu == idle
+        assert m.behind()
+        // A reused id must not carry the previous process name into the new sample.
+        m.processes[1].started += 1
+        m.processes[1].name = "old.exe"
+        m.resume(false)
+        assert m.processes[1].name == "System"
+        assert !m.behind()
+        for i in 0..m.processes.len() { assert m.at(m.processes[i].pid) == .Some(i) }
+        assert m.cpu.active.values.len() == 3
+    } }
+}
+
+@tag("processes")
+test "every process is in a group" {
+    provide { std.Unsafe } { provide { Kernel, Rare, win.Sys, win.Ordinals, std.sys.Host } {
+        let m = Monitor.new(win.Resources.open(TASKMGR), [], .Startup)
+        assert m.behind() && m.processes.len() == 0 && m.services.len() == 0 && m.cpu.active.last() == 0.0
+        m.resume(false)
+        let all = groups(m)
+        let members: u64 = 0
+        for g in all { members += g.members.len() }
+        assert members == m.processes.len() - 1
+        let desktop = [g.kind == .Windows for g in all if m.processes[g.members[0]].name == "dwm.exe"]
+        assert desktop.len() > 0 && desktop[0]
+    } }
+}
+
+test "a browser tells the task of a process" {
+    assert work_unit("WorkUnit|3|5380|1021|GPU Process") == .Some((5380u32, "GPU Process", 3u32))
+    assert work_unit("WorkUnit|9|77|1005|Tab: a|b") == .Some((77u32, "Tab: a|b", 8u32))
+    assert work_unit("WorkUnit|9") == .None
+}
+
+test "a startup task and an app id each name their own program in a suite" {
+    let xml = "<Application Id=\"Background\" Executable=\"Tray.exe\" AppListEntry=\"none\"/>"
+    xml.push("<Application Executable=\"Edit.exe\" Id=\"Édit\"><StartupTask TaskId=\"Open\"/></Application>")
+    xml.push("<Application Id=\"View\" Executable=\"View.exe\" DisplayName=\"Viewer &amp; Tools\"/>")
+    let p = Package { root: "C:\\Suite", full: "Suite_1.0.0.0_x64__Publisher", manifest: xml }
+    assert p.is_suite()
+    assert p.listed() == .Some(("Édit", "C:\\Suite\\Edit.exe"))
+    assert p.task("Open") == "C:\\Suite\\Edit.exe"
+    assert p.task("Missing") == ""
+    provide { win.Sys } { assert p.title("", "View") == "Viewer & Tools" }
+}
+
+test "command lines name their program" {
+    provide { Kernel, win.Sys } {
+        assert program("\"C:\\Windows\\explorer.exe\" /x") == "C:\\Windows\\explorer.exe"
+        assert program("C:\\Program Files\\Internet Explorer\\iexplore.exe -x y") == "C:\\Program Files\\Internet Explorer\\iexplore.exe"
+        assert program("rundll32.exe C:\\Windows\\System32\\shell32.dll,Control_RunDLL") == "C:\\Windows\\System32\\shell32.dll"
+        assert program("C:\\gone\\app.exe -x") == "C:\\gone\\app.exe"
+    }
+}
+
+fn recorded(pid: u64, time: str, parent: str, command: str, cpu: u64) -> str { "<Process Name=\"C:\\Device\\X\\a.exe\" PID=\"$pid\"><StartTime>$time</StartTime><CommandLine><![CDATA[$command]]></CommandLine><DiskUsage Units=\"bytes\">10</DiskUsage><CpuUsage Units=\"us\">$cpu</CpuUsage>$parent</Process>" }
+
+test "an entry counts for all programs that came from its command line" {
+    let from = "<ParentPID>1</ParentPID><ParentStartTime>01:10</ParentStartTime>"
+    let traces = parse_traces("<StartupData>${recorded(3, "01:12", from, "child", 200000)}${recorded(1, "01:10", "", "\"C:\\A.exe\" -x", 200000)}${recorded(4, "01:13", from.replace("01:10", "01:09"), "of another", 0)}${recorded(5, "01:14", from.replace("1<", "3<").replace("01:10", "01:12"), "grandchild", 0)}${recorded(1, "01:20", "", "\"C:\\A.exe\" -x", 2000000)}")
+    assert traces.len() == 5 && traces[0].command == "child" && traces[1].disk == 10 && traces[1].cpu == 200000
+    assert started(traces, "\"c:\\a.EXE\" -x") == [1u64, 0u64, 3u64] && started(traces, "\"C:\\A.exe\"").len() == 0
+    assert impact(0, 200000) == 37500 && impact(0, 400000) == 37501 && impact(3145729, 0) == 37502
+}
+
+test "a sort uses the previous column to break ties and keeps the snapshot order within them" {
+    let t = Table { fields: [], sort: 1, down: true, before: 0 }
+    let columns: [[u64; 4]; 2] = [[2, 1, 1, 3], [2, 2, 2, 3]]
+    let rows: Vec<u64> = [2, 0, 3, 1]
+    t.rank(mut rows, { (c: u64, a: u64, b: u64) -> std.Ordering => columns[c][a].cmp(columns[c][b]) })
+    assert rows == [3u64, 1u64, 2u64, 0u64]
+}
+
+test "a narrow table squeezes its flexible columns, then scrolls aside" {
+    let fields: Vec<Field> = [Field { title: 0, w: 100.0, shown: true }, Field { title: 0, w: 0.0, shown: true, eager: 2, heat: true }, Field { title: 0, w: 100.0, shown: true, eager: 1, heat: true }]
+    let t = Table.new(fields, .List, 12.0)
+    t.tops = [0.0, 25.0]
+    t.fit(517.0, 300.0)
+    assert [f.w for f in t.fields] == [100.0f32, 300.0f32, 100.0f32] && t.view == 300.0
+    t.fit(257.0, 300.0)
+    assert [f.w for f in t.fields] == [100.0f32, 70.0f32, 70.0f32] && t.view == 300.0
+    t.fit(177.0, 300.0)
+    t.turn(99.0, 0.0)
+    assert t.aside == 40.0 && t.view == 283.0
+    assert t.title_key(false) == .Title(2) && t.aside == 40.0
+    assert t.title_key(true) == .Title(0) && t.aside == 0.0
+}
+
+test "a list scrolls by whole rows on a display with another scale" {
+    for scale in [1.0f32, 1.25, 1.5, 1.75, 2.25] {
+        let t = Table.new([Field { title: 0, w: 100.0, shown: true }], .List, 40.0 / 3.0)
+        t.scale = scale
+        t.fill(60)
+        t.fit(200.0, 300.0)
+        for i in 0..40 {
+            t.scroll_to(t.tops[i])
+            assert t.row_at(0.0) == .Some(i)
+        }
+    }
+}
+
+test "Details leaves the remaining pixels for the description or the first flexible column" {
+    let t = tables("")[Page.Details.index()].clone()
+    t.columns = [0, 1, 3, 5, 9, 12, 22, 32, 40, 44]
+    t.fit(852.0, 300.0)
+    assert t.fields[1].w == 180.0 && t.fields[3].w == 68.0 && t.fields[40].w == 70.0
+    t.columns = [0, 1, 2, 4, 5, 6, 9, 16, 22, 34]
+    t.fit(1406.0, 300.0)
+    assert t.fields[5].w == 434.0 && t.fields[34].w == 100.0
+}
+
+test "a grid stops at the last column and gives back the scroll bar when that column fits" {
+    let t = Table.new([Field { title: 0, w: 100.0, shown: true }], .Grid, 12.0)
+    t.fill(5)
+    t.fit(116.0, 100.0)
+    t.scroll(Grip { sideways: true, part: .On }, .Press)
+    assert t.aside == 1.0 && t.view == 83.0
+    t.fit(117.0, 100.0)
+    assert t.aside == 0.0 && t.view == 100.0
+}
+
+test "a grid cuts its columns to pixels and keeps their points" {
+    let t = Table.new([Field { title: 0, w: 73.0, shown: true }], .Grid, 12.0)
+    for (scale, pixels) in [(1.25f32, 91.0f32), (1.5, 109.0), (1.75, 127.0), (1.0, 73.0)] {
+        t.rescale(scale)
+        assert std.f32.round(t.fields[0].w * scale) == pixels && t.fields[0].points() == 73.0
+    }
+}
+
+test "a selected group scrolls into view without losing its first row" {
+    let t = Table.new([Field { title: 0, w: 100.0, shown: true }], .Grid, 12.0)
+    t.fill(7)
+    t.fit(200.0, 100.0)
+    t.outline(2, 3)
+    t.reveal(2)
+    assert t.offset == t.tops[4] - 2.0 - t.view
+    t.fill(7)
+    t.outline(0, 5)
+    t.reveal(0)
+    assert t.offset == 1.0
+    t.fill(7)
+    t.outline(6, 6)
+    t.reveal(6)
+    assert t.offset == 97.0
+    t.choose(.Some(5))
+    assert t.offset == 96.0
+}
+
+test "a dragged title changes places with its neighbours" {
+    let t = tables("")[Page.Processes.index()].clone()
+    let (status, cpu) = (2u64, 7u64)
+    t.move_to(cpu, 300.0)
+    assert t.columns[1] == cpu && t.columns[2] == status
+    // The pointer is still over the other one.
+    t.move_to(cpu, 310.0)
+    assert t.columns[1] == cpu
+    // The names stay where they are.
+    t.move_to(cpu, 10.0)
+    assert t.columns[0] == 0 && t.columns[1] == cpu
+    assert t.title_key(false) == .Title(0) && !t.mark_heading
+    assert t.title_key(true) == .Title(cpu) && t.mark_heading
+    t.fill(3)
+    t.reading = t.adjacent(0, true)
+    t.outline(0, 1)
+    assert t.reading == cpu && t.end() == 84.0 && t.inset(0) == (0.0f32, 0.0f32)
+    t.choose(.Some(4))
+    t.outline(0, 1)
+    assert t.reading == 0 && t.end() == 86.0
+}
+
+test "native columns preview a width and drop into the nearest gap" {
+    let t = tables("")[Page.Details.index()].clone()
+    let (a, b, c) = (t.columns[0], t.columns[1], t.columns[2])
+    let w = t.fields[a].w
+    t.hold(a)
+    t.resize(a, 27.0)
+    assert t.fields[a].w == w
+    t.release_edge(a)
+    assert t.fields[a].w == w + 27.0
+    let middle = t.left(c) + t.fields[c].w / 2.0
+    t.move_to(a, middle - 1.0)
+    assert t.columns[0] == b && t.columns[1] == a
+    t.move_to(a, middle + 1.0)
+    assert t.columns[1] == c && t.columns[2] == a
+}
+
+test "the settings file keeps how tables are arranged" {
+    let old = "{\"TableSetting\":{\"Tables\":[{\"SelectedColumns_IsolationWithNpu\":${1u64 << 55 | 7}}]}}"
+    let all = tables(old)
+    let (processes, details) = (Page.Processes.index(), Page.Details.index())
+    assert all[details].columns == [0u64, 1u64, 2u64]
+    all[processes].fields[4].shown = true
+    all[processes].fields[7].w = 99.0
+    all[processes].arrange()
+    all[processes].sort_by(7)
+    all[details].move_to(0, 200.0)
+    all[details].hold(2)
+    all[details].resize(2, 27.0)
+    all[details].release_edge(2)
+    let text = Settings.default().merge(old, all)
+    assert text.contains("\"SelectedColumns_IsolationWithNpu\":${1u64 << 55 | 7}")
+    let again = tables(text)
+    for i in [processes, details] {
+        assert again[i].order == all[i].order && again[i].columns == all[i].columns && again[i].sort == all[i].sort && again[i].down == all[i].down
+        for k in 0..again[i].fields.len() { assert again[i].fields[k].w == all[i].fields[k].w }
+    }
+    all[processes].fields[7].shown = false
+    all[processes].arrange()
+    assert !all[processes].shows(7) && all[processes].uses(7)
+    let hidden = tables(Settings.default().merge(old, all))
+    assert hidden[processes].sort == 0 && hidden[processes].down && !hidden[processes].uses(7)
+}
+
+test "adapter columns follow the hardware and survive its absence in every settings format" {
+    let (d, p) = (Page.Details.index(), Page.Processes.index())
+    let both = tables("", true, true)
+    for c in [45u64, 51u64, 52u64, 55u64] { both[d].fields[c].shown = true }
+    both[d].fields[55].w = 163.0
+    both[d].auto = false
+    both[d].arrange()
+    both[p].fields[11].shown = true
+    both[p].fields[13].shown = true
+    let text = Settings.default().merge("", both)
+    let gpu = tables(text, true, false)
+    assert gpu[d].shows(45) && !gpu[d].shows(52) && !gpu[d].shows(55)
+    assert gpu[p].shows(11) && !gpu[p].shows(13)
+    let saved = Settings.default().merge(text, gpu)
+    let npu = tables(saved, false, true)
+    assert !npu[d].shows(45) && npu[d].shows(52) && npu[d].shows(55)
+    assert npu[d].fields[55].w == 163.0 && !npu[p].shows(11) && npu[p].shows(13)
+    let x = win.json_parts(inside(inside(saved, TABLES_KEY), "Tables"))[0].1.clone()
+    for (end, name, size) in SETS {
+        assert count(x, "SelectedColumns$end") >> size == 0
+        let order = numbers(x, "ColumnOrder$name")
+        assert order.len() == size && numbers(x, "ColumnWidths$name").len() == size
+        for id in order { assert id < size }
+    }
+}
+
+test "NUMA nodes can span processor groups" {
+    // Two masks for node 3 and a single mask for node 7 in group 1.
+    let records: [u64; 14] = [64u64 << 32 | 6, 3, 0, 2u64 << 48, 3, 0, 1, 1, 48u64 << 32 | 1, 7, 0, 0, 6, 1]
+    assert nodes(records, [2, 3]) == [3u64, 3u64, 3u64, 7u64, 7u64]
+    // A group can come online between the count and the topology query.
+    assert nodes(records, [2]) == [3u64, 3u64]
+}
+
+test "the settings file guards processes" {
+    let all = guards("{\"EfficiencyModeDenyList\":[{\"processName\":\"svchost.exe\",\"commandLine\":\"-k RpcSs\",\"packageName\":\"\"}]}")
+    assert all.len() == 1 && all[0].name == "svchost.exe" && all[0].command == "-k rpcss" && all[0].package == ""
+    assert guards("").len() == 0
+}
+
+test "settings keep what they do not know" {
+    let s = Settings.load("{\"Other\":[1,2],\"RefreshRate\":4000,\"MinimizeOnUse\":false,\"FullPosition\":{\"Left\":-5,\"Top\":1,\"Right\":9,\"Bottom\":8}}")
+    assert s.place.left == -5 && s.choices[RATE] == 4000 && !s.switches[MINIMIZE] && s.switches[ASK_EFFICIENCY]
+    s.choices[THEME] = 2
+    let text = s.merge("{\"Other\":[1,2],\"RefreshRate\":1000}", tables(""))
+    assert text.starts_with("{\"Other\":[1,2],") && Settings.load(text) == s
+}
+
+test "settings keep the selected device and the views of both pages" {
+    let s = Settings.load(r#"{"CurrentView":3,"CurrentViewResource":"ethernet_32773","SidebarWidthRp":330,"IsNavigationMenuOpened":true,"CpuMode":1,"GpuMode":1,"GroupingOn":false,"DiskAsPercentage":true,"DashboardKernelTimeOn":true}"#)
+    assert s.choices[CURRENT_VIEW] == 3 && s.resource == "ethernet_32773" && s.choices[SIDEBAR] == 330
+    assert s.choices[CPU_CHARTS] == 1 && s.choices[SINGLE_ENGINE] == 1 && s.switches[KERNEL_TIMES] && s.switches[NAV_OPEN]
+    assert !s.switches[BY_TYPE] && !s.switches[PERCENT] && s.switches[PERCENT + 1] && !s.switches[PERCENT + 2]
+    let file = s.merge(r#"{"CurrentViewResource":"old","SidebarWidthRp":200}"#, tables(""))
+    assert Settings.load(file) == s && !file.contains("\"old\"")
+}
+
+test "network details count packets and bytes since startup without a spike on reconnect" {
+    let a = Adapter { index: 1, name: "", description: "", link: .Cable, guid: [0; 4], last: [100, 200, 1, 2, 0, 0], speed: 0.0 }
+    let row: [u64; 169] = [0; 169]
+    row[144] = 1 << 32
+    row[149] = 10000
+    row[151] = 250
+    row[152] = 4
+    row[160] = 600
+    row[162] = 3
+    a.record(row, 2.0)
+    assert a.total == [500u64, 50, 0, 2, 3, 0] && a.active() == 20.0
+    a.record([0u64; 169], 1.0)
+    a.record(row, 1.0)
+    assert a.active() == 0.0
+    row[151] = 275
+    a.record(row, 1.0)
+    assert a.interval[1] == 25 && a.total[1] == 75
+}
+
+test "threads waiting on a deadlock are outside the cycle" {
+    let words: [u64; 245] = [0; 245]
+    // 10 waits for 11, and 11 and 12 wait for each other.
+    for (i, id) in [(0u64, 10u64), (70, 11), (140, 12), (210, 11)] {
+        words[i] = 8
+        words[i + 1] = id | (id + 1) << 32
+    }
+    let w = Waits {}
+    append_chain(mut w.nodes, words, true)
+    assert !w.nodes[0].stuck && w.nodes[1].stuck && w.nodes[3].stuck
+    assert wait_status(10, w.nodes, 33098) == (33084u32, 0u32)
+    assert wait_status(11, w.nodes, 33098) == (33086u32, 0u32)
+    w.nodes[2].pid = 11
+    assert wait_status(10, w.nodes, 33098) == (33083u32, 11u32)
+    assert wait_status(11, w.nodes, 33098) == (33085u32, 0u32)
+    append_chain(mut w.nodes, words[0..105], false)
+    w.expand(0)
+    w.expand(1)
+    assert w.rows == [0u64, 1, 2, 4]
+    w.expand(0)
+    assert w.rows == [0u64, 4]
+}
+
+test "a new wait analysis reuses expanded rows without keeping thread or process selections" {
+    let w = Waits { pid: 7 }
+    w.show([WaitNode { pid: 7, tid: 10, depth: i } for i in 0..3u64])
+    w.expand(0)
+    w.expand(1)
+    w.current = 2
+    w.selected = .Some(2)
+    w.nodes[2].checked = true
+    w.close()
+    w.show([WaitNode { pid: 8, tid: 11, depth: i % 3 } for i in 0..6u64])
+    assert w.rows == [0u64, 1, 3, 4]
+    assert w.current == 0 && w.selected.is_none() && !w.chosen()
+    w.selected = .Some(1)
+    w.expand(0)
+    assert w.selected.is_none()
+}
+
+test "a waiting thread alone has no dependency unless it waits on network IO" {
+    let words: [u64; 70] = [0; 70]
+    words[0] = 8
+    words[1] = 20u64 << 32 | 10
+    let nodes: Vec<WaitNode> = []
+    append_chain(mut nodes, words[0..35], false)
+    assert wait_status(10, nodes, 33098) == (33098u32, 0u32)
+    words[35] = 11
+    append_chain(mut nodes, words, false)
+    assert wait_status(10, nodes, 33098) == (33094u32, 10u32)
+}
+
+test "live dumps include additional hypervisor pages only in a full dump with capture enabled" {
+    let s = Settings.default()
+    s.switches[WHOLE_HYPERVISOR] = true
+    assert s.dump_flags(false) == 8
+    s.switches[HYPERVISOR] = true
+    assert s.dump_flags(false) == 0x300000008
+    assert s.dump_flags(true) == 24
+    s.switches[USER_PAGES] = true
+    s.switches[STOP_DUMP] = false
+    s.switches[WHOLE_HYPERVISOR] = false
+    assert s.dump_flags(false) == 0x100000004
+}
+
+test "typing a name narrows the match and repeated letters cycle through the list" {
+    let names = ["", "SearchHost", "ShellHost", "Taskmgr"]
+    assert by_name(4, .None, [83], { i => names[i].clone() }) == .Some(1u64)
+    assert by_name(4, .Some(1), [115, 104], { i => names[i].clone() }) == .Some(2u64)
+    assert by_name(4, .Some(2), [115, 115], { i => names[i].clone() }) == .Some(1u64)
+    assert by_name(4, .Some(1), [115, 120], { i => names[i].clone() }).is_none()
+}
+
+test "App history distinguishes no CPU use from less than a second" {
+    assert duration(0.0) == "0:00:00"
+    assert duration(0.016) == "0:00:01"
+    assert duration(11.76) == "0:00:11"
+    assert duration(3661.0) == "1:01:01"
+}
+
+test "processor charts use the measured rows at the boundaries between grid sizes" {
+    assert chart_grid(2) == (2u64, 1u64)
+    assert chart_grid(14) == (5u64, 3u64)
+    assert chart_grid(24) == (6u64, 4u64)
+    assert chart_grid(28) == (6u64, 5u64)
+    assert chart_grid(32) == (8u64, 4u64)
+    assert chart_grid(40) == (8u64, 5u64)
+    assert chart_grid(42) == (7u64, 6u64)
+    assert chart_grid(60) == (10u64, 6u64)
+    assert chart_grid(62) == (9u64, 7u64)
+}
+
+test "only foreign processes are identified to Feedback Hub" {
+    let hub = "feedback-hub:?tabid=2&origin=taskmanager"
+    assert feedback_link("taskmgr.exe", "", true) == suite.FEEDBACK
+    assert feedback_link("tools & apps.exe", "", false) == "$hub&binaryid=tools%20%26%20apps.exe"
+    assert feedback_link("app.exe", "Example.App_1.2.3.4_x64__example", false) == "$hub&appid=Example.App_example!App"
+}

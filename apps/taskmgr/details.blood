@@ -1,0 +1,277 @@
+/// The Details page: every process on its own, and what Windows knows about it.
+namespace taskmgr
+
+/// What does not change while a process lives, read only for the columns that tell it. Words are ids of texts, `0` for none.
+pub struct Facts {
+    priv pid: u32
+    priv started: u64
+    user: str = "SYSTEM"
+    /// Sorts by name.
+    order: str
+    /// Its processor's name in the original.
+    machine: u32 = 0
+    command: str = ""
+    /// Whether it has administrator rights, and whether it is locked in a container for apps.
+    elevated: Option<bool> = .None
+    contained: bool = false
+    /// Which screen resolutions it copes with.
+    dpi: u32 = 44002
+    /// Protection against running data, forged return addresses and forged calls.
+    data: u32 = 0
+    stack: u32 = 0
+    flow: u32 = 0
+}
+
+/// What can change, read only for the columns on display or deciding the order.
+@derive(Copy)
+pub struct Live {
+    /// The `PriorityClass`.
+    class: u32 = 0
+    /// Objects of windows and of drawing.
+    objects: [u32; 2] = [0; 2]
+    throttled: bool = false
+    virtual: Option<bool> = .None
+}
+
+/// Rebuilds the rows: indexes into `Monitor.processes`.
+pub fn State.list_details(mut s: State) needs { Kernel, win.Sys } {
+    s.load_facts()
+    let table = Page.Details.index()
+    let t = s.tables[table]
+    // The snapshot already has the base priority for sorting.
+    let live = [c for c in [22u64, 25u64, 26u64, 39u64, 44u64] if t.uses(c) && (c != 22 || t.shows(c))]
+    s.live = if live.len() == 0 { [] } else { [p.live(live) for p in s.monitor.processes] }
+    let q = s.query.text.lower()
+    let all = s.monitor.processes
+    let rows: Vec<u64> = [i for i in 0..all.len() if q == "" || s.process_name(i).lower().contains(q) || s.process_title(i).lower().contains(q)
+        || s.monitor.images[all[i].image].title.lower().contains(q) || s.monitor.images[all[i].image].publisher.lower().contains(q) || matches_pid(all[i].pid, q)]
+    // What each process sorts by in the two columns that count, worked out once.
+    let numbers: Vec<Vec<i64>> = []
+    let words: Vec<Vec<str>> = []
+    for column in [t.sort, t.before] {
+        let number = t.fields[column].number || column == 2 || column == 5 || column == 6
+        numbers.push(if number { [s.figure(i, column) for i in 0..all.len()] } else { [] })
+        words.push(if number || column == 0 { [] } else { [if column == 40 { win.sort_key(s.process_title(i), true) } else { s.detail(i, column).upper() } for i in 0..all.len()] })
+        if t.sort == t.before { break }
+    }
+    t.rank(mut rows, { (column: u64, a: u64, b: u64) -> std.Ordering =>
+        let k = if column == t.sort { 0 } else { 1 }
+        if column == 0 { s.facts[a].order.cmp(s.facts[b].order) }
+        else if numbers[k].len() > 0 { numbers[k][a].cmp(numbers[k][b]) } else { words[k][a].cmp(words[k][b]) }
+    })
+    s.fill_rows(rows)
+}
+
+/// Reads [[Facts]] about every process that is new.
+pub fn State.load_facts(mut s: State) needs { Kernel, win.Sys } {
+    let all = s.monitor.processes
+    let at = std.Map.new<u64, u64>()
+    for i in 0..all.len() {
+        let p = all[i]
+        if i < s.facts.len() && s.facts[i].pid == p.pid && s.facts[i].started == p.started { continue }
+        // Only the part after a change can be out of order.
+        if at.len() == 0 { for j in i..s.facts.len() { at.insert(s.facts[j].pid.to_u64(), j) } }
+        let old = at.lookup(p.pid.to_u64()) ?? s.facts.len()
+        if old == s.facts.len() || s.facts[old].started != p.started {
+            old = s.facts.len()
+            s.facts.push(p.facts(s.process_name(i).upper()))
+        }
+        if old != i {
+            at.insert(s.facts[i].pid.to_u64(), old)
+            s.facts.swap(old, i)
+        }
+    }
+    s.facts.truncate(all.len())
+}
+
+priv fn Process.facts(p: Process, move order: str) -> Facts needs { Kernel, win.Sys } {
+    let f = Facts { pid: p.pid, started: p.started, order }
+    if !p.is_real() { return f }
+    f.user = ""
+    f.data = 32287
+    f.stack = 32291
+    f.flow = 32297
+    let h = win.Sys.open_process(0x1000, 0, p.pid)
+    if h == 0 { return f }
+    defer { let _ = win.Sys.close_handle(h) }
+    let token: u64 = 0
+    if Kernel.open_token(h, 8, mut token) != 0 {
+        f.user = account(token)
+        f.elevated = .Some(token_flag(token, 20))
+        f.contained = token_flag(token, 29)
+        let _ = win.Sys.close_handle(token)
+    }
+    if p.session != 0 {
+        let kind = Kernel.dpi_context(h)
+        f.dpi = if Kernel.same_dpi(kind, -4) != 0 { 44007 } else if Kernel.same_dpi(kind, -5) != 0 { 44004 } else { match Kernel.dpi_awareness(kind) { 1 => 44005, 2 => 44006, _ => 44003 } }
+    }
+    // The original leaves the processor and the command line of protected processes empty.
+    let open = win.Sys.open_process(0x400, 0, p.pid)
+    if open == 0 { return f }
+    defer { let _ = win.Sys.close_handle(open) }
+    let process: u16 = 0
+    let native: u16 = 0
+    let _ = Kernel.machine(open, mut process, mut native)
+    f.machine = match if process == 0 { native } else { process } { 0x8664u16 => 46002, 0x14Cu16 => 46001, 0xAA64u16 => 46004, _ => 0 }
+    f.command = read_command(open)
+    if process != 0 && policy(open, 0) & 1 == 0 { f.data = 32286 }
+    let stack = policy(open, 15)
+    f.stack = if stack & 0x10 != 0 { 32293 } else if stack & 1 != 0 { 32292 } else if stack & 0x20 != 0 { 32295 } else if stack & 2 != 0 { 32294 } else { 32291 }
+    let flow = policy(open, 7)
+    f.flow = if flow & 8 != 0 { 32299 } else if flow & 16 != 0 { 32298 } else { 32297 }
+    f
+}
+
+/// The flags of a `PROCESS_MITIGATION_POLICY`.
+priv fn policy(process: u64, which: i32) -> u32 needs { Kernel } {
+    let out: [u32; 2] = [0; 2]
+    if Kernel.policy(process, which, mut out, if which == 0 { 8 } else { 4 }) == 0 { 0 } else { out[0] }
+}
+
+/// The name of the account a token stands for.
+priv fn account(token: u64) -> str needs { Kernel, win.Sys } {
+    let user: [u64; 16] = [0; 16]
+    let needed: u32 = 0
+    if win.Sys.token_info(token, 1, mut user, 128, mut needed) == 0 { return "" }
+    let name: [u16; 256] = [0; 256]
+    let domain: [u16; 256] = [0; 256]
+    let n: u32 = 256
+    let d: u32 = 256
+    let kind: i32 = 0
+    if Kernel.account(0, user[0], mut name, mut n, mut domain, mut d, mut kind) == 0 { return "" }
+    win.narrow(name)
+}
+
+priv fn Process.live(p: Process, columns: [u64]) -> Live needs { Kernel, win.Sys } {
+    if !p.is_real() { return Live {} }
+    let h = win.Sys.open_process(0x400, 0, p.pid)
+    if h == 0 { h = win.Sys.open_process(0x1000, 0, p.pid) }
+    if h == 0 { return Live {} }
+    defer { let _ = win.Sys.close_handle(h) }
+    let x = Live {}
+    for c in columns {
+        match c {
+            22 => x.class = Kernel.priority(h)
+            25 => x.objects[0] = Kernel.objects(h, 1)
+            26 => x.objects[1] = Kernel.objects(h, 0)
+            39 => x.virtual = virtualized(h)
+            44 => x.throttled = throttled(h)
+            _ => {}
+        }
+    }
+    x
+}
+
+priv fn State.process_name(s: State, i: u64) -> str { if s.monitor.processes[i].pid == 0 { s.texts.word(32352) } else { s.monitor.processes[i].name.clone() } }
+
+priv fn State.process_title(s: State, i: u64) -> str {
+    let p = s.monitor.processes[i]
+    if p.pid == 0 { s.texts.word(32353) } else if p.pid == INTERRUPTS { s.texts.word(32351) } else if p.pid == PASSING { s.texts.word(48433) } else { s.monitor.images[p.image].description.clone() }
+}
+
+priv fn state_text(p: Process) -> u32 { if p.suspended && p.pid != 0 { 32212 } else { 32211 } }
+
+/// The number a column shows for process `i`, or sorts by: bytes, percent times 1000, 100 ns and counts.
+priv fn State.figure(s: State, i: u64, column: u64) -> i64 {
+    let p = s.monitor.processes[i]
+    let n = p.numbers
+    let live = if i < s.live.len() { s.live[i] } else { Live {} }
+    match column {
+        // Those that have none come first.
+        2 => pid_order(p.pid)
+        5 => p.session.to_i64()
+        6 => p.job.to_i64()
+        7 | 8 | 10 => (p.usage.cpu * 1000.0).to_i64()
+        9 => n.time.to_i64()
+        11 => n.present.to_i64()
+        12 => n.peak.to_i64()
+        13 => n.grown
+        14 => p.usage.memory.to_i64()
+        15 => p.memory.to_i64()
+        16 => n.present.saturating_sub(p.memory).to_i64()
+        17 => n.committed.to_i64()
+        18 => n.paged.to_i64()
+        19 => n.nonpaged.to_i64()
+        20 => n.faults.to_i64()
+        21 => n.new_faults.to_i64()
+        22 => p.priority.to_i64()
+        23 => p.handles.to_i64()
+        24 => p.threads.to_i64()
+        25 => live.objects[0].to_i64()
+        26 => live.objects[1].to_i64()
+        27 => n.io[0].to_i64()
+        28 => n.io[1].to_i64()
+        29 => n.io[2].to_i64()
+        30 => n.io[3].to_i64()
+        31 => n.io[4].to_i64()
+        32 => n.io[5].to_i64()
+        45 => (p.usage.gpu * 1000.0).to_i64()
+        47 | 48 => p.gpu_memory[0][column - 47].to_i64()
+        52 => (p.usage.npu * 1000.0).to_i64()
+        54 | 55 => p.gpu_memory[1][column - 54].to_i64()
+        _ => 0
+    }
+}
+
+/// What a cell says about process `i`.
+fn State.detail(s: State, i: u64, column: u64) -> str {
+    let t = s.texts
+    let p = s.monitor.processes[i]
+    let f = s.facts[i]
+    if column != 22 && s.tables[Page.Details.index()].fields[column].number {
+        let n = s.figure(i, column)
+        return match column {
+            // The original ends them with a space.
+            7 | 8 | 45 | 52 => "${two((n.to_u64() + 500) / 1000)} "
+            9 => {
+                let seconds = n.to_u64() / 10000000
+                "${two(seconds / 3600)}:${two(seconds / 60 % 60)}:${two(seconds % 60)}"
+            }
+            10 => "${n / 1000}"
+            23 | 24 if n == 0 => "-"
+            20 | 21 | 23 | 24 | 25 | 26 | 27 | 28 | 29 | 30 | 31 | 32 => t.numbers.whole(n.to_u64())
+            _ => "${if n < 0 { "-" } else { "" }}${t.numbers.whole((if n < 0 { -n } else { n }).to_u64() / 1024)}${t.word(32883)}"
+        }
+    }
+    let live = if i < s.live.len() { s.live[i] } else { Live {} }
+    match column {
+        0 => s.process_name(i)
+        // The start menu knows only some apps by a name.
+        1 => {
+            let image = s.monitor.images[p.image]
+            if image.publisher != "" { image.title.clone() } else { image.app.clone() }
+        }
+        2 => if p.pid >= PASSING { "-" } else { "${p.pid}" }
+        3 => t.word(state_text(p))
+        4 => f.user.clone()
+        5 => "${p.session}"
+        6 => if p.job == 0 { "" } else { "${p.job}" }
+        22 => t.word(match live.class { 0x40u32 => 32255u32, 0x4000u32 => 32256u32, 0x20u32 => 32257u32, 0x8000u32 => 32258u32, 0x80u32 => 32259u32, 0x100u32 => 32260u32, _ => 32261u32 })
+        33 => s.monitor.images[p.image].path.clone()
+        34 => f.command.clone()
+        36 => if p.is_real() { t.word(if f.machine == 46001 { 32272 } else { 32273 }) } else { "" }
+        37 => match f.machine { 46001u32 => "x86", 46002u32 => "x64", 46004u32 => "ARM64", _ => "" }
+        38 => if f.elevated is .Some(yes) { t.yes(yes) } else { "" }
+        39 => if p.is_real() { t.word(match live.virtual { .Some(true) => 37160, .Some(false) => 37159, .None => 37161 }) } else { "" }
+        40 => s.process_title(i)
+        41 => t.word(f.data)
+        42 => if p.is_real() { t.word(32261) } else { "" }
+        43 => t.word(f.dpi)
+        44 => t.word(if live.throttled { 36003 } else { 36002 })
+        46 => if p.usage.gpu < 0.05 { "" } else { s.engine_name(p.engine[0]) }
+        53 => if p.usage.npu < 0.05 { "" } else { s.engine_name(p.engine[1]) }
+        49 => t.word(f.stack)
+        50 => t.word(f.flow)
+        51 => if f.contained { t.word(48384) } else { "" }
+        // The original's column for the operating system a process expects stays empty.
+        _ => ""
+    }
+}
+
+pub fn draw_details(s: State, mut p: pane.Pane<Spot>) needs { pane.Ink } {
+    let m = s.monitor
+    s.draw_table(mut p, s.below(s.details_inset), false, { _ => "" }, { (row: u64, mut p: pane.Pane<Spot>) -> () =>
+        let i = s.rows[row]
+        s.draw_row(row, mut p, m.processes[i].pid.to_u64(), m.images[m.processes[i].image].file_icon)
+    })
+}

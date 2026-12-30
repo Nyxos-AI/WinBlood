@@ -1,0 +1,202 @@
+/// Memory dumps of individual processes and of the running kernel.
+namespace taskmgr
+
+pub const DUMP: u32 = 48064
+pub const FULL_DUMP: u32 = 30512
+pub const STACK_DUMP: u32 = 30513
+pub const DUMP_SETTINGS: u32 = 30514
+pub const COPY_DUMP: u32 = 7
+pub const SHOW_DUMP: u32 = 8
+
+/// One dialog at a time. Windows limits how often live dumps can be requested.
+pub struct Dumps {
+    path: str = ""
+    cancel: u64 = 0
+    command: u32 = 0
+    last: u64 = 0
+    tries: u32 = 0
+}
+
+/// What the worker needs, even if the process has since left the list.
+pub struct Dump { pid: u32, started: u64, base: str, flags: u64, cancel: u64 }
+
+pub enum Written { Saved(str), Error(u32), Denied, Status(u32) }
+
+/// The flags and additional pages of SYSDBG_LIVEDUMP_CONTROL share a word.
+fn Settings.dump_flags(s: Settings, stacks: bool) -> u64 {
+    let flags: u64 = 0
+    if s.switches[STOP_DUMP] { flags |= 8 }
+    if s.switches[USER_PAGES] { flags |= 4 }
+    if stacks { flags |= 16 } else if s.switches[HYPERVISOR] {
+        flags |= 1 << 32
+        if s.switches[WHOLE_HYPERVISOR] { flags |= 2 << 32 }
+    }
+    flags
+}
+
+pub fn State.start_dump(mut s: State, target: u64, command: u32) needs { Kernel, win.Sys, std.sys.Env } {
+    if s.dump.cancel != 0 { return }
+    let live = command != DUMP
+    let now = Kernel.uptime()
+    let retry = if s.dialog is .Some(d) { d.extra == .Failed } else { false }
+    s.dump.command = command
+    if live {
+        if !retry { s.dump.tries = 0 }
+        if s.dump.last != 0 && now - s.dump.last < 2000 { return s.dump_failed(37317) }
+        s.dump.last = now
+        s.dump.tries += 1
+    }
+    let kind = if live { "LKD" } else { "MiniDump" }
+    let process = s.monitor.processes[target]
+    let base = if live { task_folder() } else { "${std.sys.Env.var("TEMP") ?? ""}\\${stem(process.name)}" }
+    let cancel = win.Sys.event(0, 1, 0, 0)
+    if cancel == 0 { return s.fail(37225, win.error_text(win.Sys.last_error())) }
+    s.dump.cancel = cancel
+    s.errand = .Some(.Dump(Dump { pid: process.pid, started: process.started, base, flags: s.settings.dump_flags(command == STACK_DUMP), cancel }))
+    s.dialog = .Some(Dialog {
+        title: label("DialogPage_LKD_Dialog_Title_$kind")
+        text: label("DialogPage_LKD_Dialog_Description_Pending_$kind")
+        no: s.texts.cancel.clone()
+        extra: .Wait
+    })
+}
+
+pub fn Dump.write(d: Dump) -> Written needs { Kernel, win.Sys, Rare } {
+    if win.Sys.wait(d.cancel, 0) == 0 { return .Status(CANCELLED) }
+    if d.pid != 4 { return d.create(d.base, 0) }
+    if !is_elevated() { return .Denied }
+    // Only SYSTEM and administrators should be able to read a live dump.
+    let descriptor: u64 = 0
+    if Kernel.descriptor(win.wide("D:PAI(A;;FA;;;SY)(A;;FA;;;BA)"), 1, mut descriptor, 0) == 0 { return .Error(win.Sys.last_error()) }
+    defer { let _ = win.Sys.local_free(descriptor) }
+    let attributes = [24u64, descriptor, 0u64]
+    let security = Kernel.address(attributes, 0, 0)
+    let folder = "${d.base}\\LiveKernelDumps"
+    let _ = Kernel.create_directory(win.wide(d.base), 0)
+    if Kernel.create_directory(win.wide(folder), security) == 0 {
+        let error = win.Sys.last_error()
+        if error != 183 { return .Error(error) }
+    }
+    d.create("$folder\\livedump", security)
+}
+
+/// Claim the name with CREATE_NEW. A failed write removes only the file we opened.
+priv fn Dump.create(d: Dump, base: str, security: u64) -> Written needs { Kernel, win.Sys, Rare } {
+    let n: u64 = 1
+    let path = "$base.DMP"
+    let file = std.u64.MAX
+    while file == std.u64.MAX {
+        file = win.Sys.open_file(win.wide(path), 0x40010000, 0, security, 1, 0x80, 0)
+        if file == std.u64.MAX {
+            let error = win.Sys.last_error()
+            if error != 80 { return .Error(error) }
+            n += 1
+            path = "$base ($n).DMP"
+        }
+    }
+    defer { let _ = win.Sys.close_handle(file) }
+    let result = if d.pid == 4 { d.kernel(file) } else { d.process(file) }
+    if win.Sys.wait(d.cancel, 0) == 0 { result = .Some(.Status(CANCELLED)) }
+    if result is .Some(error) {
+        let _ = Kernel.set_file(file, 4, [1u32], 1)
+        return error
+    }
+    .Saved(path)
+}
+
+@repr(C) @derive(Copy)
+struct DumpCallback { call: std.ffi.CFn<fn(u64, u64, u64) -> i32>, cancel: u64 }
+
+/// DbgHelp polls for cancellation through MINIDUMP_CALLBACK_INPUT, packed to four bytes.
+@c_fn("taskmgr_dump_progress")
+pub fn dump_progress(cancel: u64, input: u64, output: u64) -> i32 {
+    provide { std.Unsafe } { provide { win.Sys } {
+        if std.ffi.Ptr.from_raw<u32>(input + 12).read() == 6 {
+            let check = std.ffi.MutPtr.from_raw<u32>(output)
+            check.write(1)
+            check.add(1).write(if win.Sys.wait(cancel, 0) == 0 { 1 } else { 0 })
+        }
+        1
+    } }
+}
+
+/// A full user dump, with handles, threads and unloaded modules.
+priv fn Dump.process(d: Dump, file: u64) -> Option<Written> needs { Kernel, win.Sys, Rare } {
+    let write = win.function("dbghelp.dll", "MiniDumpWriteDump")
+    if write == 0 { return .Some(.Error(127)) }
+    let process = win.Sys.open_process(0x450, 0, d.pid)
+    if process == 0 { return .Some(.Error(win.Sys.last_error())) }
+    defer { let _ = win.Sys.close_handle(process) }
+    if !same_process(process, d.started) { return .Some(.Error(1168)) }
+    let callback = DumpCallback { call: Kernel.dump_progress(), cancel: d.cancel }
+    if Rare.write_dump(write, process, d.pid, file, 0x21826, 0, 0, [callback]) == 0 { return .Some(.Error(win.Sys.last_error())) }
+    .None
+}
+
+const CANCELLED: u32 = 0xC0000120
+
+priv fn Dump.kernel(d: Dump, file: u64) -> Option<Written> needs { Kernel } {
+    // Version 2, with SYSDBG_LIVEDUMP_SELECTIVE_CONTROL for kernel stacks only.
+    let select: [u64; 6] = [1 | (48 << 32), 1, 0, 0, 0, 0]
+    let stacks = if d.flags & 16 != 0 { Kernel.address(select, 0, 0) } else { 0u64 }
+    let request: [u64; 9] = [2, 0, 0, 0, 0, file, d.cancel, d.flags, stacks]
+    let status = Kernel.live_dump(37, request, 72, 0, 0, 0)
+    if status >= 0x80000000 { .Some(.Status(status)) } else { .None }
+}
+
+fn State.dumped(mut s: State, move result: Written) needs { Kernel, win.Sys } {
+    let _ = win.Sys.close_handle(s.dump.cancel)
+    s.dump.cancel = 0
+    let live = s.dump.command != DUMP
+    if s.dialog is .Some(d) && d.extra != .Wait { return }
+    if s.dialog.is_none() && result is .Status(CANCELLED) {
+        if live {
+            s.dialog = .Some(Dialog { title: label("DialogPage_LKD_Dialog_Title_LKD"), text: s.texts.source.text(37313), no: label("DialogPage_LKDDialog_OK_Button") })
+        }
+        return
+    }
+    match move result {
+        .Saved(path) => {
+            s.dump.path = move path
+            s.dialog = .Some(Dialog {
+                title: label(if live { "DialogPage_LKD_Dialog_Title_LKD" } else { "DialogPage_LKD_Dialog_Title_MiniDump" })
+                text: label("DialogPage_LKD_Dialog_Description_Successful").replace("%1!s!", s.dump.path)
+                yes: label("DialogPage_LKDDialog_OK_Button")
+                no: label("DialogPage_LKDDialog_OpenFileLocation_Button")
+                other: SHOW_DUMP
+                extra: .Copy
+            })
+        }
+        .Error(code) => if live { s.dump_failed(0, win.error_text(code)) } else { s.fail(37225, win.error_text(code)) }
+        .Denied => s.dump_failed(37312)
+        .Status(code) => match code {
+            CANCELLED => s.dump_failed(37313)
+            0xC0000240u32 => s.dump_failed(37314)
+            _ => s.dump_failed(37315, status_code(code))
+        }
+    }
+}
+
+priv fn status_code(code: u32) -> str {
+    let digits = "0123456789ABCDEF"
+    let text = "0x"
+    for i in 0..8u64 {
+        let d = (code.to_u64() >> ((7 - i) * 4)) & 15
+        text.push(digits[d..d + 1])
+    }
+    text
+}
+
+priv fn State.dump_failed(mut s: State, reason: u32, detail: str = "") needs { win.Sys } {
+    let why = if reason != 0 { "${s.texts.source.text(reason)}$detail" } else { detail.clone() }
+    let retry = reason != 37312 && s.dump.tries < 3
+    let suffix = if reason == 37313 { "Cancelled" } else if retry { "WithRetry" } else if reason == 37312 { "WithoutRetry" } else { "NoAttempt" }
+    s.dialog = .Some(Dialog {
+        title: label("DialogPage_LKD_Dialog_Title_LKD")
+        text: label("DialogPage_LKD_Dialog_Description_Failed_$suffix").replace("%1!s!", why)
+        yes: if retry { label("DialogPage_LKDDialog_OK_Button") } else { "" }
+        no: if retry { label("DialogPage_LKDDialog_Retry_Button") } else { "" }
+        other: if retry { s.dump.command } else { 0 }
+        extra: .Failed
+    })
+}

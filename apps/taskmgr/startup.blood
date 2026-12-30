@@ -1,0 +1,352 @@
+/// The Startup apps page: what Windows starts when the user logs on, and what it may not start.
+namespace taskmgr
+
+/// An entry, or a program that one started, itself among them.
+pub struct Startup {
+    /// A number for the entry, above it the place among what it started.
+    id: u64 = 0
+    /// How many programs an entry started if there were others besides itself. They follow it in `State.startups`.
+    parts: u64 = 0
+    title: str
+    /// Sorts by title.
+    order: str = ""
+    publisher: str
+    /// Its program in `Monitor.images`.
+    image: u64 = 0
+    command: str
+    enabled: bool
+    /// When it was disabled, as a file time and as text.
+    disabled: u64 = 0
+    disabled_on: str = ""
+    /// The ids of the texts that say where it comes from and how much it slows down starting.
+    source: u32
+    impact: u32
+    /// Bytes it read and wrote and microseconds of the processor while Windows started last, for an entry of all its programs.
+    disk: u64 = 0
+    cpu: u64 = 0
+    priv place: Place
+}
+
+fn Startup.is_part(x: Startup) -> bool { high(x.id) > 0 }
+
+/// Where Windows notes whether an entry may start.
+enum Place {
+    /// The value `name` of a list for programs.
+    Approved { root: u64, list: str, name: str }
+    /// The key of a packaged app's task.
+    Task(str)
+}
+
+const EXPLORER: str = "Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\StartupApproved"
+const PROGRAMS: str = "Microsoft\\Windows\\CurrentVersion\\Run"
+const APPS: str = "Software\\Classes\\Local Settings\\Software\\Microsoft\\Windows\\CurrentVersion\\AppModel"
+
+pub const ENABLE: u32 = 37603
+pub const DISABLE: u32 = 37602
+/// The height of the line above the table.
+pub fn above_startups(scale: f32) -> f32 { text_height(scale, 12.0) + 31.0 }
+
+/// Reads all entries again.
+pub fn State.load_startups(mut s: State) needs { Kernel, win.Sys, win.Ordinals } {
+    s.startups = []
+    let traces = traces()
+    for (root, key, list) in [(win.USER, "Software\\$PROGRAMS", "Run"), (win.MACHINE, "Software\\$PROGRAMS", "Run"), (win.MACHINE, "Software\\WOW6432Node\\$PROGRAMS", "Run32")] {
+        for name in win.registry_values(key, root) {
+            let command = win.registry_text(key, name, root)
+            let (path, rest) = first_word(command)
+            s.add_program(program(command), quoted(path, rest), root, list, name, traces)
+        }
+    }
+    let apartment = win.Apartment.new()
+    defer apartment.close()
+    // FOLDERID_Startup and FOLDERID_CommonStartup may have been redirected.
+    for (root, id) in [(win.USER, [0x4C97F46AB97D20BBu64, 0x54084308365E10BAu64]), (win.MACHINE, [0x47C5D9CD82A5EA35u64, 0x6E4E712F5DE12996u64])] {
+        let folder = win.known_folder(id)
+        if folder == "" { continue }
+        let files = win.Directory.open(folder) ?? { continue }
+        defer files.close()
+        while files.next() is .Some(file) {
+            let name = file.name.lower()
+            if name == "desktop.ini" { continue }
+            let path = "$folder\\${file.name}"
+            let (target, rest) = if name.ends_with(".lnk") { win.shortcut_command(path) } else { (path, "") }
+            if target != "" { s.add_program(target, quoted(target, rest), root, "StartupFolder", file.name, traces) }
+        }
+    }
+    s.add_tasks(traces)
+}
+
+priv fn quoted(path: str, rest: str) -> str { "\"$path\" ${rest.trim()}".trim() }
+
+priv fn State.add_program(mut s: State, path: str, command: str, root: u64, list: str, name: str, traces: [Trace]) needs { Kernel, win.Sys } {
+    let state: [u8; 12] = [0; 12]
+    let bytes: u32 = 12
+    let _ = win.Sys.reg_value(root, win.wide("$EXPLORER\\$list"), win.wide(name), 0xFFFF, 0, mut state, mut bytes)
+    let title = ""
+    let publisher = ""
+    // The original leaves both out until an earlier entry has the same file.
+    for x in s.startups {
+        if x.is_part() || s.monitor.images[x.image].path.lower() != path.lower() { continue }
+        title = win.description(path).trim()
+        publisher = win.version_text(path, "CompanyName")
+        break
+    }
+    if title == "" {
+        title = win.stem(path)
+        if title != "" && find_file(path) == "" {
+            let first = std.text.decode_char(title, 0).len
+            title = "${title[0..first].upper()}${title[first..title.len()]}"
+        }
+    }
+    let enabled = state[0] & 1 == 0
+    let since = if enabled { 0u64 } else { std.bytes.load_u64_le(state, 4) }
+    s.add_startup(Startup {
+        title, publisher, command: command.clone(), enabled, impact: if enabled { 37499 } else { 37498 }
+        disabled: since, disabled_on: if since == 0 { "" } else { win.moment(win.calendar(since)) }
+        source: if list == "StartupFolder" { 37504 } else { 37503 }
+        place: .Approved { root, list: list.clone(), name: name.clone() }
+    }, path, traces)
+}
+
+/// Adds an entry that starts the program at `path`.
+priv fn State.add_startup(mut s: State, move x: Startup, path: str, traces: [Trace], package: str = "") needs { win.Sys } {
+    x.id = low(match x.place { .Approved { root, list, name } => hash("$root$list$name"), .Task(key) => hash(key) }).to_u64()
+    x.order = win.sort_key(x.title, true)
+    x.image = s.monitor.image(x.title, path, package)
+    let started = started(traces, x.command)
+    let parts: Vec<Startup> = []
+    // Those with equal names stand with the last one first.
+    for k in 1..started.len() + 1 {
+        let i = started.len() - k
+        let t = traces[started[i]]
+        x.disk += t.disk
+        x.cpu += t.cpu
+        let title = win.stem(t.path)
+        parts.push(Startup { id: x.id | i + 1 << 32, title: title.clone(), publisher: win.version_text(t.path, "CompanyName"), image: s.monitor.image(title, t.path), command: t.command.clone(), enabled: x.enabled, source: x.source, impact: impact(t.disk, t.cpu), disk: t.disk, cpu: t.cpu, place: x.place.clone() })
+    }
+    if parts.len() > 0 { x.impact = impact(x.disk, x.cpu) }
+    if parts.len() > 1 { x.parts = parts.len() } else { parts.clear() }
+    s.startups.push(x)
+    s.startups.append_move(parts)
+}
+
+/// Adds the tasks of packaged apps.
+priv fn State.add_tasks(mut s: State, traces: [Trace]) needs { Kernel, win.Sys } {
+    let installed: Vec<str> = []
+    for family in win.registry_keys("$APPS\\SystemAppData", win.USER) {
+        for task in win.registry_keys("$APPS\\SystemAppData\\$family", win.USER) {
+            let key = "$APPS\\SystemAppData\\$family\\$task"
+            if !win.registry_values(key, win.USER).contains("State") { continue }
+            if installed.len() == 0 { installed = win.registry_keys("$APPS\\Repository\\Packages", win.USER) }
+            // `Name_PublisherId` against `Name_1.0.0.0_x64__PublisherId`.
+            let (name, publisher) = split(family, "_")
+            for full in installed {
+                if !full.starts_with("${name}_") || !full.ends_with("_$publisher") { continue }
+                let package = Package.installed(full) ?? { continue }
+                let program = package.task(task)
+                if program == "" { continue }
+                let state = win.registry_number(key, "State", win.USER)
+                s.add_startup(Startup { title: package.title(program), publisher: package.publisher(), command: quoted(program, ""), enabled: state == 2 || state == 4, source: 37503, impact: if state == 2 || state == 4 { 37499 } else { 37498 }, place: .Task(key.clone()) }, program, traces, family)
+                break
+            }
+        }
+    }
+}
+
+/// The program a command line starts; for `rundll32` the library it runs.
+fn program(command: str) -> str needs { Kernel, win.Sys } {
+    let (path, rest) = first_word(command)
+    if path.lower().ends_with("\\rundll32.exe") { first_word(split(rest.trim(), ",").0).0 } else { path }
+}
+
+/// A command line's program and what follows. Without quotes, its path may have spaces, so Windows tries each.
+priv fn first_word(command: str) -> (str, str) needs { Kernel, win.Sys } {
+    let line = command.trim()
+    if line.starts_with("\"") {
+        let rest = line[1..line.len()].clone()
+        return split(rest, "\"")
+    }
+    let words = line.split(" ")
+    let path = ""
+    for word in words {
+        path = if path == "" { word.clone() } else { "$path $word" }
+        let found = find_file(path)
+        if found != "" { return (found, line[path.len()..line.len()].clone()) }
+    }
+    split(line, " ")
+}
+
+/// The full path of a program if it exists, or `""`.
+priv fn find_file(name: str) -> str needs { Kernel, win.Sys } {
+    let out: Vec<u16> = Vec.filled(1024, 0u16)
+    if Kernel.find_file(0, win.wide(name), 0, 1024, mut out, 0) == 0 && Kernel.find_file(0, win.wide("$name.exe"), 0, 1024, mut out, 0) == 0 { return "" }
+    // A path without quotes may lead through a folder first.
+    if win.Sys.attributes(out) & 0x10 != 0 { "" } else { win.narrow(out) }
+}
+
+/// What a program did while Windows started last.
+pub struct Trace {
+    path: str
+    command: str
+    /// Its process id with the time it started, and those of the process that started it.
+    process: str
+    parent: str
+    /// Bytes.
+    disk: u64
+    /// Microseconds.
+    cpu: u64
+}
+
+/// Reads what Windows measured when this user logged on last, which takes administrator rights.
+priv fn traces() -> Vec<Trace> needs { Kernel, win.Sys } {
+    let folder = "C:\\Windows\\System32\\wdi\\LogFiles\\StartupInfo"
+    let files = win.Directory.open(folder) ?? { return [] }
+    defer files.close()
+    let (own, latest, when) = ("${win.user_sid()}_", "", 0u64)
+    while files.next() is .Some(file) { if file.name.starts_with(own) && file.modified > when { latest = file.name.clone(); when = file.modified } }
+    let bytes = win.file_bytes("$folder\\$latest", std.u32.MAX) ?? { return [] }
+    let out = parse_traces(win.utf16(bytes[std.num.min(2, bytes.len())..]))
+    for i in 0..out.len() {
+        let (path, rest) = first_word(out[i].command)
+        out[i].command = quoted(path, rest)
+        // What Windows calls the file can be a name of the device it is on.
+        if path.contains("\\") { out[i].path = path }
+    }
+    out
+}
+
+fn parse_traces(xml: str) -> Vec<Trace> {
+    let parts = std.text.split_views(xml, "<Process ")
+    [Trace {
+        path: between(p, "Name=\"", "\""), command: between(p, "<![CDATA[", "]]>")
+        process: "${between(p, "PID=\"", "\"")} ${between(p, "<StartTime>", "<")}", parent: "${between(p, "<ParentPID>", "<")} ${between(p, "<ParentStartTime>", "<")}"
+        disk: amount(p, "<DiskUsage"), cpu: amount(p, "<CpuUsage")
+    } for p in parts[1..]]
+}
+
+priv fn amount(xml: str, tag: str) -> u64 {
+    let at = xml.find(tag) ?? { return 0 }
+    std.num.parse_u64(between(xml[at..xml.len()], ">", "<")) ?? 0
+}
+
+/// What a command line started: the first program with it, and after that all that came from there.
+fn started(traces: [Trace], command: str) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let key = command.lower()
+    for i in 0..traces.len { if out.len() == 0 && traces[i].command.lower() == key { out.push(i) } }
+    let at = 0u64
+    while at < out.len() {
+        for i in 0..traces.len { if traces[i].parent == traces[out[at]].process && !out.contains(i) { out.push(i) } }
+        at += 1
+    }
+    out
+}
+
+/// How much it slows down starting, in the original's words.
+fn impact(disk: u64, cpu: u64) -> u32 { if cpu > 1000000 || disk > 3145728 { 37502 } else if cpu >= 300000 || disk >= 307200 { 37501 } else { 37500 } }
+
+/// Rebuilds the rows: indexes into `State.startups`.
+pub fn State.list_startups(mut s: State) {
+    let q = s.query.text.lower()
+    let entries: Vec<u64> = []
+    for i in 0..s.startups.len() {
+        if s.startups[i].is_part() {
+            let image = s.monitor.images[s.startups[i].image]
+            s.startups[i].title = image.title.clone()
+            s.startups[i].order = image.order.clone()
+        } else if q == "" || s.startups[i].title.lower().contains(q) || s.startups[i].publisher.lower().contains(q) { entries.push(i) }
+        else { s.fold(low(s.startups[i].id)) }
+    }
+    let all = s.startups
+    let t = s.tables[Page.Startup.index()]
+    t.rank(mut entries, { (column: u64, a: u64, b: u64) -> std.Ordering => all[a].compare(all[b], column) })
+    let rows: Vec<u64> = []
+    for i in entries {
+        rows.push(i)
+        if !s.open.contains(low(all[i].id)) { continue }
+        let parts: Vec<u64> = [p for p in i + 1..i + 1 + all[i].parts]
+        t.rank(mut parts, { (column: u64, a: u64, b: u64) -> std.Ordering => all[a].compare(all[b], column) })
+        rows.append_move(parts)
+    }
+    s.fill_rows(rows)
+}
+
+priv fn Startup.compare(x: Startup, y: Startup, column: u64) -> std.Ordering {
+    match column {
+        1 => x.publisher.lower().cmp(y.publisher.lower())
+        2 => x.enabled.cmp(y.enabled)
+        3 => x.impact.cmp(y.impact)
+        4 => x.source.cmp(y.source)
+        5 => x.disk.cmp(y.disk)
+        6 => x.cpu.cmp(y.cpu)
+        8 => x.disabled.cmp(y.disabled)
+        9 => x.command.lower().cmp(y.command.lower())
+        _ => x.order.cmp(y.order)
+    }
+}
+
+pub fn State.selected_startup(s: State) -> Option<u64> {
+    for i in 0..s.startups.len() { if s.tables[Page.Startup.index()].selected == .Some(s.startups[i].id) { return .Some(i) } }
+    .None
+}
+
+/// Lets the selected entry start with Windows, or not.
+pub fn State.allow_startup(mut s: State, on: bool) needs { Kernel, win.Sys, win.Ordinals } {
+    let i = s.selected_startup() ?? { return }
+    let done = match s.startups[i].place {
+        .Approved { root, list, name } => {
+            // When it was switched off follows.
+            let value: [u8; 12] = [if on { 2 } else { 3 }, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+            let now: u64 = 0
+            if !on { Kernel.file_time(mut now) }
+            for k in 0..8u64 { value[k + 4] = (now >> 8 * k & 0xFF).to_u8() }
+            win.write_registry_bytes("$EXPLORER\\$list", name, value, root)
+        }
+        .Task(key) => win.write_registry_number(key, "State", if on { 2 } else { 1 })
+    }
+    if !done { s.refuse() }
+    s.load_startups()
+}
+
+fn Startup.cell(x: Startup, t: Texts, k: u64) -> str {
+    match k {
+        // These say something about the entry, not about each program.
+        2 | 4 | 8 if x.is_part() => ""
+        0 => if x.parts > 0 { "${x.title} (${x.parts})" } else { x.title.clone() }
+        1 => x.publisher.clone()
+        2 => t.word(if x.enabled { 34261 } else { 34262 })
+        3 => t.word(x.impact)
+        4 => t.word(x.source)
+        5 => t.amount(37025, x.disk.to_f64() / 1048576.0)
+        6 => t.fill(37027, t.numbers.whole(x.cpu / 1000))
+        8 => x.disabled_on.clone()
+        9 => x.command.clone()
+        // The original has a column for those that run now, but leaves it empty.
+        _ => ""
+    }
+}
+
+pub fn draw_startup(s: State, mut p: pane.Pane<Spot>) needs { pane.Ink } {
+    let t = s.texts
+    let c = s.theme
+    let font = fluent.classic(12.0)
+    let table = s.table()
+    let tenths = std.num.max((s.bios_time + 50) / 100, 1)
+    let time = t.word(37605).replace("%1", "${tenths / 10}.${tenths % 10}")
+    let at = pane.rect(s.side() + 16.0, s.bar() + COMMANDS + 16.0, table.room.w - 16.0 - cut(s.scale, 18.0), 16.0)
+    let duration = p.width(time, font)
+    let title = t.word(37604)
+    let place = pane.Rect { w: at.w - duration - 2.0 * cut(s.scale, 2.0), ..at }
+    if p.reading {
+        let w = p.width(title, font)
+        p.named(pane.rect(place.x + place.w - w, place.y, w, place.h), .Text, "", "BIOSPostTimeLabel")
+        p.named(pane.rect(at.x + at.w - duration, at.y, duration, at.h), .Text, "", "BIOSPostTimeText")
+    }
+    p.text(time, font, c.ink(), at, .Right)
+    p.text(title, font, c.ink(), place, .Right)
+    if s.startups.len() == 0 { s.draw_nothing(mut p, 39000, above_startups(s.scale)) }
+    s.draw_table(mut p, s.below(above_startups(s.scale)), false, { _ => "" }, { (row: u64, mut p: pane.Pane<Spot>) -> () =>
+        let x = s.startups[s.rows[row]]
+        s.draw_entry(mut p, row, x.id, s.cell_text(row, 0), s.monitor.images[x.image].icon, { _ => 0 }, x.parts > 0)
+    })
+}

@@ -1,0 +1,943 @@
+/// The lists of the pages: columns to arrange, a sort order, a selection and a scroll bar.
+namespace taskmgr
+
+/// The original has lists in two styles.
+@derive(Copy, Eq)
+pub enum Style {
+    /// Grey lines, and groups that light up.
+    Grid
+    /// As in classic programs, lit in blue.
+    List
+}
+
+pub struct Table {
+    /// Every column it can show. Else, a column is a place in this list.
+    fields: Vec<Field>
+    /// All columns from left to right, and those it shows.
+    order: Vec<u64> = []
+    columns: Vec<u64> = []
+    /// Whether columns adapt to the window, until the user has set the width of one.
+    auto: bool = true
+    style: Style = .Grid
+    /// Of the text in a `List`, and how many pixels a point has: only whole ones count there.
+    size: f32 = 12.0
+    scale: f32 = 1.0
+    /// The least width of what is shown, which scrolls sideways below that.
+    least: f32 = 0.0
+    sort: u64 = 0
+    down: bool = false
+    /// The column it was sorted by before, and whether downwards.
+    before: u64 = 0
+    before_down: bool = false
+    /// The title last reached with the keyboard. Its outline can make a grid taller.
+    heading: u64 = 0
+    mark_heading: bool = true
+    tall: bool = false
+    /// In a grid the arrow keys can focus one cell. The first column means the whole row.
+    reading: u64 = 0
+    /// Where each row starts, and at last where the rows end.
+    tops: Vec<f32> = [0.0]
+    /// How far it is scrolled down and right.
+    offset: f32 = 0.0
+    aside: f32 = 0.0
+    /// The room below the header with the scroll bars, and without them.
+    room: pane.Rect = pane.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+    view: f32 = 0.0
+    priv view_w: f32 = 0.0
+    /// How far the wheel turned without scrolling yet.
+    priv rest: f32 = 0.0
+    /// The original position of a title, width of a column or scroll offset.
+    priv held: f32 = 0.0
+    /// The new position or width while a column is being dragged.
+    moved: Option<f32> = .None
+    /// The column of a `Grid` that a dragged title met last.
+    passed: Option<u64> = .None
+    /// The key of the chosen row, which stays the same while rows come and go.
+    selected: Option<u64> = .None
+    /// The first and last of the rows a `Grid` draws a line around.
+    outlined: Option<(u64, u64)> = .None
+}
+
+/// A scroll bar: how long it is, where its thumb starts, how long that is, and how much content one point of it stands for.
+@derive(Copy)
+priv struct Bar { long: f32, at: f32, size: f32, scale: f32 }
+
+const LINE: f32 = 1.0
+const BAR: f32 = 17.0
+/// The least width of a column eager for space, and the most of any but the most eager one.
+const LEAST: f32 = 50.0
+const SOME: f32 = 100.0
+/// Lights up the rows of a `List`, whatever accent colour the user chose.
+const LIST_BLUE: u32 = 0xFF0078D4
+/// How far the pointer moves before it drags a title instead of clicking it.
+const DRAG: f32 = 4.0
+
+/// The room of a `Grid`'s row.
+pub const ROW: f32 = 28.0
+
+fn text_height(scale: f32, size: f32) -> f32 { fluent.classic(size).line_height(scale) }
+/// Points cut to whole pixels.
+pub fn cut(scale: f32, points: f32) -> f32 { std.f32.floor(points * scale) / scale }
+/// How far something stays away from the edge of its column in a `Grid`: a line, and points cut to whole pixels.
+pub fn beside(scale: f32, points: f32) -> f32 { std.num.max(std.f32.round(scale), 1.0) / scale + cut(scale, points) }
+
+fn Table.letters(t: Table) -> (f32, f32) { (t.size, text_height(t.scale, t.size)) }
+/// Where something of the height `h` stands in the middle of `room` in a `List`.
+fn Table.amid(t: Table, room: f32, h: f32) -> f32 { std.f32.floor((room - h) * t.scale / 2.0) / t.scale }
+/// How far below the upper edge of a `Grid`'s row its text starts.
+pub fn Table.words(t: Table) -> f32 { t.amid(ROW - t.line(), text_height(t.scale, 12.0)) }
+pub fn Table.row(t: Table) -> f32 { if t.style == .Grid { ROW } else { std.num.max(25.0 / t.scale, t.letters().1 + 4.0 / t.scale) } }
+/// How thick the line below the header is.
+fn Table.line(t: Table) -> f32 { std.num.max(std.f32.round(t.scale), 1.0) / t.scale }
+/// The height of the header, for columns with or without totals.
+pub fn Table.header(t: Table, totals: bool) -> f32 {
+    if t.style == .List { return std.num.max(24.0 / t.scale, t.letters().1 + 6.0 / t.scale) }
+    text_height(t.scale, 12.0) + (if totals { 33.0 } else { 17.5 }) + t.line() + if t.tall { 2.0 / t.scale } else { 0.0 }
+}
+
+pub fn Table.new(move fields: Vec<Field>, style: Style, size: f32) -> Table {
+    let t = Table { order: [i for i in 0..fields.len()], fields, style, size }
+    t.arrange()
+    t
+}
+
+/// Applies a change to `order` or to what is shown.
+pub fn Table.arrange(mut t: Table) {
+    t.columns = [i for i in t.order if t.shows(i)]
+    if !t.columns.contains(t.heading) && t.columns.len() > 0 { t.heading = t.columns[0] }
+    if !t.columns.contains(t.reading) { t.reading = 0 }
+}
+
+/// Sorts rows by the column of the user's choice, those equal there by the choice before, and those still equal by themselves.
+pub fn Table.rank(t: Table, mut rows: Vec<u64>, compare: (u64, u64, u64) -> std.Ordering) {
+    rows.sort_by({ (a: u64, b: u64) -> std.Ordering =>
+        let order = compare(t.sort, a, b)
+        let down = t.down
+        if order == .Equal && t.sort != t.before {
+            order = compare(t.before, a, b)
+            down = t.before_down
+        }
+        if order == .Equal { a.cmp(b) } else if down { order.reverse() } else { order }
+    })
+}
+
+/// How many columns are left of a column, also of those it does not show.
+pub fn Table.place(t: Table, column: u64) -> u64 {
+    for i in 0..t.order.len() { if t.order[i] == column { return i } }
+    0
+}
+
+pub fn Table.shows(t: Table, column: u64) -> bool { t.fields[column].shown && t.fields[column].is_known() }
+
+/// Hiding a column doesn't stop it deciding the order of the rows.
+fn Table.uses(t: Table, column: u64) -> bool { t.shows(column) || column == t.sort || t.style == .List && column == t.before }
+
+pub fn Table.rows(t: Table) -> u64 { t.tops.len() - 1 }
+/// Where the rows end, without scrolling.
+pub fn Table.end(t: Table) -> f32 { t.tops[t.tops.len() - 1] }
+
+/// Installs the filtered items or groups and updates the row positions.
+fn State.fill_rows(mut s: State, move rows: Vec<u64>) {
+    s.rows = rows
+    let page = s.page.index()
+    if s.table().style == .Grid { s.position_rows() }
+    else if s.table().rows() != s.rows.len() { s.tables[page].fill(s.rows.len()) }
+}
+
+/// Only the focus outline changes a grid's row heights between samples.
+fn State.position_rows(mut s: State) {
+    if s.table().style != .Grid || s.table().columns.len() == 0 { return }
+    let page = s.page.index()
+    let lines = s.page is .Processes | .Users
+    let groups = s.has_groups()
+    let n = if lines { s.lines.len() } else { s.rows.len() }
+    s.tables[page].tops.clear()
+    s.tables[page].tops.push(0.0)
+    let heading = text_height(s.scale, 16.0) + 17.0
+    let y: f32 = 0.0
+    let first: Option<u64> = .None
+    let last: u64 = 0
+    for i in 0..n {
+        y += if lines && s.lines[i] is .Heading { .. } { heading } else { ROW }
+        s.tables[page].tops.push(y)
+        if s.keyed && s.tables[page].selected is .Some(key) && s.key_of(i) is .Some(k) && (k == key || groups && k & 0xFFFFFFFF == key) {
+            if first.is_none() { first = .Some(i) }
+            last = i
+        }
+    }
+    s.tables[page].outlined = .None
+    if first is .Some(f) { s.tables[page].outline(f, last) }
+    else { s.tables[page].scroll_to(s.tables[page].offset) }
+}
+
+/// Makes it `n` rows of the same height.
+pub fn Table.fill(mut t: Table, n: u64) {
+    t.tops = [i.to_f32() * t.row() for i in 0..n + 1]
+    t.outlined = .None
+    t.scroll_to(t.offset)
+}
+
+fn Table.choose(mut t: Table, key: Option<u64>) {
+    // At the bottom the scroll position follows the list as the old outline comes off.
+    if t.outlined.is_some() && t.reading == 0 { t.offset = std.num.min(t.offset, std.num.max(t.end() - t.view - 2.0 * LINE, 0.0)) }
+    t.selected = key
+    t.reading = 0
+}
+
+/// A line around a whole row takes a point above and below it. A cell fits its line inside.
+pub fn Table.outline(mut t: Table, first: u64, last: u64) {
+    t.outlined = .Some((first, last))
+    if t.reading == 0 { for i in first + 1..t.tops.len() { t.tops[i] += if i > last { 2.0 } else { 1.0 } } }
+    t.scroll_to(t.offset)
+}
+
+/// How far the line around rows moves the content of row `i` right and down.
+pub fn Table.inset(t: Table, i: u64) -> (f32, f32) {
+    let (first, last) = t.outlined ?? { return (0.0, 0.0) }
+    if t.reading != 0 || i < first || i > last { (0.0, 0.0) } else { (1.0, if i == first { 1.0 } else { 0.0 }) }
+}
+
+/// Paints the part of the line around rows that belongs to row `i`, from `x` on and `w` wide.
+pub fn Table.draw_outline(t: Table, mut p: pane.Pane<Spot>, i: u64, x: f32, w: f32, c: fluent.Theme) {
+    let (first, last) = t.outlined ?? { return }
+    if i < first || i > last { return }
+    let h = t.tops[i + 1] - t.tops[i]
+    let ink = c.pick(0xFF000000, 0xFFFFFFFF)
+    if t.reading != 0 {
+        if i == first { p.ring(pane.rect(t.left(t.reading), 0.0, t.fields[t.reading].w, h), 0.0, ink) }
+        return
+    }
+    for side in [x, x + w - LINE] { p.fill(pane.rect(side, 0.0, LINE, h), ink) }
+    if i == first { p.fill(pane.rect(x, 0.0, w, LINE), ink) }
+    if i == last { p.fill(pane.rect(x, h - LINE, w, LINE), ink) }
+}
+
+/// The width of a column in whole points, before it was cut to pixels.
+pub fn Field.points(f: Field) -> f32 { std.f32.ceil(f.w - 0.01) }
+
+/// Tells it how many pixels a point has. Its columns are cut to whole ones.
+pub fn Table.rescale(mut t: Table, scale: f32) {
+    if scale != t.scale { for i in 0..t.fields.len() { t.fields[i].w = std.f32.floor(t.fields[i].points() * scale + 0.1) / scale } }
+    t.scale = scale
+}
+
+/// Fits it into `w` by `h` points below its header.
+pub fn Table.fit(mut t: Table, w: f32, h: f32) {
+    t.room = pane.rect(0.0, 0.0, w, h)
+    if t.auto && t.style == .List {
+        let room = w - 17.0
+        let flexible: u64 = 0
+        let largest: u64 = 0
+        let package: Option<u64> = .None
+        for i in t.columns {
+            if t.fields[i].title == 32051 { package = .Some(i) }
+            else if t.fields[i].eager == 0 { room -= t.fields[i].w }
+            else {
+                if flexible == 0 || t.fields[i].eager > t.fields[largest].eager { largest = i }
+                flexible += 1
+            }
+        }
+        // The package name grows before the others and stops at 180.
+        let count = flexible.to_f32()
+        if package is .Some(i) {
+            t.fields[i].w = std.num.clamp(room - count * LEAST, 135.0, 180.0)
+            room -= t.fields[i].w
+        }
+        if flexible > 0 {
+            // Whole pixels are shared equally. The most eager column gets the remainder.
+            let share = std.num.clamp(cut(t.scale, room / count), LEAST, SOME)
+            for i in t.columns { if t.fields[i].eager > 0 { t.fields[i].w = share } }
+            t.fields[largest].w = std.num.max(room - (count - 1.0) * share, LEAST)
+        }
+    }
+    t.scroll_to(t.offset)
+}
+
+/// How wide the columns are together, or the least width of what is shown without them.
+pub fn Table.width(t: Table) -> f32 {
+    if t.columns.len() == 0 { return t.least }
+    let w: f32 = 0.0
+    for i in t.columns { w += t.fields[i].w }
+    w
+}
+
+pub fn Table.scroll_to(mut t: Table, y: f32) {
+    // A scroll bar in one direction can make the other one necessary.
+    let width = t.width()
+    let right = t.style == .List || t.end() > t.room.h
+    let below = width > t.room.w - if right { BAR } else { 0.0 }
+    t.view = t.room.h - if below { BAR } else { 0.0 }
+    t.view_w = t.room.w - if t.style == .List || t.end() > t.view { BAR } else { 0.0 }
+    t.offset = std.num.clamp(if t.style == .List { y } else { std.f32.round(y) }, 0.0, std.num.max(t.end() - t.view, 0.0))
+    if t.style == .List { t.offset = std.f32.ceil(t.offset / t.row() - 0.01) * t.row() }
+    t.aside = std.num.clamp(std.f32.round(t.aside), 0.0, std.num.max(width - t.view_w, 0.0))
+}
+
+/// The scroll bar for one direction, if anything is out of view there.
+priv fn Table.bar(t: Table, sideways: bool) -> Option<Bar> {
+    let (view, all, offset) = if sideways { (t.view_w, t.width(), t.aside) } else { (t.view, t.end(), t.offset) }
+    if all <= view { return .None }
+    // A native list counts only whole rows, though the bar starts beside its header.
+    let list = !sideways && t.style == .List
+    let long = view + if list { t.header(false) } else { 0.0 }
+    let track = long - 2.0 * BAR
+    if track < 17.0 { return .Some(Bar { long, at: BAR, size: 0.0, scale: 0.0 }) }
+    let page = if list { std.f32.floor(view / t.row() + 0.01) * t.row() } else { view }
+    let size = std.num.clamp(std.f32.round(track * page / all), 16.0, track - 1.0)
+    let scale = (all - page) / (track - size)
+    .Some(Bar { long, at: BAR + std.f32.round(offset / scale), size, scale })
+}
+
+/// Where the column starts, before scrolling.
+fn Table.left(t: Table, column: u64) -> f32 {
+    let x: f32 = 0.0
+    for i in t.columns {
+        if i == column { break }
+        x += t.fields[i].w
+    }
+    x
+}
+
+/// In a native list the gap nearest to the pointer is where the column goes.
+priv fn Table.gap(t: Table, x: f32) -> (u64, f32) {
+    let from: f32 = 0.0
+    for i in 0..t.columns.len() {
+        let w = t.fields[t.columns[i]].w
+        if x < from + w / 2.0 { return (i, from) }
+        from += w
+    }
+    (t.columns.len(), from)
+}
+
+/// Lists move a column on release. A grid moves it to the place of each column that the pointer enters.
+pub fn Table.move_to(mut t: Table, column: u64, x: f32) {
+    let at: u64 = 0
+    let over: u64 = 0
+    for i in 0..t.columns.len() {
+        if t.columns[i] == column { at = i }
+        if x >= t.left(t.columns[i]) { over = i }
+    }
+    let other = if t.style == .List {
+        let gap = t.gap(x).0
+        if gap > at { gap - 1 } else { gap }
+    } else {
+        // The name stays first. After the exchange the pointer can still be over the other column.
+        let entered = t.columns[over]
+        if t.passed == .Some(entered) || at == 0 { return }
+        t.passed = .Some(entered)
+        if over == 0 || x > t.width() { return }
+        over
+    }
+    if at == other { return }
+    let to = t.place(t.columns[other])
+    let _ = t.order.remove(t.place(column)) ?? { return }
+    t.order.insert(to, column) ?? {}
+    t.arrange()
+}
+
+/// Scrolls just far enough to show the row, with its parts when the group fits.
+pub fn Table.reveal(mut t: Table, row: u64) {
+    let end = if t.outlined is .Some((first, last)) && first == row { last } else { row }
+    if t.tops[row] < t.offset { t.scroll_to(t.tops[row]) }
+    // At the bottom the line of a grid can lie outside the view.
+    let inset: f32 = if t.outlined.is_none() || t.reading != 0 { 0.0 } else if end == row { LINE } else { 2.0 * LINE }
+    let low = t.tops[end + 1] - inset - t.view
+    if low > t.offset { t.scroll_to(std.num.min(low, t.tops[row] + LINE)) }
+}
+
+/// Which of `rows` is the last, or for `down` false the first, in view when the list is scrolled to `offset`.
+pub fn Table.edge(t: Table, rows: Vec<u64>, offset: f32, down: bool) -> u64 {
+    let at = if down { 0 } else { rows.len() - 1 }
+    for i in 0..rows.len() {
+        let j = if down { i } else { rows.len() - 1 - i }
+        if down && t.tops[rows[j]] < offset + t.view || !down && t.tops[rows[j] + 1] > offset { at = j }
+    }
+    at
+}
+
+/// The row at `y` points below the top of the list.
+pub fn Table.row_at(t: Table, y: f32) -> Option<u64> {
+    let p = y + t.offset
+    if y < 0.0 || p >= t.end() { return .None }
+    let lo: u64 = 0
+    let hi = t.rows()
+    while hi - lo > 1 {
+        let mid = (lo + hi) / 2
+        if t.tops[mid] <= p { lo = mid } else { hi = mid }
+    }
+    .Some(lo)
+}
+
+/// A part of a table's scroll bars.
+@derive(Copy, Eq)
+pub struct Grip { sideways: bool, part: fluent.BarPart }
+
+/// Scrolls by notches of the wheel, to the right and down.
+pub fn Table.turn(mut t: Table, dx: f32, dy: f32, finger: bool = false) {
+    let notch: f32 = if finger { 1.0 } else if t.style == .Grid { 30.0 } else { 3.0 * t.row() }
+    t.aside += dx * notch
+    let down = dy * notch
+    t.scroll_to(t.offset + if t.style == .List { pane.whole(mut t.rest, down / t.row()) * t.row() } else { down })
+}
+
+/// Scrolls with the wheel, a button, the track or its thumb.
+fn Table.scroll(mut t: Table, g: Grip, kind: pane.TouchKind) {
+    match kind {
+        .Press | .Twice => t.press(g)
+        .Drag { dx, dy } if g.part == .Thumb => {
+            let b = t.bar(g.sideways) ?? { return }
+            if g.sideways { t.aside = t.held + dx * b.scale }
+            t.scroll_to(if g.sideways { t.offset } else { t.held + dy * b.scale })
+        }
+        .Position(part) => {
+            if g.sideways { t.aside = part * (t.width() - t.view_w) }
+            t.scroll_to(if g.sideways { t.offset } else { part * (t.end() - t.view) })
+        }
+        .Wheel { dx, dy, finger, .. } => t.turn(dx, dy, finger)
+        _ => {}
+    }
+}
+
+priv fn Table.press(mut t: Table, g: Grip) {
+    t.held = if g.sideways { t.aside } else { t.offset }
+    let line = if t.style == .Grid { 10.0f32 } else if g.sideways { 6.0f32 } else { t.row() }
+    let page = if t.style == .Grid { if g.sideways { t.view_w } else { t.view } - line } else if g.sideways { t.view_w } else { std.f32.floor(t.view / line) * line }
+    let by = match g.part { .Back => -line, .Before => -page, .Thumb => 0.0, .After => page, .On => line }
+    if g.sideways { t.aside += by }
+    t.scroll_to(t.offset + if g.sideways { 0.0 } else { by })
+}
+
+pub fn Table.sort_by(mut t: Table, column: u64) {
+    if t.sort != column {
+        t.before = t.sort
+        t.before_down = t.down
+    }
+    t.down = if t.sort == column { !t.down } else { t.fields[column].falls }
+    t.sort = column
+}
+
+/// Takes hold of a column's title or edge. After that the widths no longer adjust themselves, even if the edge isn't moved.
+pub fn Table.hold(mut t: Table, column: u64, title: bool = false) {
+    t.auto = t.auto && title
+    t.held = if title { t.left(column) } else { t.fields[column].w }
+    t.moved = .None
+    t.passed = .None
+}
+
+fn Table.drag_title(mut t: Table, column: u64, x: f32, dx: f32) {
+    if t.moved.is_none() {
+        // The first title of a grid stays where it is and is clicked, wherever the pointer goes.
+        if std.f32.abs(dx) < DRAG || t.style == .Grid && column == 0 { return }
+        // A grid measures from the first move, a list from the press.
+        if t.style == .Grid { t.held -= dx }
+    }
+    t.moved = .Some(t.held + dx)
+    if t.style == .Grid { t.move_to(column, x) }
+}
+
+/// A list shows only a guide until release. A grid keeps the last width that fit.
+pub fn Table.resize(mut t: Table, column: u64, by: f32) {
+    let w = t.held + by
+    if t.style == .List { t.moved = .Some(std.num.max(4.0, w)) }
+    else if w >= if t.fields[column].heat { 73.0f32 } else { 30.0f32 } { t.set_width(column, w) }
+}
+
+fn Table.release_edge(mut t: Table, column: u64) {
+    if t.moved.take() is .Some(w) { t.set_width(column, w) }
+}
+
+priv fn Table.set_width(mut t: Table, column: u64, w: f32) {
+    t.fields[column].w = std.f32.round(w * t.scale) / t.scale
+    t.scroll_to(t.offset)
+}
+
+/// What a cell shows. The grids in App history and Startup size columns even for entries hidden by the search.
+fn State.cell_text(s: State, row: u64, column: u64, all: bool = false) -> str {
+    match s.page {
+        .Processes | .Users => s.line_text(s.lines[row], column)
+        .History => s.history.list[if all { row } else { s.rows[row] }].cell(s.texts, column)
+        .Startup => s.startups[if all { row } else { s.rows[row] }].cell(s.texts, column)
+        .Details => s.detail(s.rows[row], column)
+        .Services => s.monitor.services[s.rows[row]].cell(s.texts, column)
+        _ => ""
+    }
+}
+
+/// A double click on a divider fits the column to its contents.
+fn State.size_column(mut s: State, column: u64, mut p: pane.Pane<Spot>) needs { pane.Ink } {
+    let t = s.table()
+    let f = t.fields[column]
+    let font = fluent.classic(t.letters().0)
+    let name = column == 0
+    let list = t.style == .List
+    let groups = s.page == .Processes || s.page == .Users
+    let w: f32 = if list { 27.0 / t.scale } else { p.width(s.texts.word(f.title), font) + if name { 38.0 } else if f.number { 14.0 } else { 29.0 } }
+    if groups && f.heat { w = std.num.max(w, 73.0) }
+    let n = match s.page { .History => s.history.list.len(), .Startup => s.startups.len(), _ => t.rows() }
+    for i in 0..n {
+        let value = s.cell_text(i, column, true)
+        if value == "" { continue }
+        let pad: f32 = if list { (if name { 34.0f32 } else { 14.0 }) / t.scale } else if !name { 22.0 } else if groups && s.lines[i] is .Part { .. } { 83.0 } else { 89.0 }
+        w = std.num.max(w, p.width(value, font) + pad)
+    }
+    let page = s.page.index()
+    s.tables[page].set_width(column, w)
+    s.tables[page].hold(column)
+}
+
+/// The page below its command bar and `above` points of something else.
+pub fn State.below(s: State, above: f32) -> pane.Rect {
+    let (x, y) = (s.side(), s.bar() + COMMANDS + above)
+    pane.rect(x, y, s.width - x, s.height - y)
+}
+
+/// Draws the header and the visible rows into the window's part `at`; `row` paints in the place of each. `total` tells what stands above the title of a column, if anything does.
+pub fn State.draw_table(s: State, mut p: pane.Pane<Spot>, at: pane.Rect, totals: bool, total: (u64) -> str, row: (u64, mut pane.Pane<Spot>) -> ()) needs { pane.Ink } {
+    let t = s.table()
+    let h = t.header(totals)
+    p.area(at, { mut p =>
+        p.shift(-t.aside, 0.0, { mut p =>
+            s.draw_head(mut p, h, totals, total)
+            let rows = pane.rect(0.0, h, t.room.w + t.aside, t.view)
+            let list = t.style == .List
+            if p.reading {
+                let id = match s.page { .Details => "cpuList", .Services => "svcList", _ => "ScrollViewer" }
+                let name = match s.page { .Details => s.texts.source.text(34225), .Startup => s.texts.source.text(32404), _ => s.texts.pages[s.page.index()].clone() }
+                let class_name = if list { "WdcListView" } else { "TmScrollViewer" }
+                let control = win.Control { role: .DataGrid, class_name, automation_id: id, name }
+                if list {
+                    let area = pane.rect(t.aside, 0.0, at.w, at.h - if s.page == .Details { 1.0 } else { 0.0 })
+                    let _ = p.node(area, move control, 0, .Some(.Rows))
+                } else {
+                    p.viewer(pane.rect(t.aside, h, at.w, at.h - h), move control, { mut p =>
+                        if t.rows() == 0 { return }
+                        p.area(rows, { mut p =>
+                            if s.page is .Processes | .Users { s.read_lines(mut p) } else { s.read_entries(mut p) }
+                        })
+                    }, .Some(.Rows))
+                }
+            }
+            let _ = p.stop(.Rows)
+            let first = t.row_at(0.0) ?? 0
+            let end = std.num.min((t.row_at(t.view) ?? t.rows().saturating_sub(1)) + 1, t.rows())
+            let _ = p.spot(rows, .Below, false)
+            p.area(rows, { mut p =>
+                // The grid has already supplied every cell, including the ones outside this viewport.
+                let read = p.reading
+                if list { t.draw_lines(mut p, s.theme, t.view) } else { p.reading = false }
+                for i in first..end { p.shift(0.0, t.tops[i] - t.offset, { mut p => row(i, mut p) }) }
+                p.reading = read
+            })
+            p.wheel(rows, .Below)
+            p.classic(pane.Rect { y: 0.0, h: rows.y + rows.h, ..rows })
+            if t.style == .List && t.moved is .Some(x) {
+                if p.held is .Some(.Edge(i)) { p.invert(pane.rect(t.left(i) + x - 1.0, 0.0, 2.0, t.view + h)) }
+                if p.held is .Some(.Title(i)) && s.near_titles(p) { s.dragged(mut p, i, x, h) }
+            }
+        })
+        s.draw_bars(mut p, t, h, false)
+    })
+}
+
+priv fn State.draw_head(s: State, mut p: pane.Pane<Spot>, h: f32, totals: bool, total: (u64) -> str) needs { pane.Ink } {
+    let t = s.table()
+    let c = s.theme
+    let list = t.style == .List
+    let one = 1.0 / t.scale
+    let line = if list { c.pick(0x1A000000, 0x52FFFFFF) } else { grid_line(c) }
+    if !list { p.fill(pane.rect(0.0, h - t.line(), t.room.w + t.aside, t.line()), line) }
+    let head = pane.rect(0.0, 0.0, t.room.w + t.aside, h)
+    let _ = p.spot(head, .Titles, false)
+    if p.reading {
+        let id = if list { "" } else { "TmColumnHeader" }
+        let area = if list { head } else { s.header_bounds(head) }
+        p.named(area, .Header, s.texts.source.text(37223), id, id.clone())
+    }
+    let x: f32 = 0.0
+    let behind = false
+    for i in t.columns {
+        let f = t.fields[i]
+        let w = f.w
+        let next = x + w
+        let current = i == t.heading && p.stop(.Title(i))
+        let focused = current && t.mark_heading
+        let lit = p.spot(pane.rect(x, 0.0, w, h), .Title(i))
+        if (p.held ?? p.hot ?? Spot.Away) == .Edge(i) { lit = pane.Lit { over: true, down: false } }
+        if p.held == .Some(.Title(i)) && t.moved is .Some(moved) {
+            lit = pane.Lit { over: true, down: list }
+            if !list && i != 0 { x = std.num.max(moved, t.fields[0].w) }
+            behind = true
+        } else if !list && i != 0 && t.moved.is_some() && p.held is .Some(.Title(dragged)) {
+            // It makes room for the dragged one, even if the user wants no animations.
+            x += (pane.ease(p.turned(.Title(i), behind, 0.0, 0.0, 350.0), 0.6, 0.0, 0.4, 1.0) - if behind { 1.0 } else { 0.0 }) * t.fields[dragged].w
+        }
+        let at = pane.rect(x, 0.0, w, h)
+        p.tip(at, s.texts.word(f.hint))
+        if list && (lit.over || focused) {
+            let fill = if lit.down { c.any(0xFFBCDCF4, 0xFF838383, { c => c.mark }) } else { c.any(0xFFD9EBF9, 0xFF434343, { c => c.mark }) }
+            if c.dark { p.fill(at, fill) } else { p.round(at, 1.5, fill) }
+        } else {
+            let top = if focused && !totals { one } else { 0.0 }
+            p.fill(pane.rect(x + w - if focused { 2.0 } else if list { one } else { t.line() }, top, if list { one } else { LINE }, if list { h } else { h - t.line() - top }), line)
+            if lit.over || current { p.fill(pane.rect(x, top, w, h - t.line() - top), c.hover()) }
+        }
+        if focused {
+            if list { p.dots(at, c.pick(0xFF261406, 0xFFBCBCBC), (win.px(x - t.aside, p.scale) % 2 != 0) != c.dark) } else {
+                let top = if totals { 0.0 } else { one }
+                p.ring(pane.rect(x, top, w, h - top - t.line()), 0.0, c.ink(), one)
+            }
+        }
+        let inset = if focused && !list { one } else { 0.0 }
+        let amount = if totals { total(i) } else { "" }
+        if p.reading { s.read_header(mut p, at, i, amount) }
+        if totals { p.text(amount, fluent.classic(16.0), c.ink(), pane.rect(x + 4.0, 6.0 + inset, w - 4.0 - one - beside(t.scale, 6.0) - inset, 20.0), .Right) }
+        s.caption(mut p, i, at, if list { c.ink() } else { c.ink_secondary() }, list && lit.down, inset)
+        if t.sort == i {
+            let id = if t.down { RISING + 1 } else { RISING }
+            if !list {
+                let room = w - beside(t.scale, 8.0) - 8.0 - if i == 0 { 2.0 * one + t.line() } else { 0.0 }
+                p.text(if t.down { "\u{E70D}" } else { "\u{E70E}" }, fluent.classic_glyphs(8.0), c.ink_secondary(), pane.rect(x + if totals && f.number { 10.0 + inset } else { cut(t.scale, room / 2.0) }, (if totals { 5.0 } else { beside(t.scale, 5.0) }) + inset, 10.0, 8.0))
+            } else if p.kept(id) is .Some(image) {
+                let (across, high) = (image.w.to_f32() * one, image.h.to_f32() * one)
+                p.image(id, pane.rect(x + (w - across) / 2.0, 0.0, across, high))
+            }
+        }
+        x = next
+    }
+    x = 0.0
+    for i in t.columns {
+        x += t.fields[i].w
+        let _ = p.spot(if list { pane.rect(x - 8.0, 0.0, 16.0, h) } else { pane.rect(x - 5.0, 0.0, 5.0, h) }, .Edge(i), false)
+    }
+}
+
+/// Header bounds omit the separator and, on grids without totals, the upper border.
+priv fn State.header_bounds(s: State, at: pane.Rect) -> pane.Rect {
+    let edge: f32 = if s.page is .Startup | .History { 1.0 } else { 0.0 }
+    pane.Rect { y: at.y + edge, h: at.h - 1.0 - edge, ..at }
+}
+
+/// Header and cell automation ids are the same names that identify the saved columns.
+priv fn State.read_header(s: State, mut p: pane.Pane<Spot>, at: pane.Rect, i: u64, total: str) needs { pane.Ink } {
+    let t = s.table()
+    let f = t.fields[i]
+    let name = s.texts.word(f.title)
+    if total != "" { name.push(" $total") }
+    if t.sort == i { name.push(" ${s.texts.source.text(if t.down { 37151 } else { 37150 })}") }
+    name.push(". ${s.texts.source.text(48128)}")
+    let grid = t.style == .Grid
+    if grid { p.bounds(.Title(i), s.header_bounds(at)) }
+    p.describe(.Title(i), win.Control { role: .HeaderItem, class_name: if grid { "TmColHeaderItem" } else { "" }, automation_id: f.key.clone(), name })
+    if total != "" {
+        let w = p.width(total, fluent.classic(15.0))
+        p.element(pane.rect(at.x + at.w - w - 5.0, at.y, w, 26.0), win.Control { role: .Edit, class_name: "Element", automation_id: "HeatMapCumulative", name: total.clone(), read_only: true })
+    }
+}
+
+fn State.grid_item(s: State, mut p: pane.Pane<Spot>, parent: u64, area: pane.Rect, key: u64, move id: str, move name: str, expandable: bool = false, expanded: bool = false, hidden: bool = false) -> u64 {
+    let selected = s.table().selected == .Some(key)
+    let item = win.Control { role: .TreeItem, class_name: "TmViewItemSelector", automation_id: id, name, expandable, expanded, selected }
+    let handle = p.node(area, move item, parent, .Some(.GridRow(key)), hidden)
+    if selected && p.focus == .Some(.Rows) { p.active_descendant(.GridRow(key)) }
+    handle
+}
+
+/// The keyboard outline surrounds the row and stays outside its accessible bounds.
+fn Table.grid_row(t: Table, i: u64) -> pane.Rect {
+    let (dx, dy) = t.inset(i)
+    pane.rect(dx, t.tops[i] - t.offset + dy, t.width(), ROW)
+}
+
+priv fn State.read_entries(s: State, mut p: pane.Pane<Spot>) needs { pane.Ink } {
+    let t = s.table()
+    let w = std.num.max(t.width(), t.view_w)
+    let branch = 0u64
+    for i in 0..s.rows.len() {
+        let entry = s.rows[i]
+        let row = t.grid_row(i)
+        row.w = w - 2.0 * row.x
+        if s.page == .Startup {
+            let x = s.startups[entry]
+            if x.is_part() { let _ = s.read_startup(mut p, branch, entry, row, row); continue }
+            let open = s.open.contains(low(x.id))
+            let height = if open && x.parts > 0 { t.tops[i + x.parts + 1] - t.tops[i] - 2.0 * row.x } else { row.h }
+            branch = s.read_startup(mut p, 0, entry, pane.Rect { h: height, ..row }, row)
+            if open { continue }
+            row.y += (1.0 - x.parts.to_f32()) * row.h
+            for part in 0..x.parts {
+                let _ = s.read_startup(mut p, branch, entry + 1 + part, row, row, true)
+                row.y += row.h
+            }
+            continue
+        }
+        let key = s.key_of(i) ?? 0
+        let x = s.history.list[entry]
+        let kind = if x.gone { 34u32 } else if x.app == "" { 2 } else if x.app.contains("!") { 262144 } else { 524288 }
+        let item = s.grid_item(mut p, 0, row, key, "$kind:$key", s.cell_text(i, 0))
+        s.read_cells(mut p, row, { k => s.cell_text(i, k) }, item)
+    }
+}
+
+/// An entry or a program it started. Closed branches still own their programs.
+priv fn State.read_startup(s: State, mut p: pane.Pane<Spot>, parent: u64, entry: u64, move area: pane.Rect, row: pane.Rect, hidden: bool = false) -> u64 needs { pane.Ink } {
+    let x = s.startups[entry]
+    let id = if x.is_part() { "16384:${high(x.id) - 1}" } else { "${if x.place is .Task(_) { 172032u32 } else { 8192 }}:${x.id}" }
+    let name = if x.parts > 0 { "${x.title}. ${x.parts}${s.texts.source.text(48352)}" } else { x.title.clone() }
+    if x.is_part() { area = pane.rect(area.x + 30.0, area.y, s.table().width() - 30.0, area.h) }
+    let item = s.grid_item(mut p, parent, area, x.id, move id, move name, x.parts > 0, s.open.contains(low(x.id)), hidden)
+    s.read_cells(mut p, row, { k => s.cell_text(entry, k, true) }, item, hidden)
+    item
+}
+
+/// The name cell has the column title as its name and the whole caption as its value.
+fn State.read_cells(s: State, mut p: pane.Pane<Spot>, row: pane.Rect, cell: (u64) -> str, parent: u64 = 0, hidden: bool = false, indent: f32 = 0.0) needs { pane.Ink } {
+    let t = s.table()
+    let left: f32 = 0.0
+    for i in t.columns {
+        let f = t.fields[i]
+        let text = cell(i)
+        let status = f.key == "TmColAppStatus" || f.key == "TmColUsersStatus"
+        let id = if i == 0 { f.key.clone() } else if status { "TmColAppStatusText" } else { "Text" }
+        let name = if i == 0 { s.texts.word(f.title) } else { text.clone() }
+        let at = pane.rect(left, row.y, f.w - 1.0, row.h)
+        if parent != 0 && i == 0 {
+            at.x += 52.0 + indent + row.x
+            at.w = std.num.max(0.0, std.num.min(f.w - 53.0 - indent, std.f32.ceil(p.width(text, fluent.classic(12.0))) + 12.0))
+        }
+        if status { at.w = std.num.min(at.w, 72.0) }
+        let c = win.Control {
+            role: .Text, class_name: if parent != 0 { "TmRowTextElement" } else { "" }
+            automation_id: id, name, value: if i == 0 { text } else { "" }, read_only: true
+        }
+        if parent == 0 { p.element(at, move c) } else { let _ = p.node(at, move c, parent, .None, hidden) }
+        left += f.w
+    }
+}
+
+/// The name column makes room for the icons even when it is no longer first.
+priv fn State.caption(s: State, mut p: pane.Pane<Spot>, i: u64, at: pane.Rect, ink: u32, down: bool = false, inset: f32 = 0.0) needs { pane.Ink } {
+    let t = s.table()
+    let list = t.style == .List
+    let f = t.fields[i]
+    let one = if list { 1.0 / t.scale } else { 1.0 }
+    let left = one * if i == 0 { if !list { beside(t.scale, 14.0) } else if t.size == 12.0 { 10.0 } else { 6.0 } }
+        else if f.heat { 10.0 } else if !list { beside(t.scale, 5.0) } else if f.number { 4.0 } else { 6.0 }
+    let right = one * if !list { beside(t.scale, 6.0) } else if f.number { 6.0 } else { 4.0 }
+    let push = if down { one } else { 0.0 }
+    let (size, line) = t.letters()
+    let y = if list { t.amid(at.h, line) + push } else { at.h - t.line() - line - 4.0 - inset }
+    p.text(s.texts.word(f.title), fluent.classic(size), ink, pane.rect(at.x + left + push + inset, y, at.w - left - 2.0 * inset - right, if list { line } else { 17.0 }), if f.number { .Right } else { .Left })
+}
+
+fn State.header_x(s: State, p: pane.Pane<Spot>) -> f32 { p.mouse().0 - s.side() + s.table().aside }
+
+/// Whether the pointer is still so close to a `List`'s titles that a dragged one goes with it.
+fn State.near_titles(s: State, p: pane.Pane<Spot>) -> bool {
+    let y = p.mouse().1 - s.bar() - COMMANDS
+    y > -35.0 && y < s.table().header(false) + 35.0
+}
+
+/// The insertion mark and the translucent copy that follows the pointer.
+priv fn State.dragged(s: State, mut p: pane.Pane<Spot>, column: u64, x: f32, h: f32) needs { pane.Ink } {
+    let t = s.table()
+    let f = t.fields[column]
+    let edge = t.gap(s.header_x(p)).1
+    p.fill(pane.rect(edge - 1.0, 0.0, 2.0, h), 0xFF0066CC)
+    p.layer(pane.rect(x, 0.0, f.w, h), 128.0 / 255.0, { mut p =>
+        let at = pane.rect(0.0, 0.0, f.w, h)
+        p.round(at, 1.5, s.theme.pick(0xFFC0C0C0, 0xFF808080))
+        s.caption(mut p, column, at, 0xFFFFFFFF)
+    })
+}
+
+/// The lines of a `Grid`.
+priv fn grid_line(c: fluent.Theme) -> u32 { c.pick(0x80D4D4D4, 0x80404040) }
+
+/// Paints the text of a cell in a `Grid`, whose column starts at `x`.
+pub fn Field.write(f: Field, mut p: pane.Pane<Spot>, text: str, ink: u32, x: f32, y: f32) needs { pane.Ink } {
+    p.text(text, fluent.classic(12.0), ink, if f.number { pane.rect(x + 2.0, y, f.w - 2.0 - beside(p.scale, 6.0), 16.0) } else { pane.rect(x + beside(p.scale, 5.0), y, f.w - 13.0, 16.0) }, if f.number { .Right } else { .Left })
+}
+
+/// The lines between the columns of a `Grid` beside one row.
+pub fn Table.separate(t: Table, mut p: pane.Pane<Spot>, h: f32, c: fluent.Theme, lit: bool = false, start: f32 = 0.0) {
+    let x = start
+    for i in t.columns {
+        x += t.fields[i].w
+        p.fill(pane.rect(x - t.line(), 0.0, LINE, h), if lit { c.pick(0x80CCCCCC, 0x804D4D4D) } else { grid_line(c) })
+    }
+}
+
+/// The lines between the columns of a `List`, which run on below the last row.
+priv fn Table.draw_lines(t: Table, mut p: pane.Pane<Spot>, c: fluent.Theme, h: f32) {
+    let (x, one) = (0.0f32, 1.0 / t.scale)
+    for i in t.columns {
+        x += t.fields[i].w
+        p.fill(pane.rect(x - 2.0 * one, 0.0, one, h), c.pick(0, 0x26FFFFFF))
+        p.fill(pane.rect(x - one, 0.0, one, h), 0x140078F2)
+    }
+}
+
+/// Where the arrow and the icon of a `Grid`'s row are.
+pub fn Table.fold_at(t: Table, dx: f32, dy: f32) -> pane.Rect { pane.rect(cut(t.scale, 14.0) + dx, cut(t.scale, 5.0) + dy, 16.0, 16.0) }
+pub fn Table.icon_at(t: Table, dx: f32, dy: f32) -> pane.Rect { pane.rect(36.0 + dx, t.amid(ROW, 16.0) + dy, 16.0, 16.0) }
+
+/// The rows of App history and Startup extend past the last column to the edge of the grid, but not those within a group.
+fn State.draw_entry(s: State, mut p: pane.Pane<Spot>, row: u64, key: u64, title: str, icon: u32, heat: (u64) -> u64, unfolds: bool = false) needs { pane.Ink } {
+    let table = s.table()
+    let c = s.theme
+    let w = std.num.max(table.width(), table.view_w)
+    let h = table.tops[row + 1] - table.tops[row]
+    let _ = p.spot(pane.rect(0.0, 0.0, w, h), .Row(row), false)
+    let lit = s.light(mut p, row, w, h)
+    let (dx, dy) = table.inset(row)
+    let group = low(key).to_u64()
+    let place = if s.page == .Startup && key != group && table.selected != .Some(group) { pane.rect(30.0, 0.0, table.width() - 29.0, h) } else { pane.rect(0.0, 0.0, w, h) }
+    if unfolds { p.image(if s.open.contains(low(key)) { FOLDED + 1 } else { FOLDED }, table.fold_at(dx, dy)) }
+    // The line around a group moves all of what is in it, but only the first column of the group itself.
+    let start: f32 = if key != group { dx } else { 0.0 }
+    let at = start
+    for k in table.columns {
+        let f = table.fields[k]
+        if f.heat { s.draw_heat(mut p, at, f.w, h, heat(k)) }
+        if k == 0 { p.text(title, fluent.classic(12.0), c.ink(), pane.rect(58.0 + dx, table.words() + dy, f.w - 65.0, 16.0)) } else {
+            f.write(mut p, s.cell_text(row, k), c.ink(), at, table.words() + dy)
+        }
+        at += f.w
+    }
+    table.separate(mut p, h, c, lit, start)
+    table.draw_outline(mut p, row, place.x, place.w, c)
+    let place = table.icon_at(dx, dy)
+    if icon > 0 { p.image(icon, place) } else { p.fill(place, c.pick(0xFFE6E6E6, 0xFF404040)) }
+}
+
+/// Row `i` of a `List`, with an icon before its name.
+pub fn State.draw_row(s: State, i: u64, mut p: pane.Pane<Spot>, key: u64, icon: u32) needs { pane.Ink } {
+    let t = s.table()
+    let c = s.theme
+    let (row, one) = (t.row(), 1.0 / t.scale)
+    let (size, line) = t.letters()
+    let (font, y) = (fluent.classic(size), t.amid(row, line))
+    let at = pane.rect(0.0, 0.0, t.width(), row)
+    let chosen = t.selected == .Some(key)
+    let lit = p.spot(at, .Row(i))
+    if p.reading {
+        p.describe(.Row(i), win.Control { role: .DataItem, automation_id: "$key", name: s.cell_text(i, 0), selected: chosen }, true)
+        if p.focus == .Some(.Rows) && chosen { p.active_descendant(.Row(i)) }
+        s.read_cells(mut p, at, { k => s.cell_text(i, k) })
+    }
+    if chosen && !s.keyed {
+        p.fill(at, c.any(0x26000000, 0x26000000, { c => c.mark }))
+        p.ring(at, 0.0, 0x51000000)
+    } else if chosen {
+        p.fill(at, c.any(0x33008AFF, 0x33008AFF, { c => c.mark }))
+        p.ring(at, 1.0, if lit.over { 0xFF000000 } else { LIST_BLUE })
+        if p.cues { p.dots(at.within(1.0), c.pick(0xFF331700, 0xFFEBCFB8), win.px(t.tops[i] - t.offset - t.aside, p.scale) % 2 != 0) }
+    } else if lit.over { if c.contrast is .Some(k) { p.ring(at, 0.0, k.text) } else { p.fill(at, 0x1A0089FF) } }
+    let x: f32 = 0.0
+    for k in t.columns {
+        let (w, number) = (t.fields[k].w, t.fields[k].number)
+        let left: f32 = if k == 0 { 30.0 } else if number { 4.0 } else { 6.0 }
+        let place = pane.rect(x + left * one, y, w - one * if k == 0 { 34.0f32 } else if number { 12.0 } else { 14.0 }, line)
+        let text = s.cell_text(i, k)
+        p.text(text, font, c.ink(), place, if number { .Right } else { .Left })
+        if k == 0 {
+            if icon > 0 { p.image(icon, pane.rect(x + 8.0 * one, t.amid(row, 16.0 * one), 16.0 * one, 16.0 * one)) }
+            if lit.over && p.width(text, font) > place.w { p.tip(pane.Rect { y: 0.0, h: row, ..place }, text, true) }
+        }
+        x += w
+    }
+}
+
+/// The scroll bars of a table at the bottom and at the right edge of what is being drawn, where it starts below `header` in a `Grid`. They unfold under the pointer.
+pub fn State.draw_bars(s: State, mut p: pane.Pane<Spot>, t: Table, header: f32, devices: bool) needs { pane.Ink } {
+    let c = s.theme
+    let (down, below) = (t.bar(false), t.bar(true))
+    if below is .Some(b) {
+        let y = header + t.view
+        p.fill(pane.rect(0.0, y + BAR, t.room.w, 1.0), c.pane())
+        t.draw_bar(mut p, c, b, pane.rect(0.0, y, b.long, BAR), true, devices)
+        if t.style == .List && down.is_some() {
+            p.fill(pane.rect(b.long, y, BAR, BAR), c.pick(0x0F000000, 0xFF383838))
+            for (x, dot) in [(12.0f32, 7.0f32), (9.0, 10.0), (12.0, 10.0), (6.0, 13.0), (9.0, 13.0), (12.0, 13.0)] { p.fill(pane.rect(b.long + x, y + dot, 2.0, 2.0), 0xFFBFBFBF) }
+        }
+    }
+    if down is .Some(b) { t.draw_bar(mut p, c, b, pane.rect(t.room.w - BAR, if t.style == .List { 0.0 } else { header }, BAR, b.long), false, devices) }
+}
+
+priv fn Table.draw_bar(t: Table, mut p: pane.Pane<Spot>, c: fluent.Theme, b: Bar, at: pane.Rect, sideways: bool, devices: bool) needs { pane.Ink } {
+    p.fill(at, c.pane())
+    p.fill(if c.dark { at } else if sideways { pane.Rect { y: at.y + 1.0, h: at.h - 1.0, ..at } } else { pane.Rect { x: at.x + 1.0, w: at.w - 1.0, ..at } }, c.pick(0x0F000000, 0x14000000))
+    if p.reading {
+        let id = if sideways { "HorizontalScrollBar" } else { "VerticalScrollBar" }
+        let control = win.Control { role: .Pane, class_name: if sideways { "CCHScrollBar" } else { "CCVScrollBar" }, automation_id: id, name: if sideways { "Horizontal" } else { "Vertical" } }
+        if !devices && t.style == .Grid {
+            let (all, offset) = if sideways { (t.width(), t.aside) } else { (t.end(), t.offset) }
+            control.role = .ScrollBar
+            control.focusable = false
+            control.range = win.Range { value: offset.to_f64(), max: (all - b.long).to_f64(), small: 10.0, large: (b.long - 10.0).to_f64() }
+            p.element(at, move control, .Some(bar_id(sideways, .Thumb, false)))
+        } else { p.element(at, move control) }
+    }
+    let over: Option<fluent.BarPart> = .None
+    let held = false
+    p.shift(at.x, at.y, { mut p =>
+        for (part, from, to) in [(fluent.BarPart.Back, 0.0f32, BAR), (fluent.BarPart.Before, BAR, b.at), (fluent.BarPart.Thumb, b.at, b.at + b.size), (fluent.BarPart.After, b.at + b.size, b.long - BAR), (fluent.BarPart.On, b.long - BAR, b.long)] {
+            let id = bar_id(sideways, part, devices)
+            if p.spot(segment(sideways, from, to - from), id, false).over { over = .Some(part) }
+            if part != .Thumb { p.repeat(id, 400, 60) }
+            if p.held == .Some(id) { held = true }
+        }
+        let wide = held || over.is_some()
+        let shown = p.turned(bar_id(sideways, .Thumb, devices), wide, 0.0, 0.0, c.lasts(if wide { 84.0 } else { 167.0 }))
+        let thick = 2.0 + 4.0 * shown
+        if b.size > 0.0 { p.round(segment(sideways, b.at, b.size, thick), if thick == 2.0 { 0.25 } else { thick / 2.0 - 0.5 }, c.strong()) }
+        if shown == 0.0 { return }
+        for part in [fluent.BarPart.Back, fluent.BarPart.On] {
+            let lit = over == .Some(part)
+            // ARROWBTN states run up, down, left, right. The four hover states come last.
+            let direction = if sideways { 2u32 } else { 0u32 } + if part == .On { 1u32 } else { 0u32 }
+            let state = if !lit { 17 + direction } else { 4 * direction + if held { 3u32 } else { 2u32 } }
+            let id = ARROWS + state + if c.dark { 20u32 } else { 0u32 }
+            if p.kept(id).is_none() { p.keep_part(id, if c.dark { "DarkMode_Explorer::Scrollbar" } else { "Explorer::Scrollbar" }, 1, state.to_i32()) }
+            p.image(id, segment(sideways, if part == .Back { 0.0 } else { b.long - BAR }, BAR), (255.0 * shown).to_u32())
+        }
+    })
+}
+
+priv fn bar_id(sideways: bool, part: fluent.BarPart, devices: bool) -> Spot {
+    if devices { .DeviceBar(Grip { sideways, part }) } else { .Bar(Grip { sideways, part }) }
+}
+
+/// A length of a scroll bar. Its thumb is centred in the sixteen points beside its edge.
+priv fn segment(sideways: bool, at: f32, long: f32, thick: f32 = BAR) -> pane.Rect {
+    let from = if thick == BAR { 0.0f32 } else { 9.0 - thick / 2.0 }
+    if sideways { pane.rect(at, from, long, thick) } else { pane.rect(from, at, thick, long) }
+}
+
+/// Says why a `Grid` without totals is empty; `above` is the height of what stands above it.
+pub fn State.draw_nothing(s: State, mut p: pane.Pane<Spot>, why: u32, above: f32) needs { pane.Ink } {
+    p.text(s.texts.word(why), fluent.classic(12.0), 0xFF707070, pane.rect(s.side(), s.bar() + COMMANDS + above + 42.0, s.width - s.side(), 16.0), .Middle)
+}
+
+fn Table.title_key(mut t: Table, right: bool) -> Spot {
+    if t.columns.len() == 0 { return .Rows }
+    let next = t.adjacent(t.heading, right)
+    // At either end a grid keeps the highlight but drops the outline.
+    t.mark_heading = t.style == .List || next != t.heading
+    t.heading = next
+    let x = t.left(t.heading)
+    let edge = x + t.fields[t.heading].w
+    t.aside = std.num.min(x, std.num.max(t.aside, edge - t.view_w))
+    t.scroll_to(t.offset)
+    .Title(t.heading)
+}
+
+/// Only the classic lists let the arrows wrap between the first and last column.
+fn Table.adjacent(t: Table, column: u64, right: bool) -> u64 {
+    let n = t.columns.len()
+    let i: u64 = 0
+    while i + 1 < n && t.columns[i] != column { i += 1 }
+    i = if right { if i + 1 < n { i + 1 } else if t.style == .List { 0 } else { i } }
+        else if i > 0 { i - 1 } else if t.style == .List { n - 1 } else { 0 }
+    t.columns[i]
+}

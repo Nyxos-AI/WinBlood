@@ -1,0 +1,261 @@
+/// The processor and the memory.
+namespace taskmgr
+
+pub struct Cpu {
+    name: str = ""
+    /// Megahertz.
+    base: f64 = 0.0
+    /// Gigahertz.
+    speed: f64 = 0.0
+    sockets: u64 = 0
+    cores: u64 = 0
+    /// Bytes of level 1, 2 and 3.
+    caches: [u64; 3] = [0; 3]
+    virtual: bool = false
+    /// Whether this computer is a virtual one.
+    guest: bool = false
+    /// Percent of the time all logical processors work, and work in the kernel.
+    active: Series = Series {}
+    kernel: Series = Series {}
+    /// The same for each logical processor.
+    each: Vec<(Series, Series)> = []
+    /// The numbers of the NUMA nodes these belong to.
+    nodes: Vec<u64> = []
+    /// Cycles per second of all processors together.
+    cycles: f64 = 0.0
+    /// Number of processors in each group.
+    priv groups: Vec<u64> = []
+    /// Idle, kernel and user times of each logical processor.
+    priv last: Vec<[u64; 3]> = []
+    /// Asks Windows for the speed, which it gives as a sum of megahertz and their number.
+    priv query: u64 = 0
+    priv speed_sum: u64 = 0
+    priv speed_count: u64 = 0
+}
+
+/// Notes how long each logical processor worked since the last call.
+pub fn Cpu.sample(mut c: Cpu) needs { Kernel, win.Sys } {
+    let first = c.each.len() != Kernel.processors(0xFFFF).to_u64()
+    if first {
+        // Windows numbers up to 64 of them, then starts a new group.
+        c.groups = [Kernel.processors(g).to_u64() for g in 0..Kernel.processor_groups()]
+        c.nodes = nodes(topology(), c.groups)
+        c.each = [(Series {}, Series {}) for _ in c.nodes]
+        c.last = Vec.filled(c.nodes.len(), [0u64; 3])
+        let mhz = win.registry_number("HARDWARE\\DESCRIPTION\\System\\CentralProcessor\\0", "~MHz")
+        c.cycles = mhz.to_f64() * 1000000.0 * c.each.len().to_f64()
+    }
+    let kernel = 0.0f64
+    let at = 0u64
+    for g in 0..c.groups.len() {
+        let part: [u64; 384] = [0; 384]
+        let needed: u32 = 0
+        let ok = Kernel.query_group(8, [g.to_u32()], 2, mut part, 3072, mut needed) == 0
+        for j in 0..c.groups[g] {
+            let i = at + j
+            let last = c.last[i]
+            if ok { c.last[i] = [part[j * 6], part[j * 6 + 1], part[j * 6 + 2]] }
+            if first { continue }
+            let now = c.last[i]
+            let idle = now[0].saturating_sub(last[0]).to_f64()
+            let system = now[1].saturating_sub(last[1]).to_f64()
+            let all = system + now[2].saturating_sub(last[2]).to_f64()
+            if all == 0.0 { c.each[i].0.push(0.0); c.each[i].1.push(0.0); continue }
+            kernel += (system - idle) / all
+            c.each[i].0.push(100.0 * (1.0 - idle / all))
+            c.each[i].1.push(100.0 * std.num.max(system - idle, 0.0) / all)
+        }
+        at += c.groups[g]
+    }
+    c.kernel.push(if at == 0 { 0.0 } else { std.num.max(100.0 * kernel / at.to_f64(), 0.0) })
+}
+
+/// The parts of the processors, as `SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX` records.
+priv fn topology() -> Vec<u64> needs { Kernel } {
+    let bytes: u32 = 0
+    let _ = Kernel.topology(0xFFFF, 0, mut bytes)
+    let records: Vec<u64> = Vec.filled(bytes.to_u64() / 8, 0u64)
+    if Kernel.topology(0xFFFF, Kernel.address(records, 0, 0), mut bytes) == 0 { [] } else { records }
+}
+
+/// The NUMA node of each logical processor, given how many of these each group has.
+fn nodes(records: [u64], groups: [u64]) -> Vec<u64> {
+    let first: Vec<u64> = [0]
+    for n in groups { first.push(first[first.len() - 1] + n) }
+    let out: Vec<u64> = Vec.filled(first[groups.len], 0u64)
+    let at: u64 = 0
+    while at < records.len {
+        // A number, then masks of processors, each with its group.
+        if low(records[at]) == 1 || low(records[at]) == 6 { for k in 0..std.num.max(records[at + 3] >> 48, 1) {
+            let (mask, group) = (records[at + 4 + 2 * k], records[at + 5 + 2 * k] & 0xFFFF)
+            if group >= groups.len { continue }
+            for i in 0..groups[group] { if mask >> i & 1 != 0 { out[first[group] + i] = low(records[at + 1]).to_u64() } }
+        } }
+        at += high(records[at]).to_u64() / 8
+    }
+    out
+}
+
+/// The numbers of the NUMA nodes, each once.
+pub fn Cpu.node_list(c: Cpu) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for n in c.nodes { if !out.contains(n) { out.push(n) } }
+    out
+}
+
+/// What the logical processors of a NUMA node have done on average, as in `Cpu.each`.
+pub fn Cpu.node(c: Cpu, number: u64) -> (Vec<f64>, Vec<f64>) {
+    let members = [i for i in 0..c.each.len() if c.nodes[i] == number]
+    let n = members.len().to_f64()
+    let active: Vec<f64> = Vec.filled(c.each[members[0]].0.values.len(), 0.0f64)
+    let kernel = active.clone()
+    for i in members { for k in 0..active.len() {
+        active[k] += c.each[i].0.values[k] / n
+        kernel[k] += c.each[i].1.values[k] / n
+    } }
+    (active, kernel)
+}
+
+/// Reads what stays the same.
+pub fn Cpu.describe(mut c: Cpu) needs { Kernel, win.Sys } {
+    c.name = win.registry_text("HARDWARE\\DESCRIPTION\\System\\CentralProcessor\\0", "ProcessorNameString")
+    while c.name.contains("  ") { c.name = c.name.replace("  ", " ") }
+    let power: Vec<u32> = Vec.filled(Kernel.processors(0xFFFF).to_u64() * 6, 0u32)
+    let room = power.len() * 4
+    let _ = Kernel.power(11, 0, 0, mut power, room.to_u32())
+    c.base = power[1].to_f64()
+    let hypervisor: [u64; 2] = [0; 2]
+    let needed: u32 = 0
+    let _ = Kernel.query(91, mut hypervisor, 16, mut needed)
+    c.virtual = hypervisor[0] & 0xFF != 0 || Kernel.processor_can(21) != 0
+    // The hypervisor's features, among them whether this system may create virtual computers.
+    let features: [u64; 14] = [0; 14]
+    c.guest = hypervisor[0] & 0xFF != 0 && Kernel.query(159, mut features, 112, mut needed) == 0 && high(features[6]) & 1 == 0
+    let records = topology()
+    let at: u64 = 0
+    while at < records.len() {
+        match low(records[at]) {
+            0u32 => c.cores += 1
+            3u32 => c.sockets += 1
+            2u32 => {
+                let level = records[at + 1] & 0xFF
+                if level > 0 && level < 4 { c.caches[level - 1] += high(records[at + 1]).to_u64() }
+            }
+            _ => {}
+        }
+        at += high(records[at]).to_u64() / 8
+    }
+    if Kernel.open_counters(0, mut c.query) == 0 {
+        // "Actual Frequency" of "Processor Information", the counters 33 and 34, for the instance "_Total".
+        for id in [33u64, 34u64] {
+            let _ = Kernel.add_counters(c.query, [0x476F0378B4FC721A, 0x360B819FA7A5BA89, 56 << 32, id | 0xFFFFFFFF << 32, 0, 0x0074006F0054005F, 0x0000006C0061], 56)
+        }
+    }
+    let _ = c.measure()
+}
+
+/// Notes the speed since the last call.
+pub fn Cpu.measure(mut c: Cpu) needs { Kernel } {
+    let data: [u64; 32] = [0; 32]
+    let needed: u32 = 0
+    let _ = Kernel.read_counters(c.query, mut data, 256, mut needed)
+    // Six words come first, then four for each counter, of which the last is its value.
+    c.speed = if c.speed_count > 0 && data[13] > c.speed_count { (data[9] - c.speed_sum).to_f64() / (data[13] - c.speed_count).to_f64() / 1000.0 } else { c.base / 1000.0 }
+    c.speed_sum = data[9]
+    c.speed_count = data[13]
+}
+
+/// All in bytes.
+pub struct Memory {
+    active: Series = Series {}
+    size: u64 = 0
+    available: u64 = 0
+    priv page: u64 = 0
+    /// What compressed memory takes, and what is in it.
+    compressed: u64 = 0
+    stored: u64 = 0
+    committed: u64 = 0
+    limit: u64 = 0
+    paged: u64 = 0
+    nonpaged: u64 = 0
+    modified: u64 = 0
+    standby: u64 = 0
+    free: u64 = 0
+    handles: u32 = 0
+    processes: u64 = 0
+    threads: u32 = 0
+    /// Kept by the firmware.
+    reserved: u64 = 0
+    /// Megatransfers per second.
+    speed: u64 = 0
+    slots: u64 = 0
+    used_slots: u64 = 0
+    /// How the modules are built, as the firmware counts it.
+    form: u8 = 0
+}
+
+pub fn Memory.in_use(m: Memory) -> u64 { m.size - m.available }
+
+pub fn Memory.sample(mut m: Memory) needs { Kernel } {
+    let info: [u64; 13] = [0; 13]
+    let _ = Kernel.performance(mut info, 104)
+    let page = info[10]
+    m.page = page
+    m.committed = info[1] * page
+    m.limit = info[2] * page
+    m.size = info[4] * page
+    m.available = info[5] * page
+    m.paged = info[8] * page
+    m.nonpaged = info[9] * page
+    m.active.push(100.0 * m.in_use().to_f64() / std.num.max(m.size, 1).to_f64())
+}
+
+/// The memory composition and compression shown below the chart.
+fn Memory.measure(mut m: Memory) needs { Kernel } {
+    // Zeroed, free, modified, modified without a file and bad pages, then the standby pages of each priority.
+    let lists: [u64; 22] = [0; 22]
+    let needed: u32 = 0
+    let _ = Kernel.query(80, mut lists, 176, mut needed)
+    m.free = (lists[0] + lists[1]) * m.page
+    m.modified = (lists[2] + lists[3]) * m.page
+    m.standby = 0
+    for i in 5..13u64 { m.standby += lists[i] * m.page }
+    let squeezed: [u64; 5] = [3, 0, 0, 0, 0]
+    if Kernel.query_store(109, StoreQuery { version: 1, class: 22, data: Kernel.address(squeezed, 0, 0), bytes: 40 }, 24, 0) == 0 {
+        m.compressed = squeezed[1]
+        // Before and after compressing, also of what is not in memory now.
+        m.stored = (m.compressed.to_f64() * squeezed[2].to_f64() / std.num.max(squeezed[3], 1).to_f64()).to_u64()
+    } else { m.stored = 0 }
+}
+
+/// Reads what the firmware tells about the memory modules.
+pub fn Memory.describe(mut m: Memory) needs { Kernel } {
+    let kilobytes: u64 = 0
+    let _ = Kernel.installed_memory(mut kilobytes)
+    m.reserved = (kilobytes * 1024).saturating_sub(m.size)
+    let table: Vec<u8> = []
+    let bytes = Kernel.firmware(0x52534D42, 0, mut table, 0)
+    if bytes == 0 { return }
+    table = Vec.filled(bytes.to_u64(), 0u8)
+    let end = Kernel.firmware(0x52534D42, 0, mut table, bytes).to_u64()
+    if end > table.len() { return }
+    let at: u64 = 8
+    // Each record has its kind, its length, a handle and fields, then texts up to two NULs.
+    while at + 4 <= end {
+        let n = table[at + 1].to_u64()
+        if n < 4 || at + n > end { break }
+        if table[at] == 17 && n >= 0x17 {
+            m.slots += 1
+            if word(table, at + 0x0C) != 0 {
+                m.used_slots += 1
+                m.speed = word(table, at + if n >= 0x22 { 0x20 } else { 0x15 })
+                m.form = table[at + 0x0E]
+            }
+        }
+        at += n
+        while at + 1 < end && (table[at] != 0 || table[at + 1] != 0) { at += 1 }
+        at += 2
+    }
+}
+
+priv fn word(bytes: [u8], at: u64) -> u64 { bytes[at].to_u64() | bytes[at + 1].to_u64() << 8 }

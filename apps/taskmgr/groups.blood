@@ -1,0 +1,169 @@
+/// Which processes belong together on the Processes page, and what each line there says.
+namespace taskmgr
+
+@derive(Copy, Eq)
+pub enum Kind { Apps, Background, Windows }
+
+/// A line of its own on the Processes page: a process, or several that act as one app.
+pub struct Group {
+    /// Stays the same while the group lives.
+    pid: u32
+    kind: Kind
+    title: str
+    order: str
+    icon: u32
+    /// Indexes in `Monitor.processes`; the one the group is named after comes first.
+    members: Vec<u64>
+    /// What unfolds below the group.
+    parts: Vec<Part>
+    usage: Usage
+    status: Status
+    /// What Windows calls a user's session, and the computer they look at it from.
+    station: str = ""
+    client: str = ""
+}
+
+@derive(Copy, Eq, Ord)
+pub enum Status { Running, Efficient, Suspended, Hung, Disconnected }
+
+pub struct Part {
+    /// Stays the same while the part lives, and is never `0`.
+    id: u32
+    title: str
+    order: str = ""
+    icon: u32
+    /// The process, if the part is one.
+    process: Option<u64> = .None
+    /// The window, if the part is one.
+    hwnd: u64 = 0
+}
+
+/// Processes that Windows itself consists of.
+const SYSTEM: [str; 17] = [
+    "System", "Registry", "Secure System", "smss.exe", "csrss.exe", "wininit.exe", "winlogon.exe", "services.exe"
+    "lsass.exe", "LsaIso.exe", "svchost.exe", "dwm.exe", "conhost.exe", "sihost.exe", "explorer.exe", "vmcompute.exe", "VmComputeAgent.exe"
+]
+
+priv fn is_system(name: str) -> bool { is_in(SYSTEM, name) }
+
+priv fn is_in(names: [str], name: str) -> bool {
+    for n in names { if n == name { return true } }
+    false
+}
+
+/// Programs that, besides those, belong to no other process and have none that belong to them.
+const ALONE: [str; 2] = ["WerFault.exe", "iexplore.exe"]
+
+/// Groups the processes by packaged app, and with their parents unless they have a window of their own.
+pub fn groups(m: Monitor) -> Vec<Group> needs { win.Sys } {
+    let n = m.processes.len()
+    let served = Vec.filled(n, Vec.new<u64>())
+    for i in 0..m.services.len() {
+        let pid = m.services[i].pid
+        if pid != 0 && m.at(pid) is .Some(k) { served[k].push(i) }
+    }
+    let root: Vec<u64> = [i for i in 0..n]
+    let apps = std.Map.new<u64, u64>()
+    let shown = Vec.filled(n, Vec.new<u64>())
+    for i in 0..m.windows.len() { if m.at(m.windows[i].pid) is .Some(k) { shown[k].push(i) } }
+    for i in 0..n {
+        let p = m.processes[i]
+        if !served[i].is_empty() || is_system(p.name) || is_in(ALONE, p.name) { continue }
+        if p.app != 0 {
+            if apps.lookup(p.app) is .Some(j) { join(mut root, i, j) } else { apps.insert(p.app, i) }
+        }
+        if shown[i].is_empty() && m.at(p.parent) is .Some(j) {
+            let parent = m.processes[j]
+            if parent.is_real() && parent.started <= p.started && !is_system(parent.name) && !is_in(ALONE, parent.name) { join(mut root, i, j) }
+        }
+    }
+    let members = Vec.filled(n, Vec.new<u64>())
+    for i in 0..n { if m.processes[i].pid != 0 { members[find(root, i)].push(i) } }
+    let out = Vec.with_capacity<Group>(n)
+    for list in move members { if !list.is_empty() { out.push(group(m, move list, served, shown)) } }
+    out
+}
+
+priv fn find(root: [u64], i: u64) -> u64 {
+    let r = i
+    while root[r] != r { r = root[r] }
+    r
+}
+
+/// The older of two groups takes in the other.
+priv fn join(mut root: [u64], a: u64, b: u64) {
+    let x = find(root, a)
+    let y = find(root, b)
+    if x < y { root[y] = x } else { root[x] = y }
+}
+
+priv fn group(m: Monitor, move members: Vec<u64>, served: [Vec<u64>], shown: [Vec<u64>]) -> Group needs { win.Sys } {
+    let first = 0u64
+    let app = false
+    let usage = Usage {}
+    let status = Status.Running
+    for j in 0..members.len() {
+        let i = members[j]
+        let p = m.processes[i]
+        usage.add(p.usage)
+        status = status.including(p)
+        if !shown[i].is_empty() {
+            if !app { first = j }
+            app = true
+            for w in shown[i] { if m.windows[w].hung { status = .Hung } }
+        }
+    }
+    let lead = members[first]
+    let p = m.processes[lead]
+    let parts: Vec<Part> = []
+    let services = served[lead]
+    let (title, order, icon) = m.name(lead, services.get_cloned(0))
+    if members.len() > 1 {
+        parts = [m.part(i) for i in members]
+        // Only the group puts its window owner first. The parts keep their order.
+        for i in 0..first { members[first - i] = members[first - i - 1] }
+        members[0] = lead
+    } else if !services.is_empty() {
+        parts = [Part { id: i.to_u32() + 1, title: m.services[services[i]].title.clone(), icon: SERVICE_ICON } for i in 0..services.len()]
+    } else if p.packaged && p.job != 0 {
+        parts = [m.part(lead)]
+    } else {
+        for w in shown[lead] {
+            let own = m.window_icon(m.windows[w].hwnd)
+            let order = if shown[lead].len() > 1 { win.sort_key(m.windows[w].title, true) } else { "" }
+            parts.push(Part { id: low(m.windows[w].hwnd), title: m.windows[w].title.clone(), order, icon: if own > 0 { own } else { icon }, hwnd: m.windows[w].hwnd })
+        }
+    }
+    Group {
+        pid: p.pid
+        kind: if app { .Apps } else if is_system(p.name) || !p.is_real() { .Windows } else { .Background }
+        title, order, icon, members, parts, usage, status
+    }
+}
+
+fn Status.including(s: Status, p: Process) -> Status {
+    if s == .Hung || s == .Efficient { s } else if p.efficient { .Efficient } else if p.suspended { .Suspended } else { s }
+}
+
+/// Process `i` within an app or a session.
+fn Monitor.part(m: Monitor, i: u64, page: Page = .Processes, service: Option<u64> = .None) -> Part {
+    let p = m.processes[i]
+    let image = m.images[p.image]
+    if m.roles.find({ r => r.pid == p.pid }) is .Some(role) {
+        let icon = if page == .Users { image.file_icon } else { role.icon }
+        return Part { id: p.pid, title: role.title.clone(), order: role.order.clone(), icon, process: .Some(i) }
+    }
+    let (title, order, icon) = m.name(i, service)
+    Part { id: p.pid, title, order, icon: if image.desktop { image.file_icon } else { icon }, process: .Some(i) }
+}
+
+/// Whether the group's parts are processes.
+pub fn Group.is_many(g: Group) -> bool { g.parts.len() > 0 && g.parts[0].process.is_some() }
+
+/// What process `i` is called, sorts by and has as icon; a host of services is named after their group.
+pub fn Monitor.name(m: Monitor, i: u64, service: Option<u64>) -> (str, str, u32) {
+    if service is .Some(s) && m.services[s].group != "" { return (m.services[s].host.clone(), m.services[s].host_order.clone(), HOST_ICON) }
+    let image = m.images[m.processes[i].image]
+    if m.processes[i].pid == 4 { return (KERNEL_FILE, m.kernel_order.clone(), image.icon) }
+    (image.title.clone(), image.order.clone(), image.icon)
+}

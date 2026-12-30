@@ -1,0 +1,62 @@
+/// The original has administrator rights whenever its user can have them, and Windows doesn't ask, because it trusts its own programs. For ours setup has made a task that does the same.
+namespace taskmgr
+
+pub shareable extern service Planner {
+    fn text(@ptr s: [u16]) -> u64 = "SysAllocString";
+    fn free(text: u64) = "SysFreeString";
+    @indirect fn connect(f: u64, planner: u64, @ptr server: [u64], @ptr user: [u64], @ptr domain: [u64], @ptr password: [u64]) -> i32;
+}
+
+priv const POLICIES: str = "SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Policies\\System"
+/// What the task puts in front of the arguments.
+priv const BY_TASK: str = "/trusted"
+
+/// Whether an administrator has forbidden the Task Manager.
+pub fn forbidden() -> bool needs { win.Sys } { win.registry_number(POLICIES, "DisableTaskMgr", win.USER) != 0 }
+
+/// Starts another one of this program that has administrator rights, if the user can have them and this one doesn't. Then it is to end, also when the user says no.
+pub fn hands_over() -> bool needs { Kernel, Planner, win.Sys, win.Ordinals, std.sys.Env } {
+    let (kind, bytes): ([u64; 1], u32) = ([0], 0)
+    // GetCurrentProcessToken, TokenElevationType.
+    let _ = win.Sys.token_info(std.u64.MAX - 3, 18, mut kind, 4, mut bytes)
+    let given = suite.arguments()
+    // TokenElevationTypeLimited.
+    if kind[0] != 3 || given.contains(BY_TASK) { return false }
+    let argument = if given.contains(STARTUP) { STARTUP } else { "" }
+    let _ = win.Sys.allow_focus(std.u32.MAX)
+    // Windows asks for its own programs too with any other value, and always when administrators have a second account for their rights.
+    let consent = win.registry_number(POLICIES, "ConsentPromptBehaviorAdmin")
+    let asks = consent != 0 && consent != 5 || win.registry_number(POLICIES, "TypeOfAdminApprovalMode") == 2
+    // ERROR_CANCELLED.
+    if asks { win.try_launch(win.program(), argument, "", true) || win.Sys.last_error() == 1223 } else { run_task(argument) }
+}
+
+priv fn run_task(argument: str) -> bool needs { Kernel, Planner, win.Sys, win.Ordinals } {
+    let apartment = win.Apartment.new()
+    defer apartment.close()
+    // TaskScheduler, ITaskService.
+    let planner = win.Object.new([0x4CFC_A4E5_0F87_369F, 0xDD72_4515_E673_3EBD], [0x4013_4DA9_2FAB_A4C7, 0x850F_D43F_CC20_9796]) ?? { return false }
+    defer planner.release()
+    let none: [u64; 3] = [0; 3]
+    if Planner.connect(planner.method(10), planner.at, none, none, none, none) != 0 { return false }
+    let folder = found(planner, 7, "\\") ?? { return false }
+    defer folder.release()
+    let task = found(folder, 13, suite.TRUSTED) ?? { return false }
+    defer task.release()
+    let text = Planner.text(win.wide(argument))
+    defer Planner.free(text)
+    let given: [u64; 3] = [8, text, 0]
+    defer win.keep(given)
+    let running = win.Object { at: 0 }
+    if task.ask(12, Kernel.address(given, 0, 0), mut running.at) != 0 { return false }
+    if running.at != 0 { running.release() }
+    true
+}
+
+/// What a method that takes a name finds.
+priv fn found(o: win.Object, i: u64, name: str) -> Option<win.Object> needs { Planner, win.Sys, win.Ordinals } {
+    let text = Planner.text(win.wide(name))
+    defer Planner.free(text)
+    let at: u64 = 0
+    if o.ask(i, text, mut at) == 0 { .Some(win.Object { at }) } else { .None }
+}

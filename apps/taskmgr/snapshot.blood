@@ -1,0 +1,290 @@
+/// Every process at one moment, from the single system call Task Manager uses itself.
+namespace taskmgr
+
+/// What a process has used since it started; only differences between two snapshots mean anything.
+@derive(Copy)
+pub struct Counters {
+    /// Processor cycles.
+    cpu: u64 = 0
+    /// Bytes read from and written to disks.
+    disk: u64 = 0
+    /// Bytes sent and received.
+    net: u64 = 0
+}
+
+/// What Windows counts about a process, which only the Details page tells.
+@derive(Copy)
+pub struct Numbers {
+    /// Processor time, in 100 ns.
+    time: u64 = 0
+    /// Bytes in physical memory, also shared ones: now, at most, and more than at the last sample.
+    present: u64 = 0
+    peak: u64 = 0
+    grown: i64 = 0
+    /// Page faults, and those since the last sample.
+    faults: u64 = 0
+    new_faults: u64 = 0
+    /// Bytes.
+    committed: u64 = 0
+    paged: u64 = 0
+    nonpaged: u64 = 0
+    /// How often it read, wrote and did something else, then the bytes of each.
+    io: [u64; 6] = [0; 6]
+}
+
+pub struct Process {
+    pid: u32
+    parent: u32
+    session: u32
+    started: u64
+    name: str
+    /// The job object it runs in, `0` for none.
+    job: u32
+    /// Whether it belongs to a packaged app, and that app's number, which [[Monitor.sample]] fills in.
+    packaged: bool = false
+    app: u64 = 0
+    /// Bytes only this process has in physical memory.
+    memory: u64
+    threads: u32
+    handles: u32
+    suspended: bool
+    /// From `4`, low, to `24`, real time.
+    priority: u32
+    /// Runs on slow cores behind all others; filled in by [[Monitor.sample]].
+    efficient: bool = false
+    /// Whether it must not run efficiently; filled in by [[Monitor.sample]].
+    guarded: bool = false
+    used: Counters
+    numbers: Numbers = Numbers {}
+    /// Filled in by [[Monitor.sample]].
+    usage: Usage = Usage {}
+    /// Its program file in `Monitor.images`.
+    image: u64 = 0
+    /// Busiest engine (adapter and engine indices) of the GPUs, then of the NPUs.
+    engine: [Option<(u64, u64)>; 2] = [.None; 2]
+    /// Dedicated and shared bytes, in the same order.
+    gpu_memory: [[u64; 2]; 2] = [[0; 2]; 2]
+}
+
+/// What the processor does outside of processes gets rows of its own: serving devices, and
+/// processes that ended before anyone could measure them.
+pub const INTERRUPTS: u32 = 0xFFFFFFFF
+pub const PASSING: u32 = 0xFFFFFFFE
+
+/// The PID to sort by: these two come first.
+fn pid_order(pid: u32) -> i64 { if pid == INTERRUPTS { -2 } else if pid == PASSING { -1 } else { pid.to_i64() } }
+
+/// Whether it is a process like others, and neither one of these rows, nor the time the processor was idle, nor `System`.
+pub fn Process.is_real(p: Process) -> bool { p.pid > 4 && p.pid < PASSING }
+
+/// The search box accepts any part of an id, even that of the processes that have just ended.
+fn matches_pid(pid: u32, query: str) -> bool { pid != 0 && pid != INTERRUPTS && "$pid".contains(query) }
+
+/// Cycles spent idle or on interrupts since Windows started.
+fn processor_cycles(idle: bool) -> Option<u64> needs { Kernel } {
+    let sum: u64 = 0
+    for group in 0..Kernel.processor_groups() {
+        let cycles: [u64; 64] = [0; 64]
+        let bytes: u32 = 512
+        let ok = if idle { Kernel.idle_cycles(group, mut bytes, mut cycles) } else { Kernel.interrupt_cycles(group, mut cycles, mut bytes) }
+        if ok == 0 { return .None }
+        for c in cycles { sum += c }
+    }
+    .Some(sum)
+}
+
+/// Reads the processes, keeping the query buffer and taking names from the same instances in the last sample.
+fn snapshot(mut buf: Vec<u64>, mut previous: Vec<Process>, index: std.Map<u64, u64>) -> Vec<Process> needs { Kernel } {
+    let needed: u32 = 0
+    while true {
+        let bytes = buf.len() * 8
+        if Kernel.query(5, mut buf, bytes.to_u32(), mut needed) == 0 { break }
+        if needed.to_u64() <= bytes { buf.clear(); return [] }
+        buf = Vec.filled(needed.to_u64() / 8 + 4096, 0u64)
+    }
+    // Each SYSTEM_PROCESS_INFORMATION is followed by ten words per thread and its extension.
+    let base = Kernel.address(buf, 0, 0)
+    // Count the records once and leave room for interrupts and processes that ended.
+    let end = 0u64
+    let count = 1u64
+    while low(buf[end]) != 0 { end += low(buf[end]).to_u64() / 8; count += 1 }
+    let out = Vec.with_capacity<Process>(count + 2)
+    let at: u64 = 0
+    while true {
+        let next = low(buf[at]).to_u64()
+        let threads = high(buf[at])
+        let more = at + 32 + threads.to_u64() * 10
+        let pid = buf[at + 10].to_u32()
+        let started = buf[at + 4]
+        let name = if index.lookup(pid.to_u64()) is .Some(i) && previous[i].started == started {
+            std.mem.take(mut previous[i].name)
+        } else { text(buf, buf[at + 8], base, (buf[at + 7] & 0xFFFF) / 2) }
+        out.push(Process {
+            pid, started, name
+            parent: buf[at + 11].to_u32()
+            session: high(buf[at + 12])
+            job: low(buf[more + 44])
+            packaged: buf[more + 6] & 1 != 0
+            memory: buf[at + 1]
+            threads
+            handles: low(buf[at + 12])
+            suspended: suspended(buf, at + 32, threads.to_u64())
+            priority: low(buf[at + 9])
+            used: Counters {
+                cpu: buf[at + 3]
+                disk: buf[more] + buf[more + 1]
+                net: buf[more + 19] + buf[more + 20]
+            }
+            numbers: Numbers {
+                time: buf[at + 5] + buf[at + 6]
+                present: buf[at + 18]
+                peak: buf[at + 17]
+                faults: low(buf[at + 16]).to_u64()
+                committed: buf[at + 23]
+                paged: buf[at + 20]
+                nonpaged: buf[at + 22]
+                io: [buf[at + 26], buf[at + 27], buf[at + 28], buf[at + 29], buf[at + 30], buf[at + 31]]
+            }
+        })
+        if next == 0 { break }
+        at += next / 8
+    }
+    out
+}
+
+/// Whether all `n` threads at `first` wait because they were suspended.
+priv fn suspended(buf: [u64], first: u64, n: u64) -> bool {
+    for i in 0..n {
+        let t = first + i * 10
+        if high(buf[t + 8]) != 5 || low(buf[t + 9]) != 5 { return false }
+    }
+    n > 0
+}
+
+fn low(word: u64) -> u32 { (word & 0xFFFFFFFF).to_u32() }
+fn high(word: u64) -> u32 { (word >> 32).to_u32() }
+
+/// The `n` UTF-16 units that `pointer` finds in `buf`, which starts at `base`; fewer up to a NUL.
+fn text(buf: [u64], pointer: u64, base: u64, n: u64) -> str {
+    let units = Vec.with_capacity<u16>(n)
+    let i = if n == 0 { 0 } else { (pointer - base) / 2 }
+    for _ in 0..n {
+        let u = (buf[i / 4] >> (i % 4 * 16) & 0xFFFF).to_u16()
+        if u == 0 { break }
+        units.push(u)
+        i += 1
+    }
+    win.narrow(units)
+}
+
+/// The program file of a process, as an NT path, or `""` when it has none.
+pub fn image_path(pid: u32) -> str needs { Kernel } {
+    let buf: Vec<u64> = Vec.filled(256, 0u64)
+    let q = ImageQuery { pid: pid.to_u64(), len: 0, cap: 2046, pad: 0, path: Kernel.address(buf, 0, 0) }
+    if Kernel.query_image(88, mut q, 24, 0) != 0 { return "" }
+    text(buf, q.path, q.path, q.len.to_u64() / 2)
+}
+
+/// A minimized app can lose its CoreWindow child. The frame keeps the app id.
+priv fn Monitor.frame_owner(m: Monitor, hwnd: u64, host: Process) -> u32 needs { win.Sys, win.Ordinals } {
+    let child = win.Sys.next_window(hwnd, 0, win.wide("Windows.UI.Core.CoreWindow"), 0)
+    if child != 0 {
+        let pid = 0u32
+        let _ = win.Sys.window_pid(child, mut pid)
+        if m.at(pid).is_some() && pid != 0 { return pid }
+    }
+    let app = win.window_app(hwnd)
+    if app != "" {
+        for p in m.processes {
+            if p.session == host.session && p.packaged && p.name != "RuntimeBroker.exe" && m.images[p.image].app == app { return p.pid }
+        }
+    }
+    host.pid
+}
+
+/// A window that counts towards an app, even without a title.
+pub struct Window { hwnd: u64, pid: u32, title: str, hung: bool }
+
+/// The two words before the handles are the next slot and the buffer length.
+priv fn add_handle(handles: u64, h: u64) -> bool needs { std.Unsafe } {
+    let out = std.ffi.MutPtr.from_raw<u64>(handles)
+    let n = out.read()
+    out.write(n + 1)
+    if n >= out.read_at(1) { return false }
+    out.write_at(n, h)
+    true
+}
+
+/// The original counts apps on other desktops in the same window station, too.
+@c_fn("taskmgr_desktop")
+pub fn visit_desktop(name: u64, handles: u64) -> i32 {
+    provide { std.Unsafe } { provide { Kernel, win.Sys } {
+        let desktop = win.text_at(name).lower()
+        if desktop == "winlogon" || desktop == "disconnect" || desktop == "screen-saver" { return 1 }
+        // DESKTOP_ENUMERATE | DESKTOP_READOBJECTS.
+        let desk = Kernel.open_desktop(name, 0, 0, 0x41)
+        if desk != 0 && !add_handle(handles, desk) { let _ = Kernel.close_desktop(desk) }
+        1
+    } }
+}
+
+/// WS_EX_APPWINDOW also counts tool windows and windows with a visible owner.
+priv fn app_window(hwnd: u64) -> bool needs { win.Sys } {
+    if win.Sys.is_visible(hwnd) == 0 { return false }
+    let style = win.Sys.style(hwnd, -20)
+    if style & 0x40000 == 0 {
+        // WS_EX_NOACTIVATE or WS_EX_TOOLWINDOW.
+        if style & 0x8000080 != 0 { return false }
+        let owner = win.Sys.related(hwnd, 4)
+        if owner != 0 && win.Sys.is_visible(owner) != 0 { return false }
+    }
+    true
+}
+
+/// Collect the visible windows before looking up their processes.
+@c_fn("taskmgr_window")
+pub fn visit_window(hwnd: u64, handles: u64) -> i32 {
+    provide { std.Unsafe } { provide { win.Sys } {
+        if app_window(hwnd) { let _ = add_handle(handles, hwnd) }
+        1
+    } }
+}
+
+/// With no desktop given, enumerate the desktops themselves.
+priv fn handles_on(desk: Option<u64>) -> Vec<u64> needs { Kernel } {
+    let handles = Vec.filled(if desk.is_some() { 64u64 } else { 8u64 }, 0u64)
+    loop {
+        handles[0] = 2
+        handles[1] = handles.len()
+        if desk is .Some(d) { let _ = Kernel.desktop_windows(d, Kernel.window_proc(), mut handles) }
+        else { let _ = Kernel.desktops(Kernel.window_station(), Kernel.desktop_proc(), mut handles) }
+        if handles[0] <= handles.len() { return handles[2..handles[0]].to_vec() }
+        if desk.is_none() { for i in 2u64..handles.len() { let _ = Kernel.close_desktop(handles[i]) } }
+        handles = Vec.filled(handles[0] * 2, 0u64)
+    }
+}
+
+fn Monitor.windows(m: Monitor) -> Vec<Window> needs { Kernel, win.Sys, win.Ordinals } {
+    let out: Vec<Window> = []
+    let title = [0u16; 256]
+    let own = win.Sys.pid()
+    let desks = handles_on(.None)
+    if desks.is_empty() { desks.push(0) }
+    for desk in desks {
+        // A window on another desktop is only accessible while its desktop is open.
+        for h in handles_on(.Some(desk)) {
+            let pid = 0u32
+            if win.Sys.window_pid(h, mut pid) == 0 { continue }
+            // Windows counts app-cloaked windows, but not the shell's hidden frames.
+            // Our own cloaked window waits for this sample. GetWindowText would send
+            // it WM_GETTEXT synchronously and both threads would wait forever.
+            let hidden = win.NO_RECT
+            if win.Sys.dwm_rect(h, 14, mut hidden, 4) != 0 || hidden.left & 2 != 0 || pid == own && hidden.left != 0 { continue }
+            if m.at(pid) is .Some(i) && m.processes[i].name == "ApplicationFrameHost.exe" { pid = m.frame_owner(h, m.processes[i]) }
+            let caption = if win.Sys.window_text(h, mut title, 256) > 0 { win.narrow(title) } else { "" }
+            out.push(Window { hwnd: h, pid, title: caption, hung: win.Sys.is_hung(h) != 0 })
+        }
+        if desk != 0 { let _ = Kernel.close_desktop(desk) }
+    }
+    out
+}

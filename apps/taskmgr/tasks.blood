@@ -1,0 +1,538 @@
+/// The running processes with what each of them uses, sampled once per tick.
+namespace taskmgr
+
+/// Per second, except memory.
+@derive(Copy)
+pub struct Usage {
+    /// Percent of all processors.
+    cpu: f64 = 0.0
+    /// Bytes.
+    memory: u64 = 0
+    /// Bytes.
+    disk: f64 = 0.0
+    /// Bits.
+    net: f64 = 0.0
+    /// Percent of the busiest engine of each kind, measured by [[Monitor.measure_gpus]].
+    gpu: f64 = 0.0
+    npu: f64 = 0.0
+}
+
+pub fn Usage.activity(u: Usage, npu: bool) -> f64 { if npu { u.npu } else { u.gpu } }
+
+/// What the original judges the power consumption by.
+pub fn Usage.power(u: Usage) -> f64 { u.cpu + u.gpu }
+
+pub fn Usage.add(mut u: Usage, other: Usage) {
+    u.cpu += other.cpu
+    u.memory += other.memory
+    u.disk += other.disk
+    u.net += other.net
+    u.gpu += other.gpu
+    u.npu += other.npu
+}
+
+/// A program file, as its processes are shown.
+pub struct Image {
+    /// Empty for processes without a file, such as `System`.
+    path: str
+    /// The app user model id. A host such as dllhost can serve different packages.
+    app: str = ""
+    title: str
+    /// What follows the title: that it is a 32-bit process, or nothing.
+    suffix: str = ""
+    /// Sorts by title.
+    order: str
+    /// What the file calls itself, which differs from the title for apps and the Explorer.
+    description: str
+    /// Only of apps, as in the original.
+    publisher: str = ""
+    /// A desktop program, or one outside its package, shows its own icon when listed separately.
+    desktop: bool = false
+    icon: u32 = 0
+    /// The file's own icon, which differs for apps.
+    file_icon: u32 = 0
+}
+
+/// Reading a program file for the first time takes long, up to seconds when its disk sleeps. So the
+/// list starts with plain names, and another thread looks up the titles, then the icons.
+pub struct Lookup {
+    /// Its place in `Monitor.images`.
+    image: u64
+    path: str
+    app: str
+    suffix: str
+    /// Whether it is about the icon.
+    icon: bool
+}
+
+pub struct Found {
+    image: u64
+    /// Empty when unknown.
+    title: str = ""
+    order: str = ""
+    description: str = ""
+    publisher: str = ""
+    desktop: bool = false
+    icon: Option<win.Image> = .None
+    file_icon: Option<win.Image> = .None
+}
+
+/// An icon the window has not received yet.
+pub struct NewIcon { id: u32, icon: win.Image }
+
+pub struct Monitor {
+    processes: Vec<Process>
+    images: Vec<Image>
+    windows: Vec<Window>
+    services: Vec<Service>
+    /// Of all processes together, but `memory` is all physical memory in use.
+    total: Usage
+    cpu: Cpu
+    memory: Memory
+    disks: Vec<Disk>
+    adapters: Vec<Adapter>
+    gpus: Vec<Gpu>
+    /// Working time of every engine, and where that is by process id and adapter.
+    priv worked: Vec<Vec<u64>>
+    priv worked_at: std.Map<u64, u64>
+    /// Seconds since Windows started.
+    uptime: u64 = 0
+    /// Last sample for which we read the numbers shown only on the Performance page.
+    priv described: u64 = 0
+    /// Percent of the time the busiest disk works.
+    disk_active: f64 = 0.0
+    /// Percent of the fastest network connection's speed in use.
+    net_active: f64 = 0.0
+    /// Images nobody has looked up yet, and how many answers are missing.
+    priv unknown: Vec<u64> = []
+    priv waiting: u64 = 0
+    new_icons: Vec<NewIcon>
+    priv by_pid: std.Map<u64, u64>
+    priv image_at: win.Names
+    /// Groups by app id. A family maps to its first group, or `0` once known to be a suite.
+    priv app_at: win.Names
+    /// Icons by their pixels, since many programs share the default one.
+    priv icon_at: std.Map<u64, u64>
+    /// The pictures of users, by name.
+    faces: win.Names
+    /// Windows with their titles when they had which icon.
+    priv window_icons: Vec<(u64, str, u32)> = []
+    /// The tasks of browser processes.
+    roles: Vec<Role> = []
+    role_query: u64 = 0
+    priv guards: Vec<Guard>
+    priv drives: win.Drives
+    /// [[INTERRUPTS]] and [[PASSING]] with their names, if this Windows has them.
+    priv extra: Vec<(u32, str)>
+    /// What follows the title of a 32-bit process.
+    priv narrow: str
+    /// Sorts by [[KERNEL_FILE]].
+    kernel_order: str
+    priv buf: Vec<u64>
+    /// Times of the last samples of hardware and processes, in 100 ns units.
+    priv sampled: u64 = 0
+    priv captured: u64 = 0
+    /// Cycles of the idle process at the last hardware sample.
+    priv idle: u64 = 0
+    priv shown: u64 = 0
+}
+
+/// Thread ids in the last process snapshot. Each thread occupies ten words after the header.
+fn Monitor.thread_ids(m: Monitor, pid: u32) -> Vec<u32> {
+    let at: u64 = 0
+    while at + 32 <= m.buf.len() {
+        let next = low(m.buf[at]).to_u64()
+        if low(m.buf[at + 10]) == pid {
+            return [low(m.buf[at + 32 + i * 10 + 6]) for i in 0..high(m.buf[at]).to_u64()]
+        }
+        if next == 0 { break }
+        at += next / 8
+    }
+    []
+}
+
+/// What the original calls the process `System` on the Processes page.
+pub const KERNEL_FILE: str = "ntoskrnl.exe"
+
+pub fn Monitor.new(texts: win.Resources, move guards: Vec<Guard>, start: Page) -> Monitor needs { Kernel, Rare, win.Sys, win.Ordinals } {
+    let extra = [(pid, texts.text(name)) for (pid, name) in [(INTERRUPTS, 32350u32), (PASSING, 48432u32)] if texts.text(name) != ""]
+    let m = Monitor {
+        processes: []
+        images: []
+        windows: []
+        services: []
+        total: Usage {}
+        cpu: Cpu {}
+        memory: Memory {}
+        disks: disks()
+        adapters: adapters()
+        gpus: gpus(texts)
+        new_icons: []
+        by_pid: std.Map.new<u64, u64>()
+        worked: []
+        worked_at: std.Map.new<u64, u64>()
+        image_at: win.Names.new()
+        app_at: win.Names.new()
+        icon_at: std.Map.new<u64, u64>()
+        faces: win.Names.new()
+        guards
+        drives: win.Drives.load()
+        extra
+        narrow: " (${texts.text(32274)})"
+        kernel_order: win.sort_key(KERNEL_FILE, true)
+        buf: []
+    }
+    // The idle process has no name.
+    m.known("")
+    for x in m.extra.clone() { m.known(x.1) }
+    let own = win.program()
+    if own != "" { m.known(texts.text(32420), own) }
+    m.sample(start.shows_processes() || start == .Performance)
+    read_services(mut m.services, texts, start)
+    m
+}
+
+/// The entries whose captions and icons come from Task Manager itself.
+priv fn Monitor.known(mut m: Monitor, name: str, path: str = "") needs { win.Sys } {
+    let icon = if path == "" { PLAIN_ICON } else { APP_ICON }
+    m.image_at.insert(if path == "" { name.clone() } else { path.clone() }, m.images.len())
+    m.images.push(Image { path: path.clone(), title: name.clone(), order: win.sort_key(name, true), description: if path == "" { "" } else { name.clone() }, icon, file_icon: icon })
+}
+
+priv fn sample_time() -> u64 needs { Kernel } {
+    let now: u64 = 0
+    Kernel.clock(mut now)
+    now
+}
+
+/// The index of a process in the current snapshot.
+pub fn Monitor.at(m: Monitor, pid: u32) -> Option<u64> { m.by_pid.lookup(pid.to_u64()) }
+
+fn Monitor.behind(m: Monitor) -> bool { m.captured < m.sampled }
+
+/// Brings a list back up to date without adding another point to the charts.
+fn Monitor.resume(mut m: Monitor, graphics: bool) needs { Kernel, win.Sys, win.Ordinals } { let _ = m.capture(sample_time(), graphics) }
+
+/// Carries forward what stays the same and returns the counters at the start of this interval.
+priv fn Monitor.identify(mut m: Monitor, mut p: Process, first: bool) -> Counters needs { Kernel, win.Sys } {
+    if m.at(p.pid) is .Some(i) && m.processes[i].started == p.started {
+        let old = m.processes[i]
+        p.image = old.image
+        p.app = old.app
+        p.guarded = old.guarded
+        p.numbers.grown = p.numbers.present.to_i64() - old.numbers.present.to_i64()
+        p.numbers.new_faults = p.numbers.faults.saturating_sub(old.numbers.faults)
+        return old.used
+    }
+    p.image = m.image_of(p)
+    if p.job != 0 { p.app = m.group_for(p.pid, m.images[p.image].app.clone()) }
+    p.guarded = m.is_guarded(p)
+    // A new process has used all its counters since the previous sample.
+    if first { p.used } else { Counters {} }
+}
+
+/// Lists the processes running now and what they used since the last call.
+priv fn Monitor.capture(mut m: Monitor, now: u64, graphics: bool) -> bool needs { Kernel, win.Sys, win.Ordinals } {
+    let processes = snapshot(mut m.buf, mut m.processes, m.by_pid)
+    if processes.is_empty() { return false }
+    let seconds = (now - m.captured).to_f64() / 10000000.0
+    m.captured = now
+    m.memory.processes = processes.len()
+    m.memory.threads = 0
+    m.memory.handles = 0
+    for p in processes {
+        m.memory.threads += p.threads
+        m.memory.handles += p.handles
+    }
+    m.memory.compressed = 0
+    // The original counts it as memory only.
+    for i in 0..processes.len() { if processes[i].name == "Memory Compression" {
+        m.memory.compressed = processes[i].memory
+        let _ = processes.remove(i) ?? { break }
+        break
+    } }
+    for (pid, name) in m.extra {
+        let cpu = if pid == INTERRUPTS { processor_cycles(false) ?? 0 } else { 0u64 }
+        processes.push(Process { pid, parent: 0, session: 0, started: 0, name: name.clone(), job: 0, memory: 0, threads: 0, handles: 0, suspended: false, priority: 0, used: Counters { cpu } })
+    }
+    let first = m.processes.is_empty()
+    let total = Usage {}
+    let idle: f64 = 0.0
+    for i in 0..processes.len() {
+        let used = processes[i].used
+        let before = m.identify(mut processes[i], first)
+        let usage = Usage {
+            cpu: 100.0 * used.cpu.saturating_sub(before.cpu).to_f64() / seconds / m.cpu.cycles
+            // What suspended apps have, Windows can take away.
+            memory: if processes[i].suspended && processes[i].pid != 0 { 0 } else { processes[i].memory }
+            disk: (used.disk - before.disk).to_f64() / seconds
+            net: (used.net - before.net).to_f64() * 8.0 / seconds
+        }
+        processes[i].usage = usage
+        processes[i].efficient = processes[i].priority == 4 && is_throttled(processes[i].pid)
+        if processes[i].pid == 0 { idle = usage.cpu } else { total.add(usage) }
+    }
+    if graphics && m.gpus.len() > 0 { m.measure_gpus(mut processes, seconds) } else if m.worked.len() > 0 {
+        m.worked = []
+        m.worked_at.clear()
+    }
+    m.by_pid.clear()
+    for i in 0..processes.len() { m.by_pid.insert(processes[i].pid.to_u64(), i) }
+    // Below 0.1 % it is only the inaccuracy of the sum.
+    let passing = 100.0 - idle - total.cpu
+    if !first && passing >= 0.1 && m.at(PASSING) is .Some(i) {
+        processes[i].usage.cpu = passing
+        total.cpu += passing
+    }
+    // Counters read one after another can add up to more than there is, above all in a short time.
+    if passing < 0.0 {
+        let part = 100.0 / (100.0 - passing)
+        for i in 0..processes.len() { processes[i].usage.cpu *= part }
+        total.cpu *= part
+    }
+    m.processes = processes
+    m.roles.clear()
+    m.total = total
+    m.windows = m.windows()
+    true
+}
+
+/// The tray and the charts keep running even when no list needs the processes.
+fn Monitor.sample(mut m: Monitor, tasks: bool = true, graphics: bool = false) needs { Kernel, win.Sys, win.Ordinals } {
+    let now = sample_time()
+    let seconds = (now - m.sampled).to_f64() / 10000000.0
+    let first = m.sampled == 0
+    let together = m.captured == m.sampled
+    m.sampled = now
+    m.cpu.sample()
+    let fresh = tasks && m.capture(now, graphics)
+    let idle = if fresh { Option<u64>.Some(m.processes[0].used.cpu) } else { processor_cycles(true) }
+    // Restoring a window can put a process snapshot between chart samples.
+    let busy = if idle is .Some(n) {
+        let rest = n.saturating_sub(m.idle)
+        m.idle = n
+        if first || fresh && together { m.total.cpu } else { std.num.max(100.0 - 100.0 * rest.to_f64() / seconds / m.cpu.cycles, 0.0) }
+    } else { m.cpu.active.last() }
+    m.uptime = Kernel.uptime() / 1000
+    // The original rounds it up.
+    m.cpu.active.push(std.num.min(busy.ceil(), 100.0))
+    m.memory.sample()
+    m.disk_active = 0.0
+    for i in 0..m.disks.len() {
+        m.disks[i].sample()
+        m.disk_active = std.num.max(m.disk_active, m.disks[i].active.last())
+    }
+    m.net_active = 0.0
+    for i in 0..m.adapters.len() {
+        m.adapters[i].sample(seconds)
+        m.net_active = std.num.max(m.net_active, m.adapters[i].active())
+    }
+    for i in 0..m.gpus.len() { m.gpus[i].sample(seconds) }
+}
+
+/// Measures what every process does with the graphics.
+priv fn Monitor.measure_gpus(mut m: Monitor, mut processes: Vec<Process>, seconds: f64) needs { Kernel, win.Sys } {
+    let worked: Vec<Vec<u64>> = []
+    let worked_at = std.Map.new<u64, u64>()
+    for i in 0..processes.len() {
+        if !processes[i].is_real() { continue }
+        let pid = processes[i].pid
+        let h = win.Sys.open_process(0x400, 0, pid)
+        if h == 0 { h = win.Sys.open_process(0x1000, 0, pid) }
+        if h == 0 { continue }
+        defer { let _ = win.Sys.close_handle(h) }
+        for g in 0..m.gpus.len() {
+            let now: Vec<u64> = []
+            let used = m.gpus[g].use_of(h, mut now) ?? { continue }
+            let npu = m.gpus[g].npu
+            let k: u64 = if npu { 1 } else { 0 }
+            for j in 0..2u64 { processes[i].gpu_memory[k][j] += used[j] }
+            let key = pid.to_u64() << 32 | g
+            if m.worked_at.lookup(key) is .Some(w) {
+                let before = m.worked[w]
+                for e in 0..now.len() {
+                    let active = std.num.min(now[e].saturating_sub(before[e]).to_f64() / seconds / 100000.0, 100.0)
+                    if active <= processes[i].usage.activity(npu) { continue }
+                    if npu { processes[i].usage.npu = active } else { processes[i].usage.gpu = active }
+                    processes[i].engine[k] = .Some((g, e))
+                }
+            }
+            worked_at.insert(key, worked.len())
+            worked.push(now)
+        }
+    }
+    m.worked = worked
+    m.worked_at = worked_at
+}
+
+/// Reads what the Performance page alone tells.
+pub fn Monitor.describe(mut m: Monitor) needs { Kernel, win.Sys } {
+    if m.described == m.sampled { return }
+    if m.described == 0 {
+        m.cpu.describe()
+        m.memory.describe()
+        describe(mut m.disks)
+        describe_gpus(mut m.gpus)
+        address(mut m.adapters)
+    }
+    m.described = m.sampled
+    m.cpu.measure()
+    m.memory.measure()
+    for i in 0..m.gpus.len() { m.gpus[i].measure() }
+}
+
+pub fn is_throttled(pid: u32) -> bool needs { Kernel, win.Sys } {
+    let h = win.Sys.open_process(0x1000, 0, pid)
+    if h == 0 { return false }
+    defer { let _ = win.Sys.close_handle(h) }
+    throttled(h)
+}
+
+fn throttled(h: u64) -> bool needs { Kernel } {
+    let state: [u32; 3] = [1, 0, 0]
+    Kernel.process_info(h, 4, mut state, 12) != 0 && state[2] & 1 != 0
+}
+
+priv fn Monitor.image_of(mut m: Monitor, p: Process) -> u64 needs { Kernel, win.Sys } {
+    let nt = image_path(p.pid)
+    let kernel = p.name == "System" || p.name == "Registry" || p.name == "Secure System"
+    let app = if p.packaged { win.process_app(p.pid) } else { "" }
+    let path = if nt.starts_with("\\Device\\") { m.drives.path(nt) } else if kernel { "${win.windows()}\\system32\\$KERNEL_FILE" } else { "" }
+    let narrow = false
+    let h = win.Sys.open_process(0x1000, 0, p.pid)
+    if h != 0 {
+        defer { let _ = win.Sys.close_handle(h) }
+        let process: u16 = 0
+        let native: u16 = 0
+        narrow = Kernel.machine(h, mut process, mut native) != 0 && process == 0x14C
+        // A restricted user can query a process even when QueryDosDevice fails.
+        if path.starts_with("\\Device\\") {
+            let file = [0u16; 1024]
+            let size = 1024u32
+            if Kernel.image_name(h, 0, mut file, mut size) != 0 { path = win.narrow(file) }
+        }
+    }
+    m.image(p.name, path, app, if narrow { m.narrow.clone() } else { "" })
+}
+
+/// The number of the packaged app a process belongs to. As in the original, a package is one app unless the start menu shows several.
+priv fn Monitor.group_for(mut m: Monitor, pid: u32, name: str) -> u64 needs { Kernel, win.Sys } {
+    if name == "" { return 0 }
+    if m.app_at.get(name) is .Some(number) { return number }
+    let key = split(name, "!").0
+    let number = m.app_at.len() + 1
+    // Only a second app id in the same family needs the manifest.
+    if m.app_at.get(key) is .Some(first) {
+        if first != 0 {
+            let full = package_name(pid)
+            let package = if family(full) == key { Package.installed(full) } else { Option<Package>.None }
+            if package.is_none() { package = Package.of(key) }
+            if package is .Some(p) && p.is_suite() { m.app_at.insert(key, 0) } else { number = first }
+        }
+    } else { m.app_at.insert(key, number) }
+    m.app_at.insert(name.clone(), number)
+    number
+}
+
+/// The place in `Monitor.images` of the program at `path`, which starts as `name`.
+pub fn Monitor.image(mut m: Monitor, name: str, path: str, app: str = "", suffix: str = "") -> u64 needs { win.Sys } {
+    let key = if app != "" { "$app|$path" } else if path == "" { name.clone() } else { path.clone() }
+    key.push(suffix)
+    if m.image_at.get(key) is .Some(i) { return i }
+    m.images.push(Image { order: win.sort_key(name, true), title: name.clone(), description: name.clone(), path: path.clone(), app: app.clone(), suffix: suffix.clone() })
+    m.image_at.insert(key, m.images.len() - 1)
+    m.unknown.push(m.images.len() - 1)
+    m.images.len() - 1
+}
+
+/// Asks for what is new since the last call, titles first.
+pub fn Monitor.ask(mut m: Monitor, lookups: win.Worker<Errand, Report>) {
+    for icon in [false, true] { for i in m.unknown { let _ = lookups.ask(.Look(Lookup { image: i, path: m.images[i].path.clone(), app: m.images[i].app.clone(), suffix: m.images[i].suffix.clone(), icon })) } }
+    m.waiting += 2 * m.unknown.len()
+    m.unknown.clear()
+}
+
+/// Whether that is Windows' Explorer, which the taskbar belongs to.
+fn is_shell(path: str) -> bool { path.lower().ends_with("\\windows\\explorer.exe") }
+
+pub fn look_up(what: Lookup) -> Found needs { win.Sys, win.Ordinals } {
+    let (family, id) = split(what.app, "!")
+    let package = Package.of(family)
+    if what.icon {
+        let path = if what.path == "" { "C:\\Windows\\System32\\ntoskrnl.exe" } else { what.path.clone() }
+        let logo = if package is .Some(p) { p.logo(path, id) } else { "" }
+        let desktop = if package is .Some(p) { p.is_desktop(path, id) || !path.lower().starts_with("${p.root}\\".lower()) } else { false }
+        return Found { image: what.image, desktop, icon: if logo == "" { .None } else { win.picture(logo) }, file_icon: win.file_icon(path) }
+    }
+    let title = if is_shell(what.path) { win.app_name("Microsoft.Windows.Explorer") } else if package is .Some(p) { p.title(what.path, id) } else { win.program_name(what.path) }
+    let publisher = if package is .Some(p) && title != "" { p.publisher() } else { "" }
+    let description: str = win.description(what.path).trim().clone()
+    if title == "" { title = if description == "" { stem(what.path) } else { description.clone() } }
+    if description == "" || what.path.lower().contains("\\windows\\systemapps\\") { description = stem(what.path) }
+    title.push(what.suffix)
+    Found { image: what.image, order: win.sort_key(title, true), title, description, publisher }
+}
+
+/// An icon in a `List` the way the original draws it, which multiplies its colours by their opacity once too often.
+fn dimmed(move icon: Option<win.Image>) -> Option<win.Image> {
+    let i = move icon ?? { return .None }
+    for at in 0..i.pixels.len() { i.pixels[at] = win.faded(i.pixels[at], i.pixels[at] >> 24) | i.pixels[at] & 0xFF000000 }
+    .Some(i)
+}
+
+/// Notes what [[look_up]] has found. Whether it is time to show it: ten times a second, and at the end.
+pub fn Monitor.take(mut m: Monitor, move found: Found) -> bool needs { Kernel } {
+    let i = found.image
+    m.waiting -= 1
+    if found.title != "" {
+        m.images[i].title = found.title.clone()
+        m.images[i].order = found.order.clone()
+    }
+    if found.description != "" { m.images[i].description = found.description.clone() }
+    if found.publisher != "" { m.images[i].publisher = found.publisher.clone() }
+    if found.file_icon.is_some() {
+        m.images[i].desktop = found.desktop
+        m.images[i].icon = m.icon_id(if found.icon.is_some() { found.icon.clone() } else { found.file_icon.clone() })
+        m.images[i].file_icon = m.icon_id(dimmed(found.file_icon))
+    }
+    let now = Kernel.uptime()
+    if m.waiting > 0 && now < m.shown + 100 { return false }
+    m.shown = now
+    true
+}
+
+/// Reads the icons of the windows of these processes, again once a window has another title.
+pub fn Monitor.learn_window_icons(mut m: Monitor, pids: Vec<u32>) needs { win.Sys } {
+    if pids.is_empty() { return }
+    for i in 0..m.windows.len() {
+        let w = m.windows[i]
+        if !pids.contains(w.pid) { continue }
+        let old = m.window_icons.find_index({ x => x.0 == w.hwnd })
+        if old is .Some(k) && m.window_icons[k].1 == w.title { continue }
+        let (hwnd, title) = (w.hwnd, w.title.clone())
+        let now = (hwnd, move title, m.icon_id(win.window_icon(hwnd)))
+        if old is .Some(k) { m.window_icons[k] = move now } else { m.window_icons.push(move now) }
+    }
+}
+
+/// The icon a window had last, or `0`.
+pub fn Monitor.window_icon(m: Monitor, hwnd: u64) -> u32 {
+    for w in m.window_icons { if w.0 == hwnd { return w.2 } }
+    0
+}
+
+/// The image id of an icon, `0` for none.
+pub fn Monitor.icon_id(mut m: Monitor, move found: Option<win.Image>) -> u32 {
+    if move found is .Some(icon) {
+        let hash: u64 = 14695981039346656037
+        for x in icon.pixels { hash = (hash ^ x.to_u64()).wrapping_mul(1099511628211) }
+        if m.icon_at.lookup(hash) is .Some(id) { return id.to_u32() }
+        let id = m.icon_at.len().to_u32() + OWN_ICONS
+        m.icon_at.insert(hash, id.to_u64())
+        m.new_icons.push(NewIcon { id, icon })
+        id
+    } else { 0 }
+}
+
+/// The ids below are those of the app's own icons.
+const OWN_ICONS: u32 = 100

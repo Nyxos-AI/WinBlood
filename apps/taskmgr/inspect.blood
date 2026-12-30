@@ -1,0 +1,110 @@
+/// Processor affinity, column selection and process virtualization.
+namespace taskmgr
+
+pub const AFFINITY: u32 = 30410
+pub const VIRTUALIZE: u32 = 30454
+
+/// What a dialog lets the user pick from a list, one bit each: the logical processors that may run a process, or columns.
+pub struct Picks {
+    all: u64 = 0
+    chosen: u64 = 0
+    /// The label of the box that picks all, which only the processors have.
+    every: str = ""
+    scroll: fluent.Scroll = fluent.Scroll {}
+}
+
+pub const PICK_ROW: f32 = 44.0
+
+/// The height of all rows, and of those in view.
+fn Picks.rows(p: Picks) -> f32 { (p.all.popcount() + if p.every == "" { 0 } else { 1 }).to_f32() * PICK_ROW }
+pub fn Picks.view(p: Picks) -> f32 { std.num.min(p.rows(), 264.0) }
+
+/// Asks which logical processors may run a process, and with the answer sets them.
+pub fn State.set_affinity(mut s: State, target: u64) needs { Kernel, win.Sys } {
+    let process = s.monitor.processes[target]
+    let h = process.open(0x200)
+    if h == 0 { return s.refuse() }
+    defer { let _ = win.Sys.close_handle(h) }
+    if s.approved.is_some() {
+        if Kernel.set_affinity(h, s.picks.chosen) == 0 { s.refuse(AFFINITY) }
+        return
+    }
+    let chosen: u64 = 0
+    let all: u64 = 0
+    if Kernel.affinity(h, mut chosen, mut all) == 0 || all == 0 {
+        s.refuse(AFFINITY)
+        return
+    }
+    s.picks = Picks { all, chosen, every: label("DialogPage_ProcAffinityAllProcessorsCheckboxText") }
+    let about = "DialogPage_ProcAffinityDialog"
+    let _ = s.asked(AFFINITY, label("${about}Title/Text"), label("${about}Text").replace("%1!s!", process.name), label("$about/PrimaryButtonText"), .Picks)
+}
+
+/// Asks which columns the Details page should show, and with the answer shows them.
+pub fn State.choose_columns(mut s: State) needs { win.Sys } {
+    let page = Page.Details.index()
+    if s.approved.is_some() {
+        for i in 0..s.tables[page].fields.len() { if s.picks.all >> i & 1 != 0 { s.tables[page].fields[i].shown = s.picks.chosen >> i & 1 != 0 } }
+        s.tables[page].arrange()
+        s.fit_page()
+        return
+    }
+    s.picks = Picks {}
+    // The names always stay.
+    for i in 1..s.tables[page].fields.len() {
+        if s.tables[page].fields[i].is_known() { s.picks.all |= 1 << i }
+        if s.tables[page].shows(i) { s.picks.chosen |= 1 << i }
+    }
+    let about = "DialogPage_ColumnSelectionDialog"
+    let _ = s.asked(CHOOSE_COLUMNS, label("${about}Title/Text"), label("${about}Text/Text"), label("$about/PrimaryButtonText"), .Picks)
+}
+
+/// Whether a process writes to copies of protected folders, `.None` when it cannot.
+pub fn virtualized(h: u64) -> Option<bool> needs { Kernel, win.Sys } {
+    let token = open_token(h, 8)
+    if token == 0 { return .None }
+    defer { let _ = win.Sys.close_handle(token) }
+    if token_flag(token, 23) { .Some(token_flag(token, 24)) } else { .None }
+}
+
+priv fn open_token(h: u64, access: u32) -> u64 needs { Kernel } {
+    let token: u64 = 0
+    if Kernel.open_token(h, access, mut token) == 0 { 0 } else { token }
+}
+
+priv fn token_flag(token: u64, class: u32) -> bool needs { win.Sys } {
+    let on: [u64; 1] = [0]
+    let bytes: u32 = 0
+    win.Sys.token_info(token, class, mut on, 4, mut bytes) != 0 && on[0] != 0
+}
+
+/// Whether this program has the rights of an administrator.
+pub fn is_elevated() -> bool needs { Kernel, win.Sys } {
+    let token = open_token(std.u64.MAX, 8)
+    if token == 0 { return false }
+    defer { let _ = win.Sys.close_handle(token) }
+    token_flag(token, 20)
+}
+
+/// Lets an administrator look into the processes of others, as the original does.
+pub fn reach_all() needs { Kernel, win.Sys } {
+    let token = open_token(std.u64.MAX, 0x20)
+    if token == 0 { return }
+    defer { let _ = win.Sys.close_handle(token) }
+    // SE_DEBUG_PRIVILEGE, enabled.
+    let _ = Kernel.adjust_privileges(token, 0, [1u32, 20u32, 0u32, 2u32], 0, 0, 0)
+}
+
+/// Turns the virtualization of a process on or off, after asking.
+pub fn State.virtualize(mut s: State, target: u64) needs { Kernel, win.Sys } {
+    let name = s.monitor.processes[target].name
+    let t = s.texts.source
+    if !s.asked(VIRTUALIZE, t.text(37239).replace("%s", name), t.text(37240), t.text(37241)) { return }
+    let h = s.monitor.processes[target].open(0)
+    if h == 0 { return s.refuse(VIRTUALIZE) }
+    defer { let _ = win.Sys.close_handle(h) }
+    let token = open_token(h, 0x88)
+    let on = token != 0 && token_flag(token, 24)
+    if token == 0 || Kernel.set_token(token, 24, [if on { 0u32 } else { 1u32 }], 4) == 0 { s.refuse(VIRTUALIZE) }
+    if token != 0 { let _ = win.Sys.close_handle(token) }
+}

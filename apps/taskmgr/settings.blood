@@ -1,0 +1,456 @@
+/// What the user has chosen, kept in the original's own file so that both programs agree, and the Settings page.
+namespace taskmgr
+
+/// The choices, as places in `Settings.choices`.
+pub const THEME: u64 = 0
+pub const START_PAGE: u64 = 1
+pub const RATE: u64 = 2
+/// See `State.graph` and `State.single_engine`.
+pub const CPU_CHARTS: u64 = 3
+pub const SINGLE_ENGINE: u64 = 4
+pub const SIDEBAR: u64 = 5
+pub const CURRENT_VIEW: u64 = 6
+/// The switches, as places in `Settings.switches`.
+pub const ON_TOP: u64 = 0
+pub const MINIMIZE: u64 = 1
+pub const HIDE: u64 = 2
+pub const FULL_NAMES: u64 = 3
+const FULL_HISTORY: u64 = 4
+pub const ASK_EFFICIENCY: u64 = 5
+/// What a dump of the running kernel does and contains.
+pub const STOP_DUMP: u64 = 6
+pub const HYPERVISOR: u64 = 7
+pub const WHOLE_HYPERVISOR: u64 = 8
+pub const USER_PAGES: u64 = 9
+/// Whether the Processes page puts apps before other processes, and from here on which of its columns show percent, by [[Cell.measure]] without the processor.
+pub const BY_TYPE: u64 = 10
+pub const PERCENT: u64 = 11
+/// Whether charts of the processor have lines for the kernel's part, and whether the devices have none.
+pub const KERNEL_TIMES: u64 = 14
+pub const CHARTS_HIDDEN: u64 = 15
+pub const NAV_OPEN: u64 = 16
+
+/// What the file calls them, and what holds while it says nothing.
+const CHOICES: [(str, u64); 7] = [
+    ("CustomizeMode", 0), ("DefaultStartPage", 0), ("RefreshRate", 1000)
+    ("CpuMode", 0), ("GpuMode", 0), ("SidebarWidthRp", 218), ("CurrentView", 0)
+]
+const SWITCHES: [(str, bool); 17] = [
+    ("AlwaysOnTop", false), ("MinimizeOnUse", true), ("HideWhenMin", false), ("ShowFullAccountName", false), ("AppHistoryShowAllProcesses", true), ("ShowEcoModeDialog", true)
+    ("abortIfMemoryPressure", true), ("captureHyperV", false), ("captureHyperVFull", false), ("captureUser", false)
+    ("GroupingOn", true), ("MemoryAsPercentage", false), ("DiskAsPercentage", false), ("NetworkAsPercentage", false)
+    ("DashboardKernelTimeOn", false), ("SidebarChartTurnedOff", false), ("IsNavigationMenuOpened", false)
+]
+
+/// The refresh rate that stands for none; all others are milliseconds.
+pub const PAUSED: u64 = 501
+
+@derive(Eq)
+pub struct Settings {
+    choices: [u64; 7]
+    switches: [bool; 17]
+    /// Which disk, network or graphics adapter of the chosen kind.
+    resource: str = ""
+    /// Where the window was when it last closed.
+    place: win.Rect
+}
+
+const PLACE: str = "FullPosition"
+const RESOURCE: str = "CurrentViewResource"
+const SIDES: [str; 4] = ["Left", "Top", "Right", "Bottom"]
+
+pub fn Settings.default() -> Settings {
+    let s = Settings { choices: [0; 7], switches: [false; 17], place: win.NO_RECT }
+    for i in 0..CHOICES.len { s.choices[i] = CHOICES[i].1 }
+    for i in 0..SWITCHES.len { s.switches[i] = SWITCHES[i].1 }
+    s
+}
+
+/// Reads the user's colours, but keeps to the mode chosen for this app.
+fn Settings.theme(s: Settings) -> fluent.Theme needs { win.Sys } {
+    let t = fluent.Theme.load(.Lists)
+    if s.choices[THEME] != 0 { t.dark = s.choices[THEME] == 2 }
+    t
+}
+
+priv fn Settings.is_default(s: Settings) -> bool {
+    for i in 0..VALUES.len { if s.choices[i] != CHOICES[i].1 { return false } }
+    for i in 0..SWITCH_TITLES.len { if s.switches[i] != SWITCHES[i].1 { return false } }
+    true
+}
+
+fn task_folder() -> str needs { std.sys.Env } { "${std.sys.Env.var("LOCALAPPDATA") ?? ""}\\Microsoft\\Windows\\TaskManager" }
+
+fn settings_file() -> str needs { std.sys.Env } { "${task_folder()}\\settings.json" }
+
+fn read_settings() -> str needs { win.Sys, std.sys.Env } { win.file_text(settings_file(), std.u32.MAX) ?? "" }
+
+fn Settings.load(all: str) -> Settings {
+    let s = Settings.default()
+    for (name, value) in win.json_parts(all) {
+        for i in 0..CHOICES.len { if CHOICES[i].0 == name { s.choices[i] = win.from_json<u64>(value) ?? s.choices[i] } }
+        for i in 0..SWITCHES.len { if SWITCHES[i].0 == name { s.switches[i] = win.from_json<bool>(value) ?? s.switches[i] } }
+        if name == RESOURCE { s.resource = win.from_json<str>(value) ?? "" }
+        if name == PLACE {
+            s.place = win.Rect.of([win.from_json<i32>(inside(value, side)) ?? 0 for side in SIDES])
+        }
+    }
+    s
+}
+
+/// Even the first save needs the tables: the original may not start with only the settings.
+fn State.save_settings(mut s: State) needs { win.Sys, win.Ordinals, std.sys.Env } {
+    let (kind, resource) = s.device_key(s.device)
+    s.settings.choices[CURRENT_VIEW] = kind
+    s.settings.resource = resource
+    let _ = win.write_text(settings_file(), s.settings.merge(read_settings(), s.tables))
+}
+
+/// Applies these settings, keeping the rest of the file.
+fn Settings.merge(s: Settings, old: str, tables: Vec<Table>) -> str {
+    let out: Vec<str> = ["${win.to_json(name)}:$value" for (name, value) in win.json_parts(old) if !is_ours(name)]
+    out.push("\"$LISTS_KEY\":${lists_as_json(tables)}")
+    out.push("\"$TABLES_KEY\":${tables_as_json(tables, inside(old, TABLES_KEY))}")
+    for i in 0..CHOICES.len { out.push("\"${CHOICES[i].0}\":${s.choices[i]}") }
+    for i in 0..SWITCHES.len { out.push("\"${SWITCHES[i].0}\":${s.switches[i]}") }
+    out.push("\"$RESOURCE\":${win.to_json(s.resource)}")
+    let sides = s.place.edges()
+    out.push("\"$PLACE\":{${std.text.join(["\"${SIDES[i]}\":${sides[i]}" for i in 0..4u64], ",")}}")
+    "{${std.text.join(out, ",")}}"
+}
+
+priv fn is_ours(key: str) -> bool {
+    for c in CHOICES { if c.0 == key { return true } }
+    for x in SWITCHES { if x.0 == key { return true } }
+    key == PLACE || key == RESOURCE || key == LISTS_KEY || key == TABLES_KEY
+}
+
+/// The values of the choices.
+const VALUES: [[u64; 7]; 3] = [[0, 1, 2, 0, 0, 0, 0], [0, 1, 2, 3, 4, 5, 6], [500, 1000, 4000, PAUSED, 0, 0, 0]]
+const COUNTS: [u64; 3] = [3, 7, 4]
+
+/// What the page says, read when it is first opened.
+pub struct SettingsTexts {
+    /// Darstellung, Allgemein and the like: the headings and the button below the last.
+    heads: Vec<str> = []
+    /// The title of each card and what is below it.
+    cards: Vec<str> = []
+    abouts: Vec<str> = []
+    choices: Vec<Vec<str>> = []
+    switches: Vec<str> = []
+    /// Leads to more about dumps.
+    link: str = ""
+}
+
+const HEADS: [str; 7] = ["Section_Appearance", "Section_General", "Section_Advanced", "Section_ResetSettings", "Section_ResetSettings_Button", "Section_Feedback", "Section_Feedback_Button"]
+const CARDS: [str; 6] = ["Appearance_AppThemeGroup", "General_DefaultStartPage", "General_UpdateSpeed", "General_WindowsManagement", "General_OtherOptions_V2", "Advanced_LiveKernelDummOptions"]
+const THEMES: [str; 3] = ["AppTheme_OptionSystemSetting", "AppTheme_OptionLightMode", "AppTheme_OptionDarkMode"]
+const RATES: [str; 4] = ["RealTimeUpdateSpeed_OptionHighSpeed", "RealTimeUpdateSpeed_OptionNormalSpeed", "RealTimeUpdateSpeed_OptionLowSpeed", "RealTimeUpdateSpeed_OptionPausedSpeed"]
+const SWITCH_TITLES: [str; 10] = [
+    "General_WindowsManagement_AlwaysOnTop", "General_WindowsManagement_MinimizeOnUse", "General_WindowsManagement_HideWhenMinimized"
+    "General_OtherOptions_ShowFullAccountName", "General_OtherOptions_ShowHistory_V2", "General_OtherOptions_ShowEcoModeDialog"
+    "Advanced_LiveKernelDumpOptions_AbortIfMemoryInsufficient", "Advanced_LiveKernelDumpOptions_CaptureHypervisorPages", "Advanced_LiveKernelDumpOptions_IncludeNonEssentialPages", "Advanced_LiveKernelDumpOptions_CaptureUserPages"
+]
+
+priv fn labels(names: [str], part: str) -> Vec<str> needs { win.Sys } { [label("SettingsPage_$name/$part") for name in names] }
+
+pub fn SettingsTexts.load(pages: [str]) -> SettingsTexts needs { win.Sys } {
+    SettingsTexts {
+        heads: labels(HEADS, "Description")
+        cards: labels(CARDS, "Description")
+        abouts: labels(CARDS, "AdditionalDescription")
+        choices: [labels(THEMES, "Content"), pages[0..7].to_vec(), labels(RATES, "Content")]
+        switches: labels(SWITCH_TITLES, "Description")
+        link: label("SettingsPage_Advanced_LiveKernelDummOptions/HyperLinkText")
+    }
+}
+
+const TITLE_ROW: f32 = 59.0
+const GAP: f32 = 8.0
+/// The margins left and right of the cards.
+const LEFT: f32 = 25.0
+const RIGHT: f32 = 24.0
+/// The first and the number of the switches on each card that unfolds.
+const FOLDS: [(u64, u64); 3] = [(0, 3), (3, 3), (6, 4)]
+
+/// The height of card `i` without its switches. The last one has a link too.
+priv fn State.card_height(s: State, i: u64) -> f32 {
+    let lines = fluent.BODY.line_height(s.scale) + fluent.CAPTION.line_height(s.scale) * if i == 5 { 2.0 } else { 1.0 }
+    lines + 34.0
+}
+priv const SWITCH_HEIGHT: f32 = 49.0
+/// The height of a heading that has `above` points above it.
+priv fn State.head_height(s: State, above: f32) -> f32 { fluent.BODY.line_height(s.scale) + above + 8.0 }
+
+/// Where the cards with choices are. Single pixels are the same at every scale in the original.
+priv fn State.choice_y(s: State, i: u64) -> f32 {
+    let y = 1.0 / s.scale + s.head_height(0.0)
+    if i > 0 { y += s.card_height(0) + s.head_height(24.0) }
+    if i > 1 { y += s.card_height(1) + GAP }
+    y
+}
+
+priv fn State.fold_height(s: State, i: u64) -> f32 {
+    s.card_height(3 + i) + if s.folded[i] { 0.0 } else { 1.0 + FOLDS[i].1.to_f32() * SWITCH_HEIGHT }
+}
+
+priv fn State.card_y(s: State, i: u64) -> f32 {
+    let y = s.choice_y(2) + s.card_height(2) + GAP
+    if i > 0 { y += s.fold_height(0) + GAP }
+    if i > 1 { y += s.fold_height(1) + s.head_height(24.0) }
+    y
+}
+
+/// Where the last card ends. Only an administrator has the one about dumps.
+priv fn State.cards_end(s: State) -> f32 {
+    let last: u64 = if s.elevated { 2 } else { 1 }
+    s.card_y(last) + s.fold_height(last)
+}
+
+/// Where the buttons that reset the settings and send feedback are.
+priv fn State.button_y(s: State, i: u64) -> f32 { s.cards_end() + s.head_height(31.0) + if i == 0 { 0.0 } else { 32.0 + s.head_height(23.0) } }
+
+/// Where everything below the title begins, how high it is, and the part of it that is in view.
+priv fn State.settings_top(s: State) -> f32 { std.f32.round((s.bar() + TITLE_ROW) * s.scale) / s.scale }
+pub fn State.settings_height(s: State) -> f32 { s.button_y(1) + 128.0 }
+pub fn State.settings_view(s: State) -> f32 { s.height - s.settings_top() - 2.0 }
+
+/// Opens the advanced settings with the chevron of the dump card in view.
+fn State.dump_settings(mut s: State) needs { Kernel, win.Sys, win.Ordinals } {
+    s.go(.Settings)
+    let bottom = s.card_y(2) + s.card_height(5) - 7.0
+    s.scroll.jump(bottom - s.settings_view(), s.settings_view(), s.settings_height())
+}
+
+/// Fits the page to the cards that are unfolded.
+pub fn State.list_settings(mut s: State) { s.scroll.fit(s.settings_view(), s.settings_height()) }
+
+pub fn draw_settings(s: State, mut p: pane.Pane<Spot>) needs { pane.Ink } {
+    let c = s.theme
+    let t = s.settings_texts
+    let (left, top) = (s.navigation(), s.bar())
+    let title = s.texts.pages[Page.Settings.index()]
+    p.text(title, fluent.SUBTITLE, c.text(), pane.rect(left, top + 6.0, LEFT - 2.0 + std.f32.ceil(p.width(title, fluent.SUBTITLE)), 28.0), .Right)
+    let at = pane.rect(left, s.settings_top(), s.width - left - 1.0, s.settings_view())
+    let offset = s.scroll.place(s.now)
+    if offset != s.scroll.to { p.moves = true }
+    let view = pane.rect(left, at.y - 1.0, s.width - left, at.h + 2.0)
+    p.named(pane.rect(left + LEFT, top + 6.0, s.card_width(), 52.0), .Text, title)
+    p.wheel(at, .Scroller(.Thumb))
+    p.viewer(view, win.Control { role: .Pane, class_name: "ScrollViewer", automation_id: "SettingsPageScrollViewer" }, { mut p =>
+        p.shift(left + LEFT, at.y - offset, { mut p =>
+            s.head(mut p, t.heads[0], s.choice_y(0))
+            choice(s, mut p, "\u{E790}", 0)
+            s.head(mut p, t.heads[1], s.choice_y(1))
+            choice(s, mut p, "\u{EB3B}", 1)
+            choice(s, mut p, "\u{EC49}", 2)
+            switches(s, mut p, "\u{EE40}", 0, s.card_y(0))
+            switches(s, mut p, "\u{E71D}", 1, s.card_y(1))
+            if s.elevated {
+                s.head(mut p, t.heads[2], s.card_y(2))
+                switches(s, mut p, "\u{EEA0}", 2, s.card_y(2))
+            }
+            for (i, y, id, usable) in [(3u64, s.button_y(0), RESET, !s.settings.is_default()), (5, s.button_y(1), FEEDBACK, true)] {
+                s.head(mut p, t.heads[i], y - 7.0)
+                let at = pane.rect(0.0, y, std.f32.ceil(p.width(t.heads[i + 1], fluent.BODY)) + 24.0, 32.0)
+                let lit = if usable { p.spot(at, .Run(id)) } else { pane.Lit { over: false, down: false } }
+                c.control(mut p, at, lit)
+                if p.reading {
+                    let part = if id == RESET { "ResetSettings" } else { "Feedback" }
+                    let control = win.Control { name: label("SettingsPage_Section_${part}_Button/Name"), disabled: !usable }
+                    if usable { p.describe(.Run(id), move control) } else { p.element(at, move control) }
+                }
+                if usable { c.stop(mut p, at, .Run(id)) }
+                p.text(t.heads[i + 1], fluent.BODY, if usable { c.text() } else { c.text_disabled() }, pane.rect(12.0, at.y + 6.0, at.w, 20.0))
+            }
+        })
+    })
+    c.scroll_bar(mut p, at, s.settings_height(), offset, { part => .Scroller(part) }, .Right, .Long, true)
+}
+
+/// A heading for what is at `y`.
+priv fn State.head(s: State, mut p: pane.Pane<Spot>, text: str, y: f32) needs { pane.Ink } {
+    let area = pane.rect(0.0, y - s.head_height(0.0) - 2.0 / s.scale, s.card_width(), 19.0)
+    p.named(area, .Text, text)
+    p.text(text, fluent.BODY_STRONG, s.theme.text(), pane.Rect { h: 20.0, ..area })
+}
+
+priv fn State.card_width(s: State) -> f32 { s.width - s.navigation() - LEFT - RIGHT }
+
+/// The icon and the texts of card `i`, with `right` points for something else beside them.
+priv fn describe_card(s: State, mut p: pane.Pane<Spot>, glyph: str, i: u64, y: f32, right: f32) needs { pane.Ink } {
+    let c = s.theme
+    let title = s.settings_texts.cards[i]
+    let about = s.settings_texts.abouts[i]
+    let w = s.card_width() - 66.0 - right
+    p.text(glyph, fluent.glyphs(20.0), c.text(), pane.rect(23.0, y + if i == 5 { 33.0f32 } else { 23.0f32 }, 24.0, 20.0))
+    let heading = pane.rect(66.0, y + 17.0 - 2.0 / s.scale, w, 20.0)
+    let detail = pane.rect(66.0, y + 16.0 + fluent.BODY.line_height(s.scale) - 1.0 / s.scale, w, 16.0)
+    if p.reading {
+        p.named(pane.Rect { w: std.num.min(w, std.f32.ceil(p.width(title, fluent.BODY))), h: 19.0, ..heading }, .Text, title)
+        p.named(pane.Rect { w: std.num.min(w, std.f32.ceil(p.width(about, fluent.CAPTION))), ..detail }, .Text, about)
+    }
+    p.text(title, fluent.BODY, c.text(), heading)
+    p.text(about, fluent.CAPTION, c.text_secondary(), detail)
+}
+
+/// The width of a choice's button and list.
+priv fn State.choice_width(s: State, mut p: pane.Pane<Spot>, i: u64) -> f32 needs { pane.Ink } { std.num.max(p.width(s.settings_texts.choices[i][s.chosen(i)], fluent.BODY) + 50.0, 130.0) }
+
+/// Which of its values a choice has.
+priv fn State.chosen(s: State, i: u64) -> u64 {
+    for k in 0..COUNTS[i] { if VALUES[i][k] == s.settings.choices[i] { return k } }
+    0
+}
+
+priv fn choice_control(i: u64) -> win.Control needs { win.Sys } {
+    let group = ["Appearance_AppThemeGroup", "General_DefaultStartPage", "General_UpdateSpeed"][i]
+    let name = label("SettingsPage_$group/Name")
+    let automation_id = ["", "EntityItem_ComboBox_DefaultStartPage", "EntityItem_ComboBox_UpdateSpeed"][i].clone()
+    win.Control { role: .ComboBox, name, automation_id, invoke: false, value_pattern: false }
+}
+
+/// A card with a list to choose from.
+priv fn choice(s: State, mut p: pane.Pane<Spot>, glyph: str, i: u64) needs { pane.Ink } {
+    let c = s.theme
+    let y = s.choice_y(i)
+    let w = s.choice_width(mut p, i)
+    let card = pane.rect(0.0, y, s.card_width(), s.card_height(i))
+    let control = if p.reading { choice_control(i) } else { win.Control {} }
+    p.named(card, .Group, control.name)
+    c.card(mut p, card)
+    describe_card(s, mut p, glyph, i, y, w + 49.0)
+    let at = pane.rect(s.card_width() - 33.0 - w, y + 17.0, w, 32.0)
+    let value = s.settings_texts.choices[i][s.chosen(i)]
+    c.choice(mut p, at, .Choice(i), value)
+    if p.reading {
+        p.describe(.Choice(i), move control)
+        fluent.choice_value(mut p, at, value, "", i != s.choosing || s.choices.chosen.is_none())
+    }
+}
+
+/// A card that unfolds switches.
+priv fn switches(s: State, mut p: pane.Pane<Spot>, glyph: str, i: u64, y: f32) needs { pane.Ink } {
+    let c = s.theme
+    let (first, n) = FOLDS[i]
+    let (high, line, row) = (s.card_height(3 + i), 1.0f32, SWITCH_HEIGHT)
+    let card = pane.rect(0.0, y, s.card_width(), s.fold_height(i))
+    if p.reading {
+        let group = ["General_WindowsManagementGroup", "General_OtherOptionsGroup_V2", "Advanced_LiveKernelDummOptionsGroup"][i]
+        let name = label("SettingsPage_$group/Name")
+        p.named(card, .Group, name)
+        let inset = if p.marks(.Fold(i)) { 7.0 } else { 10.0 }
+        p.named(pane.rect(1.0, y + 1.0, card.w - inset, high - 2.0), .Group, name)
+    }
+    let lit = p.spot(pane.Rect { h: high, ..card }, .Fold(i), false)
+    if p.hot == .Some(.Run(ABOUT_DUMPS)) && i == 2 { lit.over = true }
+    if lit.over {
+        // It looks like a button, with corners below only while it is alone.
+        for (from, h, radius) in [(0.0f32, high - 8.0, 4.0f32), (high - 8.0, 8.0, if s.folded[i] { 4.0 } else { 0.0 })] {
+            p.within(pane.rect(0.0, y + from, card.w, h), { mut p => c.control(mut p, pane.Rect { h: high, ..card }, lit, radius) })
+        }
+    } else {
+        p.within(pane.Rect { h: high, ..card }, { mut p =>
+            p.ring(card, 4.0, c.card_line())
+            p.within(pane.Rect { h: high - line, ..card }, { mut p => p.inside(card, 4.0, c.card_fill()) })
+            if !s.folded[i] { p.fill(pane.rect(1.0, y + high - line, card.w - 2.0, line), c.card_line()) }
+        })
+    }
+    describe_card(s, mut p, glyph, 3 + i, y, 49.0)
+    p.text(if s.folded[i] { "\u{E70D}" } else { "\u{E70E}" }, fluent.glyphs(14.0), c.text(), pane.rect(card.w - 32.0, y + high / 2.0 - 7.0, 16.0, 14.0))
+    let arrow = pane.rect(card.w - 41.0, y + (high - 31.0) / 2.0, 32.0, 32.0)
+    c.stop(mut p, arrow, .Fold(i))
+    if i == 2 {
+        let at = pane.rect(67.0, y + 51.0, std.f32.ceil(p.width(s.settings_texts.link, fluent.CAPTION)) + 2.0, 18.0)
+        let lit = p.spot(at, .Run(ABOUT_DUMPS))
+        if p.reading {
+            let text = s.settings_texts.link
+            p.describe(.Run(ABOUT_DUMPS), win.Control { role: .Link, class_name: "Hyperlink", name: text.clone() })
+            p.bounds(.Run(ABOUT_DUMPS), at.within(-1.0))
+            p.named(pane.rect(at.x + 1.0, y + 52.0, at.w - 2.0, 16.0), .Text, text)
+        }
+        c.subtle(mut p, at, lit)
+        c.stop(mut p, at.within(-1.0), .Run(ABOUT_DUMPS))
+        p.text(s.settings_texts.link, fluent.CAPTION, c.link(lit), pane.rect(at.x + 1.0, y + 52.0, at.w, 16.0))
+    }
+    if p.reading {
+        let control = win.Control { automation_id: "EntityItemButton", class_name: "ExpanderToggleButton", name: label("SettingsPageShowAllSettings"), invoke: false, expandable: true, expanded: !s.folded[i] }
+        p.element(arrow, move control, .Some(.Fold(i)))
+    }
+    let open = p.turned(.Fold(i), !s.folded[i], if c.animated { 83.0 } else { 0.0 }, 0.0, if c.animated { 300.0 } else { 0.0 })
+    if s.folded[i] { return }
+    p.within(pane.Rect { y: y + high, h: card.h - high, ..card }, { mut p => p.faded(std.num.min(open * 3.6, 1.0), { mut p => p.shift(0.0, 10.0 * (pane.ease(open, 0.0, 0.0, 0.0, 1.0) - 1.0), { mut p =>
+        p.ring(card, 4.0, c.card_line())
+        for k in first..first + n {
+            let from = y + high + (k - first).to_f32() * row
+            p.within(pane.rect(0.0, from, card.w, row - line), { mut p => p.inside(card, 4.0, c.card_fill()) })
+            tick(s, mut p, 64.0, from + 8.0 + line - 1.0 / s.scale, s.settings_texts.switches[k], s.settings.switches[k], .Switch(k), k != WHOLE_HYPERVISOR || s.settings.switches[HYPERVISOR])
+        }
+    }) }) })
+}
+
+/// Opens the list with the current choice over its box.
+fn State.open_choice(mut s: State, i: u64, mut p: pane.Pane<Spot>) needs { pane.Ink } {
+    let w = s.choice_width(mut p, i)
+    let box = pane.rect(s.width - RIGHT - 33.0 - w, s.settings_top() + s.choice_y(i) + 17.0 - s.scroll.place(s.now), w, 32.0)
+    let wide = w
+    for text in s.settings_texts.choices[i] { wide = std.num.max(wide, std.f32.ceil(p.width(text, fluent.BODY)) + 36.0) }
+    let chosen = s.chosen(i)
+    s.choosing = i
+    s.choices.show(s.settings_texts.choices[i].clone(), .Some(chosen), box, wide)
+    p.focus = .Some(.Choice(i))
+}
+
+fn State.finish_choice(mut s: State, value: Option<u64>, mut p: pane.Pane<Spot>) needs { win.Sys, win.Ordinals, std.sys.Env } {
+    s.choices.close()
+    let i = s.choosing
+    p.focus = .Some(.Choice(i))
+    if value is .Some(k) { s.set_choice(i, k) }
+}
+
+priv fn State.set_choice(mut s: State, i: u64, k: u64) needs { win.Sys, win.Ordinals, std.sys.Env } {
+    if k == s.chosen(i) { return }
+    s.settings.choices[i] = VALUES[i][k]
+    s.save_settings()
+    if i == THEME { s.theme = s.settings.theme() }
+}
+
+/// Keeps the whole control in sight, with room for its focus ring.
+fn State.show_setting(mut s: State, id: Spot) {
+    let (top, high): (f32, f32) = match id {
+        .Choice(i) => (s.choice_y(i) + 13.0, 40.0)
+        .Fold(i) => (s.card_y(i) + (s.card_height(3 + i) - 31.0) / 2.0, 32.0)
+        .Switch(k) => {
+            let i: u64 = 0
+            while i + 1 < FOLDS.len && k >= FOLDS[i + 1].0 { i += 1 }
+            (s.card_y(i) + s.card_height(3 + i) + 8.0 + (k - FOLDS[i].0).to_f32() * SWITCH_HEIGHT, 32.0)
+        }
+        .Run(ABOUT_DUMPS) => (s.card_y(2) + 50.0, 20.0)
+        .Run(RESET) => (s.button_y(0), 32.0)
+        .Run(FEEDBACK) => (s.button_y(1), 32.0)
+        _ => return
+    }
+    let view = s.settings_view()
+    let y = std.num.clamp(s.scroll.to, top + high + 19.0 - view, top - 19.0)
+    s.scroll.jump(y, view, s.settings_height())
+}
+
+fn State.settings_key(mut s: State, code: u32, keys: win.Keys, mut p: pane.Pane<Spot>) needs { win.Sys, win.Ordinals, std.sys.Env, pane.Ink } {
+    let .Some(.Choice(i)) = p.focus else { return }
+    if fluent.Choices.toggle(code, keys) { return s.open_choice(i, mut p) }
+    if fluent.choice_step(code, s.chosen(i), COUNTS[i]) is .Some(k) { s.set_choice(i, k) }
+}
+
+pub const RESET: u32 = 5
+pub const FEEDBACK: u32 = 9
+pub const ABOUT_DUMPS: u32 = 10
+
+pub fn State.reset_settings(mut s: State) needs { win.Sys, win.Ordinals, std.sys.Env } {
+    let about = "DialogPage_ResetSettingsDialog"
+    if !s.asked(RESET, label("${about}Title/Text"), label("${about}Description/Text"), label("$about/PrimaryButtonText")) { return }
+    // Reset applies only to the controls on this page.
+    for i in 0..VALUES.len { s.settings.choices[i] = CHOICES[i].1 }
+    for i in 0..SWITCH_TITLES.len { s.settings.switches[i] = SWITCHES[i].1 }
+    s.save_settings()
+    s.theme = s.settings.theme()
+}

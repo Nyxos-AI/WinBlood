@@ -1,0 +1,994 @@
+/// The Performance page: charts of the computer's parts and what they are doing.
+namespace taskmgr
+
+@derive(Copy, Eq)
+pub enum Device { Cpu, Memory, Disk(u64), Net(u64), Gpu(u64) }
+
+/// Positions in the device list can change between starts.
+fn State.device_key(s: State, d: Device) -> (u64, str) needs { win.Sys } {
+    let m = s.monitor
+    match d {
+        .Cpu => (0, "")
+        .Memory => (1, "")
+        .Disk(i) => (2, m.disks[i].resource())
+        .Net(i) => (3, m.adapters[i].resource.clone())
+        .Gpu(i) => (4, m.gpus[i].resource())
+    }
+}
+
+fn State.saved_device(s: State) -> Device needs { win.Sys } {
+    let kind = s.settings.choices[CURRENT_VIEW]
+    let m = s.monitor
+    let n = match kind {
+        1 => { return .Memory }
+        2 => m.disks.len()
+        3 => m.adapters.len()
+        4 => m.gpus.len()
+        _ => { return .Cpu }
+    }
+    for i in 0..n {
+        let d: Device = match kind { 2 => .Disk(i), 3 => .Net(i), _ => .Gpu(i) }
+        let name = s.device_key(d).1
+        if name != "" && name.lower() == s.settings.resource.lower() { return d }
+    }
+    // Graphics adapters get new LUIDs at boot.
+    if kind == 4 && n > 0 { .Gpu(0) } else { .Cpu }
+}
+
+/// The two shades of a chart in dark mode, then in light mode, of the bars beside its rates, and of the dot in place of a hidden chart with how much of it fills the dot.
+@derive(Copy)
+struct Hue { line: [u32; 2], fill: [u32; 2], bar: [u32; 2], dot: [u32; 2], tint: f32 }
+
+/// At 64 logical processors Windows replaces their individual plots with a heat map.
+@derive(Copy, Eq)
+pub enum Graph { Overall, Logical, Nodes, Heat }
+
+fn Cpu.logical_mode(cpu: Cpu) -> u64 { if cpu.each.len() >= 64 { 3 } else { 1 } }
+
+pub fn State.graph(s: State) -> Graph {
+    let mode = s.settings.choices[CPU_CHARTS]
+    if mode == 2 { return .Nodes }
+    if mode != s.monitor.cpu.logical_mode() { return .Overall }
+    if mode == 3 { .Heat } else { .Logical }
+}
+
+/// Whether a GPU has one chart for its engines.
+pub fn State.single_engine(s: State) -> bool { s.settings.choices[SINGLE_ENGINE] == 1 }
+
+/// Marks a rate with the line its chart draws it in.
+@derive(Copy, Eq)
+enum Mark { None, Solid, Dashed }
+
+priv fn Hue.ink(h: Hue, c: fluent.Theme) -> u32 { 0xFF000000 | c.pick(h.line[1], h.line[0]) }
+
+/// The colour below a line, through which the grid is visible.
+priv fn Hue.shade(h: Hue, c: fluent.Theme) -> u32 { c.pick(0x4D000000 | h.fill[1], 0x66000000 | h.fill[0]) }
+
+struct Stat { label: u32, value: str, mark: Mark = .None }
+
+/// All the page says about a device.
+struct Readout {
+    title: str
+    name: str
+    /// Large, in rows, for GPUs also in columns.
+    stats: Vec<Vec<Stat>> = []
+    /// Small, beside them.
+    facts: Vec<(u32, str)> = []
+    signal: u32 = 0
+}
+
+/// A device in the list. The original draws the parts of a line, here between tabs, each on its own, a point apart.
+struct Tile { device: Device, title: str, lines: Vec<str> }
+
+/// Where a chart is, how far it reaches, and whether it has a grid.
+@derive(Copy)
+struct Plot { at: pane.Rect, max: f64, lined: bool, hue: Hue }
+
+/// The list of devices, including the divider at its right edge.
+fn State.device_width(s: State) -> f32 { std.num.clamp(s.settings.choices[SIDEBAR].to_f32(), 40.0, std.num.max(40.0, s.width - s.side())) }
+
+priv fn State.sidebar(s: State) -> f32 { cut(s.scale, s.device_width() + 12.0) + 5.0 }
+/// The gap right of the charts.
+const MARGIN: f32 = 24.0
+/// The width the page needs beside the devices; it scrolls below that.
+const LEAST_WIDTH: f32 = 402.0
+/// The lowest height of a page's main chart, and the height of a second one.
+const MIN_CHART: f32 = 80.0
+priv const LOW_CHART: f32 = 67.0
+
+priv const TITLE_SIZE: f32 = 28.0
+const NUMBER: f32 = 20.0
+priv const SMALL: f32 = 32.0 / 3.0
+/// How far below the upper edge of the page its charts begin.
+priv fn charts(scale: f32) -> f32 { text_height(scale, TITLE_SIZE) + 15.0 + above(scale) }
+/// How far above a chart its caption starts, and how far below one the caption of the next.
+priv fn above(scale: f32) -> f32 { text_height(scale, SMALL) + 3.0 }
+priv fn below(scale: f32) -> f32 { text_height(scale, SMALL) + 8.0 }
+/// How far above the lower end of the page's charts the bar of the memory composition starts, and how far the chart above it ends.
+priv fn composition(scale: f32) -> f32 { 48.0 + 3.0 / scale }
+priv fn composed(scale: f32) -> f32 { composition(scale) + text_height(scale, SMALL) + 5.0 + below(scale) }
+
+priv fn Device.hue(d: Device) -> Hue {
+    match d {
+        .Cpu => Hue { line: [0x39B8E3, 0x006F91], fill: [0x00556E, 0x38C0EE], bar: [0, 0], dot: [0x31B0CD, 0x0078D4], tint: 0.4 }
+        .Memory => Hue { line: [0x5C9EFA, 0x095BDE], fill: [0x00245D, 0x4C9CFF], bar: [0, 0], dot: [0x708BEF, 0x4F6BED], tint: 0.3 }
+        .Disk(_) => Hue { line: [0x84C718, 0x4A7500], fill: [0x517E01, 0x7EDB0A], bar: [0x218B8B, 0x4A7500], dot: [0x218B8B, 0x0C7A7A], tint: 0.3 }
+        .Net(_) => Hue { line: [0xF5628E, 0xBF174F], fill: [0x81002E, 0xEE678E], bar: [0xEF8CCB, 0xBF174F], dot: [0xEF8CCB, 0xE43BA6], tint: 0.3 }
+        .Gpu(_) => Hue { line: [0xDE68F2, 0x7E13F0], fill: [0x7C0088, 0xA663FF], bar: [0, 0], dot: [0xA083C9, 0x8764B8], tint: 0.4 }
+    }
+}
+
+/// The steps a rate's scale grows by, each with the rate its line marks.
+const DISK_STEPS: [(f64, f64); 10] = [
+    (102400.0, 0.0), (512000.0, 460800.0), (1048576.0, 819200.0), (10485760.0, 7340032.0), (104857600.0, 62914560.0)
+    (262144000.0, 131072000.0), (524288000.0, 209715200.0), (1073741824.0, 314572800.0), (10737418240.0, 2147483648.0), (107374182400.0, 10737418240.0)
+]
+const NET_STEPS: [(f64, f64); 10] = [
+    (100000.0, 0.0), (500000.0, 450000.0), (1000000.0, 800000.0), (11000000.0, 7700000.0), (54000000.0, 32000000.0)
+    (100000000.0, 50000000.0), (500000000.0, 200000000.0), (1000000000.0, 300000000.0), (10000000000.0, 2000000000.0), (100000000000.0, 10000000000.0)
+]
+
+priv fn step_for(steps: [(f64, f64)], value: f64) -> u64 {
+    for i in 0..steps.len { if value <= steps[i].0 { return i } }
+    steps.len - 1
+}
+
+pub fn State.tiles(s: State) -> Vec<Tile> {
+    let m = s.monitor
+    let t = s.texts
+    let out: Vec<Tile> = [
+        Tile { device: .Cpu, title: t.word(37008), lines: ["${t.whole_percent(m.cpu.active.last())}\t \t${t.fill(34281, t.numbers.fixed(m.cpu.speed, 2))}"] }
+        Tile { device: .Memory, title: t.word(37009), lines: [t.share_of(m.memory.in_use(), m.memory.size)] }
+    ]
+    for i in 0..m.disks.len() {
+        let d = m.disks[i]
+        let title = if d.about.letters == "" { t.word(34463).replace("%d", "${d.index}") } else { t.word(34450).replace("%1!d!", "${d.index}").replace("%2!s!", d.about.letters) }
+        out.push(Tile { device: .Disk(i), title, lines: [t.disk_kind(d.about), t.whole_percent(d.active.last())] })
+    }
+    for i in 0..m.adapters.len() {
+        let a = m.adapters[i]
+        let (sent, received, unit) = t.bit_rates(a.sent.last(), a.received.last())
+        out.push(Tile { device: .Net(i), title: a.kind(t), lines: [a.name.clone(), "${t.word(34569)}\t$sent \t${t.word(34570)}\t$received ${t.word(unit)}"] })
+    }
+    for i in 0..m.gpus.len() {
+        let g = m.gpus[i]
+        let heat = if g.temperature > 0.0 { "\t \t${t.word(41042).replace("%d", t.numbers.fixed(g.temperature, 0))}" } else { "" }
+        let lines: Vec<str> = []
+        if g.about.name != "" { lines.push(g.about.name.clone()) }
+        lines.push("${t.whole_percent(g.active.last())}$heat")
+        out.push(Tile { device: .Gpu(i), title: g.title(t), lines })
+    }
+    out
+}
+
+/// Adds a line on the right unless its value is unknown.
+priv fn Readout.fact(mut r: Readout, id: u32, move value: str) { if value != "" { r.facts.push((id, value)) } }
+
+priv fn Readout.stat(mut r: Readout, row: u64, label: u32, move value: str, mark: Mark = .None) {
+    while r.stats.len() <= row { r.stats.push([]) }
+    r.stats[row].push(Stat { label, value, mark })
+}
+
+pub fn State.readout(s: State, copy: bool = false) -> Readout {
+    let m = s.monitor
+    let t = s.texts
+    let r = Readout { title: "", name: "", facts: [], stats: [] }
+    match s.device {
+        .Cpu => {
+            let c = m.cpu
+            r.title = t.word(37008)
+            r.name = c.name.clone()
+            r.fact(34250, t.fill(34281, t.numbers.fixed(c.base / 1000.0, 2)))
+            r.fact(34251, "${c.sockets}")
+            if c.guest {
+                r.fact(34265, "${c.each.len()}")
+                r.fact(34256, t.yes(true))
+                r.fact(34257, t.word(32261))
+            } else {
+                r.fact(34264, "${c.cores}")
+                r.fact(34252, "${c.each.len()}")
+                r.fact(34255, t.word(if c.virtual { 34261 } else { 34262 }))
+                for i in 0..3u64 { if c.caches[i] > 0 { r.fact(34257 + i.to_u32(), t.cache(c.caches[i])) } }
+            }
+            r.stat(0, 34270, t.whole_percent(c.active.last()))
+            r.stat(0, 34271, t.fill(34281, t.numbers.fixed(c.speed, 2)))
+            r.stat(1, 34273, "${m.memory.processes}")
+            r.stat(1, 34274, "${m.memory.threads}")
+            r.stat(1, 34275, "${m.memory.handles}")
+            r.stat(2, 34272, uptime(m.uptime))
+        }
+        .Memory => {
+            let x = m.memory
+            r.title = t.word(37009)
+            r.name = t.size(x.size + x.reserved)
+            let modules = !m.cpu.guest && x.speed > 0
+            if modules { r.fact(34349, t.word(48192).replace("%u", "${x.speed}")) }
+            if x.slots > 0 { r.fact(34350, if modules { t.word(34351).replace("%1!u!", "${x.used_slots}").replace("%2!u!", "${x.slots}") } else { t.word(32261) }) }
+            r.fact(34380, t.memory_form(x.form))
+            r.fact(34381, t.size(x.reserved))
+            r.stat(0, 34399, "${t.size(x.in_use())} (${t.size(x.compressed)})")
+            r.stat(0, 34352, t.size(x.available))
+            r.stat(1, 34354, t.two_sizes(x.committed, x.limit))
+            r.stat(1, 34353, t.size(x.standby + x.modified))
+            r.stat(2, 34356, t.size(x.paged))
+            r.stat(2, 34358, t.size(x.nonpaged))
+        }
+        .Disk(i) => {
+            let d = m.disks[i]
+            r.title = s.title()
+            r.name = d.about.model.clone()
+            r.stat(0, 34461, t.whole_percent(d.active.last()))
+            r.stat(0, 34459, t.fill(34466, t.decimal(d.response)))
+            r.stat(1, 34457, t.byte_rate(d.read.last()), .Solid)
+            r.stat(1, 34458, t.byte_rate(d.write.last()), .Dashed)
+            r.fact(34453, t.size(d.about.capacity))
+            r.fact(34454, t.size(d.about.formatted))
+            r.fact(34455, t.yes(d.about.system))
+            r.fact(34456, t.yes(d.about.page_file))
+            r.fact(34451, t.disk_kind(d.about))
+        }
+        .Net(i) => {
+            let a = m.adapters[i]
+            r.title = a.kind(t)
+            r.name = a.description.clone()
+            r.signal = a.signal
+            r.fact(34549, a.name.clone())
+            r.fact(34558, a.ssid.clone())
+            r.fact(if a.link == .Bluetooth { 34557 } else { 34554 }, a.dns.clone())
+            r.fact(34551, if a.phy == "" { a.kind(t) } else { a.phy.clone() })
+            r.fact(34552, a.ipv4.clone())
+            r.fact(34553, a.ipv6.clone())
+            r.stat(0, 34562, t.bit_rate(a.sent.last()), .Dashed)
+            r.stat(1, 34561, t.bit_rate(a.received.last()), .Solid)
+        }
+        .Gpu(i) => {
+            let g = m.gpus[i]
+            let a = g.about
+            let dedicated = g.dedicated.last().to_u64()
+            let shared = g.shared.last().to_u64()
+            r.title = if copy || g.number > 0 || m.gpus.any({ other => other.npu == g.npu && other.number > 0 }) { g.title(t) } else { t.word(if g.npu { 45000 } else { 41017 }) }
+            r.name = a.name.clone()
+            let level = if g.npu { t.word(41064) } else if a.level > 0 { "${a.level >> 12}.${a.level >> 8 & 15}" } else { "" }
+            // The clipboard also has what is unknown.
+            for (id, value) in [(41001u32, a.driver.clone()), (41002u32, a.driver_date.clone()), (41003u32, if level == "" { "" } else { "12 (FL $level)" }), (41032u32, a.place.clone())] {
+                if copy || value != "" { r.facts.push((id, value.clone())) }
+            }
+            if !copy && a.reserved > 0 { r.fact(41033, t.size(a.reserved)) }
+            // The clipboard uses the GPU's labels for both kinds of adapter.
+            let npu = g.npu && !copy
+            r.stat(0, 41004, t.whole_percent(g.active.last()))
+            r.stat(0, if npu { 45005 } else { 41034 }, t.two_sizes(dedicated, a.dedicated))
+            r.stat(1, if npu { 45010 } else { 41011 }, t.two_sizes(dedicated + shared, a.dedicated + a.shared))
+            r.stat(1, if npu { 45006 } else { 41035 }, t.two_sizes(shared, a.shared))
+            if !copy && g.temperature > 0.0 {
+                r.stat(2, 0, "")
+                r.stat(2, 45024, t.word(41041).replace("%d", t.numbers.fixed(g.temperature, 0)))
+            }
+        }
+    }
+    r
+}
+
+priv fn State.title(s: State) -> str {
+    for t in s.tiles() { if t.device == s.device { return t.title.clone() } }
+    ""
+}
+
+priv fn two(n: u64) -> str { if n < 10 { "0$n" } else { "$n" } }
+
+/// Days, hours, minutes and seconds.
+priv fn uptime(seconds: u64) -> str {
+    "${seconds / 86400}:${two(seconds / 3600 % 24)}:${two(seconds / 60 % 60)}:${two(seconds % 60)}"
+}
+
+/// The readout as text for the clipboard.
+pub fn State.report(s: State) -> str {
+    let r = s.readout(true)
+    let out = "${r.title}\r\n\r\n\t${r.name}\r\n\r\n"
+    for f in r.facts { out = "$out\t${s.texts.word(f.0)}\t${f.1}\r\n" }
+    if !(s.device is .Net(_)) { out = "$out\r\n" }
+    // The order on the clipboard differs from the one below the charts.
+    match s.device {
+        .Cpu => r.stats.swap(1, 2)
+        .Memory => {
+            r.stats[1].swap(0, 1)
+            let used = r.stats[0].remove(0) ?? { return "" }
+            r.stats[2].push(used)
+        }
+        .Net(_) | .Disk(_) => r.stats.swap(0, 1)
+        .Gpu(_) => r.stats[1].swap(0, 1)
+    }
+    for row in r.stats { for x in row { if x.label != 0 { out = "$out\t${s.texts.word(x.label)}\t${x.value}\r\n" } } }
+    "$out\r"
+}
+
+/// The heights of a large number with its name, and of a fact.
+priv fn stat_height(scale: f32) -> f32 { text_height(scale, 12.0) + text_height(scale, NUMBER) + 8.0 }
+priv fn fact_height(scale: f32) -> f32 { text_height(scale, 12.0) + 3.0 }
+
+priv fn Readout.height(r: Readout, scale: f32) -> f32 {
+    let facts = r.facts.len().to_f32() * fact_height(scale) + 8.0 + if r.signal > 0 { 19.0 } else { 0.0 }
+    std.num.max(r.stats.len().to_f32() * stat_height(scale), facts)
+}
+
+/// The least room the title and charts need above the device readings.
+priv fn Device.graph_height(d: Device, scale: f32) -> f32 {
+    charts(scale) + text_height(scale, SMALL) + 24.0 + match d {
+        .Cpu | .Net(_) => MIN_CHART
+        .Memory => MIN_CHART + composed(scale)
+        .Disk(_) => MIN_CHART + above(scale) + below(scale) + LOW_CHART
+        .Gpu(_) => 356.0
+    }
+}
+
+/// Fits the page's scroll bar, and picks another device when the shown one is gone.
+pub fn State.list_performance(mut s: State) {
+    let there = match s.device { .Disk(i) => i < s.monitor.disks.len(), .Net(i) => i < s.monitor.adapters.len(), .Gpu(i) => i < s.monitor.gpus.len(), _ => true }
+    if !there { s.device = .Cpu }
+    let page = Page.Performance.index()
+    let stats = if s.compact == .No { s.readout().height(s.scale) } else { 8.0 }
+    s.tables[page].tops = [0.0, s.device.graph_height(s.scale) + stats]
+    let (left, top, least) = if s.compact == .No { (s.side() + s.sidebar(), s.bar() + COMMANDS, LEAST_WIDTH) } else { (17.0f32, strip(s.scale), LEAST_WIDTH / 2.0) }
+    // A vertical bar alone does not make the charts scroll sideways.
+    s.tables[page].least = if s.width - left <= least { least } else { 0.0 }
+    s.tables[page].fit(std.num.max(0.0, s.width - left), s.height - top)
+    let end: f32 = 0.0
+    for x in s.tiles() { end += x.height(s) }
+    s.devices.tops = [0.0, end]
+    if s.compact == .Devices { s.devices.fit(s.width, s.height - strip(s.scale) - 7.0) } else { s.devices.fit(s.device_width() - 7.0, s.height - top - 7.0) }
+}
+
+/// Clicking the charts brings the whole group into view, or its top when it is too tall.
+fn State.reveal_charts(mut s: State, y: f32) {
+    let t = s.table()
+    if t.end() <= t.view { return }
+    let top = charts(s.scale) - above(s.scale)
+    let bottom = s.device.graph_height(s.scale) - 22.0
+    if y + t.offset < top || y + t.offset > bottom { return }
+    let offset = std.num.min(top, std.num.max(t.offset, bottom - t.view))
+    s.tables[Page.Performance.index()].scroll_to(offset)
+}
+
+fn State.reveal_device(mut s: State, device: Device) {
+    let y: f32 = 0.0
+    for x in s.tiles() {
+        let bottom = y + x.height(s)
+        if x.device == device {
+            s.devices.scroll_to(std.num.clamp(s.devices.offset, bottom + 2.0 - s.devices.view, y))
+            return
+        }
+        y = bottom
+    }
+}
+
+/// Only the charts of the device or only the list of devices, in a window of their own size.
+@derive(Copy, Eq)
+pub enum Compact { No, Charts, Devices }
+
+/// What is left of the title bar above it.
+priv fn strip(scale: f32) -> f32 { std.f32.floor(6.0 * scale + 2.0) / scale }
+
+/// How large the content of the window is then. 32 of the height stay pixels on every display in the original.
+pub fn State.compact_size(s: State) -> (f32, f32) {
+    let room = s.devices.view - 1.0
+    if s.compact == .Charts {
+        let t = s.table()
+        let h = s.device.graph_height(s.scale) - 27.0 + 32.0 / s.scale + std.num.max(t.view - t.end(), 0.0)
+        return (s.width - cut(s.scale, s.device_width()), std.num.min(h, room))
+    }
+    (s.navigation() + cut(s.scale, s.device_width()) + 2.0 / s.scale, if s.devices.end() > s.devices.view { room } else { s.devices.end() - 5.0 + 32.0 / s.scale })
+}
+
+priv fn draw_devices(s: State, mut p: pane.Pane<Spot>) needs { pane.Ink } {
+    let small = s.compact == .Devices
+    let room = s.devices.room
+    let side = pane.Rect { x: if small { 0.0 } else { s.side() }, y: s.height - room.h, ..room }
+    p.wheel(if small { side } else { pane.Rect { w: s.sidebar(), ..side } }, .DeviceBar(Grip { sideways: false, part: .Thumb }))
+    if !small { let _ = p.spot(pane.rect(side.x + room.w, side.y, 8.0, side.h), .Divider, false) }
+    p.classic(side)
+    p.area(side, { mut p =>
+        let w = s.devices.view_w - if small { 6.0 } else { 7.0 }
+        let y = -s.devices.offset
+        for x in s.tiles() {
+            let at = pane.rect(p.snap(3.0), y, w, x.height(s))
+            if p.stop(.Device(x.device)) {
+                // A long title or an untrimmed second line can push the far edge out of view.
+                let second: f32 = 0.0
+                if x.lines.len() > 1 { for part in x.lines[1].split("\t") { second += p.width(part, fluent.classic(12.0)) + 1.0 } }
+                let text = std.num.max(second, p.width(x.title, fluent.classic(16.0)))
+                let wide = std.num.max(w, text + if s.settings.switches[CHARTS_HIDDEN] { 52.0 } else { 90.0 })
+                let one = 1.0 / s.scale
+                let box = pane.Rect { w: wide, h: at.h + 2.0 * one, ..at }
+                p.within(pane.rect(0.0, 0.0, side.w - 1.0, side.h), { mut p =>
+                    p.ring(box, 0.0, s.theme.ink(), one)
+                    tile(s, x, box.within(one), mut p)
+                })
+                y += 2.0 * one
+            } else { tile(s, x, at, mut p) }
+            y += at.h
+        }
+        s.draw_bars(mut p, s.devices, 0.0, true)
+    })
+}
+
+pub fn draw_performance(s: State, mut p: pane.Pane<Spot>) needs { pane.Ink } {
+    if s.compact != .No { p.fill(pane.rect(0.0, strip(s.scale), s.width, s.height - strip(s.scale)), s.theme.pane()) }
+    if s.compact != .Charts { draw_devices(s, mut p) }
+    if s.compact == .Devices || s.table().room.w <= 0.0 { return }
+    let t = s.table()
+    let at = pane.Rect { x: s.width - t.room.w, y: s.height - t.room.h, ..t.room }
+    let _ = p.spot(if s.compact == .Charts { pane.rect(0.0, 0.0, s.width, s.height) } else { at }, .Chart, false)
+    p.wheel(at, .Bar(Grip { sideways: false, part: .Thumb }))
+    p.classic(at)
+    p.area(at, { mut p =>
+        p.area(pane.rect(0.0, 0.0, t.view_w, t.view), { mut p =>
+            p.shift(-t.aside, 0.0, { mut p => readout(s, mut p) })
+        })
+        s.draw_bars(mut p, t, 0.0, false)
+    })
+}
+
+/// The text id that explains its chart.
+priv fn State.device_hint(s: State, d: Device) -> u32 { match d { .Cpu => 34650, .Memory => 33852, .Disk(_) => 34653, .Net(_) => 34654, .Gpu(i) => if s.monitor.gpus[i].npu { 45009 } else { 34655 } } }
+
+/// Where the segments for memory in use, modified and standby end in a bar `w` wide.
+priv fn Memory.ends(m: Memory, w: f32) -> [f32; 3] {
+    let per_byte = (w - 2.0).to_f64() / std.num.max(m.size, 1).to_f64()
+    let out: [f32; 3] = [0.0f32; 3]
+    let end: f32 = 0.0
+    for (i, bytes) in [(0u64, m.in_use().saturating_sub(m.modified)), (1u64, m.modified), (2u64, m.standby)] {
+        end += std.f32.round((bytes.to_f64() * per_byte).to_f32())
+        out[i] = end
+    }
+    out
+}
+
+priv fn Tile.height(x: Tile, s: State) -> f32 { std.num.max(line_top(s.scale, x.lines.len()) + 10.0, if s.settings.switches[CHARTS_HIDDEN] { 0.0 } else { 60.0 }) }
+/// Where line `i` below a tile's title starts.
+priv fn line_top(scale: f32, i: u64) -> f32 { text_height(scale, 16.0) + 5.0 + i.to_f32() * text_height(scale, 12.0) }
+
+/// Focusing a device announces its current readings. Its chart and numbers remain individually accessible.
+priv fn State.read_tile(s: State, mut p: pane.Pane<Spot>, x: Tile, left: f32, w: f32, h: f32) needs { win.Sys } {
+    let m = s.monitor
+    let t = s.texts
+    let (button, chart, label, title) = match x.device {
+        .Cpu => ("dashSidebarCpuButton", "dashSidebarCpuChart", "sidebar_cpu_name", 37008u32)
+        .Memory => ("dashSidebarMemoryButton", "dashSidebarMemoryChart", "sidebar_mem_name", 37009u32)
+        .Disk(i) => {
+            let n = m.disks[i].index
+            ("disk_entry_$n", "dashSidebarDiskChart_$n", "sidebar_disk_name_$n", 37010u32)
+        }
+        .Net(i) => ("net_entry_$i", "dashSidebarNetChart_$i", "sidebar_net_name_$i", 37011u32)
+        .Gpu(i) => {
+            let key = m.gpus[i].chart_id()
+            ("gpu_entry_$key", "dashSidebarGpuChart_$key", "sidebar_gpu_name", 41017u32)
+        }
+    }
+    let id = Spot.Device(x.device)
+    let name = x.title.clone()
+    if p.focus == .Some(id) {
+        let detail = match x.device {
+            .Cpu | .Memory => x.lines[0].replace("\t", "")
+            .Disk(_) => x.lines[1].clone()
+            .Net(i) => {
+                let a = m.adapters[i]
+                "${t.word(34562)} ${t.bit_rate(a.sent.last())} ${t.word(34561)} ${t.bit_rate(a.received.last())}"
+            }
+            .Gpu(i) => "${m.gpus[i].about.name} ${t.whole_percent(m.gpus[i].active.last())}"
+        }
+        name.push(" $detail")
+    }
+    p.identify(id, button, name)
+    if !s.settings.switches[CHARTS_HIDDEN] { part_name(mut p, pane.rect(10.0, 10.0, 60.0, h - 20.0), chart, t.source.text(title), .Pane) }
+    part_name(mut p, pane.rect(left, 5.0, w - left, 21.0), label, x.title)
+    if x.device is .Gpu(_) && x.lines.len() == 1 { part_name(mut p, pane.rect(left, 26.0, 0.0, 15.0), "sidebar_gpu_adapter", "", .Edit) }
+}
+
+priv fn State.tile_value(s: State, x: Tile, row: u64, part: u64) -> str {
+    match x.device {
+        .Cpu => if part == 0 { "sidebar_cpu_util" } else { "sidebar_cpu_speed" }
+        .Memory => "sidebar_mem_util"
+        .Disk(i) => if row == 0 { "sidebar_disk_type" } else { "sidebar_disk_util_${s.monitor.disks[i].index}" }
+        .Net(i) => if row == 0 { "sidebar_net_adapter_name_$i" } else {
+            match part { 0 => "sidebar_net_s", 1 => "sidebar_net_send_$i", 2 => "sidebar_net_r", _ => "sidebar_net_recv_$i" }
+        }
+        .Gpu(_) => if row + 1 < x.lines.len() { "sidebar_gpu_adapter" } else if part == 0 { "sidebar_gpu_util" } else { "sidebar_gpu_temp" }
+    }
+}
+
+priv fn tile(s: State, x: Tile, at: pane.Rect, mut p: pane.Pane<Spot>) needs { pane.Ink } {
+    let (c, w, h) = (s.theme, at.w, at.h)
+    let hue = x.device.hue()
+    if p.spot(at, .Device(x.device)).over || x.device == s.device || p.marks(.Device(x.device)) { p.fill(at, c.hover()) }
+    let left = if s.settings.switches[CHARTS_HIDDEN] { 42.0 } else { 80.0 }
+    p.shift(at.x, at.y, { mut p =>
+        if p.reading { s.read_tile(mut p, x, left, w, h) }
+        if s.settings.switches[CHARTS_HIDDEN] {
+            let ink = c.pick(hue.dot[1], hue.dot[0])
+            p.round(pane.rect(11.0, 10.0, 14.0, 14.0), 7.0, (hue.tint * 255.0).to_u32() << 24 | ink)
+            p.ring(pane.rect(11.0, 10.0, 14.0, 14.0), 7.0, 0xFF000000 | ink)
+        } else {
+            let top = 10.0
+            let small = Plot { at: pane.rect(p.snap(10.0), top, 60.0, h - top - p.snap(10.0)), max: 100.0, lined: false, hue }
+            p.fill(small.at, c.pick(0xFFFFFFFF, 0xFF292929))
+            let m = s.monitor
+            match x.device {
+                .Cpu => plot(mut p, c, small, m.cpu.active.values, [], s.ticks)
+                .Memory => plot(mut p, c, small, m.memory.active.values, [], s.ticks)
+                .Disk(i) => plot(mut p, c, small, m.disks[i].active.values, [], s.ticks)
+                .Net(i) => {
+                    let a = m.adapters[i]
+                    let max = NET_STEPS[step_for(NET_STEPS, std.num.max(a.sent.max(), a.received.max()))].0
+                    plot(mut p, c, Plot { max, ..small }, a.received.values, a.sent.values, s.ticks)
+                }
+                .Gpu(i) => plot(mut p, c, small, m.gpus[i].active.values, [], s.ticks)
+            }
+        }
+        p.tip(pane.rect(left, 0.0, w - left, h), s.texts.word(s.device_hint(x.device)))
+        p.text(x.title, fluent.classic(16.0), c.ink(), pane.rect(left, p.snap(5.0), 2.0 * w, 21.0))
+        // Only a long adapter name is shortened. The other lines run to the edge.
+        for i in 0..x.lines.len() {
+            let from = left + p.snap(1.0)
+            let trim = i == 0 && x.lines.len() > 1 && x.device is .Gpu(_) | .Net(_)
+            let room = if trim { std.num.max(50.0, w - left - 12.0) } else { 2.0 * w }
+            let column: u64 = 0
+            for part in x.lines[i].split("\t") {
+                let width = p.width(part, fluent.classic(12.0))
+                let line = pane.rect(from, line_top(s.scale, i), room, 16.0)
+                if p.reading && part != " " {
+                    part_name(mut p, pane.Rect { w: std.num.min(width, w - from), ..line }, s.tile_value(x, i, column), part, .Edit)
+                    column += 1
+                }
+                p.text(part, fluent.classic(12.0), c.ink_secondary(), line)
+                from += width + if part == " " { cut(s.scale, 1.0) } else { p.snap(1.0) }
+            }
+        }
+    })
+}
+
+/// Where the page draws, scrolled to where it is: between `top` and `bottom` are charts `w` wide, from `stats` on the numbers.
+/// `main` is the chart there and `low` what is below it, if there is anything. For a GPU they are the charts of its own and of shared memory.
+@derive(Copy)
+priv struct Places { w: f32, top: f32, bottom: f32, stats: f32, main: pane.Rect, low: pane.Rect }
+
+priv fn State.places(s: State, r: Readout) -> Places {
+    let t = s.table()
+    let w = std.num.max(t.view_w, t.least) - MARGIN - 2.0
+    let top = charts(s.scale) - t.offset
+    let stats = std.num.max(t.view, t.end()) - t.offset - 12.0 - r.height(s.scale)
+    let bottom = stats - (text_height(s.scale, SMALL) + 12.0)
+    let all = pane.rect(2.0, top, w, bottom - top)
+    let low = LOW_CHART
+    let shared = pane.rect(4.0, stats - 12.0 - low, w - 4.0, low)
+    let (main, low) = match s.device {
+        .Memory => (pane.Rect { h: all.h - composed(s.scale), ..all }, pane.Rect { y: bottom - composition(s.scale), h: 52.0, ..all })
+        .Disk(_) => (pane.Rect { h: all.h - low - above(s.scale) - below(s.scale), ..all }, pane.Rect { y: bottom - low, h: low, ..all })
+        .Gpu(_) => (pane.Rect { y: shared.y - above(s.scale) - 4.0 - low, ..shared }, shared)
+        _ => (all, pane.rect(0.0, 0.0, 0.0, 0.0))
+    }
+    Places { w, top, bottom, stats, main, low }
+}
+
+priv fn edge(i: u64, size: f32) -> f32 { std.f32.floor(i.to_f32() * size) }
+
+/// The original fills one fewer row for 32, 40 and 60 processors to avoid gaps.
+fn chart_grid(n: u64) -> (u64, u64) {
+    let rows = match n { 32 => 4u64, 40 => 5, 60 => 6, _ => std.num.max(1u64, std.f32.sqrt(n.to_f32()).to_u64()) }
+    (std.num.max(1u64, (n + rows - 1) / rows), rows)
+}
+
+/// Splits an area for `n` charts into rows and columns.
+priv fn grid_of(at: pane.Rect, n: u64) -> Vec<pane.Rect> {
+    let (columns, rows) = chart_grid(n)
+    let (w, h) = (at.w / columns.to_f32(), (at.h + 4.0) / rows.to_f32())
+    [pane.rect(at.x + 2.0 + edge(i % columns, w), at.y + edge(i / columns, h), edge(i % columns + 1, w) - edge(i % columns, w) - 4.0, edge(i / columns + 1, h) - edge(i / columns, h) - 4.0) for i in 0..n]
+}
+
+/// The heat map fits as many 40-point columns as the chart allows.
+priv fn heat_map(s: State, mut p: pane.Pane<Spot>, at: pane.Rect) {
+    let c = s.theme
+    let (line, grid) = if c.contrast is .Some(colors) { (colors.mark, colors.text) } else { (0xFF117DBBu32, 0xFFDFE7EBu32) }
+    let one = 1.0 / p.scale
+    let n = s.monitor.cpu.each.len()
+    let columns = std.num.max(1u64, (at.w / 40.0).to_u64())
+    let rows = (n + columns - 1) / columns
+    let (w, h) = (at.w / columns.to_f32(), at.h / rows.to_f32())
+    for i in 0..n {
+        let (x, y) = (i % columns, i / columns)
+        let cell = pane.rect(at.x + edge(x, w), at.y + edge(y, h), edge(x + 1, w) - edge(x, w), edge(y + 1, h) - edge(y, h))
+        let busy = s.monitor.cpu.each[i].0.last()
+        p.fill(cell, fluent.fade(line, std.num.clamp(busy / 100.0, 0.0, 1.0).to_f32()))
+        p.ring(cell, 0.0, grid, 1.5 * one)
+        p.tip(cell, "${s.texts.word(34286).replace("%d", "$i")}  ${s.texts.whole_percent(busy)}")
+    }
+    p.ring(at, 0.0, line, one)
+}
+
+/// The dashed line of a processor chart, unless it is off.
+priv fn State.kernel_line(s: State, kernel: [f64]) -> Vec<f64> { if s.settings.switches[KERNEL_TIMES] { kernel.to_vec() } else { [] } }
+
+priv fn readout(s: State, mut p: pane.Pane<Spot>) needs { pane.Ink } {
+    let m = s.monitor
+    let x = s.texts
+    let c = s.theme
+    let r = s.readout()
+    if s.compact != .No {
+        r.stats = []
+        r.facts = []
+        r.signal = 0
+    }
+    let hue = s.device.hue()
+    let graph = s.graph()
+    let up = -s.table().offset
+    let at = s.places(r)
+    let right = at.w + 2.0
+    let (w, top, bottom, stats) = (at.w, at.top, at.bottom, at.stats)
+    let title = loose(r.title)
+    let from = p.width(title, fluent.classic(TITLE_SIZE)) + 15.0
+    if p.reading {
+        part_name(mut p, pane.rect(0.0, up + 10.0, from, 38.0), "resourceTitle", if s.device is .Gpu(i) && m.gpus[i].npu { x.word(41017) } else { r.title })
+        part_name(mut p, pane.rect(from, up + 10.0, right - from, 38.0), "resourceName", r.name)
+        part_name(mut p, pane.rect(0.0, top - 16.0, right, stats - top + 6.0), "chartInfo", x.source.text(34494), .Group)
+    }
+    p.within(pane.rect(0.0, up + 10.0, right, 38.0), { mut p =>
+        p.text(title, fluent.classic(TITLE_SIZE), c.ink(), pane.rect(0.0, up + 10.0, from, 38.0))
+    })
+    p.text(r.name, fluent.classic(16.0), c.ink(), pane.rect(from, up + text_height(p.scale, TITLE_SIZE) - text_height(p.scale, 16.0) + 7.0, right - from, 21.0), .Right)
+    let axis = p.snap(2.0)
+    let main = Plot { at: at.main, max: 100.0, lined: true, hue }
+    match s.device {
+        .Cpu => if graph == .Overall {
+            caption(mut p, c, w, top - above(p.scale), x.word(34280), x.word(34462), ("cpuChartTitle", "cpuMaxLabel"))
+            caption(mut p, c, w, bottom + axis, s.span(), "0", ("RateLabelCpu", "cpuMinLabel"))
+            if p.reading { part_name(mut p, main.at, "primaryCpuChart", r.title, .Pane) }
+            p.tip(main.at, x.word(34650))
+            plot(mut p, c, main, m.cpu.active.values, s.kernel_line(m.cpu.kernel.values), s.ticks)
+        } else if graph == .Heat {
+            let label = pane.rect(2.0, top - above(p.scale), w, above(p.scale) - 3.0)
+            if p.reading { part_name(mut p, label, "cpuChartTitle", x.logical) }
+            p.text(x.logical, fluent.classic(SMALL), c.ink(), label)
+            heat_map(s, mut p, pane.Rect { h: stats - top - 12.0, ..main.at })
+        } else {
+            caption(mut p, c, w, top - above(p.scale), s.span(), x.word(34462), if graph == .Nodes { ("CpuChartTitleNuma", "cpuMaxLabelNuma") } else { ("CpuChartTitleLogical", "cpuMaxLabelLogical") }, 2.0)
+            let nodes = m.cpu.node_list()
+            let places = grid_of(main.at, if graph == .Nodes { nodes.len() } else { m.cpu.each.len() })
+            if p.reading {
+                let ranks = std.Map.new<u64, u64>()
+                for i in 0..places.len() {
+                    let name = if graph == .Nodes || nodes.len() <= 1 { "CPU$i" } else {
+                        let node = m.cpu.nodes[i]
+                        let rank = ranks.lookup(node) ?? 0
+                        ranks.insert(node, rank + 1)
+                        "CPU$rank$node"
+                    }
+                    part_name(mut p, places[i], name, name, .Pane)
+                }
+            }
+            for i in 0..places.len() {
+                let part = Plot { at: places[i], ..main }
+                if graph == .Nodes {
+                    let (active, kernel) = m.cpu.node(nodes[i])
+                    p.tip(part.at, x.word(34288).replace("%d", "${nodes[i]}"))
+                    plot(mut p, c, part, active, s.kernel_line(kernel), s.ticks)
+                } else {
+                    p.tip(part.at, if nodes.len() > 1 { x.word(34287).replace("%1!d!", "$i").replace("%2!d!", "${m.cpu.nodes[i]}") } else { x.word(34286).replace("%d", "$i") })
+                    plot(mut p, c, part, m.cpu.each[i].0.values, s.kernel_line(m.cpu.each[i].1.values), s.ticks)
+                }
+            }
+            if p.reading { part_name(mut p, pane.rect(2.0, bottom + 1.0, w, 15.0), "cpuBottom", " ") }
+        }
+        .Memory => {
+            caption(mut p, c, w, top - above(p.scale), x.word(34360), x.size(m.memory.size), ("memoryUsageTitle", "memory_size"))
+            caption(mut p, c, w, at.main.y + at.main.h + axis, s.span(), "0", ("RateLabelMem", "memoryMinLabel"))
+            caption(mut p, c, w, at.low.y - (text_height(p.scale, SMALL) + 5.0), x.word(34361), "", ("BarTopLabel", ""))
+            if p.reading { part_name(mut p, main.at, "memoryUsageGraph", x.word(34360), .Pane) }
+            p.tip(main.at, x.word(33852))
+            plot(mut p, c, main, m.memory.active.values, [], s.ticks)
+            memory_bar(s, mut p, at.low, hue)
+        }
+        .Disk(i) => {
+            let d = m.disks[i]
+            let step = step_for(DISK_STEPS, std.num.max(d.read.max(), d.write.max()))
+            let second = at.low.y
+            caption(mut p, c, w, top - above(p.scale), x.word(34461), x.word(34462), ("diskTimeTitle", "diskMaxLabel"))
+            caption(mut p, c, w, at.main.y + at.main.h + axis, s.span(), "0", ("RateLabelDiskTime", "diskMinLabel"))
+            caption(mut p, c, w, second - above(p.scale), x.word(34460), x.word(32840 + step.to_u32()), ("diskRateTitle", "disk_rate_unit"))
+            caption(mut p, c, w, bottom + axis, s.span(), "0", ("RateLabelDiskRate", "diskRateMinLabel"))
+            if p.reading {
+                part_name(mut p, main.at, "disk_time_${d.index}", x.word(34461), .Pane)
+                part_name(mut p, at.low, "disk_util_${d.index}", x.word(34460), .Pane)
+            }
+            p.tip(main.at, x.word(34653))
+            p.tip(at.low, x.word(34652))
+            plot(mut p, c, main, d.active.values, [], s.ticks)
+            let rates = Plot { at: at.low, max: DISK_STEPS[step].0, ..main }
+            plot(mut p, c, rates, d.read.values, d.write.values, s.ticks)
+            if step > 0 { guide(mut p, c, rates, DISK_STEPS[step].1, x.word(32849 + step.to_u32())) }
+        }
+        .Net(i) => {
+            let a = m.adapters[i]
+            let step = step_for(NET_STEPS, std.num.max(a.sent.max(), a.received.max()))
+            caption(mut p, c, w, top - above(p.scale), x.word(34560), x.word(32820 + step.to_u32()), ("netChartTitle", "netChartMax"))
+            caption(mut p, c, w, bottom + axis, s.span(), "0", ("RateLabelNet", "netChartMin"))
+            if p.reading { part_name(mut p, main.at, "net_activity_$i", x.word(34560), .Pane) }
+            p.tip(main.at, x.word(if a.link == .Bluetooth { 34656 } else { 34654 }))
+            let rates = Plot { max: NET_STEPS[step].0, ..main }
+            plot(mut p, c, rates, a.received.values, a.sent.values, s.ticks)
+            if step > 0 { guide(mut p, c, rates, NET_STEPS[step].1, x.word(32829 + step.to_u32())) }
+        }
+        .Gpu(i) => {
+            let a = m.gpus[i]
+            engines(s, mut p, i, main, top, w)
+            let adapter = if p.reading { a.chart_id() } else { "" }
+            for (place, own, shared, bytes, values) in [(at.main, 41034u32, 45005u32, a.about.dedicated, a.dedicated.values.clone()), (at.low, 41035u32, 45006u32, a.about.shared, a.shared.values.clone())] {
+                let id = if a.npu { shared } else { own }
+                let first = own == 41034
+                let spoken = if p.reading { x.source.text(if first { 41012 } else { 41013 }) } else { "" }
+                caption(mut p, c, w, place.y - above(p.scale), x.word(id), x.size(bytes), (if first { "gpuMemUsageTitle" } else { "gpuMemUsageShared" }, "gpuMemoryMax"), 2.0, spoken)
+                if p.reading {
+                    let key = if first { "ded_mem_$adapter" } else { "shr_mem_$adapter" }
+                    part_name(mut p, place, key, spoken, .Pane)
+                }
+                p.tip(place, x.word(id))
+                plot(mut p, c, Plot { at: place, max: std.num.max(bytes, 1).to_f64(), ..main }, values, [], s.ticks)
+            }
+        }
+    }
+    let end = draw_stats(s, mut p, r.stats, stats, 0xFF000000 | c.pick(hue.bar[1], hue.bar[0]))
+    let labels: f32 = 0.0
+    if r.signal > 0 { r.facts.push((34564, "")) }
+    for f in r.facts { labels = std.num.max(labels, std.f32.ceil(p.width(x.word(f.0), fluent.classic(12.0)) * p.scale) / p.scale) }
+    for i in 0..r.facts.len() {
+        let y = stats + i.to_f32() * fact_height(s.scale)
+        let (id, value) = r.facts[i]
+        let label = x.word(id)
+        let left = pane.rect(end + 12.0, y, labels + 2.0, 16.0)
+        let data = pane.rect(end + labels + 26.0, y, right - end - labels - 26.0, 16.0)
+        if p.reading {
+            let (field, control) = fact_id(id)
+            part_name(mut p, left, field, label)
+            part_name(mut p, data, control, value, .Edit)
+        }
+        p.text(label, fluent.classic(12.0), c.ink_secondary(), left)
+        p.text(value, fluent.classic(12.0), c.ink(), data)
+        if id == 34564 {
+            let bars = std.num.min(r.signal / 20, 4)
+            let image = SIGNAL + bars
+            if p.kept(image).is_none() && x.source.icon(30659 + bars.to_u64()) is .Some(icon) { p.keep(image, icon) }
+            p.image(image, pane.rect(end + labels + 24.0, y, 16.0, 16.0))
+        }
+    }
+}
+
+/// Each performance counter has the same automation id regardless of its translated label.
+priv fn counter_id(id: u32) -> str {
+    match id {
+        34270 => "cpuUsage", 34271 => "cpuSpeed", 34272 => "cpuUptime"
+        34273 => "process", 34274 => "thread", 34275 => "handle"
+        34399 => "memory_inuse", 34352 => "memory_avai", 34354 => "memory_commit"
+        34353 => "memory_cache", 34356 => "memory_paged", 34358 => "memory_non_paged"
+        34461 => "disk_time", 34459 => "disk_response", 34457 => "disk_read", 34458 => "disk_write"
+        34562 => "netSend", 34561 => "netReceive"
+        41004 => "gpuUsage", 45024 => "gpuTemperatureValue", _ => "memValue"
+    }
+}
+
+priv fn fact_id(id: u32) -> (str, str) {
+    let name = match id {
+        34250 => "maxspeed", 34251 => "socket", 34252 => "logicalproc", 34255 => "virtual"
+        34256 => "vm", 34257 => "l1", 34258 => "l2", 34259 => "l3", 34264 => "core", 34265 => "vProc"
+        34349 => "memory_speed", 34350 => "slot_used", 34380 => "form_factor", 34381 => "reserved"
+        34453 => "disk_capacity", 34454 => "disk_formatted", 34455 => "disk_sys", 34456 => "disk_pagefile", 34451 => "disk_type"
+        34549 => "adapter", 34558 => "wifi", 34554 | 34557 => "netname", 34551 => "netType", 34552 => "ipv4", 34553 => "ipv6", 34564 => "signal"
+        41001 => "gpudriverversion", 41002 => "gpudriverdate", 41003 => "gpudxversion", 41032 => "gpulocation", 41033 => "gpuhwreservedmem"
+        _ => ""
+    }
+    let label = match id {
+        34256 | 34265 | 34349 | 34350 | 34380 | 34381 | 34453 | 34549 | 34558 | 34554 | 34557 | 34552 | 34553 | 34564 => "${name}_Label"
+        _ => "${name}_label"
+    }
+    (label, name)
+}
+
+priv fn part_name(mut p: pane.Pane<Spot>, at: pane.Rect, id: str, name: str, role: win.Role = .Text) {
+    p.element(at, win.Control { role, automation_id: id.clone(), name: name.clone(), read_only: true })
+}
+
+/// The charts of a GPU's engines: up to four of them, or a large one.
+priv fn engines(s: State, mut p: pane.Pane<Spot>, gpu: u64, main: Plot, top: f32, w: f32) needs { pane.Ink } {
+    let c = s.theme
+    let g = s.monitor.gpus[gpu]
+    let single = s.single_engine()
+    let ink = c.ink_secondary()
+    let half = std.f32.floor(w / 2.0)
+    let height = main.at.y - top - 63.0
+    let h = std.f32.floor(height / 2.0)
+    for n in 0..if single { std.num.min(g.shown.len(), 1) } else { g.shown.len() } {
+        let e = g.engines[g.shown[n]]
+        let (left, y) = if single { (2.0f32, top - 16.0) } else { (4.0 + (n % 2).to_f32() * half, top - 14.0 + (n / 2).to_f32() * (h + 28.0)) }
+        let wide = if single { w + 4.0 } else if n % 2 == 0 { half } else { w - half }
+        let full = 17.0 + p.width(e.name, fluent.classic(13.0))
+        let title = pane.rect(left, y, std.num.min(full, wide - 4.0), 17.0)
+        let lit = p.spot(title, .Engine(n))
+        let key = if p.reading { g.chart_id(if single { .None } else { .Some(e.node) }) } else { "" }
+        if p.reading { p.identify(.Engine(n), "sel_eng_$key", e.name) }
+        if lit.over || s.context == .Some(.Engine(n)) {
+            let arrow = pane.Rect { w: 13.0, ..title }
+            p.fill(title, c.pick(0xFFE5F3FB, 0xFF1B2931))
+            p.fill(arrow, c.pick(0xFFCEE8F7, 0xFF1D3746))
+            p.ring(title, 0.0, 0xFF0078D4)
+            p.ring(arrow, 0.0, 0xFF0078D4)
+        }
+        p.text("\u{E70D}", fluent.glyphs(8.0), ink, pane.rect(left + 2.0, y + 5.0, 10.0, 8.0))
+        p.within(title, { mut p => p.text(e.name, fluent.classic(13.0), ink, pane.rect(left + 15.0, y, full, 18.0)) })
+        let percent = s.texts.whole_percent(e.active.last())
+        let measured = p.width(percent, fluent.classic(SMALL))
+        if full + measured <= wide - 4.0 {
+            if p.reading { part_name(mut p, pane.rect(left + wide - 4.0 - measured, y + 2.0, measured, 16.0), "engineUtilizationRate", percent) }
+            p.text(percent, fluent.classic(SMALL), ink, pane.rect(left, y + 2.0, wide - 4.0, 16.0), .Right)
+        }
+        let high = if single { height + 32.0 } else if n < 2 { h } else { height - h }
+        let chart = pane.rect(left + 2.0, y + 22.0, wide - 8.0, high)
+        if p.reading {
+            let name = if single { s.texts.word(41017) } else { "" }
+            part_name(mut p, chart, if single { "pri_eng_$key" } else { "mul_eng_$key" }, name, .Pane)
+        }
+        plot(mut p, c, Plot { at: chart, ..main }, e.active.values, [], s.ticks)
+    }
+}
+
+/// How the memory is used, as a bar with an explained segment for each use.
+priv fn memory_bar(s: State, mut p: pane.Pane<Spot>, at: pane.Rect, hue: Hue) needs { win.Sys } {
+    let c = s.theme
+    let m = s.monitor.memory
+    let line = hue.ink(c)
+    let ends = m.ends(at.w)
+    p.ring(at, 0.0, line)
+    p.fill(pane.rect(at.x + 1.0, at.y + 1.0, ends[0], at.h - 2.0), hue.shade(c))
+    let from = at.x
+    for (part, id, bytes) in [(0u64, if m.stored > 0 { 33617u32 } else { 33611u32 }, m.in_use()), (1u64, 33612u32, m.modified), (2u64, 33613u32, m.standby), (3u64, 33614u32, m.free)] {
+        let end = at.x + if part < 3 { 1.0 + ends[part] } else { at.w }
+        if part < 3 { p.fill(pane.rect(end, at.y, 1.0, at.h), line) }
+        let text = s.texts.word(id)
+        for (place, amount) in [("%1!s!", bytes), ("%2!s!", m.compressed), ("%3!s!", m.stored), ("%4!s!", m.stored.saturating_sub(m.compressed))] { text = text.replace(place, "${(amount + 524288) / 1048576}") }
+        let area = pane.rect(from, at.y, end - from, at.h)
+        if p.reading {
+            let word = [33852u32, 33841u32, 33853u32, 33854u32][part]
+            part_name(mut p, area, ["BarchartInuse", "BarchartModified", "BarchartStandby", "BarchartFree"][part], s.texts.source.text(word), .Image)
+        }
+        p.tip(area, text)
+        from = end
+    }
+}
+
+/// The duration of a full chart, in its title for a grid of processors.
+priv fn State.span(s: State) -> str {
+    let (time, title): (u32, u32) = match s.settings.choices[RATE] {
+        500u64 => (33840, 34277)
+        4000 => (33838, 34276)
+        PAUSED => (33837, 34282)
+        _ => (33839, 34279)
+    }
+    s.texts.word(if s.device == .Cpu && s.graph() != .Overall { title } else { time })
+}
+
+/// Writes above or below a chart `w` wide, on both ends.
+priv fn caption(mut p: pane.Pane<Spot>, c: fluent.Theme, w: f32, y: f32, left: str, right: str, labels: (str, str), inset: f32 = 0.0, spoken: str = "") needs { pane.Ink } {
+    let at = pane.rect(2.0 + inset, y, w - 2.0 * inset, 15.0)
+    let rest = if right == "" { at.w } else { at.w - p.width(right, fluent.classic(SMALL)) }
+    let start = pane.Rect { w: rest, ..at }
+    if p.reading {
+        part_name(mut p, start, labels.0, if spoken == "" { left } else { spoken })
+        if right != "" { part_name(mut p, pane.rect(at.x + rest, at.y, at.w - rest, at.h), labels.1, right) }
+    }
+    p.text(left, fluent.classic(SMALL), c.ink_secondary(), start)
+    p.text(right, fluent.classic(SMALL), c.ink_secondary(), at, .Right)
+}
+
+/// Draws the large numbers from `y` on, and returns where the widest row ends.
+priv fn draw_stats(s: State, mut p: pane.Pane<Spot>, rows: [Vec<Stat>], y: f32, bar: u32) -> f32 needs { pane.Ink } {
+    let c = s.theme
+    let aligned = s.device is .Gpu(_)
+    let first: f32 = 0.0
+    if aligned { for row in rows { first = std.num.max(first, stat_width(mut p, loose(s.texts.word(row[0].label)), row[0].value)) } }
+    let end: f32 = 0.0
+    for r in 0..rows.len {
+        let x: f32 = 2.0
+        let top = y + r.to_f32() * stat_height(s.scale)
+        for i in 0..rows[r].len() {
+            let item = rows[r][i]
+            let name = s.texts.word(item.label)
+            let label = loose(name)
+            if item.mark != .None {
+                if item.mark == .Solid { p.fill(pane.rect(x, top + 3.0, 2.0, 40.0), bar) } else { for dash in 0..7u64 { p.fill(pane.rect(x, top + 3.0 + dash.to_f32() * 6.0, 2.0, 3.0), bar) } }
+                x += 8.0
+            }
+            let w = std.f32.ceil((if aligned && i == 0 { first } else { stat_width(mut p, label, item.value) }) * p.scale) / p.scale
+            let field = pane.rect(x, top, w + 4.0, 16.0)
+            let value = pane.rect(x, top + text_height(s.scale, 12.0), w + 4.0, 28.0)
+            if p.reading && item.label != 0 {
+                let (id, word) = match item.label {
+                    41011 | 45010 => ("totalMemory", 41011u32)
+                    41034 | 45005 => ("gpuDedicatedMemLabel", 41034u32)
+                    41035 | 45006 => ("gpuSharedMemLabel", 41035u32)
+                    _ => ("", item.label)
+                }
+                part_name(mut p, field, id, s.texts.word(word))
+                part_name(mut p, value, counter_id(item.label), item.value, .Edit)
+            }
+            p.text(label, fluent.classic(12.0), c.ink_secondary(), field)
+            p.text(item.value, fluent.classic(NUMBER), c.ink(), value)
+            x += w
+            end = std.num.max(end, x)
+            x += 20.0
+        }
+    }
+    end
+}
+
+priv fn stat_width(mut p: pane.Pane<Spot>, label: str, value: str) -> f32 needs { pane.Ink } { std.num.max(p.width(label, fluent.classic(12.0)), p.width(value, fluent.classic(NUMBER))) }
+
+/// Keeps pairs of letters like `Te` from moving together.
+priv fn loose(text: str) -> str {
+    let out = ""
+    let from: u64 = 0
+    while from < text.len {
+        let to = from + std.text.decode_char(text, from).len
+        out = "$out${text[from..to]}\u{200C}"
+        from = to
+    }
+    out
+}
+
+/// How far apart samples are.
+priv fn Plot.pace(p: Plot) -> f32 { (p.at.w - 1.0) / (SAMPLES - 1).to_f32() }
+
+/// The values as points in the middle of pixels, one for each change of a level line.
+priv fn Plot.points(p: Plot, values: [f64]) -> Vec<(f32, f32)> {
+    let out: Vec<(f32, f32)> = []
+    for i in 0..values.len {
+        let y = p.at.y + 0.5 + std.f32.round((p.at.h - 1.0) * (1.0 - std.num.clamp(values[i] / p.max, 0.0, 1.0)).to_f32())
+        let x = p.at.x + p.at.w - 0.5 - (values.len - 1 - i).to_f32() * p.pace()
+        let n = out.len()
+        if n > 1 && out[n - 1].1 == y && out[n - 2].1 == y { out[n - 1].0 = x } else { out.push((x, y)) }
+    }
+    out
+}
+
+/// Draws a chart: the grid, `area` filled below a line, `dashed` as a line, and the border. Its lines are a pixel thick on every display.
+priv fn plot(mut p: pane.Pane<Spot>, c: fluent.Theme, at: Plot, area: [f64], dashed: [f64], ticks: u64) {
+    let line = at.hue.ink(c)
+    let one = 1.0 / p.scale
+    let (r, bottom) = (at.at, at.at.y + at.at.h - 0.5)
+    let faint = c.any(0xFFEBEBEB, 0xFF2C2C2C, { c => c.mark })
+    if at.lined {
+        for i in 1..10u64 { p.fill(pane.rect(r.x + one, r.y + std.f32.ceil((r.h - one) * p.scale * i.to_f32() / 10.0) * one, r.w - 2.0 * one, one), faint) }
+        // The seconds between two lines, whose distance stays at 28 points or more.
+        let step: u64 = if r.w >= 600.0 { 3 } else if r.w >= 420.0 { 4 } else { 10 }
+        let k = ticks % step
+        while k < SAMPLES {
+            let x = std.f32.round((r.w - one - k.to_f32() * at.pace()) * p.scale) * one
+            if x > 0.0 && k > 0 { p.fill(pane.rect(r.x + x, r.y + one, one, r.h - 2.0 * one), faint) }
+            k += step
+        }
+    }
+    p.area(r, { mut p => p.shift(-r.x, -r.y, { mut p =>
+        if area.len > 0 {
+            let points = at.points(area)
+            let whole: Vec<(f32, f32)> = [(points[0].0, bottom)]
+            for q in points { whole.push(q) }
+            whole.push((points[points.len() - 1].0, bottom))
+            p.shape(whole, at.hue.shade(c))
+            p.line(whole[0..whole.len() - 1], one, line)
+        }
+        if dashed.len > 1 { p.dashes(at.points(dashed), one, 4.0 * one, 2.0 * one, line) }
+    }) })
+    p.ring(r, 0.0, 0xFF757575, one)
+}
+
+/// The line that shows how much a high rate would be.
+priv fn guide(mut p: pane.Pane<Spot>, c: fluent.Theme, at: Plot, value: f64, label: str) needs { pane.Ink } {
+    let y = at.at.y + std.f32.floor((at.at.h - 1.0) * (1.0 - value / at.max).to_f32())
+    p.fill(pane.rect(at.at.x + 1.0, y, at.at.w - 2.0, 1.0), at.hue.ink(c))
+    p.text(label, fluent.classic(SMALL), c.ink_secondary(), pane.rect(at.at.x, y + 2.0, at.at.w - 5.0, 15.0), .Right)
+}

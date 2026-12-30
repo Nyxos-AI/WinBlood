@@ -1,0 +1,558 @@
+/// What buttons, keys and context menus do, by the ids the commands have in the original's menus.
+namespace taskmgr
+
+pub const RUN: u32 = 30467
+const PROCESS_FEEDBACK: u32 = 44008
+pub const RESTART: u32 = 30450
+pub const END: u32 = 30451
+pub const END_PROCESS: u32 = 30400
+pub const EFFICIENCY: u32 = 30409
+pub const START_SERVICE: u32 = 30415
+pub const STOP_SERVICE: u32 = 30416
+pub const RESTART_SERVICE: u32 = 30417
+pub const OPEN_SERVICES: u32 = 30460
+pub const HIDE_COLUMN: u32 = 30413
+pub const CHOOSE_COLUMNS: u32 = 30414
+/// The commands of the icon in the notification area.
+pub const QUIT: u32 = 30435
+pub const STAY_ON_TOP: u32 = 30468
+pub const RESTORE: u32 = 30481
+/// Shows or hides the first column of a table, and shows the first engine of a GPU; each has the next id.
+pub const COLUMN: u32 = 1000
+pub const ENGINE: u32 = 2000
+
+/// The processes the page's selection stands for, the most important first.
+pub fn State.targets(s: State) -> Vec<u64> {
+    let key = s.tables[s.page.index()].selected ?? { return [] }
+    match s.page {
+        .Processes | .Users => {
+            for g in s.groups {
+                if g.pid.to_u64() != key & 0xFFFFFFFF { continue }
+                let id = (key >> 32).to_u32()
+                if id != 0 {
+                    let at = g.part(id) ?? { return [] }
+                    if g.parts[at].process is .Some(p) { return [p] }
+                }
+                return if s.page == .Users { [] } else { g.members.clone() }
+            }
+            []
+        }
+        .Details => if key <= std.u32.MAX.to_u64() && s.monitor.at(key.to_u32()) is .Some(i) { [i] } else { [] }
+        _ => []
+    }
+}
+
+/// Whether `targets` start with a process that commands can change.
+pub fn State.within_reach(s: State, targets: [u64]) -> bool { targets.len > 0 && s.monitor.processes[targets[0]].is_real() }
+
+/// For Explorer the command bar and the context menu offer to restart the shell.
+fn State.end_command(s: State, targets: [u64]) -> u32 {
+    if s.page == .Details { END_PROCESS }
+    else if targets.len > 0 && is_shell(s.monitor.images[s.monitor.processes[targets[0]].image].path) { RESTART }
+    else { END }
+}
+
+/// Whether `targets` start with a process that may run efficiently.
+pub fn State.can_throttle(s: State, targets: [u64]) -> bool { s.within_reach(targets) && !s.monitor.processes[targets[0]].guarded }
+
+/// Runs command `id` on the selection.
+pub fn State.run(mut s: State, id: u32, hwnd: u64) needs { Kernel, Rare, win.Sys, win.Ordinals, std.sys.Env } {
+    let before = s.compact
+    s.carry_out(id, hwnd)
+    if s.compact == before { s.list() }
+}
+
+priv fn State.carry_out(mut s: State, id: u32, hwnd: u64) needs { Kernel, Rare, win.Sys, win.Ordinals, std.sys.Env } {
+    let targets = s.targets()
+    match id {
+        30467u32 => win.run_dialog(hwnd, win.Resources.current(), 1, s.texts.source.text(37212), s.texts.source.text(37213))
+        30437u32 | 30438u32 => s.toggle()
+        2u32 => s.settings.switches[BY_TYPE] = !s.settings.switches[BY_TYPE]
+        3u32 => for g in s.groups { if g.parts.len() > 0 && !s.open.contains(g.pid) { s.open.push(g.pid) } }
+        4u32 => s.open = []
+        34283u32 => s.open_tool("resmon.exe")
+        30445u32 => win.copy(hwnd, s.report())
+        30442u32 | 30444u32 => s.settings.choices[CPU_CHARTS] = (id - 30442).to_u64()
+        30443u32 => s.settings.choices[CPU_CHARTS] = s.monitor.cpu.logical_mode()
+        41030u32 | 41031u32 => s.settings.choices[SINGLE_ENGINE] = (41031 - id).to_u64()
+        QUIT => s.over = true
+        STAY_ON_TOP => s.settings.switches[ON_TOP] = !s.settings.switches[ON_TOP]
+        RESTORE => win.show_window(hwnd)
+        30550u32 => s.settings.switches[KERNEL_TIMES] = !s.settings.switches[KERNEL_TIMES]
+        30551u32 => s.network_details(hwnd)
+        30553u32 | 30555u32 => s.settings.switches[CHARTS_HIDDEN] = id == 30555
+        30552u32 => s.toggle_compact(.Devices)
+        30557u32 => s.toggle_compact(.Charts)
+        n if n >= 30446 && n <= 30449 || n == 41029 || n == 48448 => s.view_device(id)
+        30458u32 => if s.page == .History {
+            let app = s.selected_app()
+            if app != "" { let _ = s.open_plainly("shell:AppsFolder\\$app") }
+        } else if s.selected_window() is .Some(w) {
+            win.show_window(w)
+            if s.settings.switches[MINIMIZE] { win.minimize(hwnd) }
+        }
+        37602u32 | 37603u32 => s.allow_startup(id == ENABLE)
+        30462u32 | 30463u32 | 30464u32 | 30465u32 | 30498u32 => s.user_action(id, hwnd)
+        30466u32 => { let _ = s.open_plainly("ms-settings:otherusers") }
+        DUMP => if s.within_reach(targets) { s.start_dump(targets[0], id) }
+        FULL_DUMP | STACK_DUMP => if s.system_process(targets) && s.elevated { s.start_dump(targets[0], id) }
+        DUMP_SETTINGS => if s.elevated { s.dump_settings() }
+        30410u32 => if s.within_reach(targets) { s.set_affinity(targets[0]) }
+        30411u32 => if s.within_reach(targets) { s.analyze(targets[0]) }
+        END_WAITS => {
+            let selected = s.waits.targets(s.monitor)
+            if selected.len() == 0 { s.refuse(id, 1168) } else { s.end(id, selected, 32421) }
+        }
+        ABOUT_WAITS => { let _ = s.open_plainly("https://go.microsoft.com/fwlink/?LinkID=136333") }
+        30454u32 => if s.within_reach(targets) { s.virtualize(targets[0]) }
+        COPY_DUMP => win.copy(hwnd, s.dump.path)
+        SHOW_DUMP => {
+            s.dialog = .None
+            s.reveal(s.dump.path)
+        }
+        30414u32 => s.choose_columns()
+        n if n > COLUMN && n < COLUMN + 64 => {
+            let (page, c) = (s.page.index(), (id - COLUMN).to_u64())
+            s.tables[page].fields[c].shown = !s.tables[page].fields[c].shown
+            s.tables[page].arrange()
+            s.fit_page()
+        }
+        5u32 => s.reset_settings()
+        6u32 => s.clear_history()
+        FEEDBACK => { let _ = s.open_plainly(suite.FEEDBACK) }
+        PROCESS_FEEDBACK => if targets.len() > 0 {
+            let p = s.monitor.processes[targets[0]]
+            let package = if p.packaged { package_name(p.pid) } else { "" }
+            let link = feedback_link(p.name, package, s.ours(p))
+            if !s.open_plainly(link) { s.fail(44009, win.error_text(win.Sys.last_error())) }
+        }
+        ABOUT_DUMPS => { let _ = s.open_plainly("https://go.microsoft.com/fwlink/?linkid=2289845") }
+        30451u32 => s.end(END, targets, 0)
+        30400u32 => s.end(END_PROCESS, targets, 32421)
+        30401u32 => s.end(id, s.tree(targets), 32424)
+        RESTART => if s.end_command(targets) == RESTART { s.end(id, targets, 0) }
+        n if n >= 30482 && n <= 30487 => s.settings.switches[PERCENT + ((id - 30482) / 2).to_u64()] = id % 2 == 0
+        30409u32 => s.toggle_efficiency(targets)
+        n if n >= 30488 && n <= 30493 => s.set_priority(targets, id - 30488)
+        30432u32 => {
+            let pid = if s.page == .Services { s.selected_service_pid() } else if targets.len() > 0 { s.monitor.processes[targets[0]].pid } else { 0u32 }
+            s.go(.Details)
+            s.select(pid.to_u64())
+        }
+        30433u32 => if targets.len() > 0 {
+            let pid = s.monitor.processes[targets[0]].pid
+            s.go(.Services)
+            for i in 0..s.monitor.services.len() {
+                if s.monitor.services[i].pid == pid {
+                    let key = s.monitor.services[i].id
+                    s.select(key)
+                    return
+                }
+            }
+        }
+        30455u32 => if s.target_path(targets) is .Some(path) { s.reveal(path) }
+        30457u32 => if s.target_path(targets) is .Some(path) { win.properties(path) }
+        30456u32 | 30422u32 => { let _ = s.open_plainly(win.search_address(s.search_words(targets))) }
+        30415u32 | 30416u32 | 30417u32 => s.control_service(id)
+        30460u32 => s.open_tool("mmc.exe", "\"${win.windows()}\\System32\\services.msc\"")
+        _ => {}
+    }
+}
+
+/// Starts a program of Windows, which gets our administrator rights.
+priv fn State.open_tool(s: State, exe: str, arguments: str = "") needs { win.Sys } {
+    let path = "${win.windows()}\\System32\\$exe"
+    if s.elevated { let _ = win.start(path, arguments) } else { win.launch(path, arguments) }
+}
+
+priv fn State.reveal(s: State, path: str) needs { win.Sys, win.Ordinals } {
+    if s.elevated { let _ = win.launch_as_user("\"${suite.explorer()}\" /select,\"$path\"") } else { suite.reveal(path) }
+}
+
+/// Opens a page or an app, which doesn't get our administrator rights.
+priv fn State.open_plainly(s: State, target: str) -> bool needs { win.Sys, win.Ordinals } { if s.elevated { win.launch_as_user(target) } else { win.try_launch(target) } }
+
+priv fn State.target_path(s: State, targets: [u64]) -> Option<str> {
+    if s.page == .History {
+        let path = s.history.list[s.selected_used() ?? { return .None }].path.clone()
+        return if path == "" { .None } else { .Some(path) }
+    }
+    let image = if s.page == .Startup { s.startups[s.selected_startup() ?? { return .None }].image } else if targets.len > 0 { s.monitor.processes[targets[0]].image } else { return .None }
+    let path = s.monitor.images[image].path.clone()
+    if path == "" { .None } else { .Some(path) }
+}
+
+priv fn State.search_words(s: State, targets: [u64]) -> str {
+    if s.page == .Services {
+        let i = s.selected_service() ?? { return "" }
+        return "${s.monitor.services[i].name} ${s.monitor.services[i].title}"
+    }
+    if s.page == .Startup {
+        let i = s.selected_startup() ?? { return "" }
+        return "${s.startups[i].title} ${s.startups[i].publisher}"
+    }
+    if s.page == .History { return s.history.list[s.selected_used() ?? { return "" }].title.clone() }
+    if targets.len == 0 { return "" }
+    let p = s.monitor.processes[targets[0]]
+    "${p.name} ${s.monitor.images[p.image].title}"
+}
+
+/// The processes at `targets` with everything they started.
+priv fn State.tree(s: State, targets: [u64]) -> Vec<u64> {
+    let out: Vec<u64> = [t for t in targets]
+    let at: u64 = 0
+    while at < out.len() {
+        let parent = out[at]
+        let (pid, started) = (s.monitor.processes[parent].pid, s.monitor.processes[parent].started)
+        for i in 0..s.monitor.processes.len() {
+            let p = s.monitor.processes[i]
+            if p.parent == pid && p.pid != pid && p.started >= started && !out.contains(i) { out.push(i) }
+        }
+        at += 1
+    }
+    out
+}
+
+/// A process may have gone away and its number now belong to another, especially with updates paused.
+fn same_process(handle: u64, started: u64) -> bool needs { Kernel } {
+    let (birth, end, kernel, user) = (0u64, 0u64, 0u64, 0u64)
+    Kernel.process_times(handle, mut birth, mut end, mut kernel, mut user) != 0 && birth == started
+}
+
+/// Opens the instance in the sample, even when refresh is paused.
+fn Process.open(p: Process, access: u32) -> u64 needs { Kernel, win.Sys } {
+    let h = win.Sys.open_process(access | 0x1000, 0, p.pid)
+    if h == 0 || same_process(h, p.started) { return h }
+    let _ = win.Sys.close_handle(h)
+    0
+}
+
+/// Ends processes, first asking with the texts from `question` on, or if Windows cannot live without them.
+priv fn State.end(mut s: State, command: u32, targets: [u64], question: u32) needs { Kernel, win.Sys } {
+    if !s.within_reach(targets) { return }
+    let name = s.monitor.processes[targets[0]].name.clone()
+    let handles: Vec<u64> = [win.Sys.open_process(0x1001, 0, s.monitor.processes[i].pid) for i in targets]
+    defer { for i in 0..handles.len() { if handles[i] != 0 { let _ = win.Sys.close_handle(handles[i]) } } }
+    let critical = false
+    for i in 0..handles.len() {
+        let h = handles[i]
+        if h != 0 && !same_process(h, s.monitor.processes[targets[i]].started) { return s.refuse(command, 1168) }
+        let yes: i32 = 0
+        critical = critical || h != 0 && Kernel.is_critical(h, mut yes) != 0 && yes != 0
+    }
+    let t = s.texts.source
+    if critical {
+        if !s.asked(command, t.text(32443).replace("%s", name), t.text(32444), t.text(32445), .None, true) { return }
+    } else if question != 0 {
+        let about = if command == END_WAITS && targets.len > 1 { 32427u32 } else { question }
+        // The confirmation uses a buffer of 260 UTF-16 units, including the terminator.
+        let warning = win.wide(t.text(about + 1))
+        if !s.asked(command, t.text(about).replace("%s", name), win.narrow(warning[0..std.num.min(259, warning.len())]), t.text(question + 2)) { return }
+    }
+    let refused = false
+    // With 1 Windows takes it that Explorer was to end, with this it starts it again.
+    let code = if command == RESTART { std.u32.MAX } else { 1 }
+    for h in handles.clone() { refused = refused || h == 0 || Kernel.terminate(h, code) == 0 }
+    if refused { s.refuse(command) }
+}
+
+fn State.subjects(s: State, command: u32) -> Vec<(u32, u64)> {
+    let targets = match command {
+        CHOOSE_COLUMNS => { return [] }
+        END_WAITS => s.waits.targets(s.monitor)
+        _ => s.targets()
+    }
+    [(s.monitor.processes[i].pid, s.monitor.processes[i].started) for i in targets]
+}
+
+/// A process may have become critical since the original question.
+pub fn State.asked(mut s: State, command: u32, title: str, text: str, yes: str, extra: Extra = .None, critical: bool = false) -> bool {
+    if s.approved == .Some((command, critical)) { return true }
+    s.dialog = .Some(Dialog { title: title.clone(), text: text.clone(), yes: yes.clone(), command, critical, processes: s.subjects(command), extra: extra.clone() })
+    false
+}
+
+/// Says that Windows did not allow it.
+pub fn State.refuse(mut s: State, command: u32 = 0, error: u32 = 5) needs { win.Sys } {
+    let title: u32 = match command {
+        END | END_PROCESS | END_WAITS | RESTART => 37227
+        30401u32 => 37228
+        n if n >= 30488 && n <= 30493 => 37230
+        AFFINITY => 37231
+        START_SERVICE => 37235
+        STOP_SERVICE => 37236
+        RESTART_SERVICE => 37237
+        VIRTUALIZE => 37238
+        EFFICIENCY => 37246
+        _ => 37225
+    }
+    s.fail(title, win.error_text(error))
+}
+
+/// Says why something failed.
+pub fn State.fail(mut s: State, title: u32, why: str) needs { win.Sys } {
+    s.dialog = .Some(Dialog { title: s.texts.source.text(title), text: why.clone(), extra: .Error })
+}
+
+/// Lets processes run on slow cores and behind all others, or stops that.
+priv fn State.toggle_efficiency(mut s: State, targets: [u64]) needs { Kernel, win.Sys } {
+    if targets.len == 0 { return }
+    let on = s.approved.is_some() || !s.monitor.processes[targets[0]].efficient
+    let t = s.texts.source
+    if on && s.settings.switches[ASK_EFFICIENCY] {
+        let process = s.monitor.processes[targets[0]]
+        let title = t.text(37400).replace("%s", if s.page == .Details { process.name } else { s.monitor.images[process.image].title })
+        if !s.asked(EFFICIENCY, title, t.text(37401), label("DialogPage_EcoModeDialog/PrimaryButtonText"), .Option(label("DialogPage_EcoModeDialogCheckBox/Text"))) { return }
+    }
+    let refused = false
+    for i in targets {
+        let h = s.monitor.processes[i].open(0x200)
+        // `PROCESS_POWER_THROTTLING_STATE` for the execution speed.
+        refused = refused || h == 0 || Kernel.set_process(h, 4, [1, if on { 1 } else { 0 }, if on { 1 } else { 0 }], 12) == 0
+            || Kernel.set_priority(h, if on { 0x40 } else { 0x20 }) == 0
+        if h != 0 { let _ = win.Sys.close_handle(h) }
+    }
+    if refused { s.refuse(EFFICIENCY) }
+}
+
+/// Sets priority `level`, counted from real time down to low.
+priv fn State.set_priority(mut s: State, targets: [u64], level: u32) needs { Kernel, win.Sys } {
+    if targets.len == 0 { return }
+    let classes: [u32; 6] = [0x100, 0x80, 0x8000, 0x20, 0x4000, 0x40]
+    let process = s.monitor.processes[targets[0]]
+    let h = process.open(0x200)
+    if h == 0 { return s.refuse() }
+    defer { let _ = win.Sys.close_handle(h) }
+    let t = s.texts.source
+    if !s.asked(30488 + level, t.text(32447).replace("%s", process.name), t.text(if process.efficient { 32452 } else { 32448 }), t.text(32449)) { return }
+    if process.efficient { let _ = Kernel.set_process(h, 4, [1, 0, 0], 12) }
+    if Kernel.set_priority(h, classes[level.to_u64()]) == 0 { s.refuse(30488 + level) }
+}
+
+priv fn State.control_service(mut s: State, id: u32) needs { Kernel, win.Sys } {
+    let i = s.selected_service() ?? { return }
+    let name = win.wide(s.monitor.services[i].name)
+    let manager = Kernel.open_services(0, 0, 1)
+    defer { let _ = Kernel.close_service(manager) }
+    let service = Kernel.open_service(manager, name, 0x34)
+    defer { if service != 0 { let _ = Kernel.close_service(service) } }
+    let done = service != 0
+    let status: [u32; 7] = [0; 7]
+    if done && id != START_SERVICE {
+        done = Kernel.control_service(service, 1, mut status) != 0
+        // Stopping takes a moment, and starting again fails until it has.
+        for _ in 0..50 {
+            if !done || id != RESTART_SERVICE || Kernel.service_status(service, mut status) == 0 || status[1] == 1 { break }
+            win.Sys.sleep(100)
+        }
+    }
+    if done && id != STOP_SERVICE { done = Kernel.start_service(service, 0, 0) != 0 }
+    if !done { s.refuse(id) }
+}
+
+/// Shows a context menu at the pointer or at a place in the window; [[State.picked]] learns what is chosen.
+pub fn State.show_menu(mut s: State, what: MenuOf, w: win.Window, at: Option<(i32, i32)> = .None, finger: bool = false) needs { Kernel, win.Sys, std.Unsafe } {
+    s.context = .Some(what)
+    w.pick(match what {
+        .Titles(column) => s.titles_menu(column)
+        .Engine(_) => s.engine_menu()
+        _ => match s.page {
+            .Users if s.targets().len() == 0 => s.user_menu()
+            .Processes | .Users => s.process_menu()
+            .History => s.history_menu()
+            .Startup => s.startup_menu()
+            .Performance => s.device_menu(what == .Devices)
+            .Details => s.detail_menu()
+            .Services => s.service_menu()
+            .Settings => return
+        }
+    }, at, false, finger)
+}
+
+/// The engines a chart of the GPU can show.
+priv fn State.engine_menu(s: State) -> win.Menu needs { win.Sys } {
+    let menu = win.Menu.new()
+    if s.device is .Gpu(i) { for n in 0..s.monitor.gpus[i].engines.len() { menu.insert(n.to_u32(), ENGINE + n.to_u32(), s.monitor.gpus[i].engines[n].name) } }
+    menu
+}
+
+/// The menu of the titles, which offers all columns, or on the Details page to hide `column`.
+priv fn State.titles_menu(s: State, column: Option<u64>) -> win.Menu needs { win.Sys } {
+    let table = s.table()
+    if s.page == .Details {
+        let menu = s.texts.source.menu(30201, [HIDE_COLUMN, CHOOSE_COLUMNS])
+        menu.enable(HIDE_COLUMN, (column ?? 0) > 0)
+        return menu
+    }
+    let valued = s.page == .Processes || s.page == .Users
+    let values: Vec<u32> = if valued { [30482, 30483, 30484, 30485, 30486, 30487] } else { [] }
+    let menu = s.texts.source.menu(30208, values)
+    if valued { menu.label(0, s.texts.source.text(37157)) }
+    let n: u32 = 0
+    for c in 1..table.fields.len() {
+        let id = COLUMN + c.to_u32()
+        if !table.fields[c].is_known() { continue }
+        menu.insert(n, id, s.texts.word(table.fields[c].title))
+        menu.check(id, table.shows(c))
+        n += 1
+    }
+    if valued {
+        menu.insert(n, 0, "")
+        s.mark_values(menu)
+    }
+    menu
+}
+
+/// Marks whether memory, disks and networks show percent or amounts.
+priv fn State.mark_values(s: State, menu: win.Menu) needs { win.Sys } { for i in 0..3u64 { menu.choose(30482 + i.to_u32() * 2 + if s.settings.switches[PERCENT + i] { 0 } else { 1 }) } }
+
+/// The command in the View menu for each kind of device.
+priv fn State.device_command(s: State, d: Device) -> u32 {
+    match d {
+        .Cpu => 30446, .Memory => 30447, .Disk(_) => 30448, .Net(_) => 30449
+        .Gpu(i) => if s.monitor.gpus[i].npu { 48448 } else { 41029 }
+    }
+}
+
+priv fn State.view_device(mut s: State, id: u32) {
+    for t in s.tiles() {
+        if s.device_command(t.device) == id {
+            s.device = t.device
+            return
+        }
+    }
+}
+
+priv fn State.device_menu(s: State, list: bool) -> win.Menu needs { win.Sys } {
+    if list {
+        let menu = s.texts.source.menu(30207, [30552, if s.settings.switches[CHARTS_HIDDEN] { 30553 } else { 30555 }, 30445])
+        menu.check(30552, s.compact != .No)
+        return menu
+    }
+    let keep: Vec<u32> = [30557, 30446, 30447, 30448, 30445]
+    if s.monitor.adapters.len() > 0 { keep.push(30449) }
+    if s.device is .Net(_) { keep.push(30551) }
+    if s.monitor.gpus.len() > 0 { keep.push(41029) }
+    // Newer versions of Windows list the NPU even on a machine without one.
+    let npu_menu = s.texts.word(48416) != ""
+    if npu_menu { keep.push(48448) }
+    if s.device == .Cpu { for id in [30442u32, 30443u32, 30444u32, 30550u32] { keep.push(id) } }
+    if s.device is .Gpu(_) { for id in [41030u32, 41031u32] { keep.push(id) } }
+    let menu = s.texts.source.menu(if npu_menu { 48449 } else { 30206 }, keep)
+    menu.choose(s.device_command(s.device))
+    menu.choose(match s.graph() { .Overall => 30442, .Logical | .Heat => 30443, .Nodes => 30444 })
+    menu.choose(if s.single_engine() { 41030 } else { 41031 })
+    menu.enable(30444, s.monitor.cpu.node_list().len() > 1)
+    if npu_menu { menu.enable(48448, s.monitor.has_gpu(true)) } else { menu.align_key(30445) }
+    menu.check(30550, s.settings.switches[KERNEL_TIMES])
+    menu.check(30557, s.compact != .No)
+    menu
+}
+
+priv fn State.ours(s: State, p: Process) -> bool needs { win.Sys } {
+    p.pid == win.Sys.pid() || win.folder_of(s.monitor.images[p.image].path).lower() == "${suite.ours().lower()}\\"
+}
+
+/// Feedback Hub identifies a packaged app by its family, and a desktop app by its image name.
+fn feedback_link(name: str, package: str, ours: bool) -> str {
+    if ours { return suite.FEEDBACK }
+    let base = "feedback-hub:?tabid=2&origin=taskmanager"
+    if package == "" { return "$base&binaryid=${win.query_value(name)}" }
+    let app = family(package)
+    if app == "Microsoft.MicrosoftEdge_8wekyb3d8bbwe" { "$base&contextid=402" } else { "$base&appid=$app!App" }
+}
+
+priv fn State.system_process(s: State, targets: [u64]) -> bool {
+    targets.len == 1 && s.monitor.processes[targets[0]].pid == 4
+}
+
+priv fn State.process_commands(s: State, targets: [u64], resource: u64, move keep: Vec<u32>, many: bool = false) -> win.Menu needs { win.Sys } {
+    if s.elevated && s.system_process(targets) {
+        keep.push(FULL_DUMP)
+        keep.push(STACK_DUMP)
+        keep.push(DUMP_SETTINGS)
+    } else { keep.push(DUMP) }
+    let menu = s.texts.source.menu(resource, keep)
+    menu.enable(PROCESS_FEEDBACK, targets.len > 0 && (s.ours(s.monitor.processes[targets[0]]) || win.Package.find("Microsoft.WindowsFeedbackHub_8wekyb3d8bbwe").is_some()))
+    menu.enable(DUMP, s.dump.cancel == 0 && s.within_reach(targets) && !many)
+    if s.dump.cancel != 0 { for id in [FULL_DUMP, STACK_DUMP] { menu.enable(id, false) } }
+    menu
+}
+
+priv fn State.process_menu(s: State) -> win.Menu needs { win.Sys } {
+    let targets = s.targets()
+    let keep: Vec<u32> = [30482, 30483, 30484, 30485, 30486, 30487, PROCESS_FEEDBACK, EFFICIENCY, 30432, 30455, 30456, 30457]
+    let fold = s.fold_command()
+    let many = s.selects_many()
+    if fold != 0 { keep.push(fold) }
+    if s.selected_window().is_some() || many { keep.push(30458) }
+    if many { keep.push(30452) }
+    let end = s.end_command(targets)
+    keep.push(end)
+    let menu = s.process_commands(targets, 30208, move keep, many)
+    menu.enable(end, s.within_reach(targets))
+    menu.enable(EFFICIENCY, s.can_throttle(targets) && !many)
+    for id in [30432u32, 30458u32, 30452u32] { menu.enable(id, !many) }
+    if fold != 0 { menu.default(fold) }
+    s.mark_values(menu)
+    menu.check(EFFICIENCY, targets.len() > 0 && s.monitor.processes[targets[0]].efficient && !many)
+    if many || s.target_path(targets) is .None { for id in [30455u32, 30457u32] { menu.enable(id, false) } }
+    menu
+}
+
+priv fn State.detail_menu(s: State) -> win.Menu needs { Kernel, win.Sys } {
+    let targets = s.targets()
+    let menu = s.process_commands(targets, 30200, [30400, 30401, PROCESS_FEEDBACK, EFFICIENCY, 30488, 30489, 30490, 30491, 30492, 30493, AFFINITY, ANALYZE, VIRTUALIZE, 30455, 30422, 30457, 30433])
+    let any = s.within_reach(targets)
+    menu.enable(EFFICIENCY, s.can_throttle(targets))
+    for id in [30400u32, 30401u32, 30488u32, 30489u32, 30490u32, 30491u32, 30492u32, 30493u32, AFFINITY, ANALYZE] { menu.enable(id, any) }
+    menu.enable(30422, targets.len() > 0)
+    let h = if any { s.monitor.processes[targets[0]].open(0) } else { 0u64 }
+    let copies = if h != 0 { virtualized(h) } else { Option<bool>.None }
+    if h != 0 { let _ = win.Sys.close_handle(h) }
+    menu.enable(VIRTUALIZE, copies.is_some())
+    menu.check(VIRTUALIZE, copies == .Some(true))
+    let located = (any || s.system_process(targets)) && s.target_path(targets).is_some()
+    menu.enable(30455, located)
+    menu.enable(30457, located)
+    menu.enable(30433, any)
+    if any {
+        let p = s.monitor.processes[targets[0]]
+        menu.check(EFFICIENCY, p.efficient)
+        menu.choose(match p.priority { 24u32 => 30488u32, 13u32 => 30489u32, 10u32 => 30490u32, 8u32 => 30491u32, 6u32 => 30492u32, 4u32 => 30493u32, _ => 0u32 })
+    }
+    menu
+}
+
+priv fn State.history_menu(s: State) -> win.Menu needs { win.Sys } {
+    let keep: Vec<u32> = [30456, 30457]
+    if s.selected_app() != "" { keep.push(OPEN_APP) }
+    let menu = s.texts.source.menu(30214, keep)
+    menu.enable(30457, s.target_path([]).is_some())
+    menu
+}
+
+priv fn State.startup_menu(s: State) -> win.Menu needs { win.Sys } {
+    let enabled = if s.selected_startup() is .Some(i) { s.startups[i].enabled } else { false }
+    let fold = s.fold_command()
+    let keep: Vec<u32> = [30455, 30456, 30457]
+    if s.selected_part() == 0 { keep.push(if enabled { DISABLE } else { ENABLE }) }
+    if fold != 0 { keep.push(fold) }
+    let menu = s.texts.source.menu(30213, keep)
+    if fold != 0 { menu.default(fold) }
+    let located = s.target_path([]).is_some()
+    menu.enable(30455, located)
+    menu.enable(30457, located)
+    menu
+}
+
+priv fn State.service_menu(s: State) -> win.Menu needs { win.Sys } {
+    let menu = s.texts.source.menu(30202, [30415, 30416, 30417, 30460, 30422, 30432])
+    let state = if s.selected_service() is .Some(i) { Option<Running>.Some(s.monitor.services[i].state) } else { Option<Running>.None }
+    menu.enable(START_SERVICE, state == .Some(.Stopped))
+    menu.enable(STOP_SERVICE, state == .Some(.Started))
+    menu.enable(RESTART_SERVICE, state == .Some(.Started))
+    menu.enable(30422, state.is_some())
+    menu.enable(30432, s.selected_service_pid() != 0)
+    menu
+}

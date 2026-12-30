@@ -1,0 +1,331 @@
+/// The App history page: what programs have used in the last 30 days, by Windows' own notes.
+namespace taskmgr
+
+/// What a program or packaged app has used.
+pub struct Used {
+    id: u64
+    title: str
+    /// Sorts by title.
+    order: str
+    /// Its program, or `""`.
+    path: str = ""
+    /// An app user model id, or just the family name for a suite.
+    app: str = ""
+    /// Stands for all programs that are no longer there.
+    gone: bool = false
+    /// Its program in `Monitor.images`.
+    image: u64 = 0
+    /// Seconds of one processor.
+    cpu: f64 = 0.0
+    /// Bytes sent and received, and how many of them where that costs.
+    up: u64 = 0
+    down: u64 = 0
+    metered: u64 = 0
+}
+
+pub fn Used.net(x: Used) -> u64 { x.up + x.down }
+
+pub struct History {
+    /// Start of the interval, as a file time. A late reading from before a reset no longer applies.
+    from: u64 = 0
+    list: Vec<Used> = []
+    /// Whether it includes the system's accounts, which takes administrator rights.
+    everyone: bool = false
+    /// The day it starts, as the user writes it.
+    since: str = ""
+}
+
+@derive(Copy)
+pub struct Question {
+    /// When the time to look at starts.
+    from: u64
+    texts: win.Resources
+    first: bool
+}
+
+pub const CLEAR_HISTORY: u32 = 6
+pub const OPEN_APP: u32 = 30458
+/// The height of the lines above the table.
+pub fn above_history(scale: f32) -> f32 { 2.0 * text_height(scale, 12.0) + 25.0 }
+/// Milliseconds between two readings while the page is open.
+pub const READ_HISTORY: u64 = 60000
+const DAY: u64 = 864000000000
+
+/// The day of a file time, as the user writes it.
+fn day(at: u64, local: bool = true) -> str needs { win.Sys } {
+    let t = win.calendar(at, local)
+    win.date(t[0], t[1], t[3])
+}
+
+/// When the history starts: at most 30 days ago, and not before Windows was installed.
+pub fn history_start() -> u64 needs { Kernel, win.Sys } {
+    std.num.max(this_moment() - 30 * DAY, win.registry_number("SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion", "InstallDate") * 10000000 + 116444736000000000)
+}
+
+/// Adds up Windows' notes, which takes about a second.
+pub fn read_history(q: Question, ready: (History) -> ()) -> History needs { Kernel, win.Sys, Rare } {
+    let read = win.function("srumapi.dll", "SruQueryStats")
+    let free = win.function("srumapi.dll", "SruFreeRecordSet")
+    let h = History { from: q.from, everyone: true, since: day(q.from) }
+    let finder = Finder { places: win.Names.new(), names: win.Names.new(), drives: win.Drives.load(), texts: q.texts }
+    packaged(mut h.list, mut finder)
+    if read == 0 || free == 0 { return h }
+    if q.first && h.list.len() > 0 { ready(h) }
+    let hertz = win.registry_number("HARDWARE\\DESCRIPTION\\System\\CentralProcessor\\0", "~MHz").to_f64() * 1000000.0
+    let (from, to) = (win.calendar(q.from, false), win.calendar(this_moment(), false))
+    let own = own_sid()
+    for kind in [1u32, 0u32] {
+        let set: u64 = 0
+        if Rare.read_notes(read, kind, from, to, 0x102, mut set) != 0 {
+            h.everyone = false
+            let _ = Rare.read_notes(read, kind, from, to, 0x101, mut set)
+        }
+        if set == 0 { continue }
+        defer { let _ = Rare.free_notes(free, set) }
+        let head: [u64; 2] = [0; 2]
+        let _ = win.Sys.read(mut head, set, 16)
+        let n = low(head[0]).to_u64()
+        let notes: Vec<u64> = Vec.filled(n * 8, 0u64)
+        let _ = win.Sys.read(mut notes, head[1], n * 64)
+        for i in 0..n {
+            let note = notes[i * 8..i * 8 + 8]
+            if note[5] == 0 { continue }
+            let name = win.text_at(note[3])
+            if h.everyone && !counts(sid(note[5]), own) && !name.lower().ends_with("\\system32\\dwm.exe") { continue }
+            let at = finder.find(mut h.list, low(note[2]), name)
+            // Three words each: its number, the value and one more.
+            let values: [u64; 48] = [0; 48]
+            let count = std.num.min(note[6] & 0xFFFF, 16)
+            let _ = win.Sys.read(mut values, note[7], count * 24)
+            let costs = false
+            for v in 0..count {
+                let value = values[v * 3 + 1]
+                match (kind, values[v * 3] & 0xFFFF) {
+                    (1u32, 0u64) | (1u32, 1u64) => h.list[at].cpu += value.to_f64() / hertz
+                    (0u32, 2u64) => costs = value & 1 != 0
+                    (0u32, 3u64) => {
+                        h.list[at].up += value
+                        if costs { h.list[at].metered += value }
+                    }
+                    (0u32, 4u64) => {
+                        h.list[at].down += value
+                        if costs { h.list[at].metered += value }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    h
+}
+
+fn this_moment() -> u64 needs { Kernel } {
+    let now: u64 = 0
+    Kernel.file_time(mut now)
+    now
+}
+
+/// The bytes of a security id.
+priv fn sid(at: u64) -> [u64; 4] needs { win.Sys } {
+    let out: [u64; 4] = [0; 4]
+    let _ = win.Sys.read(mut out, at, 8)
+    let parts = std.num.min(out[0] >> 8 & 0xFF, 6)
+    let _ = win.Sys.read(mut out, at, 8 + 4 * parts)
+    out
+}
+
+/// The current user's.
+priv fn own_sid() -> [u64; 4] needs { win.Sys } {
+    let user: [u64; 16] = [0; 16]
+    let needed: u32 = 0
+    // GetCurrentProcessToken
+    if win.Sys.token_info(std.u64.MAX - 3, 1, mut user, 128, mut needed) == 0 { return [0; 4] }
+    sid(user[0])
+}
+
+/// Whether the page is about this account: the user's own or one of the system's.
+priv fn counts(sid: [u64; 4], own: [u64; 4]) -> bool {
+    let system = sid[0] == 0x0500000000000101 && (sid[1] == 6 || sid[1] >= 18 && sid[1] <= 20)
+    system || sid == own
+}
+
+/// Finds the entry a note belongs to.
+struct Finder {
+    /// Entries by their path, package or title.
+    places: win.Names
+    /// Entries by what notes call them.
+    names: win.Names
+    drives: win.Drives
+    texts: win.Resources
+}
+
+priv fn Finder.find(mut f: Finder, mut list: Vec<Used>, kind: u32, name: str) -> u64 needs { Kernel, win.Sys } {
+    let call = "$kind$name"
+    if f.names.get(call) is .Some(i) { return i }
+    let i = match kind {
+        0 => {
+            if name == "System" || name.starts_with("System\\") { f.special(mut list, 38512) } else if name.lower() == "system interrupts" { f.special(mut list, 32350) } else if name.lower().starts_with("\\device\\mup\\") { f.special(mut list, 38511) } else { f.program(mut list, f.drives.path(split(name, " [").0)) }
+        }
+        1 => f.program(mut list, program(win.registry_text("SYSTEM\\CurrentControlSet\\Services\\$name", "ImagePath")))
+        _ => f.places.get(family(split(name, "!").0)) ?? f.special(mut list, 38510)
+    }
+    f.names.insert(call, i)
+    i
+}
+
+priv fn Finder.add(mut f: Finder, mut list: Vec<Used>, key: str, title: str, path: str, app: str) -> u64 needs { win.Sys } {
+    list.push(Used { id: hash(key), title: title.clone(), order: win.sort_key(title, true), path: path.clone(), app: app.clone() })
+    f.places.insert(key.clone(), list.len() - 1)
+    list.len() - 1
+}
+
+/// The entry with one of the original's own titles.
+priv fn Finder.special(mut f: Finder, mut list: Vec<Used>, text: u32) -> u64 needs { win.Sys } {
+    let key = "$text"
+    if f.places.get(key) is .Some(i) { return i }
+    let i = f.add(mut list, key, f.texts.text(text), "", "")
+    list[i].gone = text == 38510
+    i
+}
+
+/// The entry of a program file.
+priv fn Finder.program(mut f: Finder, mut list: Vec<Used>, path: str) -> u64 needs { win.Sys } {
+    let key = path.lower()
+    if f.places.get(key) is .Some(i) { return i }
+    let file = win.name_on_disk(path)
+    if file == "" { return f.special(mut list, 38510) }
+    f.add(mut list, key, stem(file), path, "")
+}
+
+/// Lists the user's packages with an app in the start menu.
+priv fn packaged(mut list: Vec<Used>, mut f: Finder) needs { Kernel, win.Sys } {
+    for full in win.registry_keys("$APPS\\Repository\\Packages", win.USER) {
+        let key = family(full)
+        // Windows keeps several versions of some.
+        if f.places.contains(key) { continue }
+        let package = Package.installed(full) ?? { continue }
+        let (id, path) = package.listed() ?? { continue }
+        if package.is_suite() {
+            let _ = f.add(mut list, key, package.label(), package.root, key)
+        } else {
+            let title = package.title(path, id)
+            let _ = f.add(mut list, key, if title == "" { package.label() } else { title }, path, "$key!$id")
+        }
+    }
+}
+
+/// Shows what [[read_history]] has found.
+pub fn State.take_history(mut s: State, move h: History) needs { win.Sys } {
+    let list = h.list
+    for i in 0..list.len() { list[i].image = s.monitor.image(list[i].title, list[i].path, list[i].app) }
+    if s.history_cleared {
+        // They stay, although the notes since then no longer mention them.
+        let ids: Vec<u64> = [x.id for x in list]
+        for x in s.history.list { if !ids.contains(x.id) { list.push(Used { title: x.title.clone(), order: x.order.clone(), path: x.path.clone(), app: x.app.clone(), ..x }) } }
+    }
+    s.history = History { list, ..h }
+}
+
+/// Lets the history start now.
+pub fn State.clear_history(mut s: State) needs { Kernel, win.Sys } {
+    s.history.from = this_moment()
+    s.history_cleared = true
+    s.history.since = day(s.history.from)
+    for i in 0..s.history.list.len() {
+        s.history.list[i].cpu = 0.0
+        s.history.list[i].up = 0
+        s.history.list[i].down = 0
+        s.history.list[i].metered = 0
+    }
+}
+
+/// Rebuilds the rows: indexes into `History.list`.
+pub fn State.list_history(mut s: State) {
+    let q = s.query.text.lower()
+    let all = s.history.list
+    let full = s.settings.switches[FULL_HISTORY]
+    let rows: Vec<u64> = [i for i in 0..all.len() if (full || all[i].app != "") && (q == "" || (all[i].app == "" || all[i].app.contains("!")) && all[i].title.lower().contains(q))]
+    let table = Page.History.index()
+    s.tables[table].rank(mut rows, { (column: u64, a: u64, b: u64) -> std.Ordering =>
+        match column {
+            0 => all[a].order.cmp(all[b].order)
+            1 => all[a].cpu.cmp(all[b].cpu)
+            _ => all[a].bytes(column).cmp(all[b].bytes(column))
+        }
+    })
+    s.fill_rows(rows)
+}
+
+pub fn State.selected_used(s: State) -> Option<u64> {
+    for i in 0..s.history.list.len() { if s.tables[Page.History.index()].selected == .Some(s.history.list[i].id) { return .Some(i) } }
+    .None
+}
+
+/// What the shell calls the selected app, or `""`.
+pub fn State.selected_app(s: State) -> str {
+    let i = s.selected_used() ?? { return "" }
+    let app = s.history.list[i].app
+    if app.contains("!") { app.clone() } else { "" }
+}
+
+/// The bytes a column shows.
+priv fn Used.bytes(x: Used, column: u64) -> u64 {
+    match column { 2 => x.net(), 3 => x.metered, 5 => x.net() - x.metered, 6 => x.down, 7 => x.up, _ => 0 }
+}
+
+/// How strongly the accent colour fills a cell, by its share of the column's total and the limits for that total.
+fn history_heat(value: f64, total: f64, limits: [f64; 4]) -> u64 {
+    let step: u64 = 0
+    for i in 0..4u64 { if value > total * [0.0f64, 0.1f64, 0.3f64, 0.5f64][i] && total > limits[i] { step = std.num.min(i + 1, 3) } }
+    step
+}
+
+/// Hours, minutes and seconds; anything less than a second counts as one.
+fn duration(seconds: f64) -> str {
+    let s = if seconds > 0.0 { std.num.max(seconds.to_u64(), 1) } else { 0 }
+    "${s / 3600}:${two(s / 60 % 60)}:${two(s % 60)}"
+}
+
+fn Used.cell(x: Used, t: Texts, k: u64) -> str {
+    if k == 0 { return x.title.clone() }
+    if k == 1 { return duration(x.cpu) }
+    let bytes = x.bytes(k).to_f64()
+    t.amount(37032, if bytes == 0.0 { 0.0 } else { std.num.max(bytes / 1048576.0, 0.1) })
+}
+
+pub fn draw_history(s: State, mut p: pane.Pane<Spot>) needs { pane.Ink } {
+    let t = s.texts
+    let c = s.theme
+    let font = fluent.classic(12.0)
+    let (x, y) = (s.side() + 15.0, s.bar() + COMMANDS)
+    let sentence = t.word(if s.history.everyone { 38508 } else { 38513 }).replace("%1!s!", s.history.since)
+    let title = pane.rect(x, y + 12.0, s.width, 16.0)
+    if p.reading { p.element(pane.Rect { w: p.width(sentence, font), ..title }, win.Control { role: .Edit, name: t.source.text(38502), automation_id: "LastUpdateText", value: sentence.clone(), read_only: true }) }
+    p.text(sentence, font, c.ink(), title)
+    let clear = pane.rect(x, y + text_height(s.scale, 12.0) + 13.0, p.width(t.word(38504), font) + 2.0, 17.0)
+    let _ = p.spot(clear, .Run(CLEAR_HISTORY))
+    if p.reading { p.identify(.Run(CLEAR_HISTORY), "ResetUsageData") }
+    if p.stop(.Run(CLEAR_HISTORY)) { p.dots(pane.rect(clear.x - 1.0, clear.y + 1.0, clear.w + 2.0, 15.0), c.pane() ^ 0x00FFFFFF, true) }
+    p.text(t.word(38504), font, c.accent_text(), pane.Rect { y: clear.y + 1.0, ..clear })
+    if s.rows.len() == 0 { s.draw_nothing(mut p, 38506, above_history(s.scale)) }
+    let (cpu, net, metered) = (0.0f64, 0.0f64, 0.0f64)
+    for x in s.history.list {
+        cpu += x.cpu
+        net += x.net().to_f64()
+        metered += x.metered.to_f64()
+    }
+    s.draw_table(mut p, s.below(above_history(s.scale)), false, { _ => "" }, { (row: u64, mut p: pane.Pane<Spot>) -> () =>
+        let x = s.history.list[s.rows[row]]
+        let icon = if x.gone { GONE_ICON } else { s.monitor.images[x.image].icon }
+        s.draw_entry(mut p, row, x.id, x.title, icon, { k =>
+            let limits = [7340032.0f64, 12582912.0, 19922944.0, 27262976.0]
+            match k {
+                1 => history_heat(x.cpu, cpu, [10.0, 20.0, 30.0, 40.0])
+                2 => history_heat(x.bytes(k).to_f64(), net, limits)
+                3 => history_heat(x.bytes(k).to_f64(), metered, limits)
+                // Windows 11 no longer counts notifications.
+                _ => 0u64
+            }
+        })
+    })
+}

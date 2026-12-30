@@ -1,0 +1,439 @@
+/// What appears above the page: the menu behind `…` and questions.
+namespace taskmgr
+
+/// A question, which runs `command` when the user agrees, or just a message without `yes`.
+pub struct Dialog {
+    title: str
+    text: str
+    yes: str = ""
+    command: u32 = 0
+    /// The selection when the question opened. Samples still arrive while it is on screen.
+    processes: Vec<(u32, u64)> = []
+    critical: bool = false
+    /// The label of the second button, if not the usual one, and what it runs.
+    no: str = ""
+    other: u32 = 0
+    extra: Extra = .None
+}
+
+/// Where WinUI puts focus when the dialog opens.
+fn Dialog.first(d: Dialog) -> Spot {
+    match d.extra {
+        .Picks => if d.command == AFFINITY { .PickAll } else { .Pick(1) }
+        .Option(_) => .Forget
+        .Copy => .Run(COPY_DUMP)
+        .Chains => .Run(ABOUT_WAITS)
+        _ => .Answer(d.yes != "")
+    }
+}
+
+/// What a dialog has besides its texts and buttons.
+@derive(Eq)
+pub enum Extra {
+    None
+    /// The red cross before the title.
+    Error
+    /// A box to tick.
+    Option(str)
+    /// A bar that moves until something is done.
+    Wait
+    /// A stopped red progress bar after a failed dump.
+    Failed
+    /// A button that copies the path in the text.
+    Copy
+    /// The tree of threads a process waits for.
+    Chains
+    /// The boxes of [[Picks]].
+    Picks
+}
+
+/// Commands of the submenu `View`, which the original does not have in a menu resource.
+pub const VIEW: u32 = 1
+pub const GROUP_BY_TYPE: u32 = 2
+pub const EXPAND_ALL: u32 = 3
+pub const COLLAPSE_ALL: u32 = 4
+
+pub fn more_items() -> Vec<Button> needs { win.Sys } {
+    let out: Vec<Button> = []
+    for (page, command, glyph, name, apart) in [
+        (Page.Processes, VIEW, "\u{F0E2}", "ProcessesPage_ViewButton", false)
+        (Page.Performance, 30445u32, "\u{E8C8}", "PerformancePage_CopyReportButton", false)
+        (Page.Performance, 34283u32, "\u{EC48}", "PerformancePage_LaunchResourceMonitorButton", true)
+        (Page.History, OPEN_APP, "\u{E8A7}", "AppHistoryPage_OpenAppButton", false)
+        (Page.Details, 30457u32, "\u{E679}", "StartupAppsPage_PropertiesButton", false)
+        (Page.Services, 30432u32, "\u{E8FD}", "ServicesPage_SeeDetailsButton", false)
+        (Page.Services, 30422u32, "\u{E721}", "TaskManager_SearchOnlineButton", false)
+        (Page.Startup, 30455u32, "\u{ED25}", "TaskManager_OpenFileLocationButton", false)
+        (Page.Startup, 30456u32, "\u{E721}", "TaskManager_SearchOnlineButton", false)
+        (Page.Users, 30455u32, "\u{ED25}", "TaskManager_OpenFileLocationButton", false)
+        (Page.Users, 30456u32, "\u{E721}", "TaskManager_SearchOnlineButton", false)
+        // The submenu has no page of its own.
+        (Page.Settings, GROUP_BY_TYPE, "", "ProcessesPage_View_GroupByTypeOption", false)
+        (Page.Settings, EXPAND_ALL, "", "ProcessesPage_View_ExpandAllOption", false)
+        (Page.Settings, COLLAPSE_ALL, "", "ProcessesPage_View_CollapseAllOption", false)
+    ] { out.push(Button { page, command, glyph: glyph.clone(), name: name.clone(), label: label("$name/${if page == .Settings { "Text" } else { "Label" }}"), apart }) }
+    out
+}
+
+const PAD: f32 = 4.0
+const ITEM: f32 = 32.0
+/// The line between the buttons that the command bar has no room for and the other items.
+const RULE: f32 = 9.0
+/// In a page as narrow as this the menu takes all its width.
+const NARROW_PAGE: f32 = 480.0
+
+/// Milliseconds the menu takes to slide out from under the command bar, and back.
+const SLIDE: u64 = 250
+const SLIDE_BACK: u64 = 150
+/// Milliseconds until the submenu opens for the pointer.
+pub const REACH: u64 = 400
+
+/// Opens or closes the menu at `now`, or at once if that is 0.
+pub fn State.slide(mut s: State, open: bool, now: u64) {
+    if s.more != open { s.slid = if s.theme.animated { now } else { 0 } }
+    s.more = open
+    s.view_menu = false
+    s.view_due = 0
+}
+
+pub fn State.moves_menu(s: State) -> bool { s.now.saturating_sub(s.slid) < if s.more { SLIDE } else { SLIDE_BACK } }
+
+priv fn State.offers(s: State, command: u32) -> bool {
+    s.page == .Processes || s.page == .Performance || if command == 30432 { s.selected_service_pid() != 0 } else { s.table().selected.is_some() }
+}
+
+priv fn Button.spot(b: Button) -> Spot { if b.command == VIEW { .View } else { .Run(b.command) } }
+
+/// When the keyboard opens the menu, focus goes straight to its first enabled item.
+fn State.first_item(s: State, mut p: pane.Pane<Spot>) -> Spot needs { pane.Ink } {
+    let (own, shown, _) = s.bar_buttons(mut p)
+    for i in own[shown..own.len()] { if s.enabled(s.buttons[i].command) { return s.buttons[i].spot() } }
+    for x in s.more_items { if x.page == s.page && s.offers(x.command) { return x.spot() } }
+    .More
+}
+
+fn State.open_view(mut s: State, mut p: pane.Pane<Spot>) {
+    s.view_menu = true
+    s.view_due = 0
+    p.focus = .Some(.Run(GROUP_BY_TYPE))
+}
+
+fn State.more_key(mut s: State, code: u32, shift: bool, mut p: pane.Pane<Spot>) {
+    if code == 0x1B || code == 0x25 && s.view_menu {
+        if s.view_menu {
+            s.view_menu = false
+            s.view_due = 0
+            p.focus = .Some(.View)
+        } else {
+            s.slide(false, s.now)
+            p.focus = .Some(.More)
+        }
+    } else if code == 0x27 && p.focus == .Some(.View) { s.open_view(mut p) }
+    else if code == 9 || code == 0x26 || code == 0x28 { p.step(code == 0x26 || code == 9 && shift) }
+}
+
+/// Which part of the menu is still under the command bar.
+priv fn State.hidden(s: State) -> f32 {
+    if !s.moves_menu() { return 0.0 }
+    let t = s.now.saturating_sub(s.slid).to_f32()
+    if s.more { 1.0 - pane.ease(t / SLIDE.to_f32(), 0.0, 0.0, 0.0, 1.0) } else { pane.ease(t / SLIDE_BACK.to_f32(), 0.0, 0.0, 0.0, 1.0) }
+}
+
+pub fn more_menu(s: State, mut p: pane.Pane<Spot>) needs { pane.Ink } {
+    if s.more && !s.view_menu { let _ = p.stop(.More) }
+    let top = s.bar() + COMMANDS - 3.0
+    let (own, shown, _) = s.bar_buttons(mut p)
+    let hidden = own[shown..own.len()]
+    let above = if hidden.len > 0 { hidden.len.to_f32() * ITEM + RULE } else { 0.0 }
+    let w: f32 = 160.0
+    let h = 2.0 * PAD + 2.0 + above
+    for i in hidden { w = std.num.max(w, p.width(s.buttons[i].label, fluent.BODY) + 53.0) }
+    for x in s.more_items {
+        if x.page != s.page { continue }
+        w = std.num.max(w, p.width(x.label, fluent.BODY) + 53.0)
+        h += ITEM + if x.apart { RULE } else { 0.0 }
+    }
+    let room = s.width - s.side()
+    if room <= NARROW_PAGE { w = room }
+    let c = s.theme
+    let at = pane.rect(s.width - w, top, w, h)
+    let (moving, up) = (s.moves_menu(), s.hidden())
+    if moving { p.moves = true }
+    // The shadow comes when the menu is at rest.
+    p.area(if moving { at } else { at.within(-40.0) }, { mut p =>
+        p.shift(if moving { 0.0 } else { 40.0 }, if moving { -h * up } else { 40.0 }, { mut p =>
+            c.lifted(mut p, pane.rect(0.0, 0.0, w, h), !moving)
+            let _ = p.spot(pane.rect(0.0, 0.0, w, h), .Sheet, false)
+            p.named(pane.rect(0.0, 0.0, w, h), .Dialog, "Popup", "OverflowPopup")
+            let y = PAD + 2.0
+            for i in hidden {
+                let x = s.buttons[i]
+                item(s, mut p, x, s.enabled(x.command), false, x.glyph, y, w)
+                y += ITEM
+            }
+            if above > 0.0 {
+                p.fill(pane.rect(1.0, y + 3.0, w - 2.0, 1.0), c.divider())
+                y += RULE
+            }
+            for x in s.more_items {
+                if x.page != s.page { continue }
+                if x.apart {
+                    p.fill(pane.rect(1.0, y + 3.0, w - 2.0, 1.0), c.divider())
+                    y += RULE
+                }
+                item(s, mut p, x, s.offers(x.command), x.command == VIEW && s.view_menu, x.glyph, y, w)
+                y += ITEM
+            }
+        })
+    })
+    if s.view_menu { submenu(s, mut p, at, top + PAD + 1.0 + above) }
+}
+
+/// The menu `View` beside the `menu` it belongs to, on the side that has room for it.
+priv fn submenu(s: State, mut p: pane.Pane<Spot>, menu: pane.Rect, top: f32) needs { pane.Ink } {
+    let c = s.theme
+    let items: Vec<u64> = [i for i in 0..s.more_items.len() if s.more_items[i].page == .Settings]
+    let w: f32 = 0.0
+    for i in items { w = std.num.max(w, std.f32.ceil(p.width(s.more_items[i].label, fluent.BODY)) + fluent.MENU_REST) }
+    let right = menu.x + menu.w - 5.0
+    let at = pane.rect(if right + w <= p.room.x + p.room.w { right } else { menu.x + 5.0 - w }, top, w, items.len().to_f32() * fluent.MENU_ITEM + 6.0)
+    let _ = p.spot(at, .Sheet, false)
+    c.menu(mut p, at, .View, { mut p =>
+        for i in 0..items.len() {
+            let x = s.more_items[items[i]]
+            let row = pane.rect(at.x + 1.0, at.y + 3.0 + i.to_f32() * fluent.MENU_ITEM, w - 2.0, fluent.MENU_ITEM)
+            let lit = p.spot(row, .Run(x.command))
+            if p.reading {
+                let check = x.command == GROUP_BY_TYPE
+                p.describe(.Run(x.command), win.Control { role: .MenuItem, name: x.label.clone(), toggle: check, selected: check && s.settings.switches[BY_TYPE] })
+            }
+            c.menu_item(mut p, row, lit, if x.command == GROUP_BY_TYPE && s.settings.switches[BY_TYPE] { "\u{E73E}" } else { "" }, x.label)
+            c.stop(mut p, row.within(3.0), .Run(x.command), 1.0)
+            if p.explains(.Run(x.command)) is .Some(seen) { c.tip(mut p, .Run(x.command), seen, .Above, hint(x.name)) }
+        }
+    })
+}
+
+priv fn item(s: State, mut p: pane.Pane<Spot>, x: Button, enabled: bool, open: bool, glyph: str, y: f32, w: f32) needs { pane.Ink } {
+    let c = s.theme
+    let ink = if enabled { c.text() } else { c.text_disabled() }
+    let at = pane.rect(PAD + 1.0, y, w - 2.0 * PAD - 2.0, ITEM)
+    if enabled {
+        let id = x.spot()
+        let lit = p.spot(at, id)
+        let box = pane.Rect { y: y - 1.0, ..at }
+        if open && !lit.down { p.round(box, 4.0, c.hover()) } else { c.subtle(mut p, box, lit) }
+        if s.more && !s.view_menu { c.stop(mut p, box, id) }
+        if x.command != VIEW { if p.explains(id) is .Some(seen) { c.tip(mut p, id, seen, .Below, hint(x.name)) } }
+    }
+    if p.reading {
+        let view = x.command == VIEW
+        let control = win.Control { name: x.label.clone(), automation_id: if view { x.name.clone() } else if x.command == EFFICIENCY { "EfficiencyModeButton" } else { "" }, disabled: !enabled, expandable: view, expanded: open }
+        if enabled { p.describe(x.spot(), move control) } else { p.element(at, move control) }
+    }
+    p.text(glyph, fluent.glyphs(16.0), ink, pane.rect(at.x + 8.0, y + 7.0, 18.0, 16.0))
+    p.text(x.label, fluent.BODY, ink, pane.rect(at.x + 34.0, y + 4.0, w - 40.0, 20.0))
+    if x.command == VIEW { p.text("\u{E974}", fluent.glyphs(12.0), c.text_secondary(), pane.rect(at.x + w - 34.0, y + 9.0, 14.0, 12.0)) }
+}
+
+/// The WinUI window and the prefix of its title and description controls.
+priv fn Dialog.ids(d: Dialog) -> (str, str) {
+    match d.extra {
+        .Picks if d.command == AFFINITY => ("ProcessorAffinityDialog", "ProcAffinityDialog")
+        .Picks => ("SelectColumnsDialog", "ColumnSelectionDialog")
+        .Option(_) => ("EcoModeContentDialog", "EcoModeDialog")
+        .Chains => ("FixProcDialog", "FixProcDialog")
+        .Wait | .Copy | .Failed => ("LiveKernelDumpDialog", "LKD_Dialog_")
+        .Error => ("ErrorMessageDialog", "ErrorMessageDialog")
+        .None => match d.command {
+            RESET => ("ResetSettingsDialog", "ResetSettingsDialog")
+            LOG_OFF => ("LogoffDialog", "LogoffDialog")
+            DISCONNECT => ("DisconnectDialog", "DisconnectDialog")
+            0 => ("TextOnlyDialog", "TextOnlyDialog_")
+            _ => ("ConfirmationDialog", "ConfirmationDialog")
+        }
+    }
+}
+
+/// Next to the button that copies a dump's path.
+const NARROW_TEXT: f32 = 430.0
+
+pub fn dialog(mut s: State, mut p: pane.Pane<Spot>) needs { pane.Ink } {
+    let d = s.dialog ?? { return }
+    let c = s.theme
+    let text = match d.extra {
+        .Copy => fluent.dialog_text(mut p, d.title, d.text, NARROW_TEXT + 41.0, 0.0, NARROW_TEXT)
+        .Error => fluent.dialog_text(mut p, d.title, d.text, 0.0, 44.0)
+        _ => fluent.dialog_text(mut p, d.title, d.text)
+    }
+    let status: Vec<str> = if d.extra == .Chains { p.wrap(s.waits.status, fluent.BODY, fluent.DIALOG_TEXT) } else { [] }
+    for x in status { text.width = std.num.max(text.width, std.f32.ceil(p.width(x, fluent.BODY))) }
+    let (w, text_y, end, paragraph) = (text.width, text.top, text.end, text.paragraph)
+    let height = text.lines.len().to_f32() * fluent.BODY_LINE
+    let above = if d.extra == .Chains { tree_top(text.lines.len(), status.len()) } else { text.lines.len() }
+    let (view, all) = match d.extra {
+        .Chains => s.waits.heights(above)
+        .Picks => s.picks.heights(above)
+        _ => (0.0f32, 0.0f32)
+    }
+    if d.extra == .Chains && s.waits.status != "" { s.waits.scroll.fit(view, all) }
+    let offset = if all > view {
+        let bar = if d.extra == .Chains { s.waits.scroll } else { s.picks.scroll }
+        let y = std.num.min(bar.place(s.now), all - view)
+        if y != std.num.min(bar.to, all - view) { p.moves = true }
+        y
+    } else { 0.0f32 }
+    let top_h = std.f32.ceil(match d.extra {
+        .Chains => text_y + view + 24.0
+        .Option(_) => paragraph + 69.0
+        .Wait | .Failed => end + 45.0
+        .Picks => end + s.picks.view() + 31.0
+        .Copy => std.f32.round(end + 25.0)
+        .None | .Error => paragraph + 24.0
+    })
+    let from: Option<f32> = match d.extra {
+        .Picks | .Chains => .None
+        .Copy => .Some(top_h - height - 23.5)
+        .Wait | .Failed => .Some(text_y + 1.0)
+        _ => .Some(paragraph - height + 0.5)
+    }
+    let (window, prefix) = if p.reading { d.ids() } else { ("", "") }
+    text.automation_id = window
+    if p.reading { text.class_name = "AccessibleContentDialog" }
+    c.dialog_frame(mut p, text, top_h, from, { smoke => if smoke { .Away } else { .Sheet } }, { mut p =>
+        let inside = w + 2.0 * fluent.DIALOG_PAD - 2.0
+        if p.reading {
+            let frame = pane.rect(1.0, 1.0, inside, top_h)
+            p.named(frame, .Pane, "", "ContentScrollViewer", "ScrollViewer")
+            let indent = if d.extra == .Error { 44.0f32 } else { 0.0f32 }
+            let width = std.num.min(w - indent, std.f32.ceil(p.width(d.title, fluent.SUBTITLE)))
+            let title = pane.rect(fluent.DIALOG_PAD + indent, 25.0, width, std.f32.ceil(text_y - 37.0))
+            p.named(title, .Text, d.title, "DialogPage_${prefix}Title")
+            if d.text != "" {
+                let top = std.f32.ceil(text_y)
+                let area = pane.rect(1.0, top, inside, top_h - top - 24.0)
+                p.within(area, { mut p =>
+                    let id = if d.command == CHOOSE_COLUMNS { "ColumnSelectionDialogScrollViewer" } else { "" }
+                    let content = if d.extra == .Chains { pane.Rect { y: top - offset, h: all, ..area } } else { area }
+                    p.element(content, win.Control { role: .Pane, class_name: "ScrollViewer", automation_id: id }, .None, d.extra == .Chains)
+                    let description = pane.rect(fluent.DIALOG_PAD, top - offset, if d.extra == .Copy { NARROW_TEXT } else { w }, std.f32.ceil(height))
+                    p.element(description, win.Control { role: .Text, automation_id: "DialogPage_${prefix}Description", name: d.text.clone(), live: d.extra == .Wait }, .None, d.extra == .Chains)
+                })
+            }
+        }
+        match d.extra {
+            .Wait | .Failed => {
+                let bar = pane.rect(fluent.DIALOG_PAD, std.f32.ceil(end + 18.0), w, 3.0)
+                if p.reading { p.element(bar, win.Control { role: .Progress, name: d.title.clone(), read_only: true }) }
+                if d.extra == .Failed { p.round(bar, 1.5, c.pick(0xFFC42B1C, 0xFFFF99A4)) } else { wait_bar(s, mut p, bar) }
+            }
+            .Option(text) => {
+                tick(s, mut p, fluent.DIALOG_PAD, paragraph + 13.0, text, s.forget, .Forget)
+                if p.reading { p.identify(.Forget, "DialogPage_DontAskMeAgainCheckBox", text) }
+            }
+            .Copy => {
+                let copy = pane.rect(fluent.DIALOG_PAD + w - 30.0, std.f32.round(text_y), 30.0, std.f32.ceil(end - text_y))
+                let id = Spot.Run(COPY_DUMP)
+                let lit = p.spot(copy, id)
+                if p.reading { p.identify(id, "DialogPage_LKD_CopyPathButton") }
+                p.round(copy, 4.0, c.control_fill(lit))
+                c.stop(mut p, copy, id)
+                p.text("\u{E8C8}", fluent.glyphs(20.0), c.text(), pane.rect(copy.x + 5.0, std.f32.round(copy.y + copy.h / 2.0 - 10.0), 20.0, 20.0))
+                if p.explains(id) is .Some(seen) { c.tip(mut p, id, seen, .Above, hint("DialogPage_LKD_CopyPathButton")) }
+            }
+            .Chains | .Picks => {
+                let box = pane.rect(1.0, std.f32.round(text_y), inside, view)
+                if d.extra == .Chains { wait_tree(s, mut p, box, text.lines, status, offset) }
+                else { picks(s, mut p, box, text.lines, offset) }
+                p.wheel(box, .DialogBar(.Thumb, above))
+                c.scroll_bar(mut p, box, all, offset, { part => .DialogBar(part, above) })
+            }
+            .Error => {
+                if p.kept(ERROR_ICON).is_none() && win.system_icon("imageres.dll", 98, false) is .Some(i) { p.keep(ERROR_ICON, i) }
+                p.image(ERROR_ICON, pane.rect(fluent.DIALOG_PAD, 36.0, 32.0, 32.0))
+            }
+            .None => {}
+        }
+        let half = std.f32.round((w - 8.0) / 2.0)
+        let y = top_h + 25.0
+        if d.yes != "" {
+            let enabled = if d.extra == .Chains { s.waits.chosen() } else { d.command != AFFINITY || s.picks.chosen != 0 }
+            let primary = pane.rect(fluent.DIALOG_PAD, y, half, 32.0)
+            c.button(mut p, primary, d.yes, if d.extra == .Chains { Spot.Run(END_WAITS) } else { Spot.Answer(true) }, if enabled { .Enter } else { .Waits })
+            if p.reading { p.describe_at(primary, win.Control { automation_id: "PrimaryButton", name: d.yes.clone(), disabled: !enabled }) }
+        }
+        let no = if d.no != "" { d.no } else if d.yes == "" { "OK" } else { s.texts.cancel }
+        let close = if d.other == 0 { Spot.Answer(false) } else { Spot.Run(d.other) }
+        c.button(mut p, pane.rect(fluent.DIALOG_PAD + half + 8.0, y, w - half - 8.0, 32.0), no, close, if d.yes == "" && d.no == "" && d.extra != .Error { .Enter } else { .Plain })
+        if p.reading { p.identify(close, if d.other == 0 { "CloseButton" } else { "SecondaryButton" }, no) }
+    })
+}
+
+/// WinUI's progress bar without a value: two pieces that cross it, every two seconds.
+priv fn wait_bar(s: State, mut p: pane.Pane<Spot>, at: pane.Rect) {
+    p.moves = true
+    let t = (s.now % 2000).to_f32() / 2000.0
+    for (size, from, to, start, stop) in [(0.4f32, -0.4f32, 1.2f32, 0.0f32, 0.75f32), (0.6f32, -0.9f32, 1.0f32, 0.375f32, 1.0f32)] {
+        let part = std.num.clamp((t - start) / (stop - start), 0.0, 1.0)
+        let x = from + (to - from) * part * part * (3.0 - 2.0 * part)
+        let left = std.num.clamp(x, 0.0, 1.0)
+        let right = std.num.clamp(x + size, 0.0, 1.0)
+        if right > left { p.round(pane.rect(at.x + left * at.w, at.y, (right - left) * at.w, at.h), 1.5, s.theme.accent()) }
+    }
+}
+
+/// The text below the title scrolls with the choices.
+fn Picks.heights(a: Picks, lines: u64) -> (f32, f32) {
+    let text = std.f32.round(lines.to_f32() * fluent.BODY_LINE)
+    (a.view() + text + 7.0, a.rows() + text)
+}
+
+/// Tabbing leaves a margin above and below the box that gets focus.
+fn Picks.reveal(mut a: Picks, focus: Option<Spot>, lines: u64) {
+    let n = match focus {
+        .Some(.PickAll) => 0u64
+        .Some(.Pick(i)) => (a.all & ((1u64 << i) - 1)).popcount() + if a.every == "" { 0 } else { 1 }
+        _ => { return }
+    }
+    let (view, all) = a.heights(lines)
+    let top = std.f32.round(lines.to_f32() * fluent.BODY_LINE) + 12.0 + n.to_f32() * PICK_ROW
+    a.scroll.show(top - 20.0, 72.0, view, all)
+}
+
+priv fn picks(s: State, mut p: pane.Pane<Spot>, at: pane.Rect, lines: [str], offset: f32) needs { pane.Ink } {
+    let a = s.picks
+    let cpu = s.monitor.cpu
+    let nodes = a.every != "" && cpu.node_list().len() > 1
+    p.area(at, { mut p =>
+        let x = fluent.DIALOG_PAD - 1.0
+        for i in 0..lines.len { p.text(lines[i], fluent.BODY, s.theme.text(), pane.rect(x, std.f32.round(i.to_f32() * fluent.BODY_LINE) - offset, at.w - x, 20.0)) }
+        let y = std.f32.round(lines.len.to_f32() * fluent.BODY_LINE) + 12.0 - offset
+        if a.every != "" {
+            tick(s, mut p, x, y, a.every, a.chosen == a.all, .PickAll)
+            y += PICK_ROW
+        }
+        for i in 0..64u64 {
+            if a.all >> i & 1 == 0 { continue }
+            if y > -PICK_ROW && y < at.h {
+                let name = if a.every == "" { s.texts.word(s.table().fields[i].title) } else if nodes && i < cpu.nodes.len() {
+                    s.texts.word(34706).replace("%1!d!", "${cpu.nodes[i]}").replace("%2!u!", "$i")
+                } else { s.texts.word(34705).replace("%1!u!", "$i") }
+                tick(s, mut p, x, y, name, a.chosen >> i & 1 != 0, .Pick(i), true, std.num.clamp(at.h - y - 3.0, 0.0, 32.0))
+            } else { let _ = p.stop(.Pick(i)) }
+            y += PICK_ROW
+        }
+    })
+}
+
+/// A box to tick with its text, 32 points high.
+pub fn tick(s: State, mut p: pane.Pane<Spot>, x: f32, y: f32, text: str, on: bool, id: Spot, usable: bool = true, height: f32 = 32.0) needs { pane.Ink } {
+    let c = s.theme
+    let w = std.num.max(120.0, std.f32.ceil(p.width(text, fluent.BODY)) + 28.0)
+    let at = pane.rect(x, y, w, 32.0)
+    let lit = if usable { p.spot(at, id) } else { pane.Lit { over: false, down: false } }
+    if usable { c.stop(mut p, pane.rect(x - 4.0, y, w + 8.0, height), id, 6.0) }
+    if p.reading && !usable { p.element(at, win.Control { role: .CheckBox, name: text.clone(), selected: on, disabled: true }) }
+    c.tick(mut p, x, y + 6.0, lit, on, usable)
+    if p.reading && usable { p.describe(id, win.Control { role: .CheckBox, name: text.clone(), selected: on, invoke: false }) }
+    p.text(text, fluent.BODY, if usable { c.text() } else { c.text_disabled() }, pane.rect(x + 28.0, y + 5.0, 600.0, 20.0))
+}

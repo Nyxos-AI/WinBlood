@@ -1,0 +1,243 @@
+/// Network adapters, their addresses and what they have sent and received.
+namespace taskmgr
+
+@derive(Copy, Eq)
+pub enum Link { Cable, Wireless, Bluetooth }
+
+pub struct Adapter {
+    priv index: u32
+    /// The interface name in the settings file, independent of the alias the user chose.
+    resource: str = ""
+    name: str
+    description: str
+    link: Link
+    priv guid: [u32; 4]
+    ssid: str = ""
+    phy: str = ""
+    signal: u32 = 0
+    /// Bits per second.
+    speed: f64
+    sent: Series = Series {}
+    received: Series = Series {}
+    /// Bytes, unicasts and other packets, each sent then received, since startup and since the last sample.
+    priv total: [u64; 6] = [0; 6]
+    priv interval: [u64; 6] = [0; 6]
+    priv last: [u64; 6]
+    priv connected: bool = true
+    dns: str = ""
+    ipv4: str = ""
+    ipv6: str = ""
+}
+
+/// The physical adapters that are connected.
+pub fn adapters() -> Vec<Adapter> needs { Kernel } {
+    let table: Vec<u32> = [0]
+    let bytes: u32 = 0
+    let _ = Kernel.interfaces(mut table, mut bytes, 1)
+    table = Vec.filled(bytes.to_u64() / 4 + 1, 0u32)
+    if Kernel.interfaces(mut table, mut bytes, 1) != 0 { return [] }
+    let out: Vec<Adapter> = []
+    for i in 0..table[0].to_u64() {
+        let index = table[1 + i * 215 + 128]
+        let row = interface(index)
+        let kind = low(row[141])
+        let physical = low(row[144]) & 1 != 0
+        if !physical || high(row[144]) != 1 || (kind != 6 && kind != 71) { continue }
+        let resource: [u16; 257] = [0; 257]
+        let _ = Kernel.interface_name(row[0..1], mut resource, resource.len)
+        out.push(Adapter {
+            index
+            resource: win.narrow(resource)
+            name: units(row, 14, 257)
+            description: units(row, 271, 257)
+            // NdisPhysicalMediumBluetooth.
+            link: if kind == 71 { .Wireless } else if high(row[142]) == 10 { .Bluetooth } else { .Cable }
+            guid: [high(row[1]), low(row[2]), high(row[2]), low(row[3])]
+            speed: std.num.max(row[149], row[150]).to_f64()
+            last: traffic(row)
+        })
+    }
+    out
+}
+
+/// Reads the addresses of each adapter from its `IP_ADAPTER_ADDRESSES`.
+pub fn address(mut adapters: Vec<Adapter>) needs { Kernel } {
+    let buf: Vec<u64> = Vec.filled(8192, 0u64)
+    let bytes: u32 = 65536
+    if Kernel.adapter_addresses(0, 0xE, 0, mut buf, mut bytes) != 0 { return }
+    let base = Kernel.address(buf, 0, 0)
+    let at = base
+    while at != 0 {
+        let a = (at - base) / 8
+        for i in 0..adapters.len() {
+            if adapters[i].index != high(buf[a]) { continue }
+            adapters[i].dns = text(buf, buf[a + 7], base, if buf[a + 7] == 0 { 0 } else { 256 })
+            adapters[i].ipv4 = ""
+            adapters[i].ipv6 = ""
+            let unicast = buf[a + 3]
+            while unicast != 0 {
+                let u = (unicast - base) / 8
+                let out: Vec<u16> = Vec.filled(66, 0u16)
+                let n: u32 = 66
+                // A `SOCKADDR`: its family, then the address.
+                let socket = (buf[u + 2] - base) / 8
+                if buf[socket] & 0xFFFF == 2 {
+                    let _ = Kernel.ipv4_text(buf[u + 2] + 4, 0, mut out, mut n)
+                    adapters[i].ipv4 = win.narrow(out)
+                } else {
+                    let _ = Kernel.ipv6_text(buf[u + 2] + 8, low(buf[socket + 3]), 0, mut out, mut n)
+                    adapters[i].ipv6 = win.narrow(out)
+                }
+                unicast = buf[u + 1]
+            }
+        }
+        at = buf[a + 1]
+    }
+}
+
+/// The `MIB_IF_ROW2` of an interface as 64-bit words.
+priv fn interface(index: u32) -> [u64; 169] needs { Kernel } {
+    let row: [u64; 169] = [0; 169]
+    row[1] = index.to_u64()
+    let _ = Kernel.interface(mut row)
+    row
+}
+
+/// The text at 16-bit unit `at`.
+priv fn units(words: [u64], at: u64, cap: u64) -> str { text(words, at * 2 + 8, 8, cap) }
+
+pub fn Adapter.sample(mut a: Adapter, seconds: f64) needs { Kernel } {
+    a.record(interface(a.index), seconds)
+}
+
+fn Adapter.record(mut a: Adapter, row: [u64], seconds: f64) {
+    let connected = high(row[144]) == 1
+    let now = traffic(row)
+    for i in 0..now.len {
+        a.interval[i] = if connected && a.connected { now[i].saturating_sub(a.last[i]) } else { 0 }
+        a.total[i] += a.interval[i]
+    }
+    a.connected = connected
+    a.last = now
+    a.speed = std.num.max(row[149], row[150]).to_f64()
+    a.sent.push(a.interval[0].to_f64() * 8.0 / seconds)
+    a.received.push(a.interval[1].to_f64() * 8.0 / seconds)
+}
+
+priv fn traffic(row: [u64]) -> [u64; 6] { [row[160], row[151], row[161], row[152], row[162], row[153]] }
+
+/// Percent of its speed in use.
+pub fn Adapter.active(a: Adapter) -> f64 {
+    if a.speed <= 0.0 { 0.0 } else { std.num.min(100.0 * std.num.max(a.sent.last(), a.received.last()) / a.speed, 100.0) }
+}
+
+/// Only ask for a connection when its page shows. On recent Windows this can ask for location access.
+pub struct Wlan {
+    priv handle: u64 = 0
+    priv query: u64 = 0
+    priv free: u64 = 0
+    priv close: u64 = 0
+    priv shown: Option<(u64, u64)> = .None
+}
+
+/// The first part of WLAN_ASSOCIATION_ATTRIBUTES, at byte 520 of WLAN_CONNECTION_ATTRIBUTES.
+@repr(C) @derive(Copy)
+struct Association { length: u32, ssid: [u8; 32], bss: u32, address: [u8; 8], phy: u32, index: u32, quality: u32 }
+
+pub fn Wlan.update(mut w: Wlan, mut s: State) needs { Kernel, win.Sys, Rare, std.Unsafe } {
+    if s.page != .Performance || s.compact != .No { w.shown = .None; return }
+    let .Net(i) = s.device else { w.shown = .None; return }
+    if s.monitor.adapters[i].link != .Wireless || w.shown == .Some((i, s.ticks)) { return }
+    w.shown = .Some((i, s.ticks))
+    if w.query == 0 {
+        let open = win.function("wlanapi.dll", "WlanOpenHandle")
+        w.query = win.function("wlanapi.dll", "WlanQueryInterface")
+        w.free = win.function("wlanapi.dll", "WlanFreeMemory")
+        w.close = win.function("wlanapi.dll", "WlanCloseHandle")
+        let version: u32 = 0
+        if open != 0 && w.query != 0 && w.free != 0 && w.close != 0 { let _ = Rare.open_wlan(open, 2, 0, mut version, mut w.handle) }
+    }
+    let (ssid, phy, signal) = w.connection(s.monitor.adapters[i].guid) ?? ("", "", 0u32)
+    let changed = s.monitor.adapters[i].ssid != ssid
+    let resize = changed || (s.monitor.adapters[i].signal > 0) != (signal > 0)
+    if changed { address(mut s.monitor.adapters) }
+    s.monitor.adapters[i].ssid = ssid
+    s.monitor.adapters[i].phy = phy
+    s.monitor.adapters[i].signal = signal
+    if resize { s.list_performance() }
+}
+
+priv fn Wlan.connection(w: Wlan, guid: [u32]) -> Option<(str, str, u32)> needs { Rare, std.Unsafe } {
+    if w.handle == 0 { return .None }
+    let (bytes, data) = (0u32, 0u64)
+    if Rare.query_wlan(w.query, w.handle, guid, 7, 0, mut bytes, mut data, 0) != 0 { return .None }
+    defer { Rare.free_wlan(w.free, data) }
+    if data == 0 || bytes.to_u64() < 520 + std.mem.size_of<Association>() { return .None }
+    let a = std.ffi.Ptr.from_raw<Association>(data + 520).read()
+    if a.length > 32 { return .None }
+    let names = ["a", "b", "g", "n", "ac", "ad", "ax", "be"]
+    let phy = if a.phy >= 4 && a.phy < 12 { "802.11${names[(a.phy - 4).to_u64()]}" } else { "" }
+    .Some((std.text.from_utf8_slice(a.ssid[0..a.length.to_u64()]) ?? "", phy, a.quality))
+}
+
+pub fn Wlan.shut(w: Wlan) needs { Rare } { if w.handle != 0 { let _ = Rare.close_wlan(w.close, w.handle, 0) } }
+
+pub fn Adapter.kind(a: Adapter, t: Texts) -> str { t.word(match a.link { .Cable => 34693, .Wireless => 34694, .Bluetooth => 32398 }) }
+
+/// The list view of the network details dialog, one column per adapter.
+const NETWORK_LIST: i32 = 34666
+
+pub fn State.network_details(mut s: State, owner: u64) needs { win.Sys, Kernel } {
+    let source = s.texts.source
+    s.native = source.dialog(owner, 34665, NETWORK_LIST)
+    if s.native == 0 { return }
+    let list = win.Sys.control(s.native, NETWORK_LIST)
+    // Select whole rows and buffer the updates.
+    let _ = win.Sys.send(list, 0x1036, 0, 0x10020)
+    let scale = win.Sys.dpi(list).to_f32() / 96.0
+    for i in 0..s.monitor.adapters.len() + 1 {
+        let title = win.wide(if i == 0 { source.text(34667) } else { s.monitor.adapters[i - 1].kind(s.texts) })
+        defer win.keep(title)
+        // LVCOLUMNW with format, width and title.
+        let column: [u64; 7] = [0; 7]
+        column[0] = if i == 0 { 7 } else { 7 | 1 << 32 }
+        column[1] = win.px(if i == 0 { 181.0 } else { 86.0 }, scale).to_u64()
+        column[2] = win.Sys.address(title, 0, 0)
+        let _ = win.Sys.send(list, 0x1061, i, Kernel.address(column, 0, 0))
+    }
+    for i in 0..24u64 { network_cell(list, i, 0, source.text(34668 + i.to_u32())) }
+    if s.settings.choices[RATE] == PAUSED { s.update_network() }
+}
+
+/// LVITEMW with text. The first column inserts the row, the others update it.
+priv fn network_cell(list: u64, row: u64, column: u64, text: str) needs { win.Sys, Kernel } {
+    let value = win.wide(text)
+    defer win.keep(value)
+    let item: [u64; 11] = [0; 11]
+    item[0] = 1 | row << 32
+    item[1] = column
+    item[3] = win.Sys.address(value, 0, 0)
+    let _ = win.Sys.send(list, if column == 0 { 0x104D } else { 0x1074 }, row, Kernel.address(item, 0, 0))
+}
+
+pub fn State.update_network(s: State) needs { win.Sys, Kernel } {
+    let list = win.Sys.control(s.native, NETWORK_LIST)
+    let t = s.texts
+    for i in 0..s.monitor.adapters.len() {
+        let a = s.monitor.adapters[i]
+        let (sent, received) = (a.sent.last(), a.received.last())
+        network_cell(list, 0, i + 1, t.whole_percent(a.active()))
+        network_cell(list, 1, i + 1, t.bit_rate(a.speed, true))
+        network_cell(list, 2, i + 1, t.source.text(if a.connected { 32365 } else { 32366 }))
+        let rates = [sent, received, sent + received]
+        for j in 0..3u64 {
+            network_cell(list, 3 + j, i + 1, t.whole_percent(100.0 * rates[j] / std.num.max(a.speed, 1.0)))
+            for (row, counts) in [(6u64, a.total), (9u64, a.interval)] {
+                let (out, incoming) = (counts[2 * j], counts[2 * j + 1])
+                network_cell(list, row + j * 6, i + 1, t.numbers.whole(out))
+                network_cell(list, row + j * 6 + 1, i + 1, t.numbers.whole(incoming))
+                network_cell(list, row + j * 6 + 2, i + 1, t.numbers.whole(out + incoming))
+            }
+        }
+    }
+}

@@ -1,0 +1,87 @@
+/// What the processes of a browser do, which Edge and WebView2 tell Windows as performance counters.
+namespace taskmgr
+
+/// The task of a process in its browser.
+pub struct Role { pid: u32, title: str, order: str, icon: u32 }
+
+/// Which icon belongs to the kinds from `1000` on.
+const KIND_ICONS: [u32; 25] = [0, 2, 2, 2, 2, 8, 8, 8, 4, 4, 2, 2, 5, 5, 6, 8, 8, 8, 2, 9, 4, 3, 8, 7, 7]
+/// What a command line contains, with the text and the icon for that task.
+const TASKS: [(str, u32, u32); 6] = [
+    ("--type=crashpad-handler", 30851, 1), ("--extension-process", 30852, 2), ("--type=gpu-process", 30853, 3)
+    ("--type=ppapi", 30854, 4), ("--type=renderer", 30855, 6), ("--type=utility", 30856, 9)
+]
+
+/// Finds out the tasks of the browser processes that run now.
+pub fn Monitor.learn_roles(mut m: Monitor, texts: win.Resources) needs { Kernel, win.Sys } {
+    if m.roles.len() > 0 { return }
+    let browsers = [p.pid for p in m.processes if p.name == "msedge.exe" || p.name == "msedgewebview2.exe"]
+    if browsers.len() == 0 { return }
+    if m.role_query == 0 && Kernel.open_counters(0, mut m.role_query) == 0 {
+        // All instances of the counter set "Work Unit".
+        let _ = Kernel.add_counters(m.role_query, [0x4794C923DD36A036, 0xCFB53076577096B6, 48 << 32, std.u64.MAX, 0, 0x2A], 48)
+    }
+    let units = work_units(m.role_query)
+    for pid in browsers {
+        // Such as the one that reports crashes.
+        m.roles.push(units.find({ r => r.pid == pid }) ?? role_of(pid, command_line(pid), texts))
+    }
+}
+
+priv fn role_of(pid: u32, command: str, texts: win.Resources) -> Role needs { win.Sys } {
+    for (switch, text, icon) in TASKS { if command.contains(switch) { return role(pid, texts.text(text), icon) } }
+    role(pid, texts.text(30850), 0)
+}
+
+priv fn role(pid: u32, title: str, icon: u32) -> Role needs { win.Sys } { Role { pid, title: title.clone(), order: win.sort_key(title, true), icon: ROLE_ICON + icon } }
+
+/// What the browsers have told Windows.
+priv fn work_units(query: u64) -> Vec<Role> needs { Kernel, win.Sys } {
+    let out: Vec<Role> = []
+    let data: Vec<u64> = Vec.filled(1024, 0u64)
+    let needed: u32 = 0
+    while true {
+        let bytes = data.len() * 8
+        let error = Kernel.read_counters(query, mut data, bytes.to_u32(), mut needed)
+        if error == 0 { break }
+        if error != 8 { return out }
+        data = Vec.filled(needed.to_u64() / 8 + 1024, 0u64)
+    }
+    // Ten words come first, then for each instance its size, its name and two counters of two words.
+    let at: u64 = 11
+    for _ in 0..high(data[10]) {
+        let words = low(data[at]).to_u64() / 8
+        if work_unit(text(data, at * 8 + 8, 0, words * 4 - 4)) is .Some((pid, title, icon)) { out.push(role(pid, title, icon)) }
+        at += words + 4
+    }
+    out
+}
+
+/// Reads a name like `WorkUnit|3|5380|1021|GPU Process`: the process, the title and, from the kind before it, the icon.
+fn work_unit(name: str) -> Option<(u32, str, u32)> {
+    let parts = std.text.splitn(name, "|", 5)
+    if parts.len() < 5 { return .None }
+    let pid = std.num.parse_u64(parts[2]) ?? { return .None }
+    let kind = std.num.parse_u64(parts[3]) ?? { return .None }
+    let icon = if kind >= 1000 && kind < 1025 { KIND_ICONS[kind - 1000] } else { 0u32 }
+    .Some((pid.to_u32(), parts[4].clone(), icon))
+}
+
+pub fn command_line(pid: u32, access: u32 = 0x1000) -> str needs { Kernel, win.Sys } {
+    let process = win.Sys.open_process(access, 0, pid)
+    if process == 0 { return "" }
+    defer { let _ = win.Sys.close_handle(process) }
+    read_command(process)
+}
+
+fn read_command(process: u64) -> str needs { Kernel } {
+    let out = Vec.filled(128, 0u64)
+    let needed: u32 = 0
+    while true {
+        let bytes = out.len() * 8
+        if Kernel.process_fact(process, 60, mut out, bytes.to_u32(), mut needed) == 0 { break }
+        if needed.to_u64() <= bytes { return "" }
+        out = Vec.filled(needed.to_u64() / 8 + 1, 0u64)
+    }
+    text(out, out[1], Kernel.address(out, 0, 0), (out[0] & 0xFFFF) / 2)
+}
