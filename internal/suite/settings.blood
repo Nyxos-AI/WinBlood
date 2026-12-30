@@ -1,0 +1,61 @@
+namespace suite
+
+pub fn app_folder(app: str) -> str needs { std.sys.Env } { win.app_folder("WinBlood\\$app") }
+
+/// What setup kept of an original it has replaced, in the folder beside that of the app.
+priv fn kept_original(family: str, folder: str) -> Option<win.Package> needs { win.Sys } {
+    if family == "" || folder == "" { return .None }
+    let home = "${win.folder_of(folder)}Originals"
+    let name = win.name_on_disk("$home\\${family[0..family.find("_") ?? family.len()]}_*")
+    if name == "" { .None } else { .Some(win.Package { name, path: "$home\\$name" }) }
+}
+
+pub struct Labels { resources: win.Strings, release: str = "" }
+
+pub fn Labels.open(family: str, folder: str, map: str = "Resources", batch: bool = true) -> Labels needs { win.Sys, win.Ordinals } {
+    let source: Option<win.Package> = if kept_original(family, folder) is .Some(saved) { win.Package.staged(saved.name) } else { .None }
+    Labels { resources: win.Strings.open(family, folder, map, batch, source) }
+}
+
+pub fn Labels.get(mut labels: Labels, key: str, english: str, german: str) -> str needs { win.Sys } {
+    labels.resources.lookup(key) ?? if labels.resources.language_id() & 1023 == 7 { german.clone() } else { english.clone() }
+}
+
+/// The folder with the original's data, and when setup has put it there.
+pub struct Former { folder: str, kept: u64 }
+
+/// `folder` is that of the app itself.
+pub fn Former.find(family: str, folder: str) -> Option<Former> needs { win.Sys } {
+    let at = "${kept_original(family, folder)?.path}\\Data"
+    let e = win.Entry.at(at)?
+    .Some(Former { folder: at, kept: e.created })
+}
+
+/// The settings of the original if setup has kept them since `seen`.
+pub fn new_settings(family: str, folder: str, mut seen: u64) -> Option<win.AppSettings> needs { win.Sys } {
+    let app = Former.find(family, folder)?
+    if seen == app.kept { return .None }
+    let saved = app.settings()?
+    seen = app.kept
+    .Some(saved)
+}
+
+pub fn Former.settings(f: Former) -> Option<win.AppSettings> needs { win.Sys } { win.AppSettings.open(f.folder) }
+
+test "a data backup is never treated as an installed resource package" {
+    provide { std.Unsafe } { provide { win.Sys, win.Ordinals, std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("suite")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let folder = dir.join("Demo")?
+        let data = dir.join("Originals\\Example_1_x64\\Data")?
+        assert win.make_folder(data)
+        let family = "Example_fake"
+        assert win.Strings.open(family, folder, "Resources", false).package.name == ""
+        let labels = Labels.open(family, folder, "Resources", false)
+        assert labels.resources.package.path == ""
+        assert labels.get("Unknown", "Fallback", "Fallback") == "Fallback"
+        let app = Former.find(family, folder)
+        assert app is .Some(saved) && saved.folder == data
+        assert Former.find("Other_fake", folder).is_none()
+    } }
+}
