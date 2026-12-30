@@ -1,0 +1,70 @@
+namespace win
+
+@budget(max_steps: 2000000)
+pub fn derive_json(s: std.meta.Schema) -> std.meta.DerivePlan {
+    try {
+        std.meta.check_target_non_linear(s)?
+        let b = std.meta.builder(s)
+        let json = s.trait_def
+        let put = std.meta.declared_use(s, "win.json_put")?
+        let (x, out) = (std.meta.param(mut b, 0), std.meta.param(mut b, 1))
+        let (blank, write, read) = match std.meta.def_info(s, s.target).shape {
+            .Struct { fields, .. } => {
+                let (steps, arms, inits, names, needed): (Vec<std.meta.Expr>, Vec<std.meta.MatchArm>, Vec<std.meta.FieldInit>, str, u64) = ([], [], [], "", 0)
+                if fields.len() > 63 { fail std.meta.Refused { field: "", reason: "win.Json takes up to 63 fields" } }
+                for i in 0..fields.len() {
+                    let f = fields[i]
+                    let start = "${if i == 0 { "{" } else { "," }}\"${f.name}\":"
+                    let place = std.meta.field_expr(mut b, x, f.name)
+                    steps.push(quote { $put(mut $out, $start) })
+                    steps.push(quote { $json.write($place, mut $out) })
+                    arms.push(std.meta.MatchArm { pat: std.meta.push_pat(mut b, .Lit { lit: .U64 { value: i } }), has_guard: false, guard: x, body: quote { $json.read(mut $place, mut $out) } })
+                    add_name(mut names, f.name)
+                    if f.default is .Required {
+                        if !std.meta.is_instance(s, f.ty, "std.Option", 1) { needed |= 1 << i }
+                        inits.push(std.meta.FieldInit { name: f.name.clone(), value: quote { $json.blank() } })
+                    }
+                }
+                let field = std.meta.declared_use(s, "win.JsonReader.field")?
+                let enter = std.meta.declared_use(s, "win.JsonReader.enter")?
+                (std.meta.quote_record(mut b, s.target, inits),
+                    quote { { ..$steps; $put(mut $out, "}") } },
+                    quote { {
+                        $enter(mut $out, 123)
+                        let seen: u64 = 0
+                        while true { match $field(mut $out, mut seen, $names, $needed) { ..$arms, _ => break } }
+                    } })
+            }
+            .Enum { variants, .. } => {
+                let (shown, read, names): (Vec<std.meta.MatchArm>, Vec<std.meta.MatchArm>, str) = ([], [], "")
+                for i in 0..variants.len() {
+                    let v = variants[i]
+                    if !v.fields.is_empty() { fail std.meta.Refused { field: v.name.clone(), reason: "win.Json takes no fields in an enum" } }
+                    let unit = std.meta.enum_unit(mut b, s.target, v.name)
+                    let pat = std.meta.variant_bind_pat(mut b, s.target, v.name, "", [])
+                    shown.push(std.meta.arm(mut b, pat, quote { $i }))
+                    read.push(std.meta.MatchArm { pat: std.meta.push_pat(mut b, .Lit { lit: .U64 { value: i } }), has_guard: false, guard: x, body: quote { { $x = $unit } } })
+                    add_name(mut names, v.name)
+                }
+                let choose = std.meta.declared_use(s, "win.json_name")?
+                let choice = std.meta.declared_use(s, "win.JsonReader.choice")?
+                (std.meta.enum_unit(mut b, s.target, variants[0].name),
+                    quote { $choose(mut $out, $names, match $x { ..$shown }) },
+                    quote { match $choice(mut $out, $names) { ..$read, _ => {} } })
+            }
+            _ => fail std.meta.Refused { field: "", reason: "win.Json takes structs and enums" }
+        }
+        std.meta.emit(b, [
+            std.meta.ImplFn { name: "blank", overflow: .Default, body: blank }
+            std.meta.ImplFn { name: "write", overflow: .Default, body: write }
+            std.meta.ImplFn { name: "read", overflow: .Default, body: read }
+        ])
+    } catch {
+        std.meta.Refused { field, reason } => std.meta.DerivePlan.Refuse { field, reason },
+    }
+}
+
+priv fn add_name(mut names: str, name: str) {
+    std.text.push_scalar(mut names, name.len.to_u32())
+    names.push(name)
+}

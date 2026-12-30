@@ -1,0 +1,69 @@
+namespace win
+
+/// Byte offsets in a path. The directory includes the separator, the extension its dot.
+pub fn name_start(path: str) -> u64 {
+    let i = path.len()
+    while i != 0 && path.byte(i - 1) != '\\' && path.byte(i - 1) != '/' { i -= 1 }
+    i
+}
+
+pub fn extension_start(path: str) -> u64 {
+    let i = path.len()
+    while i > 0 {
+        i -= 1
+        let c = path.byte(i)
+        if c == '.' { return i }
+        if c == '\\' || c == '/' { break }
+    }
+    path.len()
+}
+
+pub fn folder_of(path: str) -> str { path[0..name_start(path)].clone() }
+pub fn file_name(path: str) -> str { path[name_start(path)..path.len()].clone() }
+pub fn stem(path: str) -> str { path[name_start(path)..extension_start(path)].clone() }
+pub fn extension(path: str) -> str { path[extension_start(path)..path.len()].clone() }
+
+/// Substitute environment variables without resolving or opening the path.
+pub fn expanded(text: str) -> str needs { Sys } {
+    if !text.contains("%") { return text.clone() }
+    let out = Vec.filled(32768, 0u16)
+    let n = Sys.expand(wide(text), mut out, 32768)
+    if n > 0 && n <= 32768 { narrow(out) } else { "" }
+}
+
+/// The first copy keeps its name, later ones carry their number before the extension.
+pub fn numbered_path(folder: str, name: str, n: u64) -> Option<str> {
+    if n == 0 || folder == "" || folder.contains("\0") || !valid_name(name) { return .None }
+    let dir = if folder.ends_with("\\") || folder.ends_with("/") { folder.clone() } else { "$folder\\" }
+    if n == 1 { return .Some("$dir$name") }
+    let dot = extension_start(name)
+    if dot == 0 { dot = name.len() }
+    let next = "${name[0..dot]} ($n)${name[dot..name.len()]}"
+    if valid_name(next) { .Some("$dir$next") } else { .None }
+}
+
+/// Suggest a name, numbering collisions before the extension. Only an exclusive write can claim it.
+pub fn unused_path(folder: str, name: str) -> Option<str> needs { Sys } {
+    let i = 1u64
+    while true {
+        let file = numbered_path(folder, name, i)?
+        if Sys.attributes(wide(file)) == std.u32.MAX { return .Some(file) }
+        i += 1
+    }
+    .None
+}
+
+/// One component of a Windows path. Reserve UTF-16 units for any suffix added later.
+pub fn valid_name(name: str, max_units: u64 = 255) -> bool {
+    if name == "" || name.ends_with(".") || name.ends_with(" ") { return false }
+    if name.len() > max_units && std.utf16.utf8_to_utf16(name).len() > max_units { return false }
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        if b < 32 || b == '"' || b == '*' || b == '/' || b == ':' || b == '<' || b == '>' || b == '?' || b == '\\' || b == '|' { return false }
+    }
+    let base = name[0..name.find(".") ?? name.len()].trim().lower()
+    if base == "aux" || base == "con" || base == "nul" || base == "prn" || base == "conin$" || base == "conout$" { return false }
+    if !base.starts_with("com") && !base.starts_with("lpt") { return true }
+    let n = base[3..base.len()]
+    !(n == "¹" || n == "²" || n == "³" || (n.len() == 1 && n.byte(0) >= '0' && n.byte(0) <= '9'))
+}

@@ -1,0 +1,91 @@
+/// Objects of COM, whose methods are called by their number, from 0 on.
+namespace win
+
+/// The 24-byte VARIANT passed to OLE Automation on 64-bit Windows.
+@repr(C) @derive(Copy)
+pub struct Variant { tag: u64 = 0, data: u64 = 0, extra: u64 = 0 }
+
+/// One of them, which has to be released in the end. Ids are written as two numbers, the way they are in memory.
+@derive(Copy)
+pub struct Object { at: u64 }
+
+/// Makes an object of `class` that can be used as `interface`.
+pub fn Object.new(class: [u64; 2], interface: [u64; 2]) -> Option<Object> needs { Sys } {
+    let at: u64 = 0
+    if Sys.create(class, 0, 0x17, interface, mut at) == 0 { .Some(Object { at }) } else { .None }
+}
+
+/// The address of a method.
+pub fn Object.method(o: Object, i: u64) -> u64 needs { Sys } {
+    let at: [u64; 1] = [0]
+    let _ = Sys.read(mut at, o.at, 8)
+    let entry = at[0] + 8 * i
+    let _ = Sys.read(mut at, entry, 8)
+    at[0]
+}
+
+/// The same object as another interface.
+pub fn Object.cast(o: Object, interface: [u64; 2]) -> Option<Object> needs { Sys, Ordinals } {
+    let at: u64 = 0
+    if Ordinals.cast(o.method(0), o.at, interface, mut at) == 0 { .Some(Object { at }) } else { .None }
+}
+
+pub fn Object.release(o: Object) needs { Sys, Ordinals } { let _ = Ordinals.call(o.method(2), o.at, 0, 0, 0) }
+
+/// Calls a method that takes up to three numbers, one that takes a text, and one that takes a number and gives one. They return 0 if all went well.
+pub fn Object.call(o: Object, i: u64, a: u64 = 0, b: u64 = 0, c: u64 = 0) -> i32 needs { Sys, Ordinals } { Ordinals.call(o.method(i), o.at, a, b, c) }
+pub fn Object.tell(o: Object, i: u64, text: str) -> i32 needs { Sys, Ordinals } { Ordinals.tell(o.method(i), o.at, wide(text)) }
+pub fn Object.ask(o: Object, i: u64, about: u64, mut out: u64) -> i32 needs { Sys, Ordinals } { Ordinals.ask(o.method(i), o.at, about, mut out) }
+pub fn Object.get(o: Object, i: u64, mut out: u64) -> i32 needs { Sys, Ordinals } { Ordinals.get(o.method(i), o.at, mut out) }
+
+/// What the shell has at `path`, as an `IShellItem` or another interface.
+pub fn shell_item(path: str, interface: [u64; 2] = [0x42EEE71843826D1E, 0xFE7BC361E2A155BC]) -> Option<Object> needs { Sys } {
+    let at: u64 = 0
+    if Sys.shell_item(wide(path), 0, interface, mut at) == 0 { .Some(Object { at }) } else { .None }
+}
+
+/// Binds a shell item or an array of items to one of its handlers.
+pub fn Object.bind(o: Object, handler: [u64; 2], interface: [u64; 2]) -> Option<Object> needs { Sys, Ordinals } {
+    let at = 0u64
+    if Ordinals.bind(o.method(3), o.at, 0, handler, interface, mut at) == 0 { .Some(Object { at }) } else { .None }
+}
+
+/// The name of a shell item in one of its forms, or `""`.
+pub fn Object.name(o: Object, form: u64) -> str needs { Sys, Ordinals } {
+    let at: u64 = 0
+    if o.ask(5, form, mut at) == 0 { taken(at) } else { "" }
+}
+
+/// The current location of a known folder, even if it has moved or does not yet exist.
+pub fn known_folder(id: [u64; 2]) -> str needs { Sys } {
+    let at = 0u64
+    if Sys.known_folder(id, 0x4000, 0, mut at) == 0 { taken(at) } else { "" }
+}
+
+/// File system locations of a known library, including the ones added in Explorer.
+pub fn library_folders(id: [u64; 2]) -> Vec<str> needs { Sys, Ordinals } {
+    let paths: Vec<str> = []
+    // IShellLibrary.LoadLibraryFromKnownFolder, GetFolders(LFF_FORCEFILESYSTEM, IID_IShellItemArray).
+    let library = Object.new([0x4426E57FD9B3211D, 0x97D3AD06A830EFAA], [0x451A382E11A66EFA, 0x8530EF120E1E3492]) ?? { return paths }
+    defer library.release()
+    if Ordinals.load_library_folder(library.method(4), library.at, id, 0) != 0 { return paths }
+    let array = Object { at: 0 }
+    if Ordinals.folders(library.method(7), library.at, 1, [0x456F1F85B63EA76D, 0x8B85FA9E15489CA1], mut array.at) != 0 || array.at == 0 { return paths }
+    defer array.release()
+    let count = 0u32
+    if Ordinals.count(array.method(7), array.at, mut count) != 0 { return paths }
+    for i in 0..count.to_u64() {
+        let item = Object { at: 0 }
+        if array.ask(8, i, mut item.at) != 0 || item.at == 0 { continue }
+        defer item.release()
+        let path = item.name(0x80058000)
+        if path != "" { paths.push(move path) }
+    }
+    paths
+}
+
+/// Takes over a text that has to be freed.
+fn taken(at: u64) -> str needs { Sys } {
+    defer { Sys.task_free(at) }
+    text_at(at)
+}

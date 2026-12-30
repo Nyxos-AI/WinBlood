@@ -1,0 +1,93 @@
+/// Windows' dialogs to open and save files.
+namespace win
+
+/// What such a dialog is for and shows.
+pub struct FileDialog {
+    title: str = ""
+    saves: bool = false
+    /// Pick a folder instead of files.
+    folders: bool = false
+    many: bool = true
+    /// The folder it starts in, as `folder_of` names it or `""` for the one that was used last, and the name that is suggested.
+    folder: str = ""
+    name: str = ""
+    /// What files there are to choose from, by name and pattern, which of them is chosen, from 1 on, and what is put behind a name without an extension.
+    kinds: Vec<(str, str)> = []
+    kind: u32 = 1
+    extension: str = ""
+    /// A list beside the buttons: its label, its entries and which of them is chosen.
+    label: str = ""
+    entries: Vec<str> = []
+    entry: u32 = 0
+}
+
+/// What the user has chosen, which is one folder, one file to save to or several to open.
+pub struct Chosen { paths: Vec<str>, entry: u32 }
+
+pub fn FileDialog.show(d: FileDialog, hwnd: u64) -> Option<Chosen> needs { Sys, Ordinals } {
+    let apartment = Apartment.new()
+    defer apartment.close()
+    // `FileOpenDialog` as `IFileOpenDialog` or `FileSaveDialog` as `IFileSaveDialog`.
+    let o = (if d.saves { Object.new([0x4773BA21C0B4E2F3, 0x8BEB46C95E33BA8D], [0x4CDB5FDE84BCCD23, 0xAB783DB864AFA4AE]) } else { Object.new([0x4DDEE88ADC1C5A9C, 0xF7AE202AF860A1A5], [0x4768D4ADD57C7288, 0x60D93295969D02BE]) }) ?? { return .None }
+    defer o.release()
+    if d.title != "" { let _ = o.tell(17, d.title) }
+    if !d.kinds.is_empty() {
+        // The names and patterns in a row, and where each of them is.
+        let texts: Vec<u16> = []
+        let places: Vec<u64> = []
+        for (name, pattern) in d.kinds { for s in [wide(name), wide(pattern)] {
+            places.push(texts.len() * 2)
+            texts.append_copy(s)
+        } }
+        let start = Sys.address(texts, 0, 0)
+        for x in mut places { x += start }
+        let _ = Ordinals.set_kinds(o.method(4), o.at, d.kinds.len().to_u32(), places)
+        texts.clear()
+        let _ = o.call(5, d.kind.to_u64())
+    }
+    if d.extension != "" { let _ = o.tell(22, d.extension) }
+    // Before one was used, it is that for documents.
+    for (method, path) in [(11u64, "shell:Personal"), (12u64, d.folder.clone())] { if path != "" { if shell_item(path) is .Some(folder) {
+        let _ = o.call(method, folder.at)
+        folder.release()
+    } } }
+    // Windows itself knows how a file that is there is called, the ending of which it may show.
+    if d.saves && d.folder != "" && d.name != "" && shell_item("${d.folder}${d.name}") is .Some(file) {
+        let _ = o.call(27, file.at)
+        file.release()
+    } else if d.name != "" { let _ = o.tell(15, d.name) }
+    // `IFileDialogCustomize`: a group with the label, in which the list is.
+    let list: Option<Object> = .None
+    defer { if list is .Some(c) { c.release() } }
+    if !d.entries.is_empty() {
+        let c = o.cast([0x4975163FE6FDD21A, 0x3470A31B9FA68C9C]) ?? { return .None }
+        list = .Some(c)
+        let _ = Ordinals.tell_about(c.method(26), c.at, 1, wide(d.label))
+        let _ = c.call(6, 2)
+        for i in 0..d.entries.len() { let _ = Ordinals.add_entry(c.method(19), c.at, 2, i.to_u32(), wide(d.entries[i])) }
+        let _ = c.call(25, 2, d.entry.to_u64())
+        let _ = c.call(27)
+        let _ = c.call(28, 1)
+    }
+    let options: u64 = 0
+    let _ = o.get(10, mut options)
+    if !d.saves { let _ = o.call(9, options | if d.folders { 0x60 } else if d.many { 0x200 } else { 0 }) }
+    if o.call(3, hwnd) != 0 { return .None }
+    let (at, n, entry) = (0u64, 0u64, 0u64)
+    if list is .Some(c) { let _ = c.ask(24, 2, mut entry) }
+    let paths: Vec<str> = []
+    if d.saves || d.folders || !d.many {
+        if o.get(20, mut at) == 0 { paths.push(Object { at }.take_path()) }
+    } else if o.get(27, mut at) == 0 {
+        let all = Object { at }
+        defer all.release()
+        let _ = all.get(7, mut n)
+        for i in 0..n { if all.ask(8, i, mut at) == 0 { paths.push(Object { at }.take_path()) } }
+    }
+    .Some(Chosen { paths, entry: entry.to_u32() })
+}
+
+priv fn Object.take_path(o: Object) -> str needs { Sys, Ordinals } {
+    defer o.release()
+    o.name(0x80058000)
+}

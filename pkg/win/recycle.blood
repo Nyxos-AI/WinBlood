@@ -1,0 +1,62 @@
+namespace win
+
+/// The particular item in the Recycle Bin, independent of any later shell operations.
+pub struct Recycled { path: str, priv name: str, priv id: [u32; 3], priv item: Object, priv folder: Object }
+
+pub fn Recycled.close(r: Recycled) needs { Sys, Ordinals } {
+    r.item.release()
+    r.folder.release()
+}
+
+/// Never overwrite a file created since the deletion, even if it appears during the move.
+pub fn Recycled.restore(r: Recycled, owner: u64 = 0) -> bool needs { Sys, Ordinals } {
+    if name_on_disk(r.path) != "" || identity(wide(r.item.name(0x80058000))) != .Some(r.id) { return false }
+    let op = Object.new([0x485088573AD05575, 0x098EDB5BB8117792], [0x4C130A5C947AAB5F, 0xF8C96F83F74BD6B4]) ?? { return false }
+    defer op.release()
+    // FOF_NO_UI, FOF_RENAMEONCOLLISION and FOFX_EARLYFAILURE.
+    if op.call(5, 0x10061C) != 0 || owner != 0 && op.call(9, owner) != 0 { return false }
+    let stopped = 0u64
+    Ordinals.move_item(op.method(14), op.at, r.item.at, r.folder.at, wide(r.name), 0) == 0 &&
+        op.call(21) == 0 && op.get(22, mut stopped) == 0 && stopped == 0 && identity(wide(r.path)) == .Some(r.id)
+}
+
+priv fn identity(path: [u16]) -> Option<[u32; 3]> needs { Sys } {
+    let file = Sys.open_file(path, 0, 7, 0, 3, 0x200000, 0)
+    if file == std.u64.MAX { return .None }
+    defer { let _ = Sys.close_handle(file) }
+    let info: [u32; 13] = [0; 13]
+    // BY_HANDLE_FILE_INFORMATION. Skip directories, read-only files and links.
+    if Sys.file_identity(file, mut info) == 0 || info[0] & 0x11 != 0 || in_cloud(info[0]) { return .None }
+    if info[0] & 0x400 != 0 && !(Entry.at(narrow(path))?).synced { return .None }
+    .Some([info[7], info[11], info[12]])
+}
+
+/// Ask the folder to recycle only. IFileOperation.DeleteItem can fall back to
+/// permanent deletion. Recycling an online-only file would first download it.
+pub fn recycle(path: str) -> Option<Recycled> needs { Sys, Ordinals } {
+    let entry = Entry.at(path)?
+    if entry.attributes & 0x411 != 0 || in_cloud(entry.attributes) { return .None }
+    let id = identity(wide(path))?
+    // A redirected folder can look local. Crossing volumes would lose the file ID needed for Undo.
+    if local_volume(path) != .Some(id[0]) { return .None }
+    let item = shell_item(path)?
+    defer item.release()
+    let bin = shell_item("shell:RecycleBinFolder")?
+    defer bin.release()
+    let parent = 0u64
+    if item.get(4, mut parent) != 0 { return .None }
+    let folder = Object { at: parent }
+    // BHID_Transfer, ITransferSource
+    let source = folder.bind([0x4932F753D5E346A1, 0x98240E80744503B4], [0x45C6BDE900ADB003, 0x08E153939FD0298E]) ?? { folder.release(); return .None }
+    defer source.release()
+    let at = 0u64
+    if Ordinals.recycle_item(source.method(8), source.at, item.at, bin.at, 0, mut at) >= 0 && at != 0 {
+        let saved = Object { at }
+        if identity(wide(saved.name(0x80058000))) == .Some(id) {
+            return .Some(Recycled { path: path.clone(), name: entry.name, id, item: saved, folder })
+        }
+        saved.release()
+    }
+    folder.release()
+    .None
+}

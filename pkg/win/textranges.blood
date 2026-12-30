@@ -1,0 +1,130 @@
+/// Live ranges have a COM identity of their own and keep their element alive.
+/// The element's list is protected by the tree lock, including the endpoints.
+/// QueryInterface and AddRef may re-enter through SafeArrayPutElement.
+namespace win
+
+const BAD_ARGUMENT: i32 = -2147024809
+const NO_MEMORY: i32 = -2147024882
+
+priv fn held_ranges(at: u64) -> std.ffi.MutPtr<u64> needs { std.Unsafe } { std.ffi.MutPtr.from_raw<u64>(peer(at) - 24) }
+
+priv fn next_range(at: u64) -> std.ffi.MutPtr<u64> needs { std.Unsafe } {
+    std.ffi.MutPtr.from_raw<u64>(at + std.mem.size_of<Interface>())
+}
+
+priv fn ends(at: u64) -> std.ffi.MutPtr<TextSpan> needs { std.Unsafe } {
+    std.ffi.MutPtr.from_raw<TextSpan>(next_range(at).raw() + 8)
+}
+
+fn new_range(at: u64, span: TextSpan) -> u64 needs { Sys, std.Unsafe } {
+    let block = Sys.alloc(0x40, 16 + std.mem.size_of<Interface>() + 8 + std.mem.size_of<TextSpan>())
+    if block == 0 { return 0 }
+    let item = block + 16
+    let element = peer(at)
+    let _ = references(element, true)
+    std.ffi.MutPtr.from_raw<u32>(item - 8).write(1)
+    std.ffi.MutPtr.from_raw<Interface>(item).write(Interface { table: range_table(peer_id(at).read().tree), peer: element })
+    let link = held_ranges(at)
+    next_range(item).write(link.read())
+    ends(item).write(span)
+    link.write(item)
+    item
+}
+
+fn give_range(at: u64, span: TextSpan, out: std.ffi.MutPtr<u64>) -> i32 needs { Sys, std.Unsafe } {
+    let item = new_range(at, span)
+    out.write(item)
+    if item == 0 { NO_MEMORY } else { 0 }
+}
+
+fn range_refs(at: u64, add: bool) -> u32 needs { Sys, std.Unsafe } {
+    let n = count_refs(at, add)
+    if n == 0 {
+        let element = peer(at)
+        let lock = peer_id(at).read().tree - 8
+        Sys.lock(lock)
+        let link = held_ranges(at)
+        while link.read() != 0 && link.read() != at { link = next_range(link.read()) }
+        if link.read() == at { link.write(next_range(at).read()) }
+        Sys.unlock(lock)
+        let _ = Sys.global_free(at - 16)
+        let _ = references(element, false)
+    }
+    n
+}
+
+@c_fn("win_uia_range_query")
+pub fn uia_range_query(at: u64, iid: std.ffi.Ptr<[u64; 2]>, out: std.ffi.MutPtr<u64>) -> i32 {
+    provide { std.Unsafe } { provide { Sys } {
+        if iid.read() == [0, 0x46000000000000C0] || iid.read() == [0x46F8C3555347AD7B, 0x632F58339090F5AF] {
+            let _ = range_refs(at, true)
+            out.write(at)
+            return 0
+        }
+        out.write(0)
+        -2147467262
+    } }
+}
+
+@c_fn("win_uia_range_retain")
+pub fn uia_range_retain(at: u64) -> u32 { provide { std.Unsafe } { provide { Sys } { range_refs(at, true) } } }
+
+@c_fn("win_uia_range_release")
+pub fn uia_range_release(at: u64) -> u32 { provide { std.Unsafe } { provide { Sys } { range_refs(at, false) } } }
+
+fn read_page(at: u64, work: (Tree, Row, TextPage) -> i32) -> i32 needs { Sys, std.Unsafe } {
+    let host = peer_id(at).read().tree
+    Sys.lock(host - 8)
+    defer Sys.unlock(host - 8)
+    let r = current_row(at) ?? { return UNAVAILABLE }
+    work(tree(host).read(), r, r.text())
+}
+
+fn read_range(at: u64, work: (Tree, Row, TextPage, mut TextSpan) -> i32) -> i32 needs { Sys, std.Unsafe } {
+    read_page(at, { host, row, page =>
+        let pair = ends(at)
+        let span = pair.read().clipped(page.units.length)
+        let result = work(host, row, page, mut span)
+        pair.write(span)
+        result
+    })
+}
+
+/// A range belonging to another element, even in this window, is not comparable.
+fn other_range(at: u64, other: u64, length: u32) -> Option<TextSpan> needs { std.Unsafe } {
+    let i = held_ranges(at).read()
+    while i != 0 {
+        if i == other { return .Some(ends(i).read().clipped(length)) }
+        i = next_range(i).read()
+    }
+    .None
+}
+
+priv fn displaced(i: u32, from: u32, to: u32, count: u32) -> u32 {
+    if i < from { i } else if i > to { i - (to - from) + count } else { from + count }
+}
+
+/// An edit box or label supplies its value in full. Find the part that
+/// changed only while a client is holding on to one of its ranges.
+fn Row.track_text(r: Row, old: Snapshot) needs { std.Unsafe } {
+    if r.before == 0 || held_ranges(r.peer).read() == 0 { return }
+    let a = old.row(r.before).read().text().units
+    let b = r.text().units
+    let common = std.num.min(a.length, b.length)
+    let start = 0u32
+    while start < common && a.get(start) == b.get(start) { start += 1 }
+    if start == a.length && start == b.length { return }
+    let tail = 0u32
+    while tail < common - start && a.get(a.length - tail - 1) == b.get(b.length - tail - 1) { tail += 1 }
+    move_ranges(r.peer, start, a.length - tail, b.length - start - tail, a.length)
+}
+
+fn move_ranges(at: u64, from: u32, to: u32, count: u32, length: u32) needs { std.Unsafe } {
+    let i = held_ranges(at).read()
+    while i != 0 {
+        let span = ends(i).read().clipped(length)
+        let first = if span.first == 0 && span.last == length { 0u32 } else { displaced(span.first, from, to, count) }
+        ends(i).write(TextSpan { first, last: displaced(span.last, from, to, count) })
+        i = next_range(i).read()
+    }
+}

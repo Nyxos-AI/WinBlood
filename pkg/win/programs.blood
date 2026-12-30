@@ -1,0 +1,107 @@
+/// The shell's recommended applications for Open with.
+namespace win
+
+pub struct Program { name: str, label: str, icon: Option<Image> }
+
+/// An ASSOCSTR value of the user's default handler for a file extension or URI scheme. Some kinds need `extra`, like the interface of a shell extension.
+pub fn association(key: str, kind: u32, flags: u32 = 0, extra: str = "") -> str needs { Sys } {
+    if key.is_empty() { return "" }
+    let out = [0u16; 1024]
+    let n = 1024u32
+    let more = wide(extra)
+    defer keep(more)
+    if Sys.association(flags | 0x20, kind, wide(key), if extra == "" { 0 } else { Sys.address(more, 0, 0) }, mut out, mut n) == 0 { narrow(out) } else { "" }
+}
+
+/// The icon of the app Windows will open for a URI scheme.
+pub fn protocol_icon(scheme: str, side: i32 = 0) -> Option<Image> needs { Sys, Ordinals } {
+    // ASSOCSTR_APPICONREFERENCE, ASSOCF_IS_PROTOCOL.
+    command_icon(association(scheme, 23, 0x1000), 0, side)
+}
+
+/// A negative icon index names a resource. A nonnegative one counts icon groups.
+priv fn indexed_icon(path: str, index: i32) -> Option<Image> needs { Sys } {
+    let file = if path.len() > 1 && path.starts_with("\"") && path.ends_with("\"") { path[1..path.len() - 1] } else { path }
+    let icon = 0u64
+    if Sys.extract_icon(wide(file), index, 0, mut icon, 0, small_icon().to_u32()) != 0 || icon == 0 { return .None }
+    defer { let _ = Sys.destroy_icon(icon) }
+    icon_pixels(icon)
+}
+
+/// Shell commands return a package asset, a file, or a path followed by an icon index.
+pub fn command_icon(path: str, index: i32 = 0, side: i32 = 0) -> Option<Image> needs { Sys, Ordinals } {
+    if path == "" { return .None }
+    if path.starts_with("@{") {
+        let out: [u16; 1024] = [0; 1024]
+        if Sys.load_indirect(wide(path), mut out, 1024, 0) != 0 { return .None }
+        let asset = narrow(out)
+        // The asset for tiles includes padding, the one for an exact size doesn't.
+        if (try asset.rfind(".scale-")) is .Ok(i) {
+            let exact = picture("${asset[0..i]}.targetsize-${if side > 0 { side } else { small_icon() }}_altform-unplated.png", side)
+            if exact.is_some() { return move exact }
+        }
+        return picture(asset, side)
+    }
+    if (try path.rfind(",")) is .Ok(i) {
+        let n = std.num.parse_i64(path[i + 1..path.len()].trim()) ?? std.i64.MAX
+        if n >= -2147483648 && n <= 2147483647 { return indexed_icon(path[0..i].trim(), n.to_i32()) }
+    }
+    if index == 0 { file_icon(path) } else { indexed_icon(path, index) }
+}
+
+priv fn app_text(app: Object, slot: u64) -> str needs { Sys, Ordinals } {
+    let at = 0u64
+    if app.get(slot, mut at) == 0 { taken(at) } else { "" }
+}
+
+/// Keep each IAssocHandler in its own apartment and only for the duration of the call.
+priv fn associations(suffix: str, pick: str, visit: (Object, str) -> u32) -> u32 needs { Sys, Ordinals } {
+    let at = 0u64
+    if suffix == "" { return 0x80070490 }
+    let hr = Sys.programs(wide(suffix), 1, mut at)
+    if hr >= 0x80000000 { return hr }
+    if at == 0 { return 0x80070490 }
+    let list = Object { at }
+    defer list.release()
+    while true {
+        let n = 0u32
+        let p = 0u64
+        if Ordinals.next(list.method(3), at, 1, mut p, mut n) != 0 || p == 0 { break }
+        let app = Object { at: p }
+        defer app.release()
+        let name = app_text(app, 3)
+        if name == "" { continue }
+        if name == pick { return visit(app, name) }
+        if pick == "" { let _ = visit(app, name) }
+    }
+    if pick == "" { 0 } else { 0x80070490 }
+}
+
+/// The suffix includes its leading dot. Names, unlike labels, identify the handler.
+/// `side` is the width in pixels wanted of packaged icons, by default the one of small icons.
+pub fn programs(suffix: str, side: i32 = 0) -> Vec<Program> needs { Sys, Ordinals } {
+    let out: Vec<Program> = []
+    let _ = associations(suffix, "", { app, name =>
+        // App list assets include padding. The executable has the small icon for menus.
+        let icon: Option<Image> = if name.lower().ends_with(".exe") { file_icon(name) } else {
+            let path = 0u64
+            let index = 0i32
+            let _ = Ordinals.app_icon(app.method(5), app.at, mut path, mut index)
+            if path != 0 { command_icon(taken(path), index, side) } else { .None }
+        }
+        out.push(Program { name: name.clone(), label: app_text(app, 4), icon })
+        0
+    })
+    move out
+}
+
+/// Resolve the chosen name again and invoke it with an IShellItem or IShellItemArray.
+/// Returns the HRESULT. This never changes the default program.
+pub fn open_with(source: Object, suffix: str, name: str) -> u32 needs { Sys, Ordinals } {
+    if name == "" { return 0x80070057 }
+    associations(suffix, name, { app, _ =>
+        let data = source.bind([0x455CED24B8C0BD9F, 0xC4E84F0C39D5E683], [0x0000010E, 0x46000000000000C0]) ?? { return 0x80004002 }
+        defer data.release()
+        Ordinals.open_with(app.method(8), app.at, data.at)
+    })
+}

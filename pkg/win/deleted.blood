@@ -1,0 +1,79 @@
+namespace win
+
+/// The shell item stays in its apartment. Pass this snapshot to a different
+/// thread, then identify the item again before moving it back.
+@derive(Eq)
+pub struct DeletedFile {
+    original: str
+    path: str
+    deleted: u64
+    priv id: [u32; 3]
+    version: FileStamp
+}
+
+priv fn bin_items() -> Option<Object> needs { Sys, Ordinals } {
+    let bin = shell_item("shell:RecycleBinFolder")?
+    defer bin.release()
+    // BHID_EnumItems, IEnumShellItems
+    bin.bind([0x4924285094F60519, 0x398086845ED15AAA], [0x4A28E36370629033, 0xD7E60680B70D67A5])
+}
+
+priv fn next_item(items: Object) -> Option<Object> needs { Sys, Ordinals } {
+    let at = 0u64
+    let n = 0u32
+    if Ordinals.next(items.method(3), items.at, 1, mut at, mut n) == 0 && at != 0 { .Some(Object { at }) } else { .None }
+}
+
+priv fn deleted_file(item: Object, path: str) -> Option<DeletedFile> needs { Sys, Ordinals } {
+    let id = identity(wide(path))?
+    let version = FileStamp.at(path)?
+    // System.FileName keeps the extension even when Explorer hides it.
+    let store = item.bind([0x439C15230384E1A4, 0x86F5521091ABC8A4], STORE)?
+    defer store.release()
+    let name = store.property_text([0x4806F75A41CF5AE0, 0xB98E24D9C75987BD, 100])
+    let from = store.property_text([0x11D240FF9B174B33, 0x7108C34FC0007EA2, 2])
+    let original = numbered_path(from, name, 1)?
+    let deleted = store.property_number([0x11D240FF9B174B33, 0x7108C34FC0007EA2, 3])
+    .Some(DeletedFile { original, path: path.clone(), deleted, id, version })
+}
+
+/// Filter on the physical name before asking the shell for details.
+pub fn deleted_files(keep: (str) -> bool, stop: () -> bool) -> Option<Vec<DeletedFile>> needs { Sys, Ordinals } {
+    let items = bin_items()?
+    defer items.release()
+    let files: Vec<DeletedFile> = []
+    while !stop() && next_item(items) is .Some(item) {
+        defer item.release()
+        let path = item.name(0x80058000)
+        if path != "" && keep(path) && deleted_file(item, path) is .Some(file) { files.push(move file) }
+    }
+    .Some(move files)
+}
+
+/// Resolve the selection before changing the bin. An occupied name or a changed
+/// file remains in the bin. Return how many reached the expected path.
+pub fn restore_deleted(files: [DeletedFile], owner: u64 = 0) -> u64 needs { Sys, Ordinals } {
+    if files.len == 0 { return 0 }
+    let indices = Names.new()
+    for i in 0..files.len { indices.insert(files[i].path.clone(), i) }
+    let items = bin_items() ?? { return 0 }
+    defer items.release()
+    let selected: Vec<(u64, Object)> = []
+    while selected.len() < files.len && next_item(items) is .Some(item) {
+        let path = item.name(0x80058000)
+        let i = indices.get(path) ?? { item.release(); continue }
+        selected.push((i, item))
+    }
+    let count = 0u64
+    for (i, item) in selected {
+        defer item.release()
+        let file = files[i]
+        let current = deleted_file(item, file.path) ?? { continue }
+        if current != file { continue }
+        let folder = shell_item(folder_of(file.original)) ?? { continue }
+        defer folder.release()
+        let r = Recycled { path: file.original.clone(), name: file_name(file.original), item, folder, id: file.id }
+        if r.restore(owner) { count += 1 }
+    }
+    count
+}

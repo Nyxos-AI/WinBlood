@@ -1,0 +1,96 @@
+/// Context menus of Windows' own programs, with their texts, shown in the app's colours.
+namespace win
+
+pub struct Menu { priv handle: u64, priv items: u64 }
+
+/// The context menu with resource `id` of `r`, reduced to the commands in `keep`.
+pub fn Resources.menu(r: Resources, id: u64, keep: [u32]) -> Menu needs { Sys } {
+    let handle = Sys.load_menu(r.module, id)
+    let items = Sys.sub_menu(handle, 0)
+    prune(items, keep)
+    Menu { handle, items }
+}
+
+/// A menu without commands.
+pub fn Menu.new() -> Menu needs { Sys } {
+    let handle = Sys.new_menu()
+    Menu { handle, items: handle }
+}
+
+/// Removes every command that is not in `keep`, empty submenus, and separators with nothing to separate.
+priv fn prune(menu: u64, keep: [u32]) needs { Sys } {
+    let after_separator = true
+    let i = Sys.menu_len(menu)
+    while i > 0 {
+        i -= 1
+        let sub = Sys.sub_menu(menu, i)
+        let separator = Sys.menu_state(menu, i.to_u32(), 0x400) & 0x800 != 0 && sub == 0
+        let gone = if sub != 0 {
+            prune(sub, keep)
+            Sys.menu_len(sub) == 0
+        } else if separator {
+            after_separator || i == 0
+        } else {
+            !contains(keep, Sys.menu_id(menu, i))
+        }
+        if gone { let _ = Sys.remove_menu(menu, i.to_u32(), 0x400) } else { after_separator = separator }
+    }
+    if Sys.menu_state(menu, 0, 0x400) & 0x800 != 0 && Sys.sub_menu(menu, 0) == 0 { let _ = Sys.remove_menu(menu, 0, 0x400) }
+}
+
+priv fn contains(ids: [u32], id: u32) -> bool {
+    for x in ids { if x == id { return true } }
+    false
+}
+
+pub fn Menu.enable(m: Menu, id: u32, on: bool) needs { Sys } { let _ = Sys.enable_menu(m.items, id, if on { 0 } else { 1 }) }
+pub fn Menu.check(m: Menu, id: u32, on: bool) needs { Sys } { let _ = Sys.check_menu(m.items, id, if on { 8 } else { 0 }) }
+/// Changes the text at `at` without replacing its submenu.
+pub fn Menu.label(m: Menu, at: u32, text: str) needs { Sys } {
+    let title = wide(text)
+    defer keep(title)
+    let info = item_info(m.items, at)
+    info.mask = 0x40
+    info.text = Sys.address(title, 0, 0)
+    let _ = Sys.set_item(m.items, at, 1, info)
+}
+
+/// Shows a picture in front of the entry at `at`.
+pub fn Menu.picture(m: Menu, at: u32, image: Image) needs { Sys } {
+    let info = item_info(m.items, at)
+    info.mask = 0x80
+    // Only a DIB section keeps its transparency in a menu.
+    let bits = 0u64
+    info.bitmap = Sys.new_bitmap(0, [40, image.w, -image.h, 1 | 32 << 16, 0, 0, 0, 0, 0, 0], 0, mut bits, 0, 0)
+    if info.bitmap == 0 { return }
+    let _ = Sys.copy_pixels(bits, image.pixels, image.pixels.len() * 4)
+    let _ = Sys.set_item(m.items, at, 1, info)
+}
+
+/// Marks the chosen one of several commands.
+pub fn Menu.choose(m: Menu, id: u32) needs { Sys } {
+    let text: [u16; 128] = [0; 128]
+    let _ = Sys.menu_text(m.items, id, mut text, 128, 0)
+    let _ = Sys.change_menu(m.items, id, 0x208, id.to_u64(), text)
+}
+/// Moves the last word of a command to the right, where keys belong.
+pub fn Menu.align_key(m: Menu, id: u32) needs { Sys } {
+    let text: [u16; 128] = [0; 128]
+    let i = Sys.menu_text(m.items, id, mut text, 128, 0)
+    while i > 0 && text[i.to_u64()] != 32 { i -= 1 }
+    text[i.to_u64()] = 9
+    let _ = Sys.change_menu(m.items, id, 0, id.to_u64(), text)
+}
+/// Puts a command before the one at `at`, or a separator if `text` is empty.
+pub fn Menu.insert(m: Menu, at: u32, id: u32, text: str) needs { Sys } { let _ = Sys.insert_menu(m.items, at, if text == "" { 0xC00 } else { 0x400 }, id.to_u64(), wide(text)) }
+/// Marks the command a double click runs.
+pub fn Menu.default(m: Menu, id: u32) needs { Sys } { let _ = Sys.default_menu(m.items, id, 0) }
+
+/// Gives context menus dark or light colours.
+pub fn theme_menus(dark: bool) needs { Sys, Ordinals } {
+    let uxtheme = Sys.loaded_module(wide("uxtheme.dll"))
+    let set_app_mode = Sys.proc(uxtheme, 135)
+    let flush_menus = Sys.proc(uxtheme, 136)
+    if set_app_mode != 0 { let _ = Ordinals.set_app_mode(set_app_mode, if dark { 2 } else { 0 }) }
+    if flush_menus != 0 { Ordinals.flush_menus(flush_menus) }
+}

@@ -1,0 +1,114 @@
+/// No managed storage crosses from the window thread to a UI Automation
+/// callback. One block holds the visible lines, their caret stops and styles.
+namespace win
+
+@repr(C) @derive(Copy)
+struct TextPage {
+    units: Units = Units {}
+    version: u64 = 0
+    selectable: bool = false
+    anchor: u32 = 0
+    caret: u32 = 0
+    family: u64 = 0
+    alternatives: u64 = 0
+    names: u32 = 0
+    style: TextStyle = TextStyle {}
+    rows: u64 = 0
+    lines: u32 = 0
+    stops: u64 = 0
+    points: u32 = 0
+    styles: u64 = 0
+    changes: u32 = 0
+}
+
+fn text_page(at: u64) -> std.ffi.MutPtr<TextPage> needs { std.Unsafe } { std.ffi.MutPtr.from_raw<TextPage>(at) }
+
+fn Story.layout(s: Story, api: AutomationApi) -> u64 needs { Sys, Ordinals, std.Unsafe } {
+    let a = std.mem.size_of<TextPage>() + 8 * s.alternatives.len()
+    let b = a + s.styles.len() * std.mem.size_of<TextStyle>()
+    let c = b + s.rows.len() * std.mem.size_of<TextRow>()
+    let ptr = Sys.alloc(0, c + s.stops.len() * std.mem.size_of<TextStop>())
+    if ptr == 0 { return 0 }
+    let (anchor, caret) = s.selection ?? (0, 0)
+    let page = TextPage {
+        version: s.version, selectable: s.selection.is_some(), anchor, caret
+        family: api.bstr(s.family), style: s.style, styles: ptr + a, changes: s.styles.len().to_u32()
+        alternatives: ptr + std.mem.size_of<TextPage>(), names: s.alternatives.len().to_u32()
+        rows: ptr + b, lines: s.rows.len().to_u32(), stops: ptr + c, points: s.stops.len().to_u32()
+    }
+    text_page(ptr).write(page)
+    for i in 0..s.alternatives.len() { std.ffi.MutPtr.from_raw<u64>(page.alternatives).write_at(i, api.bstr(s.alternatives[i])) }
+    for i in 0..s.styles.len() { std.ffi.MutPtr.from_raw<TextStyle>(page.styles).write_at(i, s.styles[i]) }
+    for i in 0..s.rows.len() { std.ffi.MutPtr.from_raw<TextRow>(page.rows).write_at(i, s.rows[i]) }
+    for i in 0..s.stops.len() { std.ffi.MutPtr.from_raw<TextStop>(page.stops).write_at(i, s.stops[i]) }
+    ptr
+}
+
+fn Row.drop_page(r: Row, api: AutomationApi) needs { Sys, Ordinals, std.Unsafe } {
+    if r.page == 0 { return }
+    let p = text_page(r.page).read()
+    if p.family != 0 { Ordinals.dispose(api.dispose, p.family) }
+    for i in 0u32..p.names { Ordinals.dispose(api.dispose, p.family_at(i + 1)) }
+    if p.units.base != 0 { let _ = Sys.global_free(p.units.base) }
+    let _ = Sys.global_free(r.page)
+}
+
+/// The lock protects the transfer of the document from one frame to the next.
+/// Only a new document or an edit changes its storage.
+fn Row.refresh(r: Row, old: Snapshot, story: Story) needs { Sys, std.Unsafe } {
+    if r.page == 0 || r.kind != 50030 { return }
+    let dst = text_page(r.page)
+    let p = dst.read()
+    let last = if r.before == 0 { 0u64 } else { old.row(r.before).read().page }
+    if last != 0 {
+        let q = text_page(last)
+        let prior = q.read()
+        p.units = prior.units
+        q.write(TextPage { units: Units {}, ..prior })
+        if p.version == prior.version { dst.write(p); return }
+    }
+    let (from, to) = story.replaces ?? (0, p.units.length)
+    let length = p.units.length
+    if p.units.replace(from, to, story.text) { move_ranges(r.peer, from, to, story.text.len().to_u32(), length) }
+    dst.write(p)
+}
+
+fn Row.text(r: Row) -> TextPage needs { std.Unsafe } {
+    let p = if r.page != 0 { text_page(r.page).read() } else { TextPage {} }
+    if r.kind != 50030 || r.page == 0 {
+        let base = if r.kind == 50020 { r.name } else { r.value }
+        p.units = Units { base, length: bstr_length(base) }
+    }
+    p
+}
+
+fn TextPage.family_at(p: TextPage, i: u32) -> u64 needs { std.Unsafe } {
+    if i == 0 || i > p.names { return p.family }
+    std.ffi.Ptr.from_raw<u64>(p.alternatives).read_at(i.to_u64() - 1)
+}
+
+fn TextPage.line(p: TextPage, i: u32) -> TextRow needs { std.Unsafe } {
+    std.ffi.Ptr.from_raw<TextRow>(p.rows).read_at(i.to_u64())
+}
+
+fn TextPage.stop(p: TextPage, i: u32) -> TextStop needs { std.Unsafe } {
+    std.ffi.Ptr.from_raw<TextStop>(p.stops).read_at(i.to_u64())
+}
+
+fn TextPage.change(p: TextPage, i: u32) -> TextStyle needs { std.Unsafe } {
+    std.ffi.Ptr.from_raw<TextStyle>(p.styles).read_at(i.to_u64())
+}
+
+fn TextPage.following(p: TextPage, at: u32) -> u32 needs { std.Unsafe } {
+    let (lo, hi) = (0u32, p.changes)
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if p.change(mid).at <= at { lo = mid + 1 } else { hi = mid }
+    }
+    lo
+}
+
+fn TextPage.format(p: TextPage, at: u32) -> TextStyle needs { std.Unsafe } {
+    let i = p.following(at)
+    if i > 0 { p.change(i - 1) } else { p.style }
+}

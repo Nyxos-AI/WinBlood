@@ -1,0 +1,318 @@
+/// Draws the items of context menus the way Windows' own programs do, which is roomier than what Windows does by itself.
+namespace win
+
+/// `MEASUREITEMSTRUCT`.
+@repr(C) @derive(Copy)
+struct Measure { kind: u32, control: u32, id: u32, w: u32, h: u32, pad: u32, data: u64 }
+
+/// `DRAWITEMSTRUCT`.
+@repr(C) @derive(Copy)
+struct Drawing { kind: u32, control: u32, id: u32, action: u32, state: u32, pad: u32, menu: u64, dc: u64, at: Rect, data: u64 }
+
+/// `MENUITEMINFOW`.
+@repr(C) @derive(Copy)
+pub struct ItemInfo { size: u32, mask: u32, kind: u32, state: u32, id: u32, pad: u32, sub: u64, checked: u64, unchecked: u64, data: u64, text: u64, n: u32, pad2: u32, bitmap: u64 }
+
+/// `MENUINFO`.
+@repr(C) @derive(Copy)
+pub struct MenuInfo { size: u32, mask: u32, style: u32, max: u32, brush: u64, help: u64, data: u64 }
+
+/// `BP_PAINTPARAMS` for a transparent buffer, with the address of a `BLENDFUNCTION`.
+@repr(C) @derive(Copy)
+pub struct BufferOptions { size: u32 = 24, flags: u32 = 1, exclude: u64 = 0, blend: u64 }
+
+const OWN: u32 = 0x100
+const RADIO: u32 = 0x200
+const SEPARATOR: u32 = 0x800
+const DEFAULT: u32 = 0x1000
+/// Parts of the theme.
+const BACKGROUND: i32 = 9
+const BORDER: i32 = 10
+const LINE: i32 = 15
+const FOCUS: i32 = 26
+const ITEM: i32 = 27
+
+/// Makes Windows ask the window how a menu looks, by [[measure_item]] and [[draw_item]].
+/// Returns the brush for the space around them, which the menu needs until it is gone.
+fn dress(menu: u64, theme: u64) -> u64 needs { Sys } {
+    let brush = menu_brush(theme)
+    // In submenus as well.
+    let _ = Sys.set_menu(menu, MenuInfo { size: 40, mask: 0x80000002, style: 0, max: 0, brush, help: 0, data: 0 })
+    own_items(menu)
+    brush
+}
+
+priv fn menu_brush(theme: u64) -> u64 needs { Sys } {
+    let color: u32 = 0
+    let _ = Sys.theme_color(theme, BACKGROUND, 0, 3802, mut color)
+    Sys.solid_brush(color)
+}
+
+/// Native menus follow the preferred app mode, independently of the caption.
+fn menu_theme() -> u64 needs { Sys, Ordinals } {
+    let apps_dark = Sys.proc(Sys.loaded_module(wide("uxtheme.dll")), 132)
+    let dark = apps_dark != 0 && Ordinals.apps_dark(apps_dark) != 0
+    Sys.open_theme(0, wide(if dark { "DarkMode_ImmersiveStart::Menu" } else { "ImmersiveStart::Menu" }))
+}
+
+priv fn own_items(menu: u64) needs { Sys } {
+    for i in 0..Sys.menu_len(menu) {
+        let info = item_info(menu, i.to_u32())
+        info.mask = 0x120
+        info.kind = info.kind | OWN
+        info.data = menu & 0xFFFFFFFF | i.to_u64() << 32
+        let _ = Sys.set_item(menu, i.to_u32(), 1, info)
+        if info.sub != 0 { own_items(info.sub) }
+    }
+}
+
+/// An item by position, without its label.
+pub fn item_info(menu: u64, at: u32) -> ItemInfo needs { Sys } {
+    let info = ItemInfo { size: 80, mask: 0x1AF, kind: 0, state: 0, id: 0, pad: 0, sub: 0, checked: 0, unchecked: 0, data: 0, text: 0, n: 0, pad2: 0, bitmap: 0 }
+    let _ = Sys.item(menu, at, 1, mut info)
+    info
+}
+
+/// `n` points in pixels.
+priv fn scaled(dpi: u32, n: i32) -> i32 { (n * dpi.to_i32() + 48) / 96 }
+
+/// The menu and the place in it that [[dress]] noted.
+priv fn place(data: u64) -> (u64, u32) { (data & 0xFFFFFFFF, (data >> 32).to_u32()) }
+
+priv fn is_last(menu: u64, at: u32) -> bool needs { Sys } { at.to_i32() + 1 == Sys.menu_len(menu) }
+
+/// The text of an item and that of its key.
+priv fn item_text(menu: u64, at: u32) -> (Vec<u16>, Vec<u16>) needs { Sys } {
+    let all: [u16; 128] = [0; 128]
+    let n = Sys.menu_text(menu, at, mut all, 128, 0x400).to_u64()
+    let tab = n
+    for i in 0..n { if all[i] == 9 { tab = i } }
+    let key: Vec<u16> = [all[i] for i in tab + 1..n]
+    ([all[i] for i in 0..tab], key)
+}
+
+/// The font of menus as a `LOGFONTW`.
+priv fn menu_font(dpi: u32, bold: bool) -> [u32; 23] needs { Sys } {
+    let metrics: [u32; 126] = [0; 126]
+    metrics[0] = 504
+    let _ = Sys.system_font(0x29, 504, mut metrics, 0, dpi)
+    let font: [u32; 23] = [0; 23]
+    for i in 0..23u64 { font[i] = metrics[56 + i] }
+    if bold { font[4] = 700 }
+    font
+}
+
+/// A font as a `LOGFONTW`.
+pub fn log_font(family: str, height: i32) -> [u32; 23] {
+    let font: [u32; 23] = [0; 23]
+    font[0] = 0u32.wrapping_sub(height.to_u32())
+    font[4] = 400
+    // The default character set and smooth letters.
+    font[5] = 1 << 24
+    font[6] = 5 << 16
+    let name = wide(family)
+    for i in 0..std.num.min(name.len(), 32) { font[7 + i / 2] = font[7 + i / 2] | name[i].to_u32() << (i.to_u32() % 2 * 16) }
+    font
+}
+
+/// Draws text in one line, or measures it with `0x400` among the `flags`.
+priv fn line_text(dc: u64, font: [u32; 23], text: [u16], mut at: Rect, flags: u32, theme: u64 = 0, color: u32 = 0) needs { Sys } {
+    let handle = Sys.create_font(font)
+    let before = Sys.select(dc, handle)
+    if theme == 0 {
+        let _ = Sys.draw_text(dc, text, text.len.to_i32(), mut at, flags | 0x20)
+    } else {
+        // DTTOPTS: composited text in the colour of the item.
+        let opts: [u32; 18] = [0; 18]
+        opts[0] = 72
+        opts[1] = 0x2001
+        opts[2] = color
+        let _ = Sys.theme_text(theme, dc, 0, 0, text, text.len.to_i32(), flags | 0x20, mut at, opts)
+    }
+    let _ = Sys.select(dc, before)
+    let _ = Sys.delete_object(handle)
+}
+
+/// The space above the first item and below the last one.
+priv fn edge(finger: bool) -> i32 { if finger { 6 } else { 2 } }
+
+/// Answers `WM_MEASUREITEM`.
+fn measure_item(hwnd: u64, l: u64, item: Option<(u64, u32)> = .None, finger: bool = false) needs { Sys, std.Unsafe } {
+    let m = std.ffi.Ptr.from_raw<Measure>(l).read()
+    let (menu, at) = item ?? place(m.data)
+    let info = item_info(menu, at)
+    let dpi = Sys.dpi(hwnd)
+    let h: i32 = if finger { 9 } else { 7 }
+    if info.kind & SEPARATOR == 0 {
+        let (text, key) = item_text(menu, at)
+        let dc = Sys.get_dc(hwnd)
+        let r = NO_RECT
+        line_text(dc, menu_font(dpi, info.state & DEFAULT != 0), text, mut r, 0x400)
+        let k = NO_RECT
+        if key.len() > 0 { line_text(dc, menu_font(dpi, false), key, mut k, 0x400) }
+        let _ = Sys.release_dc(hwnd, dc)
+        m.w = (r.right - r.left + k.right - k.left + scaled(dpi, if item.is_none() && key.len() > 0 { 113 } else { 93 })).to_u32()
+        h = if finger { 44 } else { 24 }
+    }
+    if at == 0 { h += edge(finger) }
+    if is_last(menu, at) { h += edge(finger) }
+    m.h = scaled(dpi, h).to_u32()
+    std.ffi.MutPtr.from_raw<Measure>(l).write(m)
+}
+
+/// Answers `WM_DRAWITEM`.
+fn draw_item(hwnd: u64, l: u64, theme: u64, item: Option<(u64, u32)> = .None, finger: bool = false) needs { Sys, std.Unsafe } {
+    let d = std.ffi.Ptr.from_raw<Drawing>(l).read()
+    let (menu, at) = item ?? place(d.data)
+    let info = item_info(menu, at)
+    let dpi = Sys.dpi(hwnd)
+    // While a menu fades in, it is drawn into memory. It is the one in front then.
+    let window = Sys.window_of(d.dc)
+    if window == 0 { window = Sys.find_window(wide("#32768"), wide("")) }
+    if at == 0 {
+        // Windows gives round corners and a border in the right colour only to menus it draws itself.
+        let border: u32 = 0
+        let _ = Sys.theme_color(theme, BORDER, 0, 3821, mut border)
+        let _ = Sys.set_dwm(window, 0x22, [border], 4)
+        let _ = Sys.set_dwm(window, 0x21, [3], 4)
+    }
+    let back: u32 = 0
+    let _ = Sys.theme_color(theme, BACKGROUND, 0, 3802, mut back)
+    let _ = Sys.dc_brush_color(d.dc, back)
+    let _ = Sys.fill(d.dc, d.at, Sys.stock_object(18))
+    let r = d.at
+    if at == 0 { r.top += scaled(dpi, edge(finger)) }
+    if is_last(menu, at) { r.bottom -= scaled(dpi, edge(finger)) }
+    let hot = d.state & 1 != 0
+    let off = d.state & 6 != 0
+    let state: i32 = if off { if hot { 4 } else { 3 } } else if hot { 2 } else { 1 }
+    // Left, right, top and bottom.
+    let margins = NO_RECT
+    let _ = Sys.theme_margins(theme, d.dc, ITEM, state, 3602, 0, mut margins)
+    r.left += scaled(dpi, margins.left)
+    r.right -= scaled(dpi, margins.top)
+    if info.kind & SEPARATOR != 0 {
+        r.top += 1
+        r.bottom -= 1
+        let _ = Sys.draw_theme(theme, d.dc, LINE, 1, r, 0)
+        return
+    }
+    let by_key = hot && Sys.property(window, wide("KB_FOCUS_MENU")) != 0
+    let _ = Sys.draw_theme(theme, d.dc, if by_key { FOCUS } else { ITEM }, if by_key { 1 } else { state }, r, 0)
+    let color: u32 = 0
+    let _ = Sys.theme_color(theme, ITEM, state, 3803, mut color)
+    let _ = Sys.text_color(d.dc, color)
+    let _ = Sys.back_mode(d.dc, 1)
+    let (text, key) = item_text(menu, at)
+    let place = Rect { left: r.left + scaled(dpi, 32), top: r.top, right: r.right - scaled(dpi, 17), bottom: r.bottom }
+    // Without the lines under letters while the keyboard is not in use.
+    let flags = 4 | if d.state & 0x100 != 0 { 0x100000 } else { 0u32 }
+    // Windows composites labels from a top-down DIB. Arrows and check marks keep ClearType.
+    let blend: [u16; 2] = [0, 0x01FF]
+    let dc: u64 = 0
+    let buffer = Sys.begin_buffer(d.dc, place, 2, BufferOptions { blend: Sys.address(blend, 0, 0) }, mut dc)
+    if buffer == 0 { dc = d.dc }
+    let style = if buffer == 0 { 0 } else { theme }
+    line_text(dc, menu_font(dpi, d.state & 0x20 != 0), text, mut place, flags, style, color)
+    if key.len() > 0 { line_text(dc, menu_font(dpi, false), key, mut place, flags | 2, style, color) }
+    if buffer != 0 { let _ = Sys.end_buffer(buffer, 1) }
+    let shape: [u32; 8] = [0; 8]
+    if item.is_some() && info.checked != 0 && Sys.object(info.checked, 32, mut shape) != 0 {
+        let dc = Sys.memory_dc(d.dc)
+        let before = Sys.select(dc, info.checked)
+        let size = if info.unchecked != 0 { Sys.metric(71, dpi) } else { scaled(dpi, 16) }
+        let _ = Sys.blend(d.dc, r.left + scaled(dpi, 6), (r.top + r.bottom - size) / 2, size, size, dc, 0, 0, shape[1].to_i32(), shape[2].to_i32(), BlendMode { op: 0, flags: 0, alpha: 255, format: 1 })
+        let _ = Sys.select(dc, before)
+        let _ = Sys.delete_dc(dc)
+    }
+    if d.state & 8 != 0 {
+        let mark = Rect { left: r.left + scaled(dpi, 6), top: r.top, right: r.left + scaled(dpi, 22), bottom: r.bottom }
+        line_text(d.dc, log_font("Segoe Fluent Icons", scaled(dpi, if info.kind & RADIO != 0 { 16 } else { 10 })), [if info.kind & RADIO != 0 { 0xE915 } else { 0xF78C }], mut mark, 5)
+    }
+    if info.sub != 0 {
+        let arrow = Rect { left: r.right - scaled(dpi, 21), top: r.top, right: r.right - scaled(dpi, 4), bottom: r.bottom }
+        line_text(d.dc, log_font("Segoe Fluent Icons", scaled(dpi, 11)), [0xE974], mut arrow, 5)
+        // Windows would draw one as well.
+        let _ = Sys.exclude(d.dc, d.at.left, d.at.top, d.at.right, d.at.bottom)
+    }
+}
+
+/// For a live menu supplied by the shell. Its provider owns each item's data and
+/// can replace the items on WM_INITMENUPOPUP, so leave the data in place.
+@repr(C) @derive(Copy)
+pub struct Popup { priv theme: u64, priv brush: u64, priv current: u64 = 0 }
+
+pub fn Popup.new() -> Popup needs { Sys, Ordinals } {
+    let _ = Sys.paint_init()
+    let theme = menu_theme()
+    Popup { theme, brush: menu_brush(theme) }
+}
+
+pub fn Popup.close(p: Popup) needs { Sys } {
+    let _ = Sys.delete_object(p.brush)
+    let _ = Sys.close_theme(p.theme)
+    let _ = Sys.paint_done()
+}
+
+priv fn background(menu: u64) -> MenuInfo needs { Sys } {
+    let info = MenuInfo { size: 40, mask: 2, style: 0, max: 0, brush: 0, help: 0, data: 0 }
+    let _ = Sys.get_menu(menu, mut info)
+    info
+}
+
+/// After the provider has filled this popup. If it draws its own items, let it.
+pub fn Popup.open(mut p: Popup, menu: u64) needs { Sys } {
+    p.current = menu
+    let back = background(menu)
+    if p.brush == 0 || back.brush != 0 { return }
+    for i in 0..Sys.menu_len(menu) {
+        let info = item_info(menu, i.to_u32())
+        if info.kind & OWN != 0 || info.bitmap == std.u64.MAX || info.checked != info.unchecked || (info.bitmap != 0 && info.checked != 0) { return }
+    }
+    back.brush = p.brush
+    dress_popup(menu, back)
+}
+
+/// Before control goes back to the provider.
+pub fn Popup.leave(p: Popup, menu: u64) needs { Sys } {
+    let back = background(menu)
+    if p.brush == 0 || back.brush != p.brush { return }
+    back.brush = 0
+    dress_popup(menu, back)
+}
+
+priv fn dress_popup(menu: u64, back: MenuInfo) needs { Sys } {
+    if Sys.set_menu(menu, back) == 0 { return }
+    for i in 0..Sys.menu_len(menu) {
+        let info = item_info(menu, i.to_u32())
+        info.mask = 0x100
+        info.kind = if back.brush != 0 { info.kind | OWN } else { info.kind & ~OWN }
+        // An item with hbmpItem skips WM_MEASUREITEM. Keep it in the unused checkmark slot.
+        // Some handlers put their own image in both checkmark slots, even for an unchecked item.
+        if info.unchecked == 0 && (info.bitmap != 0 || info.checked != 0) {
+            info.mask |= 0x88
+            let bitmap = info.bitmap
+            info.bitmap = info.checked
+            info.checked = bitmap
+        }
+        let _ = Sys.set_item(menu, i.to_u32(), 1, info)
+    }
+}
+
+/// The menu is in DRAWITEMSTRUCT. MEASUREITEMSTRUCT has just the ID of
+/// the command in the popup about to open, or the handle of its submenu.
+pub fn Popup.paint(p: Popup, hwnd: u64, msg: u32, at: u64) -> bool needs { Sys, std.Unsafe } {
+    let (menu, id) = if msg == 0x2B {
+        let d = std.ffi.Ptr.from_raw<Drawing>(at).read()
+        (d.menu, d.id)
+    } else { (p.current, std.ffi.Ptr.from_raw<Measure>(at).read().id) }
+    if p.brush == 0 || background(menu).brush != p.brush { return false }
+    for i in 0..Sys.menu_len(menu) {
+        let info = item_info(menu, i.to_u32())
+        if info.id != id && (info.sub == 0 || info.sub.to_u32() != id) { continue }
+        if msg == 0x2B { draw_item(hwnd, at, p.theme, .Some((menu, i.to_u32()))) }
+        else { measure_item(hwnd, at, .Some((menu, i.to_u32()))) }
+        return true
+    }
+    false
+}

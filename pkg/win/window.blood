@@ -1,0 +1,1577 @@
+/// The window Windows 11 apps have: content reaches into the title bar, Mica shows through wherever nothing is painted, and Windows draws the caption buttons.
+///
+/// Windows runs loops of its own while the user moves or resizes a window or has a menu open. So
+/// messages are fetched on a fiber, and [[Window.next]] gets control back for each of them, even
+/// from inside such a loop.
+namespace win
+
+pub const NO_RECT: Rect = Rect { left: 0, top: 0, right: 0, bottom: 0 }
+const MAX_HITS: u64 = 8
+const MAX_WAITING: u32 = 64
+
+const WM_TRAY: u32 = 0xBF00
+const WM_PICKED: u32 = 0xBF01
+/// Asks a window whether it is of this app and not one of its floats.
+const WM_WHO: u32 = 0xBF02
+const WM_SIGNAL: u32 = 0xBF03
+const WM_ANSWER: u32 = 0xBF04
+const WM_TASKBAR: u32 = 0xBF05
+const WM_FOLDER: u32 = 0xBF06
+const WM_ACCESS: u32 = 0xBF07
+const WM_REPLACE: u32 = 0xBF08
+const WM_CARRY: u32 = 0xBF09
+const WM_CARRIED: u32 = 0xBF0A
+const WM_HELD: u32 = 0xBF0B
+const WM_DROPPED: u32 = 0xBF0C
+const WM_TEXT_RANGE: u32 = 0xBF0D
+const WM_PROVIDER: u32 = 0xBF0E
+const WM_LOOK: u32 = 0xBF0F
+const WM_BUTTON: u32 = 0xBF10
+const WM_COMPOSED: u32 = 0xBF11
+
+const IDLE_TIMER: u64 = 2
+const HOLD_TIMER: u64 = 3
+/// For how many milliseconds a finger stays until that opens a menu, and for how many more where it could still slide or drag something.
+const HOLD: u32 = 450
+const SLOWER: u32 = 500
+/// How many times larger two fingers make something for what a notch of the wheel does.
+pub const NOTCH: f32 = 1.1
+/// How Windows marks what a finger does, apart from the lowest seven bits.
+const FINGER: u32 = 0xFF515780
+/// In a move of the mouse that Windows makes of a finger.
+priv const BY_FINGER: u64 = 0x10000
+/// Marks a turn of the wheel that is two fingers zooming, among the keys that Windows tells of there.
+const PINCH: u64 = 0x100
+const STYLE: i32 = -16
+const EXSTYLE: i32 = -20
+const TOOL_WINDOW: i64 = 0x80
+const POPUP: i64 = 0x80000000
+/// Title, system menu and the buttons to minimize and maximize.
+const CAPTION: i64 = 0x4B0000
+const GROWS: i64 = 0x10000
+
+@derive(Copy, Eq)
+pub enum MouseButton { Left, Right, Middle }
+
+@derive(Copy, Eq)
+pub enum Pointer { Mouse, Pen, Touch }
+
+/// Positions are in pixels.
+@derive(Copy)
+pub enum Event {
+    Move { x: i32, y: i32 }
+    Leave
+    /// The left button went down up to three times in a row at one place.
+    Down { button: MouseButton, x: i32, y: i32, times: u8 }
+    Up { button: MouseButton, x: i32, y: i32 }
+    /// `by` is 120 for each notch, up or to the right. Two fingers that zoom turn it with `ctrl`, too.
+    Wheel { x: i32, y: i32, by: i32, sideways: bool, ctrl: bool }
+    /// A finger touches the window or lifts. What it does is told, too, like that of the mouse, but only once that is certain.
+    Finger { x: i32, y: i32, down: bool }
+    /// A finger slides an [[Area]], which `flies` on by itself if it was thrown.
+    Slide { x: i32, y: i32, begins: bool, ends: bool, flies: bool = false }
+    /// `code` is a `VK_` number.
+    Key { code: u32, keys: Keys }
+    /// A request from an accessibility client for a spot in the last frame.
+    Access { key: u32, action: Action }
+    /// The id registered with [[Sys.register_key]], even while the window is hidden.
+    Hotkey(u32)
+    /// Text, as a UTF-16 unit.
+    Char(u16)
+    /// An input method begins or ends to write text, which is taken back by itself.
+    Composed
+    /// Alt was pressed and let go, and nothing with it.
+    Alt
+    /// It has another size, scale or place in the order of windows, or the pointer is on another button of its title bar.
+    Changed
+    /// The shell changed the contents of a folder being watched with [[watch_folder]].
+    Contents
+    /// What was painted is lost.
+    Paint
+    /// Windows has changed the time, colours or other settings.
+    Look
+    /// Hardware or removable media have arrived or gone away.
+    Devices
+    /// The time of [[Window.wake_in]] is over, or [[wake]] was called.
+    Wake
+    /// The one-shot timer of [[Window.idle_after]] expired.
+    Idle
+    /// A number posted by [[signal]], for instance from a Windows callback.
+    Signal(u64)
+    /// Windows created the taskbar button or the notification area. See [[Window.watch_taskbar]].
+    Taskbar
+    Tray(TrayClick)
+    /// The command chosen on the taskbar or in the menu of [[Window.pick]], `0` for none.
+    Picked(u32)
+    /// OK or Cancel in a dialog from [[Resources.dialog]].
+    Answer(bool)
+    /// Files were dropped on it or opened by another start of the app. [[given]] tells which.
+    Given(u64)
+    /// Text or files are held over a drop target, or what [[hold_over]] tells. `.None` ends the drag.
+    Held(Option<(i32, i32)>)
+    /// Text was dropped there, which [[dropped]] tells. If it comes from this window, it is copied only if it `copies`.
+    Dropped { text: u64, x: i32, y: i32, copies: bool }
+    /// The user has let go of the text of [[Window.carry]], and another program took it over if it `moved`.
+    Carried { moved: bool }
+    Close
+    /// Everything ends, without questions: Windows, or the app with all its windows.
+    End
+}
+
+@derive(Copy, Eq)
+pub enum TrayClick { Open, Menu }
+
+/// Which keys are held.
+@derive(Copy, Eq)
+pub struct Keys { shift: bool, ctrl: bool, alt: bool }
+
+pub const NO_KEYS: Keys = Keys { shift: false, ctrl: false, alt: false }
+
+/// Those that are held now.
+pub fn Keys.now() -> Keys needs { Sys } { Keys { shift: Sys.key_state(16) < 0, ctrl: Sys.key_state(17) < 0, alt: Sys.key_state(18) < 0 } }
+
+/// The menu key, or Shift with F10.
+pub fn Keys.menu(keys: Keys, code: u32) -> bool { !keys.ctrl && !keys.alt && code == if keys.shift { 0x79 } else { 0x5D } }
+
+/// What the key with a `VK_` number writes on the user's keyboard, as a capital letter.
+pub fn key_name(code: u32) -> str needs { Sys } {
+    let out: [u16; 4] = [0; 4]
+    // The last flag leaves the state of the keyboard as it is.
+    let _ = Sys.to_unicode(code, 0, [0u8; 256], mut out, 4, 4)
+    narrow(out).upper()
+}
+
+/// What the app and the window procedure share, in pixels.
+@repr(C) @derive(Copy)
+struct Shared {
+    hwnd: u64
+    main: u64
+    pump: u64
+    cursor: u64
+    /// Whether messages are being fetched, so that the app waits for them.
+    fetching: u32
+    dialog: u64 = 0
+    reading: bool = false
+    drops: bool = false
+    closing: bool = false
+    uwp: bool = false
+    titled: bool = false
+    /// What [[Window.wake_in]] waits for.
+    timer: u32 = 0
+    edit: u64 = 0
+    replacement: u64 = 0
+    /// The next menu, the part of it to show and whether Windows draws it, and the theme of the one on the screen.
+    menu: [u64; 3] = [0; 3]
+    /// Whether its rows are high enough for a finger.
+    menu_wide: bool = false
+    theme: u64 = 0
+    menu_at: Point
+    /// The window the pointer is in, this one or a [[Float]], and whether it moves the same picture again and again.
+    inside: u64
+    /// Where a finger lifted. Windows leaves the pointer there and reports it as if a mouse had moved.
+    lifted: Option<i64> = .None
+    moving: u32
+    pointer: u32
+    /// Where a finger touches.
+    touch: Option<Point> = .None
+    /// Whether an input method puts text together, and where.
+    composing: bool = false
+    pen: Rect = NO_RECT
+    /// Until when and where another click is the third one in a row.
+    twice: u64 = 0
+    twice_at: Point
+    mouse_at: Point = Point { x: 0, y: 0 }
+    taskbar: u32
+    /// Where the content starts on the screen.
+    corner: Point = Point { x: 0, y: 0 }
+    /// Which messages wait for the app.
+    first: u32
+    end: u32
+    /// Where text can be dropped, where it is held now or -1, its format and what this window carries itself.
+    takes: Rect = NO_RECT
+    held: i64 = -1
+    offers: u64 = 0
+    files_only: bool = false
+    carries: u64 = 0
+    least: Point
+    most: Point = Point { x: 0, y: 0 }
+    /// Which button of the title bar the pointer is on, as `WM_NCHITTEST` calls it, and which one it holds down.
+    button: u32 = 0
+    down: u32 = 0
+    /// The first of three buttons that the app draws, from the right edge of the window, or nothing for Windows' own.
+    own: Rect = NO_RECT
+    bar: i32
+    hits: u32
+    rects: [Rect; 8]
+    /// How many areas there are, and where.
+    areas: [u64; 2] = [0; 2]
+    /// Whether two fingers zoom without notches, how far they are apart, and what they have turned the wheel but not told yet.
+    zooms: bool = false
+    apart: f32 = 0.0
+    rest: f32 = 0.0
+}
+
+/// A part of the window that a finger slides up and down (2), sideways (4) or both, or one on top of that where it `drags` like the mouse. It does that across the only way, too. Two fingers turn the wheel there with Ctrl, by notches or, if it `zooms`, just as far as they move apart while sliding it. A finger that stays does what the right button does, and then what the left one does when it lifts. Where an area is `classic`, it slides what lies below but otherwise acts as on Windows' own controls: it does what the right button does when it lifts, and Windows shows that.
+@repr(C) @derive(Copy, Eq)
+pub struct Area { at: Rect, slides: u16 = 0, zooms: u16 = 0, drags: u16 = 0, classic: u16 = 0 }
+
+/// A message that waits for the app.
+@repr(C) @derive(Copy)
+struct Message { kind: u32, keys: u32, w: u64, l: i64 }
+
+pub struct Window {
+    hwnd: u64
+    priv at: u64
+    /// The layer in which a panel shows what it draws, or 0. The pointer goes through it.
+    layer: u64 = 0
+    /// Where it was before [[Window.shrink]].
+    priv full: Rect = NO_RECT
+    priv iconic: bool = false
+}
+
+/// How a window starts.
+pub struct Start {
+    /// Window class used for registration and discovery.
+    class: str
+    title: str
+    /// Saved screen coordinates. With `beside` or a missing screen, only the size is kept.
+    /// Without saved bounds, use the requested size in points or the Windows default.
+    place: Rect = NO_RECT
+    beside: bool = false
+    zoomed: bool = false
+    w: f32 = 0.0
+    h: f32 = 0.0
+    dark: bool
+    /// A fixed, titleless panel above other windows, without a taskbar button and transparent where nothing is drawn.
+    panel: bool = false
+    /// Whether it has tabs in its title bar.
+    tabs: bool = false
+    /// Whether files can be dropped on it.
+    takes_files: bool = false
+    /// Use the smaller UWP content offset in [[Window.rise]].
+    uwp: bool = false
+    /// Whether content starts below a native title bar.
+    titled: bool = false
+    /// Icon group of the executable. Blood places the package icon at 1.
+    icon: u64 = 1
+}
+
+priv fn shared(at: u64) -> std.ffi.MutPtr<Shared> needs { std.Unsafe } { std.ffi.MutPtr.from_raw<Shared>(at) }
+priv fn message(at: u64, i: u32) -> std.ffi.MutPtr<Message> needs { std.Unsafe } { std.ffi.MutPtr.from_raw<Message>(at + std.mem.size_of<Shared>()).add((i % MAX_WAITING).to_u64()) }
+
+/// Opens a window that stays hidden until [[Window.reveal]].
+pub fn Window.open(s: Start) -> Window needs { Sys, Ordinals, std.Unsafe } {
+    let at = Sys.alloc(0x40, std.mem.size_of<Shared>() + MAX_WAITING.to_u64() * std.mem.size_of<Message>())
+    let class = wide(s.class)
+    defer keep(class)
+    let arrow = Sys.load_cursor(0, 32512)
+    let icon = Sys.load_image(Resources.current().module, s.icon, 1, 0, 0, 0x8040)
+    let _ = Sys.register_class(WindowClass { size: 80, style: 8, proc: Sys.window_proc(), extra: 8u64 << 32, module: 0, icon, cursor: 0, brush: 0, menu: 0, name: Sys.address(class, 0, 0), small_icon: 0 })
+    let state = Shared { hwnd: 0, uwp: s.uwp, titled: s.titled, main: Sys.to_fiber(0), pump: Sys.new_fiber(0, Sys.window_pump(), at), cursor: arrow, menu_at: Point { x: 0, y: 0 }, fetching: 0, inside: 0, moving: 0, pointer: 0, twice_at: Point { x: 0, y: 0 }, taskbar: 0, first: 0, end: 0, least: Point { x: 0, y: 0 }, bar: 0, hits: 0, rects: [NO_RECT; 8] }
+    shared(at).write(state)
+    let (style, extra) = if s.panel { (POPUP.to_u32(), TOOL_WINDOW.to_u32() | 8) } else { (0xCF0000u32, if s.takes_files { 0x10u32 } else { 0 }) }
+    // A window that starts on a screen with another scale has its size in the pixels of that one.
+    let saved = s.place.right > s.place.left && s.place.bottom > s.place.top
+    let known = saved && Sys.screen_at(s.place, 0) != 0
+    let (x, y): (i32, i32) = if known && !s.beside { (s.place.left, s.place.top) } else { (CW_USEDEFAULT, 0) }
+    let (width, height): (i32, i32) = if saved { (s.place.right.saturating_sub(s.place.left), s.place.bottom.saturating_sub(s.place.top)) } else { (CW_USEDEFAULT, 0) }
+    let hwnd = Sys.create_titled(extra, class, wide(s.title), if s.zoomed { style | 0x1000000 } else { style }, x, y, width, height, 0, 0, 0, at)
+    state.hwnd = hwnd
+    shared(at).write(state)
+    let w = Window { hwnd, at }
+    if s.panel {
+        // Windows' own border has smaller corners than most panels, and with the small ones comes the shadow of a flyout.
+        let _ = Sys.set_dwm(hwnd, 33, [3], 4)
+        let _ = Sys.set_dwm(hwnd, 34, [0xFFFFFFFE], 4)
+        w.layer = Sys.create_titled(0x80020, class, [0], 0x50000000, 0, 0, 0, 0, hwnd, 0, 0, 0)
+    }
+    w.dress(s.dark, s.tabs)
+    let _ = Sys.extend_frame(hwnd, Rect { left: -1, top: -1, right: -1, bottom: -1 })
+    if !s.zoomed && (saved || s.w != 0.0) {
+        let (wide, high) = if saved { (width, height) } else { (px(s.w, w.scale()), px(s.h, w.scale())) }
+        if s.panel { let _ = Sys.place_window(hwnd, 0, 0, 0, wide, high, 0x36) }
+        else { w.fit(wide, high) }
+    }
+    w
+}
+
+const CW_USEDEFAULT: i32 = -2147483648
+
+/// Shows the window, which `paint` fills before anybody sees it.
+pub fn Window.reveal(w: Window, paint: () -> (), zoomed: bool = false) needs { Sys } {
+    w.prepare(zoomed)
+    paint()
+    w.present()
+}
+
+/// Sizes the window behind the compositor's cloak. Call [[Window.present]] when the first frame is ready.
+pub fn Window.prepare(w: Window, zoomed: bool = false) needs { Sys } {
+    let _ = Sys.set_dwm(w.hwnd, 13, [1], 4)
+    if (zoomed && !w.zoomed()) || !asked_normally() { let _ = Sys.show(w.hwnd, if zoomed { 3 } else { 1 }); return }
+    // The first activation loads the text services, which takes longer than all else. Until then the window only looks active.
+    let _ = Sys.show(w.hwnd, if w.zoomed() { 8 } else { 4 })
+    let _ = Sys.send(w.hwnd, 0x0086, 1, 0)
+}
+
+/// Whether the window is hidden or waits behind the compositor's cloak for [[Window.present]].
+pub fn Window.unseen(w: Window) -> bool needs { Sys } {
+    let cloak = NO_RECT
+    let _ = Sys.dwm_rect(w.hwnd, 14, mut cloak, 4)
+    cloak.left & 1 != 0 || Sys.is_visible(w.hwnd) == 0
+}
+
+/// Takes the window off the screen at once, without the motion of [[hide]], until it is revealed again.
+pub fn Window.vanish(w: Window) needs { Sys } {
+    let _ = Sys.set_dwm(w.hwnd, 13, [1], 4)
+    hide(w.hwnd)
+    // Without another window Windows gives the keyboard to the taskbar, which then frames one of its buttons.
+    if Sys.active() == Sys.next_window(0, 0, wide("Shell_TrayWnd"), 0) { let _ = Sys.focus(Sys.next_window(0, 0, wide("Progman"), 0)) }
+}
+
+/// Whether the program was started without a wish for its window, like to be minimized.
+priv fn asked_normally() -> bool needs { Sys } {
+    let info: [u32; 26] = [0; 26]
+    Sys.startup(mut info)
+    info[15] & 1 == 0 || info[16] & 0xFFFF == 1
+}
+
+/// Shows the first frame after [[Window.prepare]].
+pub fn Window.present(w: Window) needs { Sys } {
+    let _ = Sys.validate(w.hwnd, 0)
+    let _ = Sys.set_dwm(w.hwnd, 13, [0], 4)
+    if asked_normally() && Sys.focus(w.hwnd) == 0 { let _ = Sys.send(w.hwnd, 0x0086, 0, 0) }
+}
+
+/// Gives the frame dark or light colours, and makes Mica stronger behind `tabs`.
+pub fn Window.dress(w: Window, dark: bool, tabs: bool = false) needs { Sys } {
+    let _ = Sys.set_dwm(w.hwnd, 20, [if dark { 1 } else { 0 }], 4)
+    let panel = Sys.style(w.hwnd, EXSTYLE) & TOOL_WINDOW != 0
+    let _ = Sys.set_dwm(w.hwnd, 38, [if panel { 1 } else if tabs { 4 } else { 2 }], 4)
+}
+
+/// Shows the pixels of a device context in the layer of a panel.
+pub fn Window.show_layer(w: Window, dc: u64) needs { Sys } {
+    let (x, y) = w.size()
+    let _ = Sys.show_layered(w.layer, 0, Point { x: 0, y: 0 }, Point { x, y }, dc, Point { x: 0, y: 0 }, 0, BlendMode { op: 0, flags: 0, alpha: 255, format: 1 }, 2)
+}
+
+/// Pixels per point.
+pub fn Window.scale(w: Window) -> f32 needs { Sys } { Sys.dpi(w.hwnd).to_f32() / 96.0 }
+
+/// The size of its content in pixels.
+pub fn Window.size(w: Window) -> (i32, i32) needs { Sys } {
+    let r = NO_RECT
+    let _ = Sys.client_rect(w.hwnd, mut r)
+    (r.right, r.bottom)
+}
+
+/// How many pixels higher than its scale would have it the content of a window with a frame starts, because the line around it is always one pixel wide and Windows' title bar doesn't grow as much.
+pub fn Window.rise(w: Window) -> i32 needs { Sys, std.Unsafe } {
+    if Sys.style(w.hwnd, STYLE) & CAPTION == 0 || w.zoomed() { return 0 }
+    let (scale, s) = (w.scale(), shared(w.at).read())
+    if s.titled { return px(31.0, scale) - TitleBar.at(scale).high }
+    if s.uwp { std.f32.round(scale).to_i32() - 1 } else { std.f32.ceil(scale).to_i32() - 1 }
+}
+
+/// The measures of Windows' own title bar in pixels: its height, how far its icon is from the edge, the size of that and where the text starts.
+pub struct TitleBar { high: i32, edge: i32, icon: i32, text: i32 }
+
+pub fn TitleBar.at(scale: f32) -> TitleBar needs { Sys } {
+    let dpi = (96.0 * scale).to_u32()
+    let (padding, icon) = (Sys.metric(92, dpi), Sys.metric(49, dpi))
+    let edge = Sys.metric(32, dpi) + padding
+    TitleBar { high: edge + Sys.metric(4, dpi), edge, icon, text: edge + icon + padding + 2 }
+}
+
+/// The size of its content in points.
+pub fn Window.points(w: Window) -> (f32, f32) needs { Sys, std.Unsafe } {
+    let (width, height) = w.size()
+    (width.to_f32() / w.scale(), (height + w.rise()).to_f32() / w.scale())
+}
+
+/// The complete text of an accessibility client's Replace request, until the next event.
+pub fn Window.replacement(w: Window) -> str needs { Sys, std.Unsafe } {
+    edit_text(shared(w.at).read().replacement)
+}
+
+/// Waits for what happens next, leaving navigation in an open dialog to Windows.
+pub fn Window.next(mut w: Window, dialog: u64 = 0) -> Event needs { Sys, std.Unsafe } {
+    let p = shared(w.at)
+    while true {
+        let s = p.read()
+        if s.replacement != 0 {
+            let _ = Sys.global_free(s.replacement)
+            s.replacement = 0
+            p.write(s)
+        }
+        if s.edit != 0 {
+            let e = edit_event(mut s.edit, mut s.replacement)
+            p.write(s)
+            return e
+        }
+        if s.first == s.end {
+            s.dialog = dialog
+            s.fetching = 1
+            p.write(s)
+            Sys.switch_fiber(s.pump)
+            s = p.read()
+            s.fetching = 0
+            p.write(s)
+            continue
+        }
+        let m = message(w.at, s.first).read()
+        s.first += 1
+        let next = event(m)
+        if next is .Some(.Down { .. }) { s.pointer = (m.w & 0xFFFFFF80).to_u32() }
+        if next is .Some(.Slide { .. } | .Finger { .. }) { s.pointer = FINGER }
+        if next is .Some(.Wheel { .. }) && m.w & PINCH == 0 { s.pointer = 0 }
+        // Windows also tells of a mouse that rests, where it was or where a finger has pressed.
+        if next is .Some(.Move { x, y }) {
+            if m.w & (0x13 | BY_FINGER) == 0 && (x != s.mouse_at.x || y != s.mouse_at.y) && !beside(Point { x, y }, s.twice_at) { s.pointer = 0 }
+            s.mouse_at = Point { x, y }
+        }
+        p.write(s)
+        // IsIconic clears before WM_SIZE. The app can wake or gain focus while the client is still empty.
+        if m.kind == 0x0005 { w.iconic = m.w == 1 }
+        if w.iconic && m.kind is 0x0006 | 0x0086 && m.w & 0xFFFF != 0 { continue }
+        if next is .Some(e) { return e }
+    }
+    .Close
+}
+
+/// Whether Windows has asked for the contents of this window or a popup.
+pub fn Window.reading(w: Window) -> bool needs { std.Unsafe } { shared(w.at).read().reading }
+
+/// What the user points with, as the last press, slide or move told. Windows marks promoted mouse messages with MI_WP_SIGNATURE.
+pub fn Window.pointer(w: Window) -> Pointer needs { std.Unsafe } {
+    match shared(w.at).read().pointer { FINGER => .Touch, 0xFF515700u32 => .Pen, _ => .Mouse }
+}
+
+/// Whether the next event continues a value supplied by an accessibility client.
+pub fn Window.replacing(w: Window) -> bool needs { std.Unsafe } { shared(w.at).read().edit != 0 }
+
+/// Whether more has happened already. The letter of a key that was just pressed is about to come.
+pub fn Window.has_next(w: Window) -> bool needs { Sys, std.Unsafe } {
+    let (s, m) = (shared(w.at).read(), [0u64; 6])
+    s.edit != 0 || s.first != s.end || Sys.peek_message(mut m, w.hwnd, 0x0102, 0x0102, 0) != 0 && m[0] == w.hwnd
+}
+
+/// Whether more keys were pressed that Windows hasn't told of yet.
+pub fn Window.has_keys(w: Window) -> bool needs { Sys } {
+    let m: [u64; 6] = [0; 6]
+    Sys.peek_message(mut m, w.hwnd, 0x0100, 0x0100, 0) != 0
+}
+
+priv fn event(m: Message) -> Option<Event> {
+    let p = point(m.l)
+    let button = match m.kind { 0x0204u32 | 0x0205u32 => MouseButton.Right, 0x0207u32 | 0x0208u32 => MouseButton.Middle, _ => MouseButton.Left }
+    .Some(match m.kind {
+        0x0200u32 => .Move { x: p.x, y: p.y }
+        0x02A3u32 => .Leave
+        0x0201u32 | 0x0203u32 | 0x0204u32 | 0x0207u32 => .Down { button, x: p.x, y: p.y, times: (m.w >> 32).to_u8() }
+        0x0202u32 | 0x0205u32 | 0x0208u32 => .Up { button, x: p.x, y: p.y }
+        0x020Au32 | 0x020Eu32 => .Wheel { x: p.x, y: p.y, by: (m.w >> 16 & 0xFFFF).to_i16().to_i32(), sideways: m.kind == 0x020E, ctrl: m.w & 8 != 0 }
+        0x0246u32 => .Finger { x: p.x, y: p.y, down: m.w != 0 }
+        0x0119u32 => .Slide { x: p.x, y: p.y, begins: m.w & 1 != 0, ends: m.w & 4 != 0, flies: m.w & 2 != 0 }
+        // The window gets a command for these keys, too.
+        0x0100u32 if m.w is 0xA6 | 0xA7 => return .None
+        0x0100u32 | 0x0104u32 | 0x0319u32 => .Key { code: m.w.to_u32(), keys: Keys { shift: m.keys & 1 != 0, ctrl: m.keys & 2 != 0, alt: m.keys & 4 != 0 } }
+        0x0312u32 => .Hotkey(m.w.to_u32())
+        0x0102u32 => .Char(m.w.to_u16())
+        WM_COMPOSED => .Composed
+        0x0005u32 | 0x0006u32 | 0x0086u32 | 0x0232u32 | 0x02E0u32 | WM_BUTTON => .Changed
+        0x000Fu32 => .Paint
+        0x001Au32 | 0x001Eu32 | 0x0320u32 | WM_LOOK => .Look
+        0x0219u32 => .Devices
+        0x0112u32 => .Alt
+        0x0113u32 if m.w == IDLE_TIMER => .Idle
+        0x0113u32 | 0u32 => .Wake
+        WM_ACCESS => .Access { key: m.w.to_u32(), action: Action.from_code(m.l) }
+        WM_TEXT_RANGE => text_request(m.w, m.l)
+        WM_SIGNAL => .Signal(m.w)
+        WM_TASKBAR => .Taskbar
+        0x0010u32 => .Close
+        0x0016u32 => .End
+        WM_PICKED => .Picked(m.w.to_u32())
+        WM_ANSWER => .Answer(m.w == 1)
+        WM_FOLDER => .Contents
+        0x0233u32 => .Given(m.w)
+        WM_HELD => .Held(if m.l < 0 { .None } else { .Some((p.x, p.y)) })
+        WM_DROPPED => .Dropped { text: m.w, x: p.x, y: p.y, copies: m.keys & 2 != 0 }
+        WM_CARRIED => .Carried { moved: m.w == 2 }
+        WM_TRAY => match m.l { 0x203i64 => .Tray(.Open), 0x205i64 => .Tray(.Menu), _ => return .None }
+        _ => return .None
+    })
+}
+
+/// Lets [[Window.next]] return after `ms`, once, or never for 0.
+pub fn Window.wake_in(w: Window, ms: u32) needs { Sys, std.Unsafe } {
+    let s = shared(w.at).read()
+    if ms == s.timer { return }
+    s.timer = ms
+    shared(w.at).write(s)
+    if ms == 0 { let _ = Sys.stop_timer(w.hwnd, 1) } else { let _ = Sys.start_timer(w.hwnd, 1, ms, 0) }
+}
+
+/// Each call postpones the same idle notification, independent of the window's refresh rate.
+pub fn Window.idle_after(w: Window, ms: u32) needs { Sys } {
+    let _ = Sys.start_timer(w.hwnd, IDLE_TIMER, ms, 0)
+}
+
+/// Lets [[Window.next]] return, called on another thread.
+pub fn wake(hwnd: u64) needs { Sys } { let _ = Sys.post(hwnd, 0, 0, 0) }
+
+/// Wakes a window with a value, never a pointer. As with other posted messages the sender can be another process.
+pub fn signal(hwnd: u64, value: u64) needs { Sys } { let _ = Sys.post(hwnd, WM_SIGNAL, value, 0) }
+
+/// Register before [[Window.reveal]] for [[Event.Taskbar]]. With `tray`, watch for the notification area returning after a restart of Explorer.
+pub fn Window.watch_taskbar(w: Window, tray: bool = false) needs { Sys, std.Unsafe } {
+    let s = shared(w.at).read()
+    s.taskbar = Sys.register_message(wide(if tray { "TaskbarCreated" } else { "TaskbarButtonCreated" }))
+    shared(w.at).write(s)
+}
+
+/// Lets [[Window.next]] return each time the screen has shown what was painted, for what moves.
+pub fn Window.animate(w: Window, on: bool) needs { Sys, std.Unsafe } {
+    let s = shared(w.at).read()
+    let moving = if on { 1u32 } else { 0u32 }
+    if moving == s.moving { return }
+    s.moving = moving
+    shared(w.at).write(s)
+    // It may be waiting for messages already, as it is while another program sends one.
+    if on { wake(w.hwnd) }
+}
+
+/// Shows a menu at a point of the window in pixels, or at the pointer. The window goes on meanwhile, and [[Event.Picked]] tells what is chosen.
+/// Set `native` for Windows' own spacing and check marks, and `finger` for the higher rows it has for one.
+pub fn Window.pick(w: Window, move m: Menu, at: Option<(i32, i32)> = .None, native: bool = false, finger: bool = false) needs { Sys, std.Unsafe } {
+    let p = Point { x: 0, y: 0 }
+    if at is .Some((x, y)) {
+        p = Point { x, y }
+        let _ = Sys.client_to_screen(w.hwnd, mut p)
+    } else { let _ = Sys.cursor(mut p) }
+    let s = shared(w.at).read()
+    s.menu = [m.handle, m.items, if native { 1 } else { 0 }]
+    s.menu_wide = finger
+    s.menu_at = p
+    shared(w.at).write(s)
+    // A tray notification can arrive inside GetMessage before there is a message to dispatch.
+    wake(w.hwnd)
+}
+
+/// Sets the height of the title bar, in pixels, and what in it is not for moving the window.
+pub fn Window.layout(w: Window, bar: i32, controls: [Rect]) needs { std.Unsafe } {
+    let s = shared(w.at).read()
+    s.bar = bar
+    s.hits = std.num.min(controls.len, MAX_HITS).to_u32()
+    for i in 0..s.hits.to_u64() { s.rects[i] = controls[i] }
+    shared(w.at).write(s)
+}
+
+/// How high the title bar is in pixels, if that is known. A window without a frame has none.
+pub fn Window.title_bar(w: Window) -> Option<i32> needs { Sys, std.Unsafe } {
+    if Sys.style(w.hwnd, STYLE) & CAPTION == 0 { return .Some(0) }
+    let bar = shared(w.at).read().bar
+    if bar == 0 { .None } else { .Some(bar) }
+}
+
+priv fn Shared.area_at(s: Shared, p: Point) -> Area needs { std.Unsafe } {
+    let found = Area { at: NO_RECT }
+    for i in 0..s.areas[0] {
+        let a = std.ffi.Ptr.from_raw<Area>(s.areas[1]).read_at(i)
+        if p.x < a.at.left || p.x >= a.at.right || p.y < a.at.top || p.y >= a.at.bottom { continue }
+        if a.classic != 0 { found.classic = 1 } else { found = a }
+    }
+    found
+}
+
+/// Tells what fingers can slide and where they act otherwise. Later areas lie on top.
+pub fn Window.slides(w: Window, areas: [Area]) needs { Sys, std.Unsafe } {
+    let s = shared(w.at).read()
+    let old = s.areas[1]
+    s.areas = [areas.len, Sys.alloc(0, areas.len * std.mem.size_of<Area>())]
+    let at = std.ffi.MutPtr.from_raw<Area>(s.areas[1])
+    for i in 0..areas.len { at.write_at(i, areas[i]) }
+    shared(w.at).write(s)
+    if old != 0 { let _ = Sys.global_free(old) }
+}
+
+priv fn Window.track_size(w: Window, width: f32, height: f32) -> Point needs { Sys } {
+    if width == 0.0 && height == 0.0 { return Point { x: 0, y: 0 } }
+    let (scale, edge) = (w.scale(), border(w.hwnd))
+    Point { x: px(width, scale) + 2 * edge, y: px(height, scale) + edge }
+}
+
+/// Puts the window into the middle of its screen and gives its content this size in points, or as much of it as there is room for.
+pub fn Window.center(w: Window, width: f32, height: f32) needs { Sys } {
+    let (size, free, edge) = (w.track_size(width, height), w.screen().free, border(w.hwnd))
+    let high = std.num.min(size.y, free.bottom - free.top + edge)
+    let _ = Sys.place_window(w.hwnd, 0, (free.left + free.right - size.x) / 2, (free.top + free.bottom + edge - high) / 2, size.x, high, 0x14)
+}
+
+/// Keep the content in the work area. The invisible resize border can extend past it.
+priv fn Window.fit(w: Window, width: i32, height: i32) needs { Sys } {
+    let (r, free, edge) = (w.place(), w.screen().free, border(w.hwnd))
+    let wide = std.num.min(width, free.right - free.left + 2 * edge)
+    let high = std.num.min(height, free.bottom - free.top + edge)
+    let x = std.num.clamp(r.left, free.left - edge, free.right + edge - wide)
+    let y = std.num.clamp(r.top, free.top, free.bottom + edge - high)
+    if x == r.left && y == r.top && wide == r.right - r.left && high == r.bottom - r.top { return }
+    // A saved window may already be visible across two screens.
+    if width == r.right - r.left && height == r.bottom - r.top {
+        let first = Sys.screen_at(Rect { right: r.left + 1, bottom: r.top + 1, ..r }, 0)
+        let last = Sys.screen_at(Rect { left: r.right - 1, top: r.bottom - 1, ..r }, 0)
+        if first != 0 && last != 0 && first != last { return }
+    }
+    let _ = Sys.place_window(w.hwnd, 0, x, y, wide, high, 0x34)
+}
+
+/// Limits the content size in points. A zero pair restores the system limit.
+pub fn Window.keep_above(w: Window, least_w: f32, least_h: f32, maximum: [f32; 2] = [0.0; 2]) needs { Sys, std.Unsafe } {
+    let s = shared(w.at).read()
+    let least = w.track_size(least_w, least_h)
+    let most = w.track_size(maximum[0], maximum[1])
+    if least.x == s.least.x && least.y == s.least.y && most.x == s.most.x && most.y == s.most.y { return }
+    s.least = least
+    s.most = most
+    shared(w.at).write(s)
+    // Saved bounds were applied before the first WM_GETMINMAXINFO knew the limits.
+    if (least.x == 0 && most.x == 0) || Sys.is_visible(w.hwnd) != 0 || w.minimized() || w.zoomed() { return }
+    let r = w.place()
+    let width = std.num.max(r.right - r.left, least.x)
+    let height = std.num.max(r.bottom - r.top, least.y)
+    if most.x > 0 {
+        width = std.num.min(width, most.x)
+        height = std.num.min(height, most.y)
+    }
+    if width != r.right - r.left || height != r.bottom - r.top {
+        w.fit(width, height)
+    }
+}
+
+/// Lets the user maximize the window or not.
+pub fn Window.can_grow(w: Window, can: bool) needs { Sys } {
+    let now = Sys.style(w.hwnd, STYLE)
+    let wanted = if can { now | GROWS } else { (now | GROWS) ^ GROWS }
+    if wanted == now { return }
+    let _ = Sys.set_style(w.hwnd, STYLE, wanted)
+    let _ = Sys.place_window(w.hwnd, 0, 0, 0, 0, 0, 0x37)
+}
+
+/// Whether the user wants the pointer to vanish while something is typed.
+pub fn hides_pointer() -> bool needs { Sys } {
+    let on: [u32; 1] = [0]
+    let _ = Sys.setting(0x1020, 0, mut on, 0)
+    on[0] != 0
+}
+
+/// How many rows a notch of the wheel moves, or `.None` for a page.
+pub fn wheel_rows() -> Option<f32> needs { Sys } {
+    let rows: [u32; 1] = [3]
+    let _ = Sys.setting(0x68, 0, mut rows, 0)
+    if rows[0] == std.u32.MAX { .None } else { .Some(rows[0].to_f32()) }
+}
+
+/// Shows one of Windows' cursors, by its `IDC_` number, or none for 0, or one that a file has.
+pub fn Window.point_with(w: Window, cursor: u64, file: str = "") needs { Sys, std.Unsafe } {
+    let s = shared(w.at).read()
+    let now = Sys.load_cursor(if file == "" { 0 } else { Resources.open(file).module }, cursor)
+    if now == s.cursor { return }
+    s.cursor = now
+    shared(w.at).write(s)
+    if s.inside != 0 { let _ = Sys.set_cursor(now) }
+}
+
+/// Whether a top-level window normally gets a taskbar button on this desktop.
+pub fn in_taskbar(h: u64) -> bool needs { Sys } {
+    let hidden = NO_RECT
+    Sys.is_visible(h) != 0
+        && Sys.related(h, 4) == 0
+        && Sys.style(h, EXSTYLE) & TOOL_WINDOW == 0
+        && Sys.dwm_rect(h, 14, mut hidden, 4) == 0 && hidden.left == 0
+}
+
+pub fn Window.zoomed(w: Window) -> bool needs { Sys } { Sys.is_zoomed(w.hwnd) != 0 }
+pub fn Window.minimized(w: Window) -> bool needs { Sys } { w.iconic || Sys.is_iconic(w.hwnd) != 0 }
+/// Whether the user is working in it, by its frame.
+pub fn Window.focused(w: Window) -> bool needs { Sys } {
+    let info: [u32; 15] = [60; 15]
+    let _ = Sys.window_info(w.hwnd, mut info)
+    info[11] == 1
+}
+
+/// Whether the mouse was used last before a new window came, and not the keyboard.
+pub fn Window.by_mouse(w: Window) -> bool needs { Sys } {
+    // WM_CHANGEUISTATE has Windows look at what was used last, and WM_QUERYUISTATE tells if marks for the keyboard are hidden then.
+    let _ = Sys.send(w.hwnd, 0x0127, 3, 0)
+    Sys.send(w.hwnd, 0x0129, 0, 0) & 1 != 0
+}
+
+/// The button of the title bar the pointer is on, from the left.
+pub fn Window.button(w: Window) -> Option<u8> needs { std.Unsafe } {
+    match shared(w.at).read().button { 8u32 => .Some(0), 9u32 => .Some(1), 20u32 => .Some(2), _ => .None }
+}
+/// Whether that is held down, where the app draws the buttons.
+pub fn Window.pressed(w: Window) -> bool needs { std.Unsafe } { shared(w.at).read().down != 0 }
+
+/// Does what the button of that number does.
+pub fn Window.press(w: Window, button: u8) needs { Sys } { press_button(w.hwnd, button, 0) }
+priv fn press_button(hwnd: u64, button: u8, at: i64) needs { Sys } {
+    let _ = Sys.post(hwnd, 0x0112, match button { 0 => 0xF020, 1 => if Sys.is_zoomed(hwnd) != 0 { 0xF120 } else { 0xF030 }, _ => 0xF060 }, at)
+}
+
+/// Leaves the buttons of the title bar to the app, which draws each `width` by `height` pixels large, `top` below the edge, or gives them back to Windows for a width of 0.
+pub fn Window.own_buttons(w: Window, width: i32, top: i32, height: i32) needs { Sys, std.Unsafe } {
+    let own = if width == 0 { NO_RECT } else { Rect { left: -3 * width, top, right: -2 * width, bottom: top + height } }
+    let s = shared(w.at).read()
+    if s.own == own { return }
+    s.own = own
+    shared(w.at).write(s)
+    // Windows only draws them where its frame reaches in from the top.
+    let _ = Sys.extend_frame(w.hwnd, if width == 0 { Rect { left: -1, top: -1, right: -1, bottom: -1 } } else { Rect { bottom: 0x7FFF, ..NO_RECT } })
+}
+
+/// Tells Windows where the next letter goes, for the emoji panel, input methods and the Magnifier, with the font and its size in pixels, or that nobody is writing.
+pub fn Window.writes(w: Window, at: Rect, family: str, size: i32) needs { Sys, std.Unsafe } {
+    let s = shared(w.at).read()
+    s.pen = at
+    shared(w.at).write(s)
+    let _ = Sys.end_caret()
+    let _ = Sys.allow_input(w.hwnd, 0, if at == NO_RECT { 0 } else { 16 })
+    if at == NO_RECT { return }
+    let _ = Sys.new_caret(w.hwnd, 0, at.right - at.left, at.bottom - at.top)
+    let _ = Sys.put_caret(at.left, at.top)
+    let context = Sys.input_of(w.hwnd)
+    let _ = Sys.place_input(context, [2, at.left, at.top, 0, 0, 0, 0])
+    let _ = Sys.write_input(context, log_font(family, size))
+    let _ = Sys.leave_input(w.hwnd, context)
+}
+
+/// How text is underlined that an input method puts together: what is converted with a thin line, or a thick one where the user is about to change it, and what is only typed with a wave, in Chinese with dashes and in Korean with a lower line.
+@derive(Eq, Copy)
+pub enum Under { Thin, Thick, Wave, Dashes, Low }
+
+/// What an input method puts together at the caret, with the caret and the ends of the parts in bytes from its start. Its suggestions are for what begins at `first`.
+@derive(Eq)
+pub struct Composition { text: str = "", caret: u64 = 0, first: u64 = 0, parts: Vec<(u64, Under)> = [] }
+
+pub fn Window.composition(w: Window) -> Composition needs { Sys, std.Unsafe } {
+    if !shared(w.at).read().composing { return Composition {} }
+    let text = input(w.hwnd, 0x8)
+    let (context, none) = (Sys.input_of(w.hwnd), [0u16; 1])
+    let caret = Sys.input_text(context, 0x80, mut none, 0)
+    let _ = Sys.leave_input(w.hwnd, context)
+    let language = Sys.keyboard(0) & 0x3FF
+    // A byte for each unit of the text, by its `ATTR_` number.
+    let states = input(w.hwnd, 0x10)
+    let parts: Vec<(u64, Under)> = []
+    let (last, first) = (Under.Thin, 0u64)
+    for i in 0..text.len() {
+        let state = if i / 2 < states.len() { states[i / 2] >> (i % 2 * 8).to_u16() & 255 } else { 0 }
+        let under = if language == 0x04 { Under.Dashes } else if language == 0x12 { Under.Low } else if language != 0x11 || state == 2 || state == 5 { Under.Thin } else if state == 1 || state == 3 { Under.Thick } else { Under.Wave }
+        if i > 0 && under != last {
+            let at = narrow(text[0..i]).len()
+            parts.push((at, last))
+            if under == .Thick { first = at }
+        }
+        last = under
+    }
+    if text.len() > 0 { parts.push((narrow(text).len(), last)) }
+    // The Korean one has its caret around the letter, the Japanese one before what it converts. The original's is behind it all.
+    let end = if parts.any({ part => part.1 is .Low | .Thick }) { text.len() } else { std.num.clamp(caret, 0, text.len().to_i32()).to_u64() }
+    Composition { caret: narrow(text[0..end]).len(), text: narrow(text), first, parts }
+}
+
+/// A part of what the input method has, by its `GCS_` number.
+priv fn input(hwnd: u64, part: u32) -> Vec<u16> needs { Sys } {
+    let (context, none) = (Sys.input_of(hwnd), [0u16; 1])
+    let bytes = std.num.max(Sys.input_text(context, part, mut none, 0), 0).to_u32()
+    let text = Vec.filled(((bytes + 1) / 2).to_u64(), 0u16)
+    let _ = Sys.input_text(context, part, mut text, bytes)
+    let _ = Sys.leave_input(hwnd, context)
+    text
+}
+
+priv fn compose(at: u64, on: bool) needs { Sys, std.Unsafe } {
+    let s = shared(at).read()
+    s.composing = on
+    shared(at).write(s)
+    tell(at, 0x000F, 0, 0)
+}
+
+/// Gives it another title.
+pub fn Window.title(w: Window) -> str needs { Sys } {
+    let text: [u16; 512] = [0; 512]
+    let _ = Sys.window_text(w.hwnd, mut text, 512)
+    narrow(text)
+}
+pub fn Window.rename(w: Window, title: str) needs { Sys } { let _ = Sys.set_title(w.hwnd, wide(title)) }
+/// Keeps it in front of all others.
+pub fn Window.stay_on_top(w: Window, on: bool) needs { Sys } { let _ = Sys.place_window(w.hwnd, if on { std.u64.MAX } else { std.u64.MAX - 1 }, 0, 0, 0, 0, 0x13) }
+
+/// Where the window is, in pixels, or was before [[Window.shrink]].
+pub fn Window.place(w: Window) -> Rect needs { Sys } {
+    if w.full != NO_RECT { return w.full }
+    let r = NO_RECT
+    let _ = Sys.window_rect(w.hwnd, mut r)
+    r
+}
+
+/// A place as settings keep it, by its four edges. Anything else is none.
+pub fn Rect.of(edges: [i32]) -> Rect { if edges.len == 4 { Rect { left: edges[0], top: edges[1], right: edges[2], bottom: edges[3] } } else { NO_RECT } }
+
+pub fn Rect.edges(r: Rect) -> Vec<i32> { [r.left, r.top, r.right, r.bottom] }
+
+/// Where this window will be when restored, in screen pixels like [[Window.place]].
+pub fn Window.restored(w: Window) -> Rect needs { Sys } {
+    if w.full != NO_RECT || !w.zoomed() && !w.minimized() { return w.place() }
+    let p = Placement {}
+    if Sys.placement(w.hwnd, mut p) == 0 { return w.place() }
+    // WINDOWPLACEMENT discounts a taskbar at the left or top of the screen.
+    let screen = Screen { size: 40, all: NO_RECT, free: NO_RECT, flags: 0 }
+    let _ = Sys.screen_info(Sys.screen_at(p.normal, 2), mut screen)
+    let dx = screen.free.left - screen.all.left
+    let dy = screen.free.top - screen.all.top
+    Rect { left: p.normal.left + dx, top: p.normal.top + dy, right: p.normal.right + dx, bottom: p.normal.bottom + dy }
+}
+
+/// The frame and WINDOWPLACEMENT from before full screen, including the normal size of a maximized window.
+@derive(Copy)
+pub struct Frame { priv style: i64, priv placement: Placement }
+
+/// Covers the whole screen, or a given area of the desktop in pixels, with just the content.
+pub fn Window.cover(w: Window, area: Rect = NO_RECT) -> Frame needs { Sys } {
+    let style = Sys.style(w.hwnd, STYLE)
+    let placement = Placement {}
+    let _ = Sys.placement(w.hwnd, mut placement)
+    if style & 0x10000000 == 0 { placement.show = 0 }
+    let r = if area == NO_RECT { w.screen().all } else { area }
+    // Windows would otherwise draw a frame of its own for a moment when the window comes back.
+    let _ = Sys.set_dwm(w.hwnd, 2, [2], 4)
+    let _ = Sys.set_style(w.hwnd, STYLE, POPUP | (style & 0x16000000))
+    let _ = Sys.set_dwm(w.hwnd, 33, [1], 4)
+    let _ = Sys.set_dwm(w.hwnd, 34, [0xFFFFFFFE], 4)
+    let _ = Sys.place_window(w.hwnd, 0, r.left, r.top, r.right - r.left, r.bottom - r.top, 0x34)
+    Frame { style, placement }
+}
+
+pub fn Window.uncover(w: Window, frame: Frame) needs { Sys } {
+    let _ = Sys.set_style(w.hwnd, STYLE, frame.style)
+    let _ = Sys.set_dwm(w.hwnd, 33, [0], 4)
+    let _ = Sys.set_dwm(w.hwnd, 34, [0xFFFFFFFF], 4)
+    let _ = Sys.restore(w.hwnd, frame.placement)
+    let _ = Sys.place_window(w.hwnd, 0, 0, 0, 0, 0, 0x37)
+}
+
+/// Leaves the window without a caption and with room for content `width` by `height` points large, until [[Window.grow]].
+pub fn Window.shrink(mut w: Window, width: f32, height: f32) needs { Sys } {
+    if w.zoomed() { let _ = Sys.show(w.hwnd, 9) }
+    w.full = w.place()
+    let _ = Sys.set_style(w.hwnd, STYLE, (Sys.style(w.hwnd, STYLE) | CAPTION) ^ CAPTION)
+    let _ = Sys.place_window(w.hwnd, 0, 0, 0, px(width, w.scale()) + 2 * border(w.hwnd), px(height, w.scale()) + border(w.hwnd), 0x26)
+}
+
+pub fn Window.grow(mut w: Window) needs { Sys } {
+    let r = w.full
+    w.full = NO_RECT
+    let _ = Sys.set_style(w.hwnd, STYLE, Sys.style(w.hwnd, STYLE) | CAPTION)
+    let _ = Sys.place_window(w.hwnd, 0, 0, 0, r.right - r.left, r.bottom - r.top, 0x26)
+}
+
+/// Moves the corner of its visible frame there, in screen pixels.
+pub fn Window.put(w: Window, x: i32, y: i32) needs { Sys } { let _ = Sys.place_window(w.hwnd, 0, x + 1 - border(w.hwnd), y, 0, 0, 0x15) }
+
+/// Moves the window with the pointer until the pressed button is released.
+pub fn Window.drag(w: Window) needs { Sys } {
+    let _ = Sys.release_capture()
+    let _ = Sys.post(w.hwnd, 0x112, 0xF012, 0)
+}
+
+/// Overrides the class icon on one window.
+pub fn Window.icon(w: Window, r: Resources, id: u64) needs { Sys } {
+    for (kind, metric) in [(0u64, 49i32), (1u64, 11i32)] {
+        let side = Sys.metric(metric, Sys.dpi(w.hwnd))
+        change_icon(w.hwnd, kind, Sys.load_image(r.module, id, 1, side, side, 0))
+    }
+}
+
+fn change_icon(hwnd: u64, kind: u64, icon: u64) needs { Sys } {
+    if icon == 0 { return }
+    let old = Sys.send(hwnd, 0x80, kind, icon).to_u64()
+    if old != 0 { let _ = Sys.destroy_icon(old) }
+}
+
+/// Shows an icon with a changing tip and an optional fixed name in the notification area.
+/// With `same_icon`, only load it again if it is gone.
+pub fn Window.tray(w: Window, r: Resources, id: u64, tip: str, name: str = "", same_icon: bool = false) needs { Sys } {
+    let n = notice(w.hwnd, 4)
+    n.tip = tray_text(tip)
+    if same_icon && Sys.notify(1, n) != 0 { return }
+    let size = Sys.metric(49, Sys.dpi(w.hwnd))
+    let icon = Sys.load_image(r.module, id, 1, size, size, 0)
+    n.parts = 7
+    n.icon = icon
+    // Explorer keeps the first tip as the accessible name, also when the icon returns after a restart.
+    if same_icon || Sys.notify(1, n) == 0 {
+        let first = if name == "" { n } else { Notice { tip: tray_text(name), ..n } }
+        if Sys.notify(0, first) != 0 && name != "" { let _ = Sys.notify(1, n) }
+    }
+    let _ = Sys.destroy_icon(icon)
+}
+
+priv fn tray_text(text: str) -> [u16; 128] {
+    let out: [u16; 128] = [0; 128]
+    let units = std.utf16.utf8_to_utf16(text)
+    for i in 0..std.num.min(units.len(), 127) { out[i] = units[i] }
+    out
+}
+
+priv fn notice(hwnd: u64, parts: u32) -> Notice { Notice { size: 976, pad: 0, hwnd, id: 1, parts, message: WM_TRAY, pad2: 0, icon: 0, tip: [0; 128], rest: [0; 85] } }
+
+/// DestroyWindow can dispatch another launch after hiding the window but before WM_DESTROY.
+fn Window.retire(w: Window) needs { std.Unsafe } {
+    let s = shared(w.at).read()
+    s.closing = true
+    shared(w.at).write(s)
+}
+
+/// Closes the window for good.
+pub fn Window.close(w: Window) needs { Sys, std.Unsafe } {
+    w.retire()
+    let _ = Sys.notify(2, notice(w.hwnd, 0))
+    let _ = Sys.destroy_window(w.hwnd)
+}
+
+/// A window over another one that may reach beyond its edges, for menus and lists. What the pointer does there comes as events of that window, in its pixels.
+pub struct Float { hwnd: u64 }
+
+pub fn Window.float(w: Window) -> Float needs { Sys } {
+    let class: Vec<u16> = Vec.filled(256, 0)
+    let _ = Sys.class_name(w.hwnd, mut class, 256)
+    Float { hwnd: Sys.create_titled(0x08080080, class, [0], 0x80000000, 0, 0, 0, 0, w.hwnd, 0, 0, w.at) }
+}
+
+/// Shows the pixels of a device context there, `at` in pixels of the window it belongs to.
+pub fn Float.show(f: Float, w: Window, at: Rect, dc: u64) needs { Sys } {
+    let p = w.corner()
+    // The window can be drawn before it hears of its new place.
+    let _ = Sys.send(w.hwnd, 0x0003, 0, pack(p.x, p.y))
+    let _ = Sys.show_layered(f.hwnd, 0, Point { x: p.x + at.left, y: p.y + at.top }, Point { x: at.right - at.left, y: at.bottom - at.top }, dc, Point { x: 0, y: 0 }, 0, BlendMode { op: 0, flags: 0, alpha: 255, format: 1 }, 2)
+    // Showing an existing window again can raise it over a newer popup.
+    if Sys.is_visible(f.hwnd) == 0 { let _ = Sys.show(f.hwnd, 8) }
+}
+
+pub fn Float.close(f: Float) needs { Sys } { let _ = Sys.destroy_window(f.hwnd) }
+
+/// Where its content starts on the screen.
+pub fn Window.corner(w: Window) -> Point needs { Sys } {
+    let p = Point { x: 0, y: 0 }
+    let _ = Sys.client_to_screen(w.hwnd, mut p)
+    p
+}
+
+/// Whether a window inside this one, like that of a film, shows something in an area of the screen.
+pub fn Window.lends(w: Window, area: Rect) -> bool needs { Sys } {
+    let h = Sys.top_window(w.hwnd)
+    while h != 0 {
+        let at = NO_RECT
+        if Sys.is_visible(h) != 0 && Sys.window_rect(h, mut at) != 0 && at.left < area.right && area.left < at.right && at.top < area.bottom && area.top < at.bottom { return true }
+        h = Sys.related(h, 2)
+    }
+    false
+}
+
+/// A GDI source and one connected target (adapter LUID and output ID).
+pub struct DisplayPath { source: str, area: Rect, target: [u32; 3] }
+
+// DISPLAYCONFIG_MODE_INFO is 64 bytes. Only the source arm contains a
+// desktop position. A missing mode still leaves a usable target ID.
+fn source_area(info: [u64], index: u32) -> Rect {
+    let i = index.to_u64() * 8
+    if i + 8 > info.len || info[i].to_u32() != 1 { return NO_RECT }
+    let left = (info[i + 3] >> 32).to_u32().to_i32()
+    let top = info[i + 4].to_u32().to_i32()
+    let width = info[i + 2].to_u32().to_i32()
+    let height = (info[i + 2] >> 32).to_i32()
+    if width <= 0 || height <= 0 { return NO_RECT }
+    Rect { left, top, right: left + width, bottom: top + height }
+}
+
+/// Active display paths. Mirrored displays share a source and can have different targets.
+pub fn display_paths() -> Vec<DisplayPath> needs { Sys } {
+    let out: Vec<DisplayPath> = []
+    let (paths, modes) = (0u32, 0u32)
+    if Sys.display_sizes(2, mut paths, mut modes) != 0 || paths == 0 || modes == 0 { return [] }
+    let links = Vec.filled(paths.to_u64() * 18, 0u32)
+    let info = Vec.filled(modes.to_u64() * 8, 0u64)
+    if Sys.display_config(2, mut paths, mut links, mut modes, mut info, 0) != 0 { return [] }
+    for i in 0..paths.to_u64() {
+        let j = i * 18
+        let source: [u32; 21] = [0; 21]
+        source[0] = 1
+        source[1] = 84
+        for k in 0..3u64 { source[k + 2] = links[j + k] }
+        if Sys.display_info(mut source) != 0 { continue }
+        let name = [0u16; 32]
+        for k in 0..16u64 {
+            name[k * 2] = source[k + 5].to_u16()
+            name[k * 2 + 1] = (source[k + 5] >> 16).to_u16()
+        }
+        let area = source_area(info, links[j + 3])
+        out.push(DisplayPath { source: narrow(name), area, target: [links[j + 5], links[j + 6], links[j + 7]] })
+    }
+    out
+}
+
+/// The screen containing most of the window, in desktop pixels.
+pub fn Window.screen(w: Window) -> Screen needs { Sys } {
+    let r = NO_RECT
+    let _ = Sys.window_rect(w.hwnd, mut r)
+    let screen = Screen { size: 40, all: NO_RECT, free: NO_RECT, flags: 0 }
+    let _ = Sys.screen_info(Sys.screen_at(r, 2), mut screen)
+    screen
+}
+
+/// The part of the screen that windows can use, in pixels of this one.
+pub fn Window.room(w: Window) -> Rect needs { Sys } {
+    let screen = w.screen()
+    let p = w.corner()
+    Rect { left: screen.free.left - p.x, top: screen.free.top - p.y, right: screen.free.right - p.x, bottom: screen.free.bottom - p.y }
+}
+
+/// Milliseconds on a clock that only goes forward.
+pub fn now() -> u64 { std.perf.now_ns() / 1000000 }
+
+pub fn px(pt: f32, scale: f32) -> i32 { std.f32.round(pt * scale).to_i32() }
+
+@c_fn("win_window_pump")
+pub fn window_pump(at: u64) {
+    provide { std.Unsafe } { provide { Sys } {
+        let m: [u64; 6] = [0; 6]
+        while true {
+            let s = shared(at).read()
+            let (menu, items, native) = (s.menu[0], s.menu[1], s.menu[2] != 0)
+            if menu != 0 {
+                s.menu = [0; 3]
+                s.theme = provide { Ordinals } { menu_theme() }
+                let paint = Sys.paint_init() >= 0
+                let brush = if native { 0 } else { dress(items, s.theme) }
+                shared(at).write(s)
+                // From the notification area it would otherwise stay open.
+                let _ = Sys.focus(s.hwnd)
+                let id = if native { themed({ => Sys.track_menu(items, 0x182, s.menu_at.x, s.menu_at.y, s.hwnd, 0) }) }
+                else { Sys.track_menu(items, 0x182, s.menu_at.x, s.menu_at.y, s.hwnd, 0) }
+                // A menu leaves the pictures of its entries to us.
+                for i in 0..Sys.menu_len(items) { let _ = Sys.delete_object(item_info(items, i.to_u32()).bitmap) }
+                let _ = Sys.destroy_menu(menu)
+                let _ = Sys.delete_object(brush)
+                if paint { let _ = Sys.paint_done() }
+                let _ = Sys.close_theme(s.theme)
+                s = shared(at).read()
+                s.theme = 0
+                shared(at).write(s)
+                tell(at, WM_PICKED, id.to_u64(), 0)
+                continue
+            }
+            if s.moving == 0 || Sys.is_iconic(s.hwnd) != 0 { let _ = Sys.get_message(mut m, 0, 0, 0) } else if Sys.peek_message(mut m, 0, 0, 0, 1) == 0 {
+                let _ = Sys.wait_for_frame()
+                tell(at, 0x0113, 0, 0)
+                continue
+            }
+            if s.dialog != 0 && Sys.dialog_message(s.dialog, mut m) != 0 { continue }
+            let _ = Sys.translate(m)
+            let _ = Sys.dispatch(m)
+            // A shortcut registered before the window opens belongs to the thread.
+            if m[0] == 0 {
+                if m[1].to_u32() == 0x0312 { tell(at, 0x0312, m[2], 0) }
+                else { tell(at, 0, 0, 0) }
+            }
+        }
+    } }
+}
+
+/// Tells the app of a message, at once if it waits for one.
+priv fn tell(at: u64, kind: u32, w: u64, l: i64) needs { Sys, std.Unsafe } {
+    let s = shared(at).read()
+    if s.end - s.first < MAX_WAITING {
+        message(at, s.end).write(Message { kind, keys: held(0x10, 1) | held(0x11, 2) | held(0x12, 4), w, l })
+        s.end += 1
+        shared(at).write(s)
+    }
+    if s.fetching != 0 { Sys.switch_fiber(s.main) }
+}
+
+/// Every [[Float]] stays where it is in its window.
+priv fn take_along(at: u64, hwnd: u64, corner: Point) needs { Sys, std.Unsafe } {
+    let s = shared(at).read()
+    let (x, y) = (corner.x - s.corner.x, corner.y - s.corner.y)
+    if x == 0 && y == 0 { return }
+    s.corner = corner
+    shared(at).write(s)
+    let h = Sys.related(hwnd, 3)
+    while h != 0 {
+        if Sys.related(h, 4) == hwnd && Sys.style(h, -21).to_u64() == at {
+            let r = NO_RECT
+            let _ = Sys.window_rect(h, mut r)
+            let _ = Sys.place_window(h, 0, r.left + x, r.top + y, 0, 0, 0x15)
+        }
+        h = Sys.related(h, 3)
+    }
+}
+
+// The first WM_GETOBJECT asks the app for a fresh frame before returning the provider.
+priv fn answer_client(at: u64, hwnd: u64, main: u64, w: u64, l: i64) -> i64 needs { Sys, Ordinals, UIA, std.Unsafe } {
+    let host = Sys.style(hwnd, 0).to_u64()
+    if host == 0 {
+        host = new_tree(hwnd, main)
+        if host == 0 { return 0 }
+        let state = shared(at).read()
+        state.reading = true
+        shared(at).write(state)
+        tell(at, 0x000F, 0, 0)
+        if Sys.style(hwnd, 0).to_u64() != host { return 0 }
+    }
+    let t = tree(host).read()
+    UIA.answer(t.api.answer, hwnd, w, l, t.root)
+}
+
+/// Whether a message of the mouse comes from a finger, as Windows marks them.
+priv fn from_finger() -> bool needs { Sys } { Sys.extra_info() & 0xFFFFFF80 == FINGER.to_u64() }
+
+/// Whether two places are as near to each other as those of a double click.
+priv fn beside(a: Point, b: Point) -> bool needs { Sys } {
+    let reach = Sys.metric(36, 96) / 2
+    std.num.max(a.x - b.x, b.x - a.x) <= reach && std.num.max(a.y - b.y, b.y - a.y) <= reach
+}
+
+/// Notes that the first finger touches a place, or that it doesn't anymore or another one does.
+priv fn touch(at: u64, hwnd: u64, down: bool, l: i64) needs { Sys, std.Unsafe } {
+    let (s, p) = (shared(at).read(), point(l))
+    let _ = Sys.screen_to_client(s.hwnd, mut p)
+    if down {
+        let a = s.area_at(p)
+        // Tapping, tapping twice, staying and what the right button does.
+        for what in 7..11u32 { let _ = Sys.show_touch(hwnd, what, 0, 4, [a.classic.to_i32()]) }
+        if a.classic == 0 { let _ = Sys.start_timer(hwnd, HOLD_TIMER, HOLD + if a.slides != 0 { SLOWER } else { 0 }, 0) }
+    } else {
+        let _ = Sys.stop_timer(hwnd, HOLD_TIMER)
+        // Windows only tells of a zoom once another finger has moved some way.
+        s.apart = if s.touch is .Some(t) { std.f32.hypot((p.x - t.x).to_f32(), (p.y - t.y).to_f32()) } else { 0.0 }
+    }
+    s.touch = if down { .Some(p) } else { .None }
+    shared(at).write(s)
+    tell(at, 0x0246, if down { 1 } else { 0 }, pack(p.x, p.y).to_i64())
+}
+
+priv fn held(key: i32, bit: u32) -> u32 needs { Sys } { if Sys.key_state(key) < 0 { bit } else { 0 } }
+
+@c_fn("win_window_proc")
+pub fn window_proc(hwnd: u64, msg: u32, w: u64, l: i64) -> i64 {
+    provide { std.Unsafe } { provide { Sys } {
+        let at = Sys.style(hwnd, -21).to_u64()
+        if at == 0 {
+            if msg == 0x0081 { let _ = Sys.set_style(hwnd, -21, std.ffi.Ptr.from_raw<i64>(l.to_u64()).read()) }
+            return Sys.default_proc(hwnd, msg, w, l)
+        }
+        let main = shared(at).read().hwnd
+        if msg == 0x0002 && hwnd == main && shared(at).read().drops {
+            let _ = Sys.revoke_drops(hwnd)
+            Sys.end_ole()
+        }
+        if msg >= 0xC000 && msg == shared(at).read().taskbar && main == hwnd { tell(at, WM_TASKBAR, 0, 0); return 0 }
+        if msg == 0x003D && l.to_i32() == -25 && main != 0 {
+            return provide { UIA, Ordinals } { answer_client(at, hwnd, main, w, l) }
+        }
+        if msg == WM_PROVIDER && hwnd != main && main != 0 {
+            if shared(at).read().reading && Sys.style(hwnd, 0) == 0 {
+                provide { UIA, Ordinals } { let _ = new_tree(hwnd, main) }
+            }
+            return 0
+        }
+        if msg == 0x0082 && shared(at).read().reading {
+            let state = shared(at).read()
+            if hwnd == main {
+                if state.edit != 0 { let _ = Sys.global_free(state.edit) }
+                if state.replacement != 0 { let _ = Sys.global_free(state.replacement) }
+                state.edit = 0
+                state.replacement = 0
+                shared(at).write(state)
+            }
+            provide { UIA, Ordinals } { close_tree(hwnd) }
+        }
+        if msg == WM_REPLACE {
+            let state = shared(at).read()
+            let host = Sys.style(hwnd, 0).to_u64()
+            if host != 0 && state.fetching != 0 && state.edit == 0 {
+                state.edit = take_edit(host)
+                if state.edit != 0 { shared(at).write(state); Sys.switch_fiber(state.main) }
+            }
+            return 0
+        }
+        let floats = main != 0 && main != hwnd
+        let points = msg >= 0x0200 && msg <= 0x0209
+        if floats {
+            // It leaves the keyboard to its window.
+            if msg == 0x0021 { return 3 }
+            if !points && msg != 0x0020 && msg != 0x020A && msg != 0x020E && msg != 0x02A3 && msg != 0x0119 && msg != 0x011A { return Sys.default_proc(hwnd, msg, w, l) }
+        }
+        let l = if floats && points {
+            let p = point(l)
+            let _ = Sys.client_to_screen(hwnd, mut p)
+            let _ = Sys.screen_to_client(main, mut p)
+            pack(p.x, p.y).to_i64()
+        } else { l }
+        if msg == 0x00A0 || msg == 0x02A2 {
+            let s = shared(at).read()
+            let button = if msg == 0x00A0 && w is 8 | 9 | 20 { w.to_u32() } else { 0 }
+            if button != s.button {
+                s.button = button
+                s.down = 0
+                shared(at).write(s)
+                if button != 0 && s.own != NO_RECT { let _ = Sys.track_mouse(Tracking { size: 24, flags: 0x12, hwnd, time: 0, pad: 0 }) }
+                tell(at, WM_BUTTON, 0, 0)
+            }
+        }
+        if msg is 0x00A1 | 0x00A2 | 0x00A3 && w is 8 | 9 | 20 {
+            let s = shared(at).read()
+            if s.own != NO_RECT {
+                let done = msg == 0x00A2 && s.down == w.to_u32()
+                s.down = if msg == 0x00A2 { 0 } else { w.to_u32() }
+                shared(at).write(s)
+                tell(at, WM_BUTTON, 0, 0)
+                if done { press_button(hwnd, if w == 8 { 0 } else if w == 9 { 1 } else { 2 }, l) }
+                return 0
+            }
+        }
+        match msg {
+            0x0083u32 => client_size(hwnd, w, l)
+            0x0003u32 => { take_along(at, hwnd, point(l)); 0 }
+            0x0084u32 | 0x02A2u32 => {
+                if msg == 0x0084 && Sys.style(hwnd, STYLE) & POPUP != 0 { return 1 }
+                // The caption buttons are Windows' own, also when the pointer is on them.
+                let result: i64 = 0
+                let s = shared(at).read()
+                if s.own == NO_RECT && Sys.dwm_proc(hwnd, msg, w, l, mut result) != 0 { result } else if msg == 0x0084 { hit_test(hwnd, w, l, s) } else { Sys.default_proc(hwnd, msg, w, l) }
+            }
+            0x033Fu32 => {
+                let result = Sys.default_proc(hwnd, msg, w, l)
+                let own = shared(at).read().own
+                if own != NO_RECT {
+                    // The places of the six buttons of the title bar on the screen.
+                    let places = std.ffi.MutPtr.from_raw<Rect>(l.to_u64() + 44)
+                    let (p, r) = (Point { x: 0, y: 0 }, NO_RECT)
+                    let _ = Sys.client_to_screen(hwnd, mut p)
+                    let _ = Sys.client_rect(hwnd, mut r)
+                    for (i, place) in [(0i32, 2u64), (1, 3), (2, 5)] {
+                        let left = p.x + r.right + own.left + i * (own.right - own.left)
+                        places.write_at(place, Rect { left, top: p.y + own.top, right: left + own.right - own.left, bottom: p.y + own.bottom })
+                    }
+                }
+                result
+            }
+            0x0024u32 => {
+                let s = shared(at).read()
+                let info = std.ffi.MutPtr.from_raw<Point>(l.to_u64())
+                if s.least.x > 0 { info.write_at(3, s.least) }
+                if s.most.x > 0 { info.write_at(4, s.most) }
+                0
+            }
+            0x0014u32 => 1
+            0x000Fu32 => {
+                let _ = Sys.validate(hwnd, 0)
+                tell(at, msg, 0, 0)
+                0
+            }
+            0x0020u32 if l & 0xFFFF == 1 => {
+                let _ = Sys.set_cursor(shared(at).read().cursor)
+                1
+            }
+            0x004Eu32 => provide { Ordinals } { std.num.max(run_for_dialog(l.to_u64()), place_tip(hwnd, l.to_u64())) }
+            0x002Bu32 | 0x002Cu32 if w == 0 => {
+                let s = shared(at).read()
+                if s.theme == 0 { return Sys.default_proc(hwnd, msg, w, l) }
+                if msg == 0x002B { draw_item(hwnd, l.to_u64(), s.theme, .None, s.menu_wide) } else { measure_item(hwnd, l.to_u64(), .None, s.menu_wide) }
+                1
+            }
+            0x0200u32 => {
+                let s = shared(at).read()
+                // The mouse may rest elsewhere while a finger touches.
+                if s.lifted == .Some(l) || s.touch.is_some() && !from_finger() { return 0 }
+                if s.inside != hwnd {
+                    let _ = Sys.track_mouse(Tracking { size: 24, flags: 2, hwnd, time: 0, pad: 0 })
+                    s.inside = hwnd
+                }
+                s.lifted = .None
+                shared(at).write(s)
+                tell(at, msg, if from_finger() { w | BY_FINGER } else { w }, l)
+                0
+            }
+            0x02A3u32 => {
+                let s = shared(at).read()
+                if s.inside == hwnd {
+                    s.inside = 0
+                    shared(at).write(s)
+                    if s.touch.is_none() { tell(at, msg, w, l) }
+                }
+                0
+            }
+            0x0201u32 | 0x0203u32 | 0x0204u32 | 0x0207u32 => {
+                let source = Sys.extra_info() & 0xFFFFFFFF
+                let _ = Sys.stop_timer(hwnd, HOLD_TIMER)
+                // A click ends what an input method puts together.
+                if shared(at).read().composing {
+                    let context = Sys.input_of(hwnd)
+                    let _ = Sys.ask_input(context, 0x15, 1, 0)
+                    let _ = Sys.leave_input(hwnd, context)
+                }
+                let _ = Sys.capture(hwnd)
+                let s = shared(at).read()
+                let (now, p) = (std.perf.now_ns(), point(l))
+                let again = msg == 0x0201 && now < s.twice && beside(p, s.twice_at)
+                s.twice = if msg == 0x0203 { now + Sys.double_click_time().to_u64() * 1000000 } else { 0 }
+                s.twice_at = p
+                shared(at).write(s)
+                tell(at, msg, source | (if msg == 0x0203 { 2u64 } else if again { 3 } else { 1 }) << 32, l)
+                0
+            }
+            0x0202u32 | 0x0205u32 | 0x0208u32 => {
+                let _ = Sys.release_capture()
+                let lifts = from_finger()
+                tell(at, msg, w, l)
+                let s = shared(at).read()
+                s.lifted = if lifts { .Some(l) } else { .None }
+                shared(at).write(s)
+                if lifts { tell(at, 0x02A3, 0, 0) }
+                0
+            }
+            0x020Au32 | 0x020Eu32 => {
+                let p = point(l)
+                let _ = Sys.screen_to_client(main, mut p)
+                tell(at, msg, w, pack(p.x, p.y).to_i64())
+                0
+            }
+            // The app shows what an input method puts together itself.
+            0x0281u32 => Sys.default_proc(hwnd, msg, w, (l | 0x80000000) ^ 0x80000000)
+            // Input methods ask for the place with `IMR_QUERYCHARPOSITION`, more often than they get told.
+            0x0288u32 if w == 6 => {
+                let (pen, corner, inside) = (shared(at).read().pen, Point { x: 0, y: 0 }, NO_RECT)
+                if pen == NO_RECT { return 0 }
+                let _ = Sys.client_to_screen(hwnd, mut corner)
+                let _ = Sys.client_rect(hwnd, mut inside)
+                let (x, y) = (corner.x, corner.y)
+                for (i, v) in [(0u64, x + pen.left), (1, y + pen.top), (2, pen.bottom - pen.top), (3, x), (4, y), (5, x + inside.right), (6, y + inside.bottom)] { std.ffi.MutPtr.from_raw<i32>(l.to_u64() + 8).write_at(i, v) }
+                1
+            }
+            0x010Du32 => { compose(at, true); 0 }
+            0x010Fu32 => {
+                if l & 0x800 != 0 {
+                    tell(at, WM_COMPOSED, 0, 0)
+                    for unit in input(hwnd, 0x800) { tell(at, 0x0102, unit.to_u64(), 0) }
+                    tell(at, WM_COMPOSED, 0, 0)
+                }
+                tell(at, 0x000F, 0, 0)
+                0
+            }
+            0x010Eu32 => { compose(at, false); 0 }
+            // A finger touches, lifts or is taken away. Windows tells later what that does.
+            0x0246u32 | 0x0247u32 | 0x024Cu32 => {
+                let kind = 0u32
+                let _ = Sys.pointer_type((w & 0xFFFF).to_u32(), mut kind)
+                if kind == 2 { touch(at, hwnd, msg == 0x0246 && w >> 16 & 0x2000 != 0, l) }
+                Sys.default_proc(hwnd, msg, w, l)
+            }
+            // Whether Windows does something of its own for a finger that stays.
+            0x02CCu32 => {
+                let p = point(l)
+                let _ = Sys.screen_to_client(main, mut p)
+                if shared(at).read().area_at(p).classic == 0 { 1 } else { Sys.default_proc(hwnd, msg, w, l) }
+            }
+            // A finger is about to do something.
+            0x011Au32 => {
+                let p = point(std.ffi.Ptr.from_raw<u32>(l.to_u64() + 16).read().to_i64())
+                let _ = Sys.screen_to_client(main, mut p)
+                let s = shared(at).read()
+                let a = s.area_at(p)
+                s.zooms = a.zooms != 0
+                shared(at).write(s)
+                // One finger slides and throws, two zoom. What slides only one way does so in the direction that prevails. What isn't a gesture comes from the mouse.
+                let pan = match a.slides.to_u32() { 0 => 0u32, 6 => 0x17, way => 0x19 | way }
+                let _ = Sys.choose_gestures(hwnd, 0, 2, [4, pan, 0x1F & ~pan, 3, 1, 0], 12)
+                Sys.default_proc(hwnd, msg, w, l)
+            }
+            0x0119u32 => {
+                let info: [u64; 7] = [56, 0, 0, 0, 0, 0, 0]
+                let _ = Sys.gesture(l, mut info)
+                if info[1] & 0xFFFFFFFF is 3 | 4 { let _ = Sys.stop_timer(hwnd, HOLD_TIMER) }
+                let s = shared(at).read()
+                if info[1] & 0xFFFFFFFF == 3 && s.zooms {
+                    let apart = std.num.max(info[5].to_f32(), 1.0)
+                    if info[0] >> 32 & 1 != 0 { s.rest = 0.0 }
+                    if s.apart != 0.0 { s.rest += 120.0 * std.f32.ln(apart / s.apart) / std.f32.ln(NOTCH) }
+                    s.apart = apart
+                    let by = std.f32.trunc(s.rest)
+                    s.rest -= by
+                    shared(at).write(s)
+                    let p = point((info[3] & 0xFFFFFFFF).to_i64())
+                    let _ = Sys.screen_to_client(main, mut p)
+                    tell(at, msg, info[0] >> 32, pack(p.x, p.y).to_i64())
+                    if by != 0.0 { tell(at, 0x020A, (by.to_i32() & 0xFFFF).to_u64() << 16 | PINCH | 8, pack(p.x, p.y).to_i64()) }
+                    let _ = Sys.end_gesture(l)
+                    return 0
+                }
+                if info[1] & 0xFFFFFFFF != 4 { return Sys.default_proc(hwnd, msg, w, l) }
+                let p = point((info[3] & 0xFFFFFFFF).to_i64())
+                let _ = Sys.screen_to_client(main, mut p)
+                if s.touch.is_some() { s.touch = .Some(p); shared(at).write(s) }
+                tell(at, msg, info[0] >> 32, pack(p.x, p.y).to_i64())
+                let _ = Sys.end_gesture(l)
+                0
+            }
+            // F10 is like Alt for Windows, and Alt with a letter is for a menu that isn't there.
+            0x0104u32 if w == 0x79 => {
+                tell(at, msg, w, l)
+                0
+            }
+            0x0112u32 if w & 0xFFF0 == 0xF100 && l != 32 => {
+                if l == 0 { tell(at, msg, 0, 0) }
+                0
+            }
+            0x0219u32 if w == 7 || w == 0x8000 || w == 0x8004 => {
+                tell(at, msg, w, 0)
+                1
+            }
+            0x0006u32 | 0x0005u32 | 0x0232u32 | 0x001Au32 | 0x001Eu32 | 0x0320u32 | 0x0104u32 => {
+                tell(at, msg, w, l)
+                Sys.default_proc(hwnd, msg, w, l)
+            }
+            // After a dialog Windows may colour the frame only once it has told that the window is active.
+            0x0086u32 => {
+                let answer = Sys.default_proc(hwnd, msg, w, l)
+                tell(at, msg, w, 0)
+                answer
+            }
+            0x02E0u32 => {
+                // In full screen the bounds already describe the right pixels, even across a DPI change.
+                if Sys.style(hwnd, STYLE) & POPUP == 0 || Sys.style(hwnd, EXSTYLE) & TOOL_WINDOW != 0 {
+                    let r = std.ffi.Ptr.from_raw<Rect>(l.to_u64()).read()
+                    let _ = Sys.place_window(hwnd, 0, r.left, r.top, r.right - r.left, r.bottom - r.top, 0x14)
+                }
+                tell(at, msg, w, l)
+                0
+            }
+            // The side buttons of the mouse and the keys for Back and Forward.
+            0x0319u32 if l >> 16 & 0xFFF is 1 | 2 => {
+                tell(at, msg, 0xA5 + (l >> 16 & 0xFFF).to_u64(), 0)
+                1
+            }
+            WM_ACCESS if w <= 0xFFFFFFFF => {
+                let action = Action.from_code(l)
+                if action == .Press { return 0 }
+                let slider = action is .Position(_)
+                if l == 0 { let _ = Sys.focus(hwnd) }
+                // A slider acts on press. Buttons act on release.
+                if l != 0 { tell(at, msg, w, if slider { l } else { -1 }) }
+                tell(at, msg, w, if slider { 1 } else { l })
+                0
+            }
+            WM_TEXT_RANGE if w >> 32 <= 2 && l >= 0 && l & 0xFFFFFFFF <= l >> 32 => {
+                if w >> 32 == 0 { let _ = Sys.focus(hwnd) }
+                tell(at, msg, w, l)
+                0
+            }
+            WM_WHO => if hwnd == main && !shared(at).read().closing { 1 } else { 0 }
+            WM_CARRY => {
+                if shared(at).read().carries != 0 { provide { Ordinals } { carry(at) } }
+                0
+            }
+            0x0111u32 if w >> 16 == 0x1800 => { tell(at, WM_PICKED, w & 0xFFFF, 0); 0 }
+            0x0016u32 => {
+                if w != 0 { tell(at, msg, 0, 0) }
+                0
+            }
+            0x004Au32 => {
+                let sent = std.ffi.Ptr.from_raw<[u64; 3]>(l.to_u64()).read()
+                let memory = Sys.alloc(2, sent[1])
+                let _ = Sys.transfer(Sys.global_lock(memory), sent[2], sent[1])
+                let _ = Sys.global_unlock(memory)
+                // While another process waits for an answer, the app can't call COM servers.
+                let _ = Sys.post(hwnd, 0x0233, memory, 0)
+                1
+            }
+            0u32 | 0x0010u32 | 0x0100u32 | 0x0102u32 | 0x0113u32 | 0x0233u32 | 0x0312u32 | WM_TRAY | WM_SIGNAL | WM_ANSWER | WM_FOLDER | WM_HELD | WM_LOOK => {
+                if msg == 0x0113 && w == HOLD_TIMER {
+                    let _ = Sys.stop_timer(hwnd, w)
+                    let p = shared(at).read().touch ?? { return 0 }
+                    for button in [0x0204u32, 0x0205] { tell(at, button, 1 << 32 | FINGER.to_u64(), pack(p.x, p.y).to_i64()) }
+                    return 0
+                }
+                if msg == 0x0113 {
+                    // A dialog of Windows can hang while a short timer of the window behind it goes on.
+                    let _ = Sys.stop_timer(hwnd, w)
+                    if w != IDLE_TIMER {
+                        let s = shared(at).read()
+                        s.timer = 0
+                        shared(at).write(s)
+                    }
+                }
+                tell(at, msg, w, l)
+                0
+            }
+            _ => Sys.default_proc(hwnd, msg, w, l)
+        }
+    } }
+}
+
+/// Keeps Windows' side and bottom borders and gives the caption to the client area.
+priv fn client_size(hwnd: u64, w: u64, l: i64) -> i64 needs { Sys, std.Unsafe } {
+    let p = std.ffi.MutPtr.from_raw<Rect>(l.to_u64())
+    let top = p.read().top
+    let _ = Sys.default_proc(hwnd, 0x0083, w, l)
+    let r = p.read()
+    r.top = top + if Sys.is_zoomed(hwnd) != 0 { border(hwnd) } else { 0 }
+    p.write(r)
+    0
+}
+
+priv fn border(hwnd: u64) -> i32 needs { Sys } {
+    let dpi = Sys.dpi(hwnd)
+    Sys.metric(33, dpi) + Sys.metric(92, dpi)
+}
+
+priv fn hit_test(hwnd: u64, w: u64, l: i64, s: Shared) -> i64 needs { Sys } {
+    let hit = Sys.default_proc(hwnd, 0x0084, w, l)
+    let (p, edge) = (point(l), border(hwnd))
+    let _ = Sys.screen_to_client(hwnd, mut p)
+    if hit == 1 && s.own != NO_RECT && p.y < s.own.bottom && (Sys.is_zoomed(hwnd) != 0 || p.y > edge / 2) {
+        let r = NO_RECT
+        let _ = Sys.client_rect(hwnd, mut r)
+        let x = p.x - r.right - s.own.left
+        if x >= 0 { return [8i64, 9, 20][std.num.min(x / (s.own.right - s.own.left), 2).to_u64()] }
+    }
+    if hit is 10 | 11 | 12 | 13 | 14 | 15 | 16 | 17 || hit == 1 && p.y < edge && Sys.is_zoomed(hwnd) == 0 {
+        // Corners are easier to catch than Windows makes them.
+        let r = NO_RECT
+        let _ = Sys.client_rect(hwnd, mut r)
+        let corner = edge * 3 / 4
+        let side: i64 = if p.x < corner { 1 } else if p.x >= r.right - corner { 2 } else { 0 }
+        return if p.y < edge { 12 + side } else if p.y >= r.bottom - corner { 15 + side } else { 9 + side }
+    }
+    if hit != 1 { return hit }
+    if Sys.is_zoomed(hwnd) != 0 && Sys.style(hwnd, STYLE) & 0x80000 != 0 {
+        // Windows doesn't find its buttons in a maximized window with content in the title bar.
+        let r = NO_RECT
+        let _ = Sys.client_rect(hwnd, mut r)
+        let dpi = Sys.dpi(hwnd).to_i32()
+        let x = (p.x - r.right) * 96 / dpi + 140
+        if x >= 0 && p.y * 96 / dpi < 30 { return if x < 47 { 8 } else if x < 93 { 9 } else { 20 } }
+    }
+    if p.y >= s.bar { return 1 }
+    for i in 0..s.hits.to_u64() {
+        let r = s.rects[i]
+        if p.x >= r.left && p.x < r.right && p.y >= r.top && p.y < r.bottom { return 1 }
+    }
+    2
+}
+
+priv fn point(l: i64) -> Point { Point { x: (l & 0xFFFF).to_i16().to_i32(), y: ((l >> 16) & 0xFFFF).to_i16().to_i32() } }
+priv fn pack(x: i32, y: i32) -> u64 { (y & 0xFFFF).to_u64() << 16 | (x & 0xFFFF).to_u64() }

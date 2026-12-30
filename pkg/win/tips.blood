@@ -1,0 +1,77 @@
+/// The tooltip of a window.
+namespace win
+
+/// `TTTOOLINFOW`: an area of a window that has a tooltip.
+@repr(C) @derive(Copy)
+pub struct Tool { size: u32, flags: u32, hwnd: u64, id: u64, at: Rect, module: u64, text: u64, data: u64 }
+
+/// Maximum width in points, initial delay in milliseconds (zero uses the system delay).
+@derive(Copy, Eq)
+pub struct TipStyle { width: u32 = 200, delay: u32 = 0 }
+
+pub struct Tips {
+    priv hwnd: u64 = 0
+    /// The tool's id, for [[place_tip]].
+    priv place: u64 = 0
+}
+
+/// In the id of a tool whose text starts at a point of the window, given by the lower 32 bits.
+const OVER: u64 = 0x100000000
+
+/// `NMHDR`: who tells a window something, about what, and what it is.
+@repr(C) @derive(Copy)
+struct Notification { from: u64, id: u64, code: u32, pad: u32 }
+
+/// Answers `WM_NOTIFY`: puts a tooltip that is about to show where its text belongs. Whether it did.
+fn place_tip(hwnd: u64, l: u64) -> i64 needs { Sys, std.Unsafe } {
+    let n = std.ffi.Ptr.from_raw<Notification>(l).read()
+    if n.code != 0xFFFFFDF7 || n.id & OVER == 0 { return 0 }
+    let p = point(n.id.to_i64())
+    let _ = Sys.client_to_screen(hwnd, mut p)
+    let r = NO_RECT
+    let _ = Sys.window_rect(n.from, mut r)
+    let edge = NO_RECT
+    let _ = Sys.adjust_tip(n.from, 0x41F, 1, mut edge)
+    let _ = Sys.place_window(n.from, 0, p.x + edge.left, p.y - (r.bottom - r.top) / 2, 0, 0, 0x15)
+    1
+}
+
+@c_fn("win_tip_proc")
+pub fn tip_proc(hwnd: u64, msg: u32, w: u64, l: i64, _id: u64, next: u64) -> i64 {
+    provide { std.Unsafe } { provide { Ordinals } {
+        // HTTRANSPARENT keeps mouse tracking with the owner even when this label covers the pointer.
+        if msg == 0x84 { return -1 }
+        Ordinals.subclass_proc(next, hwnd, msg, w, l)
+    } }
+}
+
+pub fn Tips.new() -> Tips { Tips {} }
+
+/// Shows `text` once the pointer has rested on `at`, in pixels: below the pointer, or `over` it with its first letter where `at` starts. `""` shows nothing.
+pub fn Tips.explain(mut t: Tips, hwnd: u64, at: Rect, text: str, over: bool, dark: bool, style: TipStyle = TipStyle {}) needs { Sys, Ordinals } {
+    if t.hwnd == 0 {
+        t.hwnd = themed({ => Sys.create_window(0x88, wide("tooltips_class32"), 0, 0x80000003, 0, 0, 0, 0, hwnd, 0, 0, 0) })
+        // Subclass through the copy of the common controls that supplied the class.
+        let module = Sys.class_value(t.hwnd, -16)
+        let attach = symbol(module, "SetWindowSubclass")
+        let next = symbol(module, "DefSubclassProc")
+        if attach != 0 && next != 0 { let _ = Ordinals.subclass(attach, t.hwnd, Sys.tip_proc().raw(), 1, next) }
+    }
+    let units = wide(text)
+    defer keep(units)
+    // Over the pointer, it leaves the mouse to the window.
+    let tool = Tool { size: 64, flags: if over { 0x110 } else { 0x10 }, hwnd, id: t.place, at, module: 0, text: Sys.address(units, 0, 0), data: 0 }
+    let _ = Sys.send_tool(t.hwnd, 0x433, 0, tool)
+    if text == "" { return }
+    t.place = if over { OVER | pack(at.left, (at.top + at.bottom) / 2) } else { 0 }
+    tool.id = t.place
+    let _ = Sys.set_theme(t.hwnd, wide(if dark { "DarkMode_Explorer" } else { "Explorer" }), 0)
+    let _ = Sys.send(t.hwnd, 0x403, 3, if style.delay == 0 { std.u64.MAX } else { style.delay.to_u64() })
+    let _ = Sys.send(t.hwnd, 0x418, 0, if over { std.u64.MAX } else { px(style.width.to_f32(), Sys.dpi(hwnd).to_f32() / 96.0).to_u64() })
+    let _ = Sys.send_tool(t.hwnd, 0x432, 0, tool)
+    // It waits for the pointer to move, which it may have done for the last time.
+    let p = Point { x: 0, y: 0 }
+    let _ = Sys.cursor(mut p)
+    let _ = Sys.screen_to_client(hwnd, mut p)
+    let _ = Sys.send(hwnd, 0x200, 0, pack(p.x, p.y))
+}

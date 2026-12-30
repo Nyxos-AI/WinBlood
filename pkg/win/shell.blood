@@ -1,0 +1,208 @@
+/// What the shell does for an app: starting programs and showing files.
+namespace win
+
+/// A COM apartment, which a thread needs for [[app_name]], [[file_icon]] and [[picture]]. Close it on the same thread after releasing its objects.
+/// A device picker can otherwise hold up process exit even after its window closed.
+pub struct Apartment { started: bool }
+
+pub fn Apartment.new() -> Apartment needs { Sys } { Apartment { started: Sys.start_com(0, 2) >= 0 } }
+pub fn Apartment.close(a: Apartment) needs { Sys } { if a.started { Sys.end_com() } }
+
+/// Give a clipboard reader time to finish. Close a successful open with Sys.close_clipboard.
+pub fn open_clipboard(hwnd: u64) -> bool needs { Sys } {
+    if Sys.open_clipboard(hwnd) != 0 { return true }
+    let start = std.perf.now_ns()
+    for _ in 0..6u64 {
+        Sys.sleep(5)
+        if Sys.open_clipboard(hwnd) != 0 { return true }
+        // A sleep can take a full Windows timer tick on the window thread.
+        if std.perf.now_ns() - start >= 30000000 { break }
+    }
+    false
+}
+
+/// Puts text on the clipboard.
+pub fn copy(hwnd: u64, text: str) needs { Sys } { let _ = try_copy(hwnd, text) }
+
+/// Whether Windows took the text, so a busy clipboard needn't cost the user a selection.
+pub fn try_copy(hwnd: u64, text: str) -> bool needs { Sys } {
+    clipboard(.Some(hwnd), 13, wide(text))
+}
+
+/// Copies files as a selection that can be pasted into a folder.
+pub fn copy_files(hwnd: u64, paths: [str], cut: bool = false) -> bool needs { Sys } {
+    if paths.len == 0 || !open_clipboard(hwnd) { return false }
+    defer { let _ = Sys.close_clipboard() }
+    if Sys.empty_clipboard() == 0 || !offer_files(paths) { return false }
+    !cut || clipboard(.None, Sys.clipboard_format(wide("Preferred DropEffect")), [2u16, 0])
+}
+
+/// Offers files alongside another format on the open clipboard.
+pub fn offer_files(paths: [str]) -> bool needs { Sys } {
+    paths.len > 0 && clipboard(.None, 15, file_drop(paths))
+}
+
+/// UTF-8 bytes and their terminator packed into words for [[copy_forms]].
+pub fn byte_form(text: str) -> Vec<u16> {
+    let bytes = std.bytes.of_str(text)
+    for _ in 0..2 - bytes.len() % 2 { bytes.push(0) }
+    [bytes[2 * i].to_u16() | bytes[2 * i + 1].to_u16() << 8 for i in 0..bytes.len() / 2]
+}
+
+test "a byte form ends in zero after an even or an odd number of UTF-8 bytes" {
+    assert byte_form("ü") == [0xBCC3u16, 0]
+    assert byte_form("ü!") == [0xBCC3u16, 0x21]
+}
+
+/// Copies text together with other forms of it, by the names of their formats.
+pub fn copy_forms(hwnd: u64, text: str, forms: [(str, Vec<u16>)]) -> bool needs { Sys } {
+    if !open_clipboard(hwnd) { return false }
+    defer { let _ = Sys.close_clipboard() }
+    if Sys.empty_clipboard() == 0 { return false }
+    for (name, form) in forms { let _ = clipboard(.None, Sys.clipboard_format(wide(name)), form) }
+    clipboard(.None, 13, wide(text))
+}
+
+priv fn clipboard(owner: Option<u64>, format: u32, units: [u16]) -> bool needs { Sys } {
+    let memory = memory_of(units)
+    if memory == 0 { return false }
+    defer { if memory != 0 { let _ = Sys.global_free(memory) } }
+    if owner is .Some(hwnd) && !open_clipboard(hwnd) { return false }
+    defer { if owner.is_some() { let _ = Sys.close_clipboard() } }
+    if owner.is_some() && Sys.empty_clipboard() == 0 || Sys.set_clipboard(format, memory) == 0 { return false }
+    memory = 0
+    true
+}
+
+/// A block that other programs can own, or 0.
+fn memory_of(units: [u16]) -> u64 needs { Sys } {
+    let memory = Sys.alloc(2, units.len * 2)
+    if memory == 0 { return 0 }
+    let _ = Sys.copy(Sys.global_lock(memory), units, units.len * 2)
+    let _ = Sys.global_unlock(memory)
+    memory
+}
+
+/// The text on the clipboard, or `""`. That of a `format` of our own is in UTF-16 too.
+pub fn paste(hwnd: u64, format: str = "") -> str needs { Sys } {
+    if !open_clipboard(hwnd) { return "" }
+    defer { let _ = Sys.close_clipboard() }
+    let memory = Sys.clipboard(if format == "" { 13 } else { Sys.clipboard_format(wide(format)) })
+    if memory == 0 { return "" }
+    let units: Vec<u16> = Vec.filled(Sys.global_size(memory) / 2 + 1, 0u16)
+    let (from, n) = (Sys.global_lock(memory), units.len().to_i32())
+    if from == 0 { return "" }
+    let _ = Sys.copy_text(mut units, from, n)
+    let _ = Sys.global_unlock(memory)
+    narrow(units)
+}
+
+/// Whether there is text on the clipboard.
+pub fn has_text() -> bool needs { Sys } { Sys.has_format(13) != 0 }
+
+/// Opens a file, folder or web address; `arguments` go to a program.
+pub fn launch(target: str, arguments: str = "") needs { Sys } { let _ = try_launch(target, arguments) }
+
+/// Whether the shell accepted the request. A program starts in `folder` if there is one.
+pub fn try_launch(target: str, arguments: str = "", folder: str = "", elevated: bool = false) -> bool needs { Sys } {
+    let (place, verb) = (wide(folder), wide("runas"))
+    defer { keep(place); keep(verb) }
+    Sys.execute(0, if elevated { Sys.address(verb, 0, 0) } else { 0 }, wide(target), wide(arguments), if folder == "" { 0 } else { Sys.address(place, 0, 0) }, 1) > 32
+}
+
+/// Opens what [[launch]] does, but without administrator rights, which this program has.
+pub fn launch_as_user(target: str) -> bool needs { Sys, Ordinals } {
+    let text = wide(target)
+    defer { keep(text) }
+    run_as_user(Sys.address(text, 0, 0), 0)
+}
+
+priv fn run_as_user(command: u64, folder: u64) -> bool needs { Sys, Ordinals } {
+    let run = function("wdc.dll", "WdcRunTaskAsInteractiveUser")
+    let _ = Sys.allow_focus(std.u32.MAX)
+    run != 0 && Ordinals.run_as_user(run, command, folder, 0) >= 0
+}
+
+/// Answers `WM_NOTIFY`: does what [[run_dialog]] leaves to its owner, which is to start something without the administrator rights that the owner has. `0` if it is about something else.
+fn run_for_dialog(l: u64) -> i64 needs { Sys, Ordinals, std.Unsafe } {
+    if std.ffi.Ptr.from_raw<Notification>(l).read().code != 0xFFFFFE01 { return 0 }
+    let given = std.ffi.Ptr.from_raw<[u64; 5]>(l).read()
+    // The dialog closes, or lets the user try again.
+    if run_as_user(given[3], given[4]) { 1 } else { 2 }
+}
+
+/// Starts the program at a full path. The shell would first look into the user's settings, which every program can change, so what gets our administrator rights starts this way.
+pub fn start(program: str, arguments: str = "", shown: bool = true) -> bool needs { Sys } {
+    let process = begin(program, arguments, shown)
+    process != 0 && Sys.close_handle(process) != 0
+}
+
+/// The process, or `0`.
+priv fn begin(program: str, arguments: str, shown: bool) -> u64 needs { Sys } {
+    let command = wide("\"$program\" $arguments")
+    let result: [u64; 3] = [0; 3]
+    // STARTF_USESHOWWINDOW and CREATE_NO_WINDOW.
+    let startup: [u64; 13] = [104, 0, 0, 0, 0, 0, 0, if shown { 0 } else { 1 << 32 }, 0, 0, 0, 0, 0]
+    if Sys.start(wide(program), mut command, 0, 0, 0, if shown { 0 } else { 0x8000000 }, 0, 0, startup, mut result) == 0 { return 0 }
+    let _ = Sys.close_handle(result[1])
+    result[0]
+}
+
+/// Runs the program at a full path without a window of its own and waits for its result, or `.None` if it can't start, for one because the user doesn't want to give it administrator rights.
+pub fn run(program: str, arguments: str = "", elevated: bool = false, hwnd: u64 = 0) -> Option<u32> needs { Sys } {
+    run_with_process(program, arguments, elevated, hwnd, { _process => })
+}
+
+/// Like [[run]], with a borrowed process handle after a successful launch
+/// (including any consent prompt) and before waiting for the exit code.
+pub fn run_with_process(program: str, arguments: str, elevated: bool, hwnd: u64, started: (u64) -> ()) -> Option<u32> needs { Sys } {
+    let process = if elevated {
+        let (verb, file, rest) = (wide("runas"), wide(program), wide(arguments))
+        defer { keep(verb); keep(file); keep(rest) }
+        // SEE_MASK_NOCLOSEPROCESS, SEE_MASK_NOASYNC, SEE_MASK_FLAG_NO_UI.
+        let info: [u64; 14] = [112 | 0x540 << 32, hwnd, Sys.address(verb, 0, 0), Sys.address(file, 0, 0), Sys.address(rest, 0, 0), 0, 0, 0, 0, 0, 0, 0, 0, 0]
+        if Sys.execute_item(mut info) == 0 { 0 } else { info[13] }
+    } else { begin(program, arguments, false) }
+    if process == 0 { return .None }
+    defer { let _ = Sys.close_handle(process) }
+    started(process)
+    let code = 0u32
+    if Sys.wait(process, std.u32.MAX) == 0 && Sys.exit_code(process, mut code) != 0 { .Some(code) } else { .None }
+}
+
+/// Shows the file at `path` selected in its folder.
+pub fn reveal(path: str, explorer: str = "") needs { Sys } { launch(if explorer == "" { "${windows()}\\explorer.exe" } else { explorer }, "/select,\"$path\"") }
+
+/// Opens the properties window of the file at `path`.
+pub fn properties(path: str) needs { Sys } { let _ = Sys.properties(0, 2, wide(path), 0) }
+
+/// A query parameter, with what isn't allowed in one escaped.
+pub fn query_value(text: str) -> str {
+    let out = ""
+    std.url.encode_component(mut out, text)
+    out
+}
+
+/// Opens a web search for `words`.
+pub fn search_online(words: str) needs { Sys } { launch(search_address(words)) }
+pub fn search_address(words: str) -> str { "https://www.bing.com/search?q=${query_value(words)}" }
+
+/// Windows' dialog that starts a program by name, with administrator rights only if the user wants that, returning once it closes. It has icon `id` of `r`.
+pub fn run_dialog(hwnd: u64, r: Resources, id: u64, title: str, text: str) needs { Sys, Ordinals } {
+    let dialog = Sys.proc(Sys.load_library(wide("shell32.dll"), 0, 0x800), 61)
+    // Shared, so Windows frees it.
+    if dialog != 0 { Ordinals.run_dialog(dialog, hwnd, Sys.load_image(r.module, id, 1, 32, 32, 0x8000), 0, wide(title), wide(text), 0x40) }
+}
+
+pub fn minimize(hwnd: u64) needs { Sys } { let _ = Sys.show(hwnd, 6) }
+/// Takes a window off the screen, with the menus over it, which Windows would leave there.
+pub fn hide(hwnd: u64) needs { Sys } {
+    let _ = Sys.show_popups(hwnd, 0)
+    let _ = Sys.show(hwnd, 0)
+}
+
+/// Brings a window to the front, also a minimized one.
+pub fn show_window(hwnd: u64) needs { Sys } {
+    if Sys.is_iconic(hwnd) != 0 { let _ = Sys.show(hwnd, 9) }
+    let _ = Sys.focus(hwnd)
+}

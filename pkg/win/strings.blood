@@ -1,0 +1,119 @@
+/// Localized app resources. Opening the PRI for every label takes longer than opening the window, so the labels that were used are kept in the app's own folder.
+namespace win
+
+pub struct Strings {
+    package: Package
+    priv source: str
+    priv folder: str
+    priv root: str
+    priv map: str
+    priv kept: Dictionary
+    /// The resource map, read on first use or for a batch of new labels.
+    priv all: Words
+    priv changed: bool = false
+}
+
+@derive(Json)
+struct Dictionary { source: str, language: u16, words: Words }
+
+/// The file with the app's words. Windows merges the language packs with the main package for each user.
+/// A split PRI has no schema and cannot be opened on its own.
+pub fn Package.labels(package: Package) -> str needs { Sys } {
+    let dir = "${package.path}\\microsoft.system.package.metadata"
+    let name = name_on_disk("$dir\\${user_sid()}-MergedResources-*.pri")
+    if name == "" { "${package.path}\\resources.pri" } else { "$dir\\$name" }
+}
+
+/// The user's security id as Windows writes it into names, or `""`.
+pub fn user_sid() -> str needs { Sys } {
+    let token: [u64; 12] = [0; 12]
+    let (size, ptr) = (0u32, 0u64)
+    // GetCurrentProcessToken, TokenUser.
+    if Sys.token_info(0xFFFFFFFFFFFFFFFC, 1, mut token, 96, mut size) == 0 || Sys.sid_text(token[0], mut ptr) == 0 { return "" }
+    defer { let _ = Sys.local_free(ptr) }
+    let sid: [u16; 192] = [0; 192]
+    let _ = Sys.copy_text(mut sid, ptr, 192)
+    narrow(sid)
+}
+
+/// An explicit package uses its local resource map. Otherwise use the installed family.
+/// What is kept is valid for one language, resource map and package, and for one state of its labels, which Windows writes again when a language pack comes.
+/// Without `batch` it leaves reading the map to [[Strings.prefetch]], for a start that needs no labels.
+pub fn Strings.open(family: str, folder: str, map: str = "Resources", batch: bool = true, source_package: Option<Package> = .None) -> Strings needs { Sys, Ordinals } {
+    let (package, source) = if source_package is .Some(p) { (p.clone(), p.labels()) }
+        else if Package.find(family) is .Some(p) { (p.clone(), p.name.clone()) }
+        else { (Package { name: "", path: "" }, "") }
+    let root = "ms-resource://${family[0..family.find("_") ?? family.len()]}"
+    let written = if package.name == "" { 0u64 } else if Entry.at(package.labels()) is .Some(file) { file.modified } else { 0u64 }
+    let kept = Dictionary { source: "$root/$map/${package.name}/$written", language: language(), words: Words.new() }
+    if from_json<Dictionary>(file_text("$folder\\strings.json", std.u32.MAX) ?? "") is .Some(d) {
+        if d.source == kept.source && d.language == kept.language { kept = d }
+    }
+    let s = Strings { package, source, folder: folder.clone(), root, map: map.clone(), kept, all: Words.new() }
+    if batch && s.kept.words.is_empty() { s.read_map() }
+    s
+}
+
+priv fn Strings.read_map(mut s: Strings) needs { Sys, Ordinals } {
+    if s.package.name != "" && Pri.open(s.package.labels()) is .Some(pri) {
+        defer pri.close()
+        s.all = pri.labels(s.map)
+    }
+}
+
+/// Read the map once instead of opening the PRI separately for each missing label in a batch.
+pub fn Strings.prefetch(mut s: Strings, keys: [str]) needs { Sys, Ordinals } {
+    if !s.all.is_empty() { return }
+    for key in keys {
+        if !s.kept.words.contains(key) { s.read_map(); return }
+    }
+}
+
+/// A leading slash addresses another resource map.
+pub fn Strings.lookup(mut s: Strings, key: str) -> Option<str> needs { Sys } {
+    if s.package.name == "" || key == "" { return .None }
+    let word = s.kept.words.get(key) ?? {
+        let value = s.all.get(key) ?? {
+            if key.starts_with("/") { resource(s.source, "${s.root}$key") }
+            else if s.all.is_empty() { resource(s.source, "${s.root}/${s.map}/$key") }
+            else { "" }
+        }
+        s.keep(key, move value)
+    }
+    if word == "" { .None } else { .Some(move word) }
+}
+
+pub fn Strings.language_id(s: Strings) -> u16 { s.kept.language }
+
+/// A text of a library of Windows.
+pub fn Strings.system(mut s: Strings, library: str, id: u32) -> str needs { Sys } {
+    let key = "$library/$id"
+    s.kept.words.get(key) ?? s.keep(key, system_text(library, id))
+}
+
+priv fn Strings.keep(mut s: Strings, key: str, move word: str) -> str {
+    s.kept.words.insert(key.clone(), word.clone())
+    s.changed = true
+    word
+}
+
+pub fn Strings.save(mut s: Strings) needs { Sys, Ordinals } {
+    if s.changed && write_text("${s.folder}\\strings.json", to_json(s.kept)) { s.changed = false }
+}
+
+test "individual labels accept both relative and absolute resource keys" {
+    provide { std.Unsafe } { provide { Sys, Ordinals, std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("labels")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let app = "Windows.UI.TaskManager"
+        let key = "ProcessesPage_TitleString/Text"
+        let title = shell_text(app, app, key)
+        assert title != ""
+        // A system PRI works even when no Store apps are installed.
+        let labels = Strings.open(app, dir.path(), "resources", false)
+        labels.package.name = app.clone()
+        labels.source = "${windows()}\\SystemResources\\$app\\$app.pri"
+        assert labels.lookup(key) == .Some(title.clone())
+        assert labels.lookup("/resources/$key") == .Some(title)
+    } }
+}

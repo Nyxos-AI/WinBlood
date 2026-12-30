@@ -1,0 +1,97 @@
+namespace win
+
+/// An icon for Windows to use until Sys.destroy_icon.
+pub fn Image.icon(i: Image) -> u64 needs { Sys } {
+    if i.w < 1 || i.h < 1 || i.w.to_u64() * i.h.to_u64() != i.pixels.len() { return 0 }
+    Sys.create_icon(0, i.w, i.h, 1, 32, Vec.filled(((i.w + 15) / 16 * i.h).to_u64(), 0u16), [straight(c) for c in i.pixels])
+}
+
+/// What [[faded]] by its own opacity gives `c`. Icons have such colours.
+priv fn straight(c: u32) -> u32 {
+    let alpha = c >> 24
+    if alpha == 0 { return 0 }
+    let out = alpha
+    for shift in [16u32, 8, 0] { out = out << 8 | ((c >> shift & 255) * 255 + alpha / 2) / alpha }
+    out
+}
+
+/// Sets this window’s title bar and taskbar icons.
+pub fn Window.set_icon(w: Window, picture: Image) needs { Sys } {
+    for kind in 0..2u64 { change_icon(w.hwnd, kind, picture.icon()) }
+}
+
+/// Adds a file to the recent list of the app with this id, or of the registered handler.
+pub fn recent(path: str, app: str = "") needs { Sys, Ordinals } {
+    if app == "" { Sys.recent(3, wide(path)); return }
+    let item = shell_item(path) ?? { return }
+    defer item.release()
+    let id = wide(app)
+    defer keep(id)
+    Sys.recent_of(4, [item.at, Sys.address(id, 0, 0)])
+}
+
+/// A taskbar action, optionally with its own icon file.
+pub struct Task { title: str, arguments: str, icon: str = "" }
+
+/// Offers them from now on, even while the program isn't running, below the recent files if there are to be any.
+/// The file `known` tells what Windows already has, because it takes 50 ms to tell Windows. So wait for [[Event.Idle]]: the taskbar asks a new window for its icon and soon gives up.
+pub fn set_tasks(tasks: [Task], known: str, recent: bool = false) needs { Sys, Ordinals } {
+    let program = program()
+    let all = "$program $recent"
+    for task in tasks { all = "$all\n${task.title}\t${task.arguments}\t${task.icon}" }
+    if (file_text(known, 65536) ?? "") == all { return }
+    let list = Object.new([0x49663DB577F10CF0, 0xD65ED34FC5B720B5], [0x467087B56332DEBF, 0x9EA408B4575EC090]) ?? { return }
+    defer list.release()
+    let links = Object.new([0x43B636A72D3468C1, 0x7A60D92FF0D324AC], [0x400AE38A5632B1A4, 0x95022363CDD48A92]) ?? { return }
+    defer links.release()
+    let (slots, removed) = (0u32, 0u64)
+    if Ordinals.begin_list(list.method(4), list.at, mut slots, [0x4BBA562292CA9DCD, 0xC9D81B549F5E05A8], mut removed) != 0 { return }
+    Object { at: removed }.release()
+    for task in tasks {
+        let icon = if task.icon == "" { program } else { task.icon }
+        let link = link_to(program, icon, [0x10684FF9F29F85E0, 0xD9B3272B000891AB, 2], task.title) ?? { continue }
+        // SetArguments, AddObject.
+        if link.tell(11, task.arguments) == 0 { let _ = links.call(5, link.at) }
+        link.release()
+    }
+    // AppendKnownCategory, AddUserTasks, CommitList.
+    if recent { let _ = list.call(6, 2) }
+    if list.call(7, links.at) == 0 && list.call(8) == 0 { let _ = write_text(known, all) }
+}
+
+@repr(C) @derive(Copy)
+pub struct ThumbButton {
+    mask: u32 = 14
+    id: u32
+    bitmap: u32 = 0
+    icon: u64
+    tip: [u16; 260] = [0; 260]
+    flags: u32
+}
+
+/// Clicking the button sends Event.Picked(id).
+pub fn ThumbButton.new(id: u32, icon: u64, tip: str, enabled: bool = true, visible: bool = true) -> ThumbButton {
+    let button = ThumbButton { id, icon, flags: if !visible { 8 } else if enabled { 0 } else { 1 } }
+    let units = wide(tip)
+    for i in 0..std.num.min(units.len(), 259) { button.tip[i] = units[i] }
+    button
+}
+
+@derive(Copy)
+pub struct Taskbar { at: Object, hwnd: u64, added: bool = false }
+
+pub fn Taskbar.new(hwnd: u64) -> Option<Taskbar> needs { Sys, Ordinals } {
+    let at = Object.new([0x11D0FD6D56FDF344, 0x90A0C99760008A95], [0x4B869E28EA1AFB91, 0xAFEF5E8A9F9EE990]) ?? { return .None }
+    if at.call(3) < 0 { at.release(); return .None }
+    .Some(Taskbar { at, hwnd })
+}
+
+/// The first call sets the number and order of buttons. They can change or hide afterwards.
+pub fn Taskbar.buttons(mut t: Taskbar, buttons: [ThumbButton]) -> bool needs { Sys, Ordinals } {
+    let n = buttons.len.to_u32()
+    if t.added && Ordinals.buttons(t.at.method(16), t.at.at, t.hwnd, n, buttons) >= 0 { return true }
+    t.added = Ordinals.buttons(t.at.method(15), t.at.at, t.hwnd, n, buttons) >= 0
+    t.added
+}
+
+pub fn Taskbar.close(t: Taskbar) needs { Sys, Ordinals } { t.at.release() }

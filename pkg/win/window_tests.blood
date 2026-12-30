@@ -1,0 +1,138 @@
+namespace win
+
+test "a launch can retry a failed start and then find the first window" {
+    provide { std.Unsafe } { provide { Sys, Ordinals } {
+        let class = "BloodFirstTest${Sys.pid()}"
+        let attempt = Launch.of(class)
+        assert siblings(class).is_empty()
+        attempt.done()
+        let first = Launch.of(class)
+        let w = Window.open(Start { class: class.clone(), title: "", dark: false })
+        defer { let _ = Sys.destroy_window(w.hwnd) }
+        first.done()
+        let next = Launch.of(class)
+        let float = w.float()
+        assert siblings(class) == [w.hwnd]
+        float.close()
+        w.retire()
+        assert siblings(class).is_empty()
+        next.done()
+    } }
+}
+
+test "the client area of a window reaches to its top from the start" {
+    provide { std.Unsafe } { provide { Sys, Ordinals } {
+        let w = Window.open(Start { class: "BloodTest", title: "", place: Rect { left: 100, top: 100, right: 700, bottom: 500 }, dark: false })
+        let (r, p) = (NO_RECT, Point { x: 0, y: 0 })
+        let _ = Sys.window_rect(w.hwnd, mut r)
+        let _ = Sys.client_to_screen(w.hwnd, mut p)
+        assert r.bottom > r.top && p.y == r.top
+        let _ = Sys.destroy_window(w.hwnd)
+    } }
+}
+
+test "display source modes carry signed coordinates and can be missing or share a table with targets" {
+    let modes = [0u64; 16]
+    modes[0] = 2
+    modes[8] = 1
+    modes[10] = 1080u64 << 32 | 1920
+    modes[11] = 0xFFFFF880_00000004
+    modes[12] = 0xFFFFFFA0
+    assert source_area(modes, 1) == Rect { left: -1920, top: -96, right: 0, bottom: 984 }
+    assert source_area(modes, 0) == NO_RECT
+    assert source_area(modes, 2) == NO_RECT
+    assert source_area(modes, 0xFFFF_FFFF) == NO_RECT
+}
+
+test "saved bounds respect both size limits for the first frame" {
+    provide { std.Unsafe } { provide { Sys, Ordinals } {
+        let w = Window.open(Start { class: "BloodBoundsTest", title: "", place: Rect { left: 100, top: 100, right: 280, bottom: 200 }, dark: false })
+        let before = w.place()
+        w.keep_above(500.0, 320.0)
+        let r = w.place()
+        assert r.left == before.left && r.top == before.top
+        assert w.size() == (px(500.0, w.scale()), px(320.0, w.scale()))
+        w.keep_above(300.0, 400.0)
+        assert w.size() == (px(500.0, w.scale()), px(400.0, w.scale()))
+        w.keep_above(150.0, 150.0, [300.0, 250.0])
+        assert w.size() == (px(300.0, w.scale()), px(250.0, w.scale()))
+        w.keep_above(150.0, 150.0)
+        let _ = Sys.place_window(w.hwnd, 0, 0, 0, r.right - r.left, r.bottom - r.top, 0x16)
+        assert w.size() == (px(500.0, w.scale()), px(320.0, w.scale()))
+        let _ = Sys.destroy_window(w.hwnd)
+    } }
+}
+
+test "a large default window fits above the taskbar, including its bottom controls" {
+    provide { std.Unsafe } { provide { Sys, Ordinals } {
+        let w = Window.open(Start { class: "BloodLargeTest", title: "", w: 8192.0, h: 8192.0, dark: false })
+        defer w.close()
+        let (r, free, edge) = (w.place(), w.screen().free, border(w.hwnd))
+        assert r.top >= free.top && r.bottom - edge <= free.bottom
+        assert r.left + edge >= free.left && r.right - edge <= free.right
+    } }
+}
+
+test "a disconnected screen loses its position but keeps the saved window size" {
+    provide { std.Unsafe } { provide { Sys, Ordinals } {
+        let place = Rect { left: -100000, top: -100000, right: -99400, bottom: -99600 }
+        let w = Window.open(Start { class: "BloodScreenTest", title: "", place, dark: false })
+        defer w.close()
+        let r = w.place()
+        assert Sys.screen_at(r, 0) != 0
+        assert r.right - r.left == 600 && r.bottom - r.top == 400
+    } }
+}
+
+test "what floats over a window moves with it" {
+    provide { std.Unsafe } { provide { Sys, Ordinals } {
+        let w = Window.open(Start { class: "BloodFloatTest", title: "", place: Rect { left: 100, top: 100, right: 700, bottom: 500 }, dark: false })
+        defer { let _ = Sys.destroy_window(w.hwnd) }
+        let float = w.float()
+        let p = w.corner()
+        let _ = Sys.send(w.hwnd, 0x0003, 0, pack(p.x, p.y))
+        let _ = Sys.place_window(float.hwnd, 0, 150, 160, 20, 20, 0x14)
+        let _ = Sys.place_window(w.hwnd, 0, 130, 90, 0, 0, 0x15)
+        let r = NO_RECT
+        let _ = Sys.window_rect(float.hwnd, mut r)
+        assert r == Rect { left: 180, top: 150, right: 200, bottom: 170 }
+    } }
+}
+
+test "a window stays minimized through activation and wake until its restored size arrives" {
+    provide { std.Unsafe } { provide { Sys, Ordinals } {
+        let w = Window.open(Start { class: "BloodRestoreTest", title: "", dark: false, panel: true })
+        tell(w.at, 0x0005, 1, 0)
+        assert w.next() is .Changed && w.minimized()
+        tell(w.at, 0x0006, 1, 0)
+        tell(w.at, 0, 0, 0)
+        assert w.next() is .Wake && w.minimized()
+        tell(w.at, 0x0005, 0, 0)
+        assert w.next() is .Changed && !w.minimized()
+        let _ = Sys.destroy_window(w.hwnd)
+    } }
+}
+
+test "a window is woken once, and again when it asks for it" {
+    provide { std.Unsafe } { provide { Sys, Ordinals } {
+        let w = Window.open(Start { class: "BloodTimerTest", title: "", dark: false, panel: true })
+        defer { let _ = Sys.destroy_window(w.hwnd) }
+        for _ in 0..2 {
+            w.wake_in(1)
+            while !(w.next() is .Wake) {}
+            assert Sys.stop_timer(w.hwnd, 1) == 0
+        }
+    } }
+}
+
+test "a posted settings change reaches the other window" {
+    provide { std.Unsafe } { provide { Sys, Ordinals } {
+        let w = Window.open(Start { class: "BloodSettingsTest", title: "", dark: false, panel: true })
+        defer { let _ = Sys.destroy_window(w.hwnd) }
+        look_again(w.hwnd)
+        let msg: [u64; 6] = [0; 6]
+        assert Sys.peek_message(mut msg, w.hwnd, WM_LOOK, WM_LOOK, 1) != 0
+        let _ = Sys.dispatch(msg)
+        assert w.has_next() && w.next() is .Look
+    } }
+}

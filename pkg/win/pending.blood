@@ -1,0 +1,84 @@
+namespace win
+
+/// A new file beside its destination. Write bytes or pass the IStream to a codec,
+/// then call [[Pending.finish]] even when writing failed.
+pub struct Pending { priv name: str, priv temp: Vec<u16>, stream: Object }
+
+pub fn Pending.open(name: str) -> Option<Pending> needs { Sys } {
+    let pid = Sys.pid()
+    for i in 0..8 {
+        let temp = wide("$name.$pid.$i.tmp")
+        let at = 0u64
+        // Without STGM_CREATE, fCreate fails if a file already has this name.
+        if Sys.stream(temp, 0x11, 0, 1, 0, mut at) == 0 { return .Some(Pending { name: name.clone(), temp, stream: Object { at } }) }
+    }
+    .None
+}
+
+pub fn Pending.write(file: Pending, bytes: [u8]) -> bool needs { Sys, Ordinals } { file.stream.fill(bytes) }
+
+/// Writes all of the bytes into this `IStream`.
+fn Object.fill(stream: Object, bytes: [u8]) -> bool needs { Sys, Ordinals } {
+    if bytes.len > std.u32.MAX.to_u64() { return false }
+    let done = 0u32
+    bytes.len == 0 || (Ordinals.write(stream.method(4), stream.at, bytes, bytes.len.to_u32(), mut done) == 0 && done.to_u64() == bytes.len)
+}
+
+pub fn Pending.finish(move file: Pending, ok: bool, replace: bool = false) -> bool needs { Sys, Ordinals } {
+    let done = ok && file.stream.call(8) == 0
+    file.stream.release()
+    if done && Sys.move_file(file.temp, wide(file.name), if replace { 9 } else { 8 }) != 0 { return true }
+    let _ = Sys.delete_file(file.temp)
+    false
+}
+
+/// Keep the extension so a Shell property handler can edit the copy.
+pub fn staged_copy(source: str, target: str) -> Option<str> needs { Sys } {
+    let temp = "${folder_of(target)}~Copy.${Sys.pid()}.${std.perf.now_ns()}${extension(target)}"
+    if Sys.copy_file(wide(source), wide(temp), 1) == 0 { return .None }
+    .Some(temp)
+}
+
+/// Copy beside the destination, then publish the whole file in one rename.
+pub fn copy_file(source: str, target: str, replace: bool = false) -> bool needs { Sys } {
+    if source.lower() == target.lower() { return replace && Entry.at(source).is_some() }
+    let before = FileStamp.at(target)
+    if !replace && before.is_some() { return false }
+    let temp = wide(staged_copy(source, target) ?? { return false })
+    if Sys.move_file(temp, wide(target), if can_replace(target, before) { 9 } else { 8 }) != 0 { return true }
+    // CopyFile also copied the read-only attribute.
+    let flags = Sys.attributes(temp)
+    if flags != std.u32.MAX && flags & 1 != 0 { let _ = Sys.set_attributes(temp, flags & 0xFFFFFFFE) }
+    let _ = Sys.delete_file(temp)
+    false
+}
+
+/// Open the file itself for sequential reads. Other readers may open it, writers cannot replace it.
+pub fn open_read(path: str) -> u64 needs { Sys } {
+    Sys.open_file(wide(path), 0x80000000, 1, 0, 3, 0x08200000, 0)
+}
+
+/// Both files must still have the expected size and agree down to the last byte.
+pub fn same_content(left: str, right: str, bytes: u64) -> bool needs { Sys } {
+    let a = open_read(left)
+    if a == std.u64.MAX { return false }
+    defer { let _ = Sys.close_handle(a) }
+    let b = open_read(right)
+    if b == std.u64.MAX { return false }
+    defer { let _ = Sys.close_handle(b) }
+    let size = 0u64
+    for file in [a, b] { if Sys.file_size(file, mut size) == 0 || bytes != size { return false } }
+    let chunk = std.num.min(bytes, 262144)
+    let first = Vec.filled(chunk, 0u8)
+    let second = Vec.filled(chunk, 0u8)
+    let left_to_read = bytes
+    while left_to_read != 0 {
+        let n = std.num.min(chunk, left_to_read)
+        let used = 0u32
+        if Sys.read_file(a, mut first, n.to_u32(), mut used, 0) == 0 || used.to_u64() != n { return false }
+        if Sys.read_file(b, mut second, n.to_u32(), mut used, 0) == 0 || used.to_u64() != n { return false }
+        if first[0..n] != second[0..n] { return false }
+        left_to_read -= n
+    }
+    true
+}

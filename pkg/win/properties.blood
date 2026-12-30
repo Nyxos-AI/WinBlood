@@ -1,0 +1,109 @@
+namespace win
+
+const STORE: [u64; 2] = [0x44468CF2886D8EEB, 0x99CFBD1DBACD028D]
+const APP_ID: [u64; 3] = [0x4B399F799F4C2855, 0xF3D5E12DD4E1D0A8, 5]
+
+/// The window's explicit AppUserModelID, which can differ from its host's.
+pub fn window_app(hwnd: u64) -> str needs { Sys, Ordinals } {
+    let at = 0u64
+    if Sys.window_store(hwnd, STORE, mut at) < 0 { return "" }
+    let store = Object { at }
+    defer store.release()
+    store.property_text(APP_ID)
+}
+
+/// The AppUserModelID of a packaged process, or an empty string.
+pub fn process_app(pid: u32) -> str needs { Sys } {
+    let process = Sys.open_process(0x1000, 0, pid)
+    if process == 0 { return "" }
+    defer { let _ = Sys.close_handle(process) }
+    let n: u32 = 256
+    let name = [0u16; 256]
+    if Sys.process_app(process, mut n, mut name) == 0 { narrow(name) } else { "" }
+}
+
+/// The file's own property handler, independent of the search index. Release the
+/// IPropertyStore after use. A writer must call Commit (slot 7) before releasing.
+pub fn property_store(path: str, write: bool = false) -> Option<Object> needs { Sys } {
+    let at = 0u64
+    let name = wide(path)
+    // GPS_FASTPROPERTIESONLY keeps the property handler from reading an online-only file.
+    let flags = if write { 2u32 } else if in_cloud(Sys.attributes(name)) { 8 } else { 1 }
+    if Sys.property_store(name, 0, flags, STORE, mut at) < 0 { return .None }
+    .Some(Object { at })
+}
+
+/// Every property the store has.
+pub fn Object.property_keys(o: Object) -> Vec<[u64; 3]> needs { Sys, Ordinals } {
+    let n = 0u64
+    let _ = Ordinals.get(o.method(3), o.at, mut n)
+    let out: Vec<[u64; 3]> = []
+    for i in 0..n.to_u32() {
+        let key: [u64; 3] = [0; 3]
+        if Ordinals.key(o.method(4), o.at, i, mut key) >= 0 { out.push(key) }
+    }
+    out
+}
+
+/// What programs and people call a property. Some have no name for people.
+pub fn property_names(key: [u64; 3]) -> (str, str) needs { Sys, Ordinals } {
+    let at = 0u64
+    if Sys.describe_property(key, [0x45493E966F79D558, 0x148828D2757DD1A1], mut at) < 0 { return ("", "") }
+    let o = Object { at }
+    defer o.release()
+    let names = ["", ""]
+    for (i, slot) in [(0u64, 4u64), (1, 6)] {
+        let text = 0u64
+        if Ordinals.get(o.method(slot), o.at, mut text) >= 0 { names[i] = taken(text) }
+    }
+    (names[0].clone(), names[1].clone())
+}
+
+/// An unsigned property or FILETIME. Zero if missing.
+pub fn Object.property_number(o: Object, key: [u64; 3]) -> u64 needs { Sys, Ordinals } {
+    let v: [u64; 3] = [0; 3]
+    if Ordinals.value(o.method(5), o.at, key, mut v) < 0 { return 0 }
+    defer { let _ = Sys.clear_variant(mut v) }
+    variant_number(v)
+}
+
+fn variant_number(v: [u64]) -> u64 needs { Sys } {
+    match v[0] {
+        7 => {
+            let ticks = 0u64
+            if Sys.variant_time(v, 0, mut ticks) == 0 { ticks } else { 0 }
+        }
+        17 => v[1] & 0xFF
+        18 => v[1] & 0xFFFF
+        19 => v[1] & 0xFFFFFFFF
+        21 | 64 => v[1]
+        _ => 0
+    }
+}
+
+pub fn Object.property_text(o: Object, key: [u64; 3]) -> str needs { Sys, Ordinals } {
+    let v: [u64; 3] = [0; 3]
+    if Ordinals.value(o.method(5), o.at, key, mut v) < 0 { return "" }
+    defer { let _ = Sys.clear_variant(mut v) }
+    variant_text(v)
+}
+
+/// A property as Windows writes it for people. Empty if missing.
+pub fn Object.property_display(o: Object, key: [u64; 3]) -> str needs { Sys, Ordinals } {
+    let v: [u64; 3] = [0; 3]
+    if Ordinals.value(o.method(5), o.at, key, mut v) < 0 || v[0] == 0 { return "" }
+    defer { let _ = Sys.clear_variant(mut v) }
+    display_property([key[0].to_u32(), (key[0] >> 32).to_u32(), key[1].to_u32(), (key[1] >> 32).to_u32(), key[2].to_u32()], v)
+}
+
+/// The property system's localized spelling, including units and dates.
+pub fn display_property(key: [u32; 5], value: [u64; 3], flags: u32 = 0) -> str needs { Sys } {
+    let text: u64 = 0
+    if Sys.format_property(key, value, flags, mut text) == 0 { taken(text) } else { "" }
+}
+
+pub fn variant_text(v: [u64]) -> str needs { Sys } {
+    let at = 0u64
+    if v[0] == 0 || Sys.variant_text(v, mut at) < 0 || at == 0 { return "" }
+    taken(at)
+}

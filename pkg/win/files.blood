@@ -1,0 +1,487 @@
+/// What Windows shows for a program file.
+namespace win
+
+/// The file's description in the user's language, or `""`.
+pub fn description(path: str) -> str needs { Sys } { version_text(path, "FileDescription") }
+
+/// The entry `key` of the file's version information.
+pub fn version_text(path: str, key: str) -> str needs { Sys } {
+    let name = wide(path)
+    let ignored: u32 = 0
+    let bytes = Sys.version_size(1, name, mut ignored)
+    if bytes == 0 { return "" }
+    let block: Vec<u16> = Vec.filled(bytes.to_u64() / 2 + 1, 0u16)
+    if Sys.version_info(1, name, 0, bytes, mut block) == 0 { return "" }
+    let (languages, size) = version_value(block, "\\VarFileInfo\\Translation")
+    // Some programs declare a neutral language but store the strings in the US English table.
+    for i in 0..size / 4 + 1 {
+        let at = languages + 2 * i
+        let language = if i < size / 4 { "${hex4(block[at])}${hex4(block[at + 1])}" } else { "040904b0" }
+        let (start, n) = version_value(block, "\\StringFileInfo\\$language\\$key")
+        if n > 0 { return narrow(block[start..start + n]) }
+    }
+    ""
+}
+
+/// Where the value for `key` starts in `block`, and its size.
+priv fn version_value(block: [u16], key: str) -> (u64, u64) needs { Sys } {
+    let at: u64 = 0
+    let n: u32 = 0
+    if Sys.version_value(block, wide(key), mut at, mut n) == 0 { return (0, 0) }
+    ((at - Sys.address(block, 0, 0)) / 2, n.to_u64())
+}
+
+pub fn hex4(v: u16) -> str {
+    let digits = "0123456789abcdef"
+    let out = ""
+    for i in 0..4u64 {
+        let d = (v.to_u64() >> ((3 - i) * 4)) & 15
+        out.push(digits[d..d + 1])
+    }
+    out
+}
+
+/// The name of the file at `path` in its own upper and lower case, or `""` without such a file.
+pub fn name_on_disk(path: str) -> str needs { Sys } {
+    let file = Entry.at(path) ?? { return "" }
+    file.name
+}
+
+/// The target recorded in a shortcut. Does not search for moved files
+/// or expand environment variables.
+pub fn shortcut_target(path: str) -> str needs { Sys, Ordinals } { shortcut(path, .Target).0 }
+
+/// The target to use for a type icon if the shortcut's target or custom
+/// icon is online-only. Never ask the shell to resolve the link.
+pub fn cloud_target(path: str, attributes: u32) -> Option<str> needs { Sys, Ordinals } {
+    if attributes & 16 != 0 || in_cloud(attributes) || extension(path).lower() != ".lnk" { return .None }
+    let (stored, icon) = shortcut(path, .Icon)
+    let target = expanded(stored)
+    if !target.is_empty() && in_cloud(Sys.attributes(wide(target))) { return .Some(target) }
+    if !icon.is_empty() && in_cloud(Sys.attributes(wide(expanded(icon)))) { return .Some(if target.is_empty() { path.clone() } else { target }) }
+    .None
+}
+
+/// The program and arguments Windows would run.
+pub fn shortcut_command(path: str) -> (str, str) needs { Sys, Ordinals } { shortcut(path, .Command) }
+
+priv enum LinkDetail { Target, Command, Icon }
+
+priv fn shortcut(path: str, detail: LinkDetail) -> (str, str) needs { Sys, Ordinals } {
+    // IShellLinkW, IPersistFile::Load, GetPath with optional SLGP_RAWPATH.
+    let link = Object.new([0x21401, 0x46000000000000C0], [0x214F9, 0x46000000000000C0]) ?? { return ("", "") }
+    defer link.release()
+    let file = link.cast([0x10B, 0x46000000000000C0]) ?? { return ("", "") }
+    defer file.release()
+    if Ordinals.load_file(file.method(5), file.at, wide(path), 0) != 0 { return ("", "") }
+    let out: [u16; 4096] = [0; 4096]
+    let hr = Ordinals.link_path(link.method(3), link.at, mut out, 4096, 0, if detail is .Command { 0 } else { 4 })
+    let target = if hr == 0 && out[4094] == 0 { narrow(out) } else { "" }
+    if detail is .Icon {
+        let index = 0i32
+        out[0] = 0
+        let icon = if Ordinals.link_icon(link.method(16), link.at, mut out, 4096, mut index) == 0 { narrow(out) } else { "" }
+        return (target, icon)
+    }
+    if detail is .Target || hr != 0 || out[4094] != 0 { return (target, "") }
+    // GetArguments can truncate silently. A Windows command line fits in 32K characters.
+    let args = Vec.filled(32768, 0u16)
+    (target, if Ordinals.link_arguments(link.method(10), link.at, mut args, 32768) == 0 { narrow(args) } else { "" })
+}
+
+/// Makes a shortcut to a program. With an `id`, Windows takes the program's notifications and windows for its own.
+pub fn save_shortcut(path: str, program: str, icon: str, id: str = "") -> bool needs { Sys, Ordinals } {
+    let link = link_to(program, icon, APP_ID, id) ?? { return false }
+    defer link.release()
+    let file = link.cast([0x10B, 0x46000000000000C0]) ?? { return false }
+    defer file.release()
+    // Save.
+    Ordinals.load_file(file.method(6), file.at, wide(path), 1) == 0
+}
+
+/// An `IShellLink` to a program, with a property unless it is `""`.
+fn link_to(program: str, icon: str, key: [u64; 3], text: str) -> Option<Object> needs { Sys, Ordinals } {
+    let link = Object.new([0x21401, 0x46000000000000C0], [0x214F9, 0x46000000000000C0])?
+    // SetPath, SetIconLocation.
+    if link.tell(20, program) == 0 && Ordinals.load_file(link.method(17), link.at, wide(icon), 0) == 0 && (text == "" || link.set_property(key, text)) { return .Some(link) }
+    link.release()
+    .None
+}
+
+priv fn Object.set_property(o: Object, key: [u64; 3], text: str) -> bool needs { Sys, Ordinals } {
+    let store = o.cast(STORE) ?? { return false }
+    defer store.release()
+    let units = wide(text)
+    defer keep(units)
+    let value: [u64; 3] = [31, Sys.address(units, 0, 0), 0]
+    // SetValue, Commit.
+    Ordinals.value(store.method(6), store.at, key, mut value) == 0 && store.call(7) == 0
+}
+
+/// The NT device behind each drive letter.
+pub struct Drives { letters: Vec<str>, priv devices: Vec<str> }
+
+pub fn Drives.load() -> Drives needs { Sys } {
+    let d = Drives { letters: [], devices: [] }
+    let present = Sys.drives()
+    for i in 0..26u64 {
+        if (present >> i.to_u32()) & 1 == 0 { continue }
+        let abc = "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+        let letter = "${abc[i..i + 1]}:"
+        let out: Vec<u16> = Vec.filled(512, 0u16)
+        if Sys.dos_device(wide(letter), mut out, 512) == 0 { continue }
+        d.letters.push(letter)
+        d.devices.push(narrow(out))
+    }
+    d
+}
+
+/// `\Device\HarddiskVolume3\x` as `C:\x`, in any case.
+pub fn Drives.path(d: Drives, nt: str) -> str {
+    for i in 0..d.devices.len() {
+        let device = d.devices[i].clone()
+        let n = device.len()
+        if nt.len() > n && nt[0..n].lower() == device.lower() && nt.byte(n) == '\\' { return "${d.letters[i]}${nt[n..nt.len()]}" }
+    }
+    nt.clone()
+}
+
+/// Pixels as `0xAARRGGBB`, top row first, with colours multiplied by their opacity.
+pub struct Image { w: i32, h: i32, pixels: Vec<u32> }
+
+/// Softens each corner to a radius in pixels, up to half the short side.
+pub fn Image.round_corners(mut image: Image, radius: f32) {
+    if !(radius > 0.0) || image.w <= 0 || image.h <= 0 { return }
+    let (w, h) = (image.w.to_u64(), image.h.to_u64())
+    if image.pixels.len() != w * h { return }
+    let r = std.num.min(radius, std.num.min(w, h).to_f32() * 0.5)
+    let edge = (r + 0.5).to_u64()
+    for y in 0..edge {
+        let top = y * w
+        let bottom = (h - 1 - y) * w
+        let dy = r - y.to_f32() - 0.5
+        for x in 0..edge {
+            let dx = r - x.to_f32() - 0.5
+            let coverage = std.num.max(0.0, r + 0.5 - std.f32.sqrt(dx * dx + dy * dy))
+            if coverage >= 1.0 { break }
+            for i in [top + x, top + w - 1 - x, bottom + x, bottom + w - 1 - x] {
+                let c = image.pixels[i]
+                let pixel = 0u32
+                for shift in [24u32, 16, 8, 0] {
+                    pixel = pixel << 8 | ((c >> shift & 255).to_f32() * coverage + 0.5).to_u32()
+                }
+                image.pixels[i] = pixel
+            }
+        }
+    }
+}
+
+/// The icon of this kind of file, without opening the file or its target.
+pub fn type_icon(path: str, small: bool = false) -> Option<Image> needs { Sys } {
+    let info = FileInfo {}
+    // SHGFI_ICON | SHGFI_USEFILEATTRIBUTES, optionally SHGFI_SMALLICON.
+    let _ = Sys.file_info(wide(file_name(path)), 0x80, mut info, 696, if small { 0x111 } else { 0x110 })
+    if info.icon == 0 { return .None }
+    defer { let _ = Sys.destroy_icon(info.icon) }
+    icon_pixels(info.icon)
+}
+
+/// The small icon Windows shows for the file at `path`.
+pub fn file_icon(path: str) -> Option<Image> needs { Sys } {
+    let info = FileInfo {}
+    // A file that is gone still has the icon of its kind.
+    if Sys.file_info(wide(path), 0, mut info, 696, 0x101) == 0 { return type_icon(path, true) }
+    if info.icon == 0 { return .None }
+    defer { let _ = Sys.destroy_icon(info.icon) }
+    icon_pixels(info.icon)
+}
+
+/// The width of small icons in pixels.
+pub fn small_icon() -> i32 needs { Sys } { Sys.metric(49, Sys.system_dpi()) }
+
+/// The small version of icon `id`, or the usual one, for a display of `dpi` or else the one the program started on.
+pub fn Resources.icon(r: Resources, id: u64, small: bool = true, dpi: u32 = 0) -> Option<Image> needs { Sys } {
+    let size = Sys.metric(if small { 49 } else { 11 }, if dpi > 0 { dpi } else { Sys.system_dpi() })
+    r.icon_at(id, size)
+}
+
+/// The closest icon frame, scaled to the requested pixel size.
+pub fn Resources.icon_at(r: Resources, id: u64, size: i32) -> Option<Image> needs { Sys } {
+    let icon = Sys.load_image(r.module, id, 1, size, size, 0)
+    if icon == 0 { return .None }
+    defer { let _ = Sys.destroy_icon(icon) }
+    icon_pixels(icon)
+}
+
+/// One icon of a Windows file, without keeping the file open.
+pub fn system_icon(file: str, id: u64, small: bool = true) -> Option<Image> needs { Sys } {
+    let source = Resources.open("${windows()}\\System32\\$file")
+    if source.module == 0 { return .None }
+    defer { let _ = Sys.unload(source.module) }
+    source.icon(id, small)
+}
+
+/// The small icon a window gives itself.
+pub fn window_icon(hwnd: u64) -> Option<Image> needs { Sys } {
+    let icon: u64 = 0
+    // `WM_GETICON` for the small icon, also one Windows would choose, and the large one; a window that hangs gives none.
+    for kind in [2u64, 0u64, 1u64] { if icon == 0 { let _ = Sys.ask(hwnd, 0x7F, kind, 0, 2, 100, mut icon) } }
+    for kind in [-34i32, -14i32] { if icon == 0 { icon = Sys.class_value(hwnd, kind) } }
+    if icon == 0 { .None } else { icon_pixels(icon) }
+}
+
+/// What the start menu calls the app with this id, or `""`.
+pub fn app_name(id: str) -> str needs { Sys, Ordinals } {
+    let app = shell_item("shell:AppsFolder\\$id") ?? { return "" }
+    defer app.release()
+    app.name(0)
+}
+
+/// How the ids of programs in the start menu begin when they are in one of these folders.
+const FOLDERS: [(str, str); 5] = [
+    ("\\windows\\system32\\", "{1AC14E77-02E7-4E5D-B744-2EB1AE5198B7}\\"), ("\\windows\\syswow64\\", "{D65231B0-B2F1-4857-A4CE-A8E7C6EA7D27}\\")
+    ("\\windows\\", "{F38BF404-1D43-42F2-9305-67DE0B28FC23}\\"), ("\\program files\\", "{6D809377-6AF0-444B-8957-A3773F02200E}\\")
+    ("\\program files (x86)\\", "{7C5A40EF-A0FB-4BFC-874A-C0F2E0B9FA8E}\\")
+]
+
+/// What the start menu calls the program at `path`, or `""`.
+pub fn program_name(path: str) -> str needs { Sys, Ordinals } {
+    for (folder, id) in FOLDERS {
+        let end = 2 + folder.len()
+        if path.len() > end && path[2..end].lower() == folder { return app_name("$id${path[end..path.len()]}") }
+    }
+    if path == "" { "" } else { app_name(path) }
+}
+
+/// The shell's own address of an item. Some things, such as a Control Panel
+/// task, cannot be opened again by name. An id also works on another thread.
+pub struct ItemId { priv units: Vec<u16> }
+
+pub fn Object.id(item: Object) -> Option<ItemId> needs { Sys } {
+    let at: u64 = 0
+    if Sys.item_id(item.at, mut at) != 0 { return .None }
+    defer Sys.task_free(at)
+    let bytes = Sys.id_size(at).to_u64()
+    if bytes < 2 { return .None }
+    let units = Vec.filled((bytes + 1) / 2, 0u16)
+    let _ = Sys.copy_id(mut units, at, bytes)
+    .Some(ItemId { units })
+}
+
+/// Notify the window when the shell updates this folder or its children, with `disk` also when a program changes a file there without telling the shell.
+/// Call [[Sys.stop_listening]] with the result unless it is `0`.
+pub fn watch_folder(hwnd: u64, path: str, disk: bool = false) -> u32 needs { Sys, Ordinals } {
+    let item = shell_item(path) ?? { return 0 }
+    defer item.release()
+    let at = 0u64
+    if Sys.item_id(item.at, mut at) != 0 { return 0 }
+    defer Sys.task_free(at)
+    // The window needs no names from the notification.
+    Sys.listen(hwnd, if disk { 0x9003 } else { 0x8002 }, 0x2301F, WM_FOLDER, 1, [at, 1])
+}
+
+/// Enabled verbs of a shell item, with the labels from its shortcut menu.
+/// The shell's extensions can take time to supply them.
+pub fn Object.verbs(item: Object) -> Vec<(str, str)> needs { Sys, Ordinals } {
+    // BHID_SFUIObject, IContextMenu
+    let context = item.bind([0x11D3F5593981E225, 0xD537684FC0003A8E], [0x000214E4, 0x46000000000000C0]) ?? { return [] }
+    defer context.release()
+    let menu = Sys.new_menu()
+    if menu == 0 { return [] }
+    defer { let _ = Sys.destroy_menu(menu) }
+    let count = Ordinals.commands(context.method(3), context.at, menu, 0, 1, 0x7FFF, 0)
+    if count <= 0 { return [] }
+    let verbs: Vec<(str, str)> = []
+    for i in 0..Sys.menu_len(menu) {
+        let row = item_info(menu, i.to_u32())
+        if row.id == 0 || row.id > count.to_u32() || row.state & 3 != 0 || row.sub != 0 { continue }
+        // GCS_VERBW takes the offset from the first command ID.
+        let name: [u16; 260] = [0; 260]
+        if Ordinals.verb(context.method(5), context.at, row.id.to_u64() - 1, 4, 0, mut name, 260) != 0 || name[0] == 0 { continue }
+        let text: [u16; 260] = [0; 260]
+        if Sys.menu_text(menu, i.to_u32(), mut text, 260, 0x400) > 0 { verbs.push((narrow(name), narrow(text))) }
+    }
+    verbs
+}
+
+/// Invokes a shell verb on the item, or its default verb if none was given.
+pub fn ItemId.open(id: ItemId, verb: str = "") -> bool needs { Sys } {
+    let name = wide(verb)
+    defer keep(name)
+    defer keep(id.units)
+    // SHELLEXECUTEINFOW with SEE_MASK_INVOKEIDLIST.
+    let info: [u64; 14] = [0; 14]
+    info[0] = 112 | 0x50C << 32
+    if !verb.is_empty() { info[2] = Sys.address(name, 0, 0) }
+    info[6] = 1
+    info[8] = Sys.address(id.units, 0, 0)
+    Sys.execute_item(mut info) != 0
+}
+
+// IShellItemImageFactory
+priv const PICTURE: [u64; 2] = [0x442FBA16BCC18B79, 0x3B460CC3598AC480]
+
+pub fn ItemId.icon(id: ItemId, side: i32) -> Option<Image> needs { Sys, Ordinals } {
+    let at: u64 = 0
+    if Sys.from_id(id.units, PICTURE, mut at) != 0 { return .None }
+    item_image(Object { at }, side, 4)
+}
+
+/// The shell icon without opening a folder to build its thumbnail.
+pub fn item_icon(path: str, side: i32) -> Option<Image> needs { Sys, Ordinals } {
+    item_image(shell_item(path, PICTURE)?, side, 4)
+}
+
+/// The shell thumbnail at `path`, up to `side` pixels across or the small icon size.
+/// Unless `thumbnail`, the file's icon will do in its place.
+/// A cached request never waits for the shell to extract an image from the file.
+pub fn picture(path: str, side: i32 = 0, thumbnail: bool = false, cached: bool = false) -> Option<Image> needs { Sys, Ordinals } {
+    let flags = if thumbnail { 8u32 } else { 0u32 }
+    if cached { flags |= 16 }
+    item_image(shell_item(path, PICTURE)?, side, flags)
+}
+
+priv fn item_image(item: Object, side: i32, flags: u32) -> Option<Image> needs { Sys, Ordinals } {
+    defer item.release()
+    let handle: u64 = 0
+    let size = if side > 0 { side.to_u64() } else { small_icon().to_u64() }
+    if Ordinals.image(item.method(3), item.at, size | size << 32, flags, mut handle) != 0 { return .None }
+    defer { let _ = Sys.delete_object(handle) }
+    bitmap_pixels(handle)
+}
+
+/// The pixels of a shell thumbnail. The caller owns the bitmap.
+pub fn bitmap_pixels(handle: u64) -> Option<Image> needs { Sys } {
+    let shape: [u32; 8] = [0; 8]
+    if Sys.object(handle, 32, mut shape) == 0 || shape[1] == 0 || shape[2] == 0 { return .None }
+    let pixels = bitmap(handle, shape[1].to_u64(), shape[2].to_u64())
+    if !any_alpha(pixels) {
+        for x in mut pixels { x |= 0xFF000000 }
+    } else if straight_alpha(pixels) {
+        for x in mut pixels { x = faded(x, x >> 24) }
+    }
+    .Some(Image { w: shape[1].to_i32(), h: shape[2].to_i32(), pixels })
+}
+
+/// The caller owns the icon.
+pub fn icon_pixels(icon: u64) -> Option<Image> needs { Sys } {
+    let parts: [u64; 4] = [0; 4]
+    if Sys.icon_info(icon, mut parts) == 0 { return .None }
+    defer {
+        let _ = Sys.delete_object(parts[2])
+        let _ = Sys.delete_object(parts[3])
+    }
+    let shape: [u32; 8] = [0; 8]
+    if Sys.object(parts[3], 32, mut shape) == 0 { return .None }
+    let w = shape[1].to_u64()
+    let h = shape[2].to_u64()
+    let pixels = bitmap(parts[3], w, h)
+    let opaque = !any_alpha(pixels)
+    let mask = if opaque { bitmap(parts[2], w, h) } else { [] }
+    for i in 0..w * h {
+        let c = pixels[i]
+        pixels[i] = if !opaque { faded(c, c >> 24) } else if mask[i] & 0xFFFFFF == 0 { c | 0xFF000000 } else { 0 }
+    }
+    .Some(Image { w: w.to_i32(), h: h.to_i32(), pixels })
+}
+
+/// A pixel with its colours multiplied by `alpha` of 255.
+pub fn faded(c: u32, alpha: u32) -> u32 {
+    let out = c >> 24
+    for shift in [16u32, 8u32, 0u32] { out = out << 8 | ((c >> shift & 255) * alpha + 127) / 255 }
+    out
+}
+
+// Shell icons can come with straight alpha, thumbnails already multiplied.
+// A colour channel brighter than the opacity rules out the latter.
+priv fn straight_alpha(pixels: [u32]) -> bool {
+    for p in pixels {
+        let a = p >> 24
+        if p >> 16 & 255 > a || p >> 8 & 255 > a || p & 255 > a { return true }
+    }
+    false
+}
+
+priv fn any_alpha(pixels: [u32]) -> bool {
+    for p in pixels { if p >> 24 != 0 { return true } }
+    false
+}
+
+/// The pixels of a bitmap as `0xAARRGGBB`, top row first.
+priv fn bitmap(handle: u64, w: u64, h: u64) -> Vec<u32> needs { Sys } {
+    let out: Vec<u32> = Vec.filled(w * h, 0u32)
+    let head: [u32; 11] = [0; 11]
+    head[0] = 40
+    head[1] = w.to_u32()
+    head[2] = 0u32.wrapping_sub(h.to_u32())
+    head[3] = 1 | (32 << 16)
+    let screen = Sys.get_dc(0)
+    let _ = Sys.bitmap_bits(screen, handle, 0, h.to_u32(), mut out, mut head, 0)
+    let _ = Sys.release_dc(0, screen)
+    out
+}
+
+/// Where `app` keeps its files for the user.
+pub fn app_folder(app: str) -> str needs { std.sys.Env } { "${std.sys.Env.var("LOCALAPPDATA") ?? ""}\\$app" }
+
+/// Read the whole file if it fits within `limit` bytes, or just its first `limit` bytes with `prefix`.
+pub fn file_bytes(path: str, limit: u32, prefix: bool = false) -> Option<Vec<u8>> needs { Sys } {
+    if path.contains("\0") { return .None }
+    let file = Sys.open_file(wide(path), 0x80000000, 7, 0, 3, 0, 0)
+    if file == std.u64.MAX { return .None }
+    defer { let _ = Sys.close_handle(file) }
+    let size = 0u64
+    if Sys.file_size(file, mut size) == 0 { return .None }
+    if size > limit.to_u64() {
+        if !prefix { return .None }
+        size = limit.to_u64()
+    }
+    let bytes = Vec.filled(size, 0u8)
+    let n = 0u32
+    if size != 0 && (Sys.read_file(file, mut bytes, size.to_u32(), mut n, 0) == 0 || n.to_u64() != size) { return .None }
+    .Some(move bytes)
+}
+
+/// Like [[file_bytes]] for a UTF-8 file. Invalid UTF-8 fails the read.
+pub fn file_text(path: str, limit: u32) -> Option<str> needs { Sys } {
+    (try std.text.from_utf8(file_bytes(path, limit)?)).ok()
+}
+
+/// The bytes the user may still write to a folder.
+pub fn free_space(folder: str) -> u64 needs { Sys } {
+    let free = std.u64.MAX
+    let _ = Sys.free_space(wide(folder), mut free, 0, 0)
+    free
+}
+
+/// Create this folder and any missing parents. Another writer may already have done so.
+pub fn make_folder(path: str) -> bool needs { Sys } {
+    if path == "" || path.contains("\0") { return false }
+    let name = wide(full_path(path))
+    if Sys.create_folders(0, name, 0) == 0 { return true }
+    let flags = Sys.attributes(name)
+    flags != std.u32.MAX && flags & 16 != 0
+}
+
+/// Create the parent folders and replace the file only after the whole write succeeds.
+pub fn write_bytes(path: str, bytes: [u8]) -> bool needs { Sys, Ordinals } {
+    let at = name_start(path)
+    if at == path.len() || path.contains("\0") || (at != 0 && !make_folder(path[0..at])) { return false }
+    let file = Pending.open(path) ?? { return false }
+    let ok = file.write(bytes)
+    file.finish(ok, true)
+}
+
+/// Writes over what is in the file, which keeps its permissions, links and other streams, or makes a new one.
+pub fn overwrite(path: str, bytes: [u8]) -> bool needs { Sys, Ordinals } {
+    let (name, at) = (wide(path), 0u64)
+    if path.contains("\0") || Sys.stream(name, 0x21, 0, 0, 0, mut at) != 0 && Sys.stream(name, 0x1021, 0, 1, 0, mut at) != 0 { return false }
+    let file = Object { at }
+    defer file.release()
+    file.fill(bytes) && file.call(6, bytes.len) == 0
+}
+
+/// Like [[write_bytes]] for UTF-8 text.
+pub fn write_text(path: str, text: str) -> bool needs { Sys, Ordinals } {
+    write_bytes(path, std.bytes.of_str(text))
+}

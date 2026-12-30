@@ -1,0 +1,111 @@
+/// The Windows registry.
+namespace win
+
+/// Merged per-user and machine registrations for file associations and COM.
+pub const CLASSES: u64 = 0xFFFFFFFF80000000
+pub const MACHINE: u64 = 0xFFFFFFFF80000002
+pub const USER: u64 = 0xFFFFFFFF80000001
+/// Everyone who is logged on, by security id.
+pub const USERS: u64 = 0xFFFFFFFF80000003
+
+/// A text value, or `""`.
+pub fn registry_text(key: str, name: str, root: u64 = MACHINE, flags: u32 = 0x26) -> str needs { Sys } {
+    let out: [u16; 512] = [0; 512]
+    let bytes = 1024u32
+    let code = Sys.reg_wide(root, wide(key), wide(name), flags, 0, mut out, mut bytes)
+    if code == 0 { return narrow(out) }
+    if code != 234 || bytes > 65536 { return "" }
+    let long = Vec.filled((bytes.to_u64() + 1) / 2, 0u16)
+    if Sys.reg_wide(root, wide(key), wide(name), flags, 0, mut long, mut bytes) == 0 { narrow(long) } else { "" }
+}
+
+/// A binary value, or an empty buffer if missing, of another type or larger than the limit.
+pub fn registry_bytes(key: str, name: str, root: u64 = MACHINE, limit: u32 = 1048576) -> Vec<u8> needs { Sys } {
+    let bytes = std.num.min(limit, 1024u32)
+    let out: [u8; 1024] = [0; 1024]
+    let status = Sys.reg_value(root, wide(key), wide(name), 8, 0, mut out, mut bytes)
+    if status == 0 { return out[0..bytes.to_u64()].to_vec() }
+    if status != 234 || bytes > limit { return [] }
+    let long = Vec.filled(bytes.to_u64(), 0u8)
+    if Sys.reg_value(root, wide(key), wide(name), 8, 0, mut long, mut bytes) != 0 { return [] }
+    long.truncate(bytes.to_u64())
+    long
+}
+
+/// A number, or `0`.
+pub fn registry_number(key: str, name: str, root: u64 = MACHINE) -> u64 needs { Sys } {
+    let out: [u8; 8] = [0; 8]
+    let bytes: u32 = 8
+    if Sys.reg_value(root, wide(key), wide(name), 0x58, 0, mut out, mut bytes) != 0 { return 0 }
+    std.bytes.load_u64_le(out, 0)
+}
+
+/// A per-user DWORD flag. A missing value yields Some(None), a malformed or unreadable one yields None.
+pub fn registry_flag(key: str, name: str, root: u64 = USER) -> Option<Option<bool>> needs { Sys } {
+    let value: [u8; 4] = [0; 4]
+    let size: u32 = 4
+    let result = Sys.reg_value(root, wide(key), wide(name), 0x10, 0, mut value, mut size)
+    if result == 2 { return .Some(.None) }
+    if result != 0 || size != 4 || std.bytes.load_u32_le(value, 0) > 1 { return .None }
+    .Some(.Some(value[0] != 0))
+}
+
+/// The names of the keys below a key.
+pub fn registry_keys(key: str, root: u64 = MACHINE) -> Vec<str> needs { Sys } { names(key, root, true) }
+
+/// The names of a key's values.
+pub fn registry_values(key: str, root: u64 = MACHINE) -> Vec<str> needs { Sys } { names(key, root, false) }
+
+/// Writes a text and creates the key if it isn't there. An empty name is the default value.
+pub fn write_registry_text(key: str, name: str, value: str, root: u64 = USER) -> bool needs { Sys } {
+    let units = wide(value)
+    Sys.reg_set(root, wide(key), wide(name), 1, units, 2 * units.len().to_u32()) == 0
+}
+
+pub fn write_registry_number(key: str, name: str, value: u32, root: u64 = USER) -> bool needs { Sys } {
+    Sys.reg_set(root, wide(key), wide(name), 4, [(value & 0xFFFF).to_u16(), (value >> 16).to_u16()], 4) == 0
+}
+
+pub fn write_registry_bytes(key: str, name: str, value: [u8], root: u64 = USER) -> bool needs { Sys } {
+    Sys.reg_set_bytes(root, wide(key), wide(name), 3, value, value.len.to_u32()) == 0
+}
+
+pub fn delete_registry_value(key: str, name: str, root: u64 = USER) needs { Sys } { let _ = Sys.reg_erase(root, wide(key), wide(name)) }
+
+/// Deletes the key and everything below it.
+pub fn delete_registry_key(key: str, root: u64 = USER) needs { Sys } { if key != "" { let _ = Sys.reg_remove(root, wide(key)) } }
+
+priv fn names(key: str, root: u64, keys: bool) -> Vec<str> needs { Sys } {
+    let out: Vec<str> = []
+    let handle: u64 = 0
+    if Sys.reg_open(root, wide(key), 0, 0x20019, mut handle) != 0 { return out }
+    defer { let _ = Sys.reg_close(handle) }
+    let name: Vec<u16> = Vec.filled(if keys { 256 } else { 16384 }, 0u16)
+    while true {
+        let n = name.len().to_u32()
+        let i = out.len().to_u32()
+        if (if keys { Sys.reg_key(handle, i, mut name, mut n, 0, 0, 0, 0) } else { Sys.reg_name(handle, i, mut name, mut n, 0, 0, 0, 0) }) != 0 { break }
+        out.push(narrow(name[0..n.to_u64()]))
+    }
+    out
+}
+
+test "read typed values and enumerate the Windows version key" {
+    provide { Sys } {
+        let parent = "SOFTWARE\\Microsoft\\Windows NT"
+        let key = "$parent\\CurrentVersion"
+        assert registry_keys(parent).contains("CurrentVersion")
+        assert registry_values(key).contains("SystemRoot")
+        assert registry_text(key, "SystemRoot") != ""
+        assert registry_number(key, "CurrentMajorVersionNumber") > 0
+        assert registry_text(key, "CurrentMajorVersionNumber") == ""
+        assert registry_number(key, "CurrentBuild") == 0
+        assert registry_flag(key, "CurrentMajorVersionNumber", MACHINE).is_none()
+        assert registry_flag(key, "SystemRoot", MACHINE).is_none()
+        assert registry_flag(key, "MissingBloodFlag", MACHINE) == .Some(.None)
+        assert registry_bytes(key, "SystemRoot").is_empty()
+        let utc = "$key\\Time Zones\\UTC"
+        assert registry_bytes(utc, "TZI").len() == 44
+        assert registry_bytes(utc, "TZI", MACHINE, 43).is_empty()
+    }
+}

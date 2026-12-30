@@ -1,0 +1,83 @@
+/// ITextProvider and ITextProvider2.
+namespace win
+
+priv fn text_ranges(at: u64, selection: bool, out: std.ffi.MutPtr<u64>) -> i32 needs { Sys, UIA, std.Unsafe } {
+    out.write(0)
+    let items: Vec<u64> = []
+    let api = tree(peer_id(at).read().tree).read().api
+    let result = read_page(at, { _, row, p =>
+        let list: Vec<TextSpan> = if selection { [] } else { p.visible(row.at) }
+        if selection && p.selectable {
+            list.push(TextSpan { first: std.num.min(p.anchor, p.caret), last: std.num.max(p.anchor, p.caret) })
+        }
+        for span in list {
+            let item = new_range(at, span.clipped(p.units.length))
+            if item == 0 { return NO_MEMORY }
+            items.push(item)
+        }
+        0
+    })
+    defer { for i in 0..items.len() { let _ = range_refs(items[i], false) } }
+    if result != 0 { return result }
+    api.interfaces(items, out)
+}
+
+@c_fn("win_uia_selection")
+pub fn uia_selection(at: u64, out: std.ffi.MutPtr<u64>) -> i32 {
+    provide { std.Unsafe } { provide { Sys, UIA } { text_ranges(at, true, out) } }
+}
+
+@c_fn("win_uia_visible")
+pub fn uia_visible(at: u64, out: std.ffi.MutPtr<u64>) -> i32 {
+    provide { std.Unsafe } { provide { Sys, UIA } { text_ranges(at, false, out) } }
+}
+
+@c_fn("win_uia_from_child")
+pub fn uia_from_child(at: u64, _child: u64, out: std.ffi.MutPtr<u64>) -> i32 {
+    provide { std.Unsafe } { provide { Sys } {
+        out.write(0)
+        read_page(at, { _, r, _ => if r.kind == 50020 { 0 } else { UNAVAILABLE } })
+    } }
+}
+
+@c_fn("win_uia_from_point")
+pub fn uia_from_point(at: u64, point: std.ffi.Ptr<[f64; 2]>, out: std.ffi.MutPtr<u64>) -> i32 {
+    provide { std.Unsafe } { provide { Sys } {
+        out.write(0)
+        let xy = point.read()
+        read_page(at, { host, row, p =>
+            let origin = Point { x: 0, y: 0 }
+            if Sys.client_to_screen(host.owner, mut origin) == 0 { return UNAVAILABLE }
+            let pos = p.hit(row.at, xy[0].to_f32() - origin.x.to_f32(), xy[1].to_f32() - origin.y.to_f32())
+            give_range(at, TextSpan { first: pos, last: pos }, out)
+        })
+    } }
+}
+
+@c_fn("win_uia_document")
+pub fn uia_document(at: u64, out: std.ffi.MutPtr<u64>) -> i32 {
+    provide { std.Unsafe } { provide { Sys } {
+        out.write(0)
+        read_page(at, { _, _, p => give_range(at, TextSpan { first: 0, last: p.units.length }, out) })
+    } }
+}
+
+@c_fn("win_uia_supported")
+pub fn uia_supported(at: u64, out: std.ffi.MutPtr<i32>) -> i32 {
+    provide { std.Unsafe } { provide { Sys } {
+        read_page(at, { _, _, p => out.write(if p.selectable { 1 } else { 0 }); 0 })
+    } }
+}
+
+@c_fn("win_uia_caret")
+pub fn uia_caret(at: u64, active: std.ffi.MutPtr<i32>, out: std.ffi.MutPtr<u64>) -> i32 {
+    provide { std.Unsafe } { provide { Sys } {
+        out.write(0)
+        read_page(at, { _, _, p =>
+            let focus = snapshot(peer_id(at).read().tree).read().focus
+            active.write(if focus == slot(at).read() { 1 } else { 0 })
+            let i = std.num.min(p.caret, p.units.length)
+            give_range(at, TextSpan { first: i, last: i }, out)
+        })
+    } }
+}

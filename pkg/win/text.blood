@@ -1,0 +1,351 @@
+/// Texts and number formats in the user's language, taken from Windows itself.
+namespace win
+
+/// The text `name` of a Windows component's resource file, or `""`.
+pub fn shell_text(pri: str, component: str, name: str) -> str needs { Sys } {
+    resource("${windows()}\\SystemResources\\$pri\\$pri.pri", "ms-resource://$component/resources/$name")
+}
+
+/// The WinUI runtime shipped with Windows.
+pub fn xaml_folder() -> str needs { Sys } { "${windows()}\\SystemApps\\Microsoft.WindowsAppRuntime.CBS_8wekyb3d8bbwe" }
+
+/// A built-in WinUI control label in the system language, or an empty string.
+pub fn xaml_text(key: str) -> str needs { Sys } {
+    resource("${xaml_folder()}\\Microsoft.UI.Xaml.Controls.pri", "ms-resource://Microsoft.UI.Xaml/Microsoft.UI.Xaml/Resources/$key")
+}
+
+/// What `address` stands for in the resource file at `path`: a text or the path of a file, or `""`.
+pub fn resource(path: str, address: str) -> str needs { Sys } {
+    let out: Vec<u16> = Vec.filled(1024, 0u16)
+    if Sys.load_indirect(wide("@{$path?$address}"), mut out, 1024, 0) == 0 { narrow(out) } else { "" }
+}
+
+/// Decodes the five predefined XML entities and characters given by their number.
+pub fn unescape(s: str) -> str {
+    let (out, done) = ("", 0u64)
+    while (try s.find_from("&", done)) is .Ok(at) {
+        out.push(s[done..at])
+        let end = s.find_from(";", at) ?? { done = at; break }
+        done = end + 1
+        match s[at + 1..end] {
+            "quot" => out.push("\"")
+            "apos" => out.push("'")
+            "lt" => out.push("<")
+            "gt" => out.push(">")
+            "amp" => out.push("&")
+            name => if numbered(name) is .Some(c) { std.text.push_scalar(mut out, c) } else { out.push("&"); done = at + 1 }
+        }
+    }
+    out.push(s[done..s.len()])
+    out
+}
+
+/// The character `#8364` or `#x20AC` stands for.
+priv fn numbered(name: str) -> Option<u32> {
+    let (base, from): (u32, u64) = if name.starts_with("#x") { (16, 2) } else { (10, 1) }
+    if !name.starts_with("#") || name.len() == from || name.len() > 9 { return .None }
+    let n = 0u32
+    for i in from..name.len() {
+        let c = name.byte(i).to_u32()
+        let digit = if c >= 48 && c < 58 { c - 48 } else if base == 16 && c | 32 >= 97 && c | 32 < 103 { (c | 32) - 87 } else { return .None }
+        n = n * base + digit
+    }
+    if n == 0 || n > 0x10FFFF || n >> 11 == 0x1B { .None } else { .Some(n) }
+}
+
+/// The value of an attribute in the tag of an XML element, or `""`.
+pub fn attribute(tag: str, name: str) -> str {
+    let end = 0u64
+    while (try tag.find_from(name, end)) is .Ok(at) {
+        end = at + name.len()
+        if at == 0 || tag.byte(at - 1) > ' ' || end + 1 >= tag.len() || tag.byte(end) != '=' { continue }
+        let quote = tag.byte(end + 1)
+        if quote != '"' && quote != '\'' { continue }
+        let from = end + 2
+        return tag[from..tag.find_from(if quote == '"' { "\"" } else { "'" }, from) ?? from].clone()
+    }
+    ""
+}
+
+/// The number of the language Windows shows its texts in.
+pub fn language() -> u16 needs { Sys } { Sys.ui_language() }
+
+/// The languages Windows looks for its texts in, as `en-US`, the first one first.
+pub fn shown_languages() -> Vec<str> needs { Sys } {
+    let list: [u16; 2048] = [0; 2048]
+    let (n, cap) = (0u32, 2048u32)
+    if Sys.languages(0x38, mut n, mut list, mut cap) == 0 { return [] }
+    let (names, start): (Vec<str>, u64) = ([], 0)
+    for i in 0..cap.to_u64() {
+        if list[i] != 0 { continue }
+        if i == start { break }
+        names.push(narrow(list[start..i]))
+        start = i + 1
+    }
+    names
+}
+
+/// An app from the Store: its full name and its folder.
+pub struct Package { name: str, path: str }
+
+/// The version from a package full name, e.g. Name_11.2610.5.0_x64__PublisherId.
+pub fn Package.version(p: Package, fallback: str = "") -> str {
+    let parts = p.name.split("_")
+    if parts.len() > 1 { parts[1].clone() } else { fallback.clone() }
+}
+
+/// The app of a package family that is installed for the user.
+pub fn Package.find(family: str) -> Option<Package> needs { Sys } {
+    // Windows takes several times as long to say how much room it needs.
+    let (n, room, long) = (16u32, 4096u32, 1024u32)
+    let names: [u64; 16] = [0; 16]
+    let text: Vec<u16> = Vec.filled(4096, 0u16)
+    let path: Vec<u16> = Vec.filled(1024, 0u16)
+    if Sys.packages(wide(family), mut n, mut names, mut room, mut text) != 0 || n == 0 || Sys.package_path(text, mut long, mut path) != 0 { return .None }
+    .Some(Package { name: narrow(text), path: narrow(path) })
+}
+
+/// A package whose files are still on this PC, even if not registered for this user.
+pub fn Package.staged(name: str) -> Option<Package> needs { Sys } {
+    let n = 1024u32
+    let path = Vec.filled(n.to_u64(), 0u16)
+    if name == "" || Sys.staged_path(wide(name), mut n, mut path) != 0 { return .None }
+    .Some(Package { name: name.clone(), path: narrow(path) })
+}
+
+/// The text `id` of a program file of Windows, for a text that is needed seldom.
+pub fn system_text(file: str, id: u32) -> str needs { Sys } {
+    let out: Vec<u16> = Vec.filled(1024, 0u16)
+    if Sys.load_indirect(wide("@${windows()}\\System32\\$file,-$id"), mut out, 1024, 0) == 0 { narrow(out) } else { "" }
+}
+
+/// The Windows directory, including its drive.
+pub fn windows() -> str needs { Sys } {
+    let path: [u16; 260] = [0; 260]
+    let n = Sys.windows(mut path, 260)
+    if n == 0 || n >= 260 { "" } else { narrow(path) }
+}
+
+/// A resource index kept open to read a whole set of labels.
+pub linear struct Pri { priv module: u64, priv manager: u64, priv read: u64, priv free: u64, priv destroy: u64 }
+
+pub fn Pri.open(path: str) -> Option<Pri> needs { Sys, Ordinals } {
+    let root = windows()
+    if root == "" { return .None }
+    for version in [".2", ""] {
+        // Load dependencies from the Windows App Runtime beside MRM.dll and from System32.
+        let module = Sys.load_library(wide("$root\\SystemApps\\Microsoft.WindowsAppRuntime.CBS${version}_8wekyb3d8bbwe\\MRM.dll"), 0, 0x900)
+        if module == 0 { continue }
+        let create = symbol(module, "MrmCreateResourceManager")
+        let read = symbol(module, "MrmLoadStringResourceFromResourceUri")
+        let free = symbol(module, "MrmFreeResource")
+        let destroy = symbol(module, "MrmDestroyResourceManager")
+        let manager: u64 = 0
+        if create != 0 && read != 0 && free != 0 && destroy != 0 && Ordinals.open_pri(create, wide(path), mut manager) == 0 {
+            return .Some(Pri { module, manager, read, free, destroy })
+        }
+        let _ = Sys.unload(module)
+    }
+    .None
+}
+
+/// System resources keep the translations in separate indexes. Open the first
+/// one on the same list of languages Windows uses to load a string.
+pub fn Pri.system(name: str) -> Option<Pri> needs { Sys, Ordinals } {
+    let root = "${windows()}\\SystemResources\\$name"
+    for language in shown_languages() {
+        let path = "$root\\pris\\$name.$language.pri"
+        if name_on_disk(path) != "" { return Pri.open(path) }
+    }
+    Pri.open("$root\\$name.pri")
+}
+
+priv fn Pri.take(p: Pri, ptr: u64) -> str needs { Sys, Ordinals } {
+    if ptr == 0 { return "" }
+    defer Ordinals.dispose(p.free, ptr)
+    text_at(ptr)
+}
+
+pub fn Pri.text(p: Pri, address: str) -> str needs { Sys, Ordinals } {
+    let ptr: u64 = 0
+    if Ordinals.read_pri(p.read, p.manager, 0, wide(address), mut ptr) == 0 { p.take(ptr) } else { "" }
+}
+
+/// Read a subtree in one pass. The keys are relative to that subtree.
+fn Pri.labels(p: Pri, subtree: str) -> Words needs { Sys, Ordinals } {
+    let labels = Words.new()
+    let child = symbol(p.module, "MrmGetChildResourceMap")
+    let count = symbol(p.module, "MrmGetResourceCount")
+    let entry = symbol(p.module, "MrmLoadStringOrEmbeddedResourceByIndex")
+    let (map, size) = (0u64, 0u32)
+    if child == 0 || count == 0 || entry == 0 ||
+       Ordinals.read_pri(child, p.manager, 0, wide(subtree), mut map) != 0 ||
+       Ordinals.pri_count(count, p.manager, map, mut size) != 0 { return labels }
+    for i in 0u32..size {
+        let (kind, name, text) = (0u32, 0u64, 0u64)
+        let data = [0u64, 0u64]
+        if Ordinals.pri_entry(entry, p.manager, 0, map, i, mut kind, mut name, mut text, mut data) != 0 { continue }
+        let key = p.take(name)
+        let value = p.take(text)
+        if data[1] != 0 { Ordinals.dispose(p.free, data[1]) }
+        if kind == 1 { labels.insert(key, value) }
+    }
+    labels
+}
+
+pub fn Pri.close(move p: Pri) needs { Sys, Ordinals } {
+    let Pri { module, manager, destroy, .. } = move p
+    Ordinals.dispose(destroy, manager)
+    let _ = Sys.unload(module)
+}
+
+/// Resources of a program or library.
+@derive(Copy)
+pub struct Resources { module: u64 }
+
+/// The running executable. This borrows its module handle.
+pub fn Resources.current() -> Resources needs { Sys } { Resources { module: Sys.loaded_module(wide(program())) } }
+
+pub fn Resources.open(path: str) -> Resources needs { Sys } { Resources { module: Sys.load_library(wide(path), 0, 0x22) } }
+
+pub fn Resources.text(r: Resources, id: u32) -> str needs { Sys } {
+    let out: Vec<u16> = Vec.filled(1024, 0u16)
+    let _ = Sys.load_string(r.module, id, mut out, 1024)
+    narrow(out)
+}
+
+/// What Windows says about an error.
+pub fn error_text(code: u32) -> str needs { Sys } {
+    let out: Vec<u16> = Vec.filled(1024, 0u16)
+    let _ = Sys.format_message(0x1200, 0, code, 0, mut out, 1024, 0)
+    narrow(out).trim()
+}
+
+/// The places of `n` things in their order. To sort another type itself takes up to 40 KB of a program.
+pub fn sorted(n: u64, compare: (u64, u64) -> std.Ordering) -> Vec<u64> {
+    let places = [i for i in 0..n]
+    places.sort_by(compare)
+    places
+}
+
+/// A key that sorts as `s` does in the user's language, ignoring case. With `numeric`, 2 comes before 10.
+pub fn sort_key(s: str, numeric: bool = false) -> str needs { Sys } {
+    let units = std.utf16.utf8_to_utf16(s)
+    let n = units.len().to_i32()
+    let key: Vec<u8> = Vec.filled(units.len() * 8 + 16, 0u8)
+    let room = key.len().to_i32()
+    let used = Sys.sort_key(0, if numeric { 0x409 } else { 0x401 }, units, n, mut key, room, 0, 0, 0).to_u64()
+    let out = Vec.filled(used * 2, 0u8)
+    for i in 0..used {
+        let b = key[i].to_u64()
+        out[2 * i] = std.enc.hex_digit_lower(b >> 4)
+        out[2 * i + 1] = std.enc.hex_digit_lower(b & 15)
+    }
+    out.into_str() ?? ""
+}
+
+/// How the user writes numbers.
+pub struct Numbers { decimal: str, group: str }
+
+pub fn Numbers.load() -> Numbers needs { Sys } { Numbers { decimal: locale(0xE), group: locale(0xF) } }
+
+/// How numbers are written in a language, such as `en-US`.
+pub fn Numbers.of(language: str) -> Numbers needs { Sys } { Numbers { decimal: language_setting(language, 0xE), group: language_setting(language, 0xF) } }
+
+fn language_setting(language: str, kind: u32) -> str needs { Sys } {
+    let out: Vec<u16> = Vec.filled(96, 0u16)
+    let _ = Sys.language_info(wide(language), kind, mut out, 96)
+    narrow(out)
+}
+
+/// The language and country of the user, like `de-DE`.
+pub fn home() -> str needs { Sys } { locale(0x5C) }
+
+/// A setting of the user's locale, such as LOCALE_IFIRSTDAYOFWEEK.
+pub fn locale(kind: u32) -> str needs { Sys } {
+    let out: Vec<u16> = Vec.filled(96, 0u16)
+    let _ = Sys.locale_info(0, kind, mut out, 96)
+    narrow(out)
+}
+
+/// The local date and time as a SYSTEMTIME, including milliseconds.
+pub fn local_time() -> [u16; 8] needs { Sys } {
+    let time: [u16; 8] = [0; 8]
+    Sys.local_time(mut time)
+    time
+}
+
+/// A FILETIME as a local or UTC SYSTEMTIME. Invalid times give all zeroes.
+pub fn calendar(ticks: u64, local: bool = true) -> [u16; 8] needs { Sys } {
+    let utc: [u16; 8] = [0; 8]
+    let time: [u16; 8] = [0; 8]
+    if Sys.calendar([ticks], mut utc) == 0 { return time }
+    if !local { return utc }
+    let _ = Sys.local(0, utc, mut time)
+    time
+}
+
+/// A date in the user's language. Omit the pattern for their short date.
+pub fn date(year: u16, month: u16, day: u16, pattern: str = "") -> str needs { Sys } {
+    let time: [u16; 8] = [year, month, 0, day, 0, 0, 0, 0]
+    let out: Vec<u16> = Vec.filled(128, 0u16)
+    if pattern == "" { let _ = Sys.date_format(0, 1, time, 0, mut out, 128, 0) }
+    else { let _ = Sys.date_pattern(0, 0, time, wide(pattern), mut out, 128, 0) }
+    narrow(out)
+}
+
+/// The time of day of a `SYSTEMTIME`.
+pub fn clock(time: [u16; 8], seconds: bool = false) -> str needs { Sys } {
+    let out: Vec<u16> = Vec.filled(64, 0u16)
+    let _ = Sys.time_format(0, if seconds { 0 } else { 2 }, time, 0, mut out, 64)
+    narrow(out)
+}
+
+/// The day of a `SYSTEMTIME` with its name and that of the month.
+pub fn long_date(time: [u16; 8]) -> str needs { Sys } {
+    let out: Vec<u16> = Vec.filled(128, 0u16)
+    let _ = Sys.date_format(0, 2, time, 0, mut out, 128, 0)
+    narrow(out)
+}
+
+/// A `SYSTEMTIME` as a long date and the time of day.
+pub fn moment(time: [u16; 8]) -> str needs { Sys } { "${long_date(time)} ${clock(time)}" }
+
+/// `value` with exactly `digits` decimals.
+pub fn Numbers.fixed(n: Numbers, value: f64, digits: u64) -> str {
+    let scale: u64 = 1
+    for _ in 0..digits { scale *= 10 }
+    let units = (value * scale.to_f64() + 0.5).to_u64()
+    let whole = n.whole(units / scale)
+    if digits == 0 { return whole }
+    let rest = "${units % scale}"
+    while rest.len() < digits { rest = "0$rest" }
+    "$whole${n.decimal}$rest"
+}
+
+/// `value` with its thousands grouped.
+pub fn Numbers.whole(n: Numbers, value: u64) -> str {
+    if value < 1000 { return "$value" }
+    let rest = "${value % 1000}"
+    while rest.len() < 3 { rest = "0$rest" }
+    "${n.whole(value / 1000)}${n.group}$rest"
+}
+
+/// Resource strings can contain an explicit count, a singular and a plural.
+/// A choice may itself contain a placeholder such as {1}.
+pub fn counted(pattern: str, n: u64, formatted: str = "") -> str {
+    let number = if formatted == "" { "$n" } else { formatted.clone() }
+    if pattern.contains(", plural,") {
+        for key in ["=$n", if n == 1 { "one" } else { "other" }, "other"] {
+            let i = pattern.find("$key {") ?? { continue }
+            let start = i + key.len() + 2
+            let depth = 1u64
+            for j in start..pattern.len() {
+                if pattern.byte(j) == 123 { depth += 1 }
+                if pattern.byte(j) == 125 { depth -= 1 }
+                if depth == 0 { return pattern[start..j].clone().replace("#", number).replace("''", "'") }
+            }
+        }
+    }
+    pattern.replace("#", number)
+}

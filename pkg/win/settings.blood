@@ -1,0 +1,197 @@
+namespace win
+
+/// The settings that Windows keeps for an app from the Store.
+pub struct AppSettings { priv root: u64, priv temp: str }
+
+/// Read a private copy of Settings\settings.dat below the package data folder.
+pub fn AppSettings.open(folder: str) -> Option<AppSettings> needs { Sys } {
+    let path = Vec.filled(261, 0u16)
+    let n = Sys.temp_path(261, mut path)
+    if n == 0 || n >= 261 { return .None }
+    open_copy(folder, "${narrow(path)}Settings.${Sys.pid()}.${std.perf.now_ns()}")
+}
+
+// Even a read-only RegLoadAppKey may replay the transaction logs and rewrite the hive.
+priv fn open_copy(folder: str, temp: str) -> Option<AppSettings> needs { Sys } {
+    if Sys.create_folders(0, wide(temp), 0) != 0 { return .None }
+    let s = AppSettings { root: 0, temp: temp.clone() }
+    let hive = "$temp\\settings.dat"
+    for suffix in ["", ".LOG1", ".LOG2"] {
+        let from = wide("$folder\\Settings\\settings.dat$suffix")
+        let to = wide("$hive$suffix")
+        if Sys.copy_file(from, to, 1) == 0 {
+            if suffix != "" && Sys.last_error() == 2 { continue }
+            s.close()
+            return .None
+        }
+        let _ = Sys.set_attributes(to, 128)
+    }
+    if Sys.load_key(wide(hive), mut s.root, 0x20019, 0, 0) == 0 { return .Some(s) }
+    s.close()
+    .None
+}
+
+pub fn AppSettings.close(s: AppSettings) needs { Sys } {
+    if s.root != 0 { let _ = Sys.reg_close(s.root) }
+    for suffix in ["", ".LOG1", ".LOG2"] { let _ = Sys.delete_file(wide("${s.temp}\\settings.dat$suffix")) }
+    let _ = Sys.remove_folder(wide(s.temp))
+}
+
+/// The bytes of a setting, including composite values, without Windows' trailing timestamp.
+priv fn AppSettings.value(s: AppSettings, name: str, key: str) -> Option<Vec<u8>> needs { Sys } {
+    let bytes = 0u32
+    let nothing: Vec<u8> = []
+    if Sys.reg_value(s.root, wide(key), wide(name), 0xFFFF, 0, mut nothing, mut bytes) != 0 && bytes == 0 { return .None }
+    let out: Vec<u8> = Vec.filled(bytes.to_u64(), 0u8)
+    if Sys.reg_value(s.root, wide(key), wide(name), 0xFFFF, 0, mut out, mut bytes) != 0 || out.len() < 8 { return .None }
+    .Some(out[0..out.len() - 8].to_vec())
+}
+
+/// Names of the values stored in a container.
+pub fn AppSettings.names(s: AppSettings, key: str = "LocalState") -> Vec<str> needs { Sys } { registry_values(key, s.root) }
+
+priv fn setting_number(bytes: [u8]) -> u64 {
+    let v = 0u64
+    for i in 0..std.num.min(8u64, bytes.len) { v |= bytes[i].to_u64() << (8 * i).to_u32() }
+    v
+}
+
+/// A text in one of the app's containers.
+pub fn AppSettings.text(s: AppSettings, name: str, key: str = "LocalState") -> Option<str> needs { Sys } {
+    .Some(utf16(s.value(name, key)?))
+}
+
+/// A number or whether something is on, or the bits of a number with decimal places.
+pub fn AppSettings.number(s: AppSettings, name: str, key: str = "LocalState") -> Option<u64> needs { Sys } {
+    .Some(setting_number(s.value(name, key)?))
+}
+
+priv fn setting_single(bytes: [u8]) -> Option<f32> {
+    if bytes.len != 4 { return .None }
+    let value = std.f32.from_bits(std.bytes.load_u32_le(bytes, 0))
+    if std.f32.is_finite(value) { .Some(value) } else { .None }
+}
+
+/// A finite Windows.Foundation.PropertyType.Single.
+pub fn AppSettings.single(s: AppSettings, name: str, key: str = "LocalState") -> Option<f32> needs { Sys } {
+    setting_single(s.value(name, key)?)
+}
+
+priv fn setting_double(bytes: [u8]) -> Option<f64> {
+    if bytes.len != 8 { return .None }
+    let value = std.f64.from_bits(std.bytes.load_u64_le(bytes, 0))
+    if std.f64.is_finite(value) { .Some(value) } else { .None }
+}
+
+/// A finite Windows.Foundation.PropertyType.Double.
+pub fn AppSettings.double(s: AppSettings, name: str, key: str = "LocalState") -> Option<f64> needs { Sys } {
+    setting_double(s.value(name, key)?)
+}
+
+test "double settings distinguish a quiet volume from a missing or invalid value" {
+    assert setting_double([0xAE, 0x47, 0xE1, 0x7A, 0x14, 0xAE, 0xD7, 0x3F]) == .Some(0.37)
+    assert setting_double([0u8; 8]) == .Some(0.0)
+    assert setting_double([0u8; 4]).is_none()
+    assert setting_double([0, 0, 0, 0, 0, 0, 0xF0, 0x7F]).is_none()
+    assert setting_double([0, 0, 0, 0, 0, 0, 0xF8, 0x7F]).is_none()
+}
+
+test "single settings keep fractional gains and reject truncated and nonfinite values" {
+    assert setting_single([0, 0, 80, 192]) == .Some(-3.25)
+    assert setting_single([0, 0, 0]).is_none()
+    assert setting_single([0, 0, 0, 0, 0, 0, 0, 0]).is_none()
+    assert setting_single([0, 0, 128, 127]).is_none()
+    assert setting_single([0, 0, 192, 127]).is_none()
+}
+
+/// Whether something is on, or what it is `now` if the app says nothing about it.
+pub fn AppSettings.is_on(s: AppSettings, name: str, now: bool) -> bool needs { Sys } { if s.number(name) is .Some(n) { n != 0 } else { now } }
+
+@derive(Copy)
+struct SettingPart { kind: u32, start: u64, end: u64 }
+
+pub struct Composite {
+    priv data: Vec<u8>
+    priv fields: Vec<(str, SettingPart)>
+}
+
+pub fn AppSettings.composite(s: AppSettings, name: str, key: str = "LocalState") -> Option<Composite> needs { Sys } {
+    Composite.read(s.value(name, key)?)
+}
+
+/// Each record starts on an eight-byte boundary. Its size excludes the padding,
+/// and its UTF-16 name length excludes the terminating NUL.
+priv fn Composite.read(move data: Vec<u8>) -> Option<Composite> {
+    let c = Composite { data, fields: [] }
+    let at = 0u64
+    while at < c.data.len() {
+        if c.data.len() - at < 14 { return .None }
+        let end = at + std.bytes.load_u32_le(c.data, at).to_u64()
+        let kind = std.bytes.load_u32_le(c.data, at + 4)
+        let start = at + 14 + 2 * std.bytes.load_u32_le(c.data, at + 8).to_u64()
+        if start > end || end > c.data.len() || c.data[start - 2] != 0 || c.data[start - 1] != 0 { return .None }
+        let name = utf16(c.data[at + 12..start - 2])
+        if c.field(name).is_some() { return .None }
+        c.fields.push((name, SettingPart { kind, start, end }))
+        at = (end + 7) / 8 * 8
+    }
+    .Some(c)
+}
+
+priv fn Composite.field(c: Composite, name: str) -> Option<SettingPart> {
+    for (known, part) in c.fields { if known == name { return .Some(part) } }
+    .None
+}
+
+pub fn Composite.text(c: Composite, name: str) -> Option<str> {
+    let f = c.field(name)?
+    if f.kind != 12 || (f.end - f.start) % 2 != 0 { return .None }
+    .Some(utf16(c.data[f.start..f.end]))
+}
+
+pub fn Composite.number(c: Composite, name: str) -> Option<u64> {
+    let f = c.field(name)?
+    let sizes: [u64; 12] = [0, 1, 2, 2, 4, 4, 8, 8, 4, 8, 2, 1]
+    if f.kind == 0 || f.kind >= 12 || f.end - f.start != sizes[f.kind.to_u64()] { return .None }
+    .Some(setting_number(c.data[f.start..f.end]))
+}
+
+/// The bytes of a field such as a packed array, empty for an absent field.
+pub fn Composite.bytes(c: Composite, name: str) -> [u8] from { c } {
+    let f = c.field(name) ?? { return c.data[0..0] }
+    c.data[f.start..f.end]
+}
+
+test "a failed settings import leaves the backup and other readers alone" {
+    provide { std.Unsafe } { provide { Sys, Ordinals, std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("former")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let temp = dir.join("copy")?
+        let hive = dir.join("Settings\\settings.dat")?
+        assert write_text(hive, "invalid") && write_text("$hive.LOG1", "pending")
+        assert open_copy(dir.path(), temp).is_none() && Entry.at(temp).is_none()
+        assert file_text(hive, 32) == .Some("invalid") && file_text("$hive.LOG1", 32) == .Some("pending")
+        assert write_text("$temp\\settings.dat", "other")
+        assert open_copy(dir.path(), temp).is_none() && file_text("$temp\\settings.dat", 32) == .Some("other")
+    } }
+}
+
+test "composite fields skip padding, check bounds and distinguish text from numbers" {
+    let bytes: Vec<u8> = [
+        17,0,0,0, 1,0,0,0, 1,0,0,0, 65,0,0,0, 1,9,8,7,6,5,4,3,
+        20,0,0,0, 12,0,0,0, 1,0,0,0, 66,0,0,0, 220,0,0,0, 0,0,0,0,
+        24,0,0,0, 25,0,0,0, 1,0,0,0, 67,0,0,0, 1,2,3,4,5,6,7,8
+    ]
+    let c = Composite.read(bytes.clone()) ?? { assert false; return }
+    assert c.number("A") == .Some(1) && c.text("A").is_none()
+    assert c.text("B") == .Some("Ü") && c.number("B").is_none()
+    assert c.bytes("C").len == 8 && c.bytes("C")[7] == 8 && c.bytes("D").len == 0
+    assert Composite.read(bytes[0..70].to_vec()).is_none()
+    bytes[4] = 4
+    let bad = Composite.read(bytes.clone()) ?? { assert false; return }
+    assert bad.number("A").is_none()
+    bytes[36] = 65
+    assert Composite.read(bytes.clone()).is_none()
+    bytes[8] = 255
+    assert Composite.read(bytes).is_none()
+}

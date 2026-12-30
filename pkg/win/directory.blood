@@ -1,0 +1,117 @@
+namespace win
+
+/// Times are FILETIMEs, in 100 ns ticks since 1601 UTC. A cloud placeholder has
+/// `synced` set instead of the reparse bit, even when its contents are local.
+pub struct Entry { name: str, attributes: u32, created: u64, modified: u64, size: u64, synced: bool = false }
+
+@derive(Copy, Eq)
+pub struct FileStamp { created: u64, modified: u64, size: u64 }
+
+pub fn Entry.stamp(e: Entry) -> FileStamp { FileStamp { created: e.created, modified: e.modified, size: e.size } }
+
+pub fn FileStamp.at(path: str) -> Option<FileStamp> needs { Sys } {
+    let e = Entry.at(path)?
+    .Some(e.stamp())
+}
+
+/// Re-check an item read earlier. Never replace a directory, read-only file or link.
+pub fn FileStamp.current(stamp: FileStamp, path: str, writing: bool = false) -> bool needs { Sys } {
+    let e = Entry.at(path) ?? { return false }
+    (!writing || e.attributes & 0x411 == 0) && e.stamp() == stamp
+}
+
+/// Whether what is in a file is only in the cloud, as OneDrive has it, so that reading any of it downloads the file.
+/// Its name, size and times are there. Takes the attributes of an [[Entry]] or of Sys.attributes.
+pub fn in_cloud(attributes: u32) -> bool { attributes != std.u32.MAX && attributes & 0x441000 != 0 }
+
+/// True for a plain directory, false when missing. A link, a file or a failed lookup is neither.
+pub fn plain_folder(path: str) -> Option<bool> needs { Sys } {
+    if path == "" || path.contains("\0") { return .None }
+    let mode = Sys.placeholders(2)
+    defer { let _ = Sys.placeholders(mode) }
+    let name = wide(path)
+    let flags = Sys.attributes(name)
+    if flags == std.u32.MAX {
+        if Sys.last_error() is 2 | 3 { return .Some(false) }
+        return .None
+    }
+    if flags & 0x410 == 16 && !in_cloud(flags) { .Some(true) } else { .None }
+}
+
+/// Create a missing directory, refusing to follow a link at this path.
+pub fn ensure_plain_folder(path: str) -> bool needs { Sys } {
+    let exists = plain_folder(path) ?? { return false }
+    exists || make_folder(path) && plain_folder(path) == .Some(true)
+}
+
+/// Serial number of the local volume containing a path, including a mounted folder.
+pub fn local_volume(path: str) -> Option<u32> needs { Sys } {
+    let name = wide(path)
+    let size = std.num.max(261, name.len() + 2)
+    let root = Vec.filled(size, 0u16)
+    if Sys.volume_path(name, mut root, size.to_u32()) == 0 || !(Sys.drive_type(root) is 2 | 3 | 6) { return .None }
+    let serial = 0u32
+    if Sys.volume(root, 0, 0, mut serial, 0, 0, 0, 0) == 0 { return .None }
+    .Some(serial)
+}
+
+/// After a long export, replace only the file the user confirmed in the Save dialog.
+/// Otherwise the final rename must be exclusive.
+pub fn can_replace(path: str, before: Option<FileStamp>) -> bool needs { Sys } {
+    before is .Some(old) && old.current(path, true)
+}
+
+pub struct Directory {
+    priv search: u64, priv data: [u16; 296], priv first: bool = true
+    /// True only at the end of a successful enumeration. A read error also makes next return None.
+    complete: bool = false
+}
+
+/// Ask for long names only and fetch many entries at a time.
+pub fn Directory.open(folder: str, pattern: str = "*") -> Option<Directory> needs { Sys } {
+    let mask = if folder == "" || folder.ends_with("\\") || folder.ends_with("/") { "$folder$pattern" } else { "$folder\\$pattern" }
+    let data: [u16; 296] = [0; 296]
+    let mode = Sys.placeholders(2)
+    defer { let _ = Sys.placeholders(mode) }
+    let search = Sys.find_files(wide(mask), 1, mut data, 0, 0, 2)
+    if search == std.u64.MAX { .None } else { .Some(Directory { search, data }) }
+}
+
+pub fn Directory.next(mut d: Directory) -> Option<Entry> needs { Sys } {
+    let mode = Sys.placeholders(2)
+    defer { let _ = Sys.placeholders(mode) }
+    while d.first || Sys.find_next(d.search, mut d.data) != 0 {
+        d.first = false
+        let file = entry(d.data)
+        if file.name != "." && file.name != ".." { return .Some(file) }
+    }
+    d.complete = Sys.last_error() == 18 // ERROR_NO_MORE_FILES
+    .None
+}
+
+pub fn Directory.close(d: Directory) needs { Sys } { let _ = Sys.find_close(d.search) }
+
+pub fn Entry.at(path: str) -> Option<Entry> needs { Sys } {
+    let data: [u16; 296] = [0; 296]
+    // PHCM_EXPOSE_PLACEHOLDERS. Windows can hide the tag and offline bit for compatibility.
+    let mode = Sys.placeholders(2)
+    defer { let _ = Sys.placeholders(mode) }
+    let search = Sys.find_first(wide(path), mut data)
+    if search == std.u64.MAX { return .None }
+    let _ = Sys.find_close(search)
+    .Some(entry(data))
+}
+
+// WIN32_FIND_DATAW stores each time low word first, the file length high word first.
+priv fn dword(data: [u16], at: u64) -> u64 { data[at].to_u64() | data[at + 1].to_u64() << 16 }
+
+priv fn entry(data: [u16]) -> Entry {
+    let flags = dword(data, 0).to_u32()
+    // IO_REPARSE_TAG_CLOUD through IO_REPARSE_TAG_CLOUD_F.
+    let synced = flags & 0x400 != 0 && dword(data, 18) & 0xFFFF0FFF == 0x9000001A
+    Entry {
+        name: narrow(data[22..282]), attributes: if synced { flags & 0xFFFFFBFF } else { flags }, synced
+        created: dword(data, 2) | dword(data, 4) << 32, modified: dword(data, 10) | dword(data, 12) << 32
+        size: dword(data, 14) << 32 | dword(data, 16)
+    }
+}

@@ -1,0 +1,125 @@
+/// Native dialogs and controls from Windows resources.
+namespace win
+
+/// `ACTCTXW`: where a manifest is.
+@repr(C) @derive(Copy)
+pub struct Manifest { size: u32, flags: u32, file: u64, kind: u64, folder: u64, id: u64, app: u64, module: u64 }
+
+/// Programs ask for themed controls in their manifest. Blood cannot link one, so borrow shell32's.
+pub fn themed<T>(create: () -> T) -> T needs { Sys } {
+    let borrowed = borrow_manifest()
+    defer return_manifest(borrowed)
+    create()
+}
+
+/// The manifest and what ends its use, or two zeros.
+priv fn borrow_manifest() -> (u64, u64) needs { Sys } {
+    let file = wide("${windows()}\\System32\\shell32.dll")
+    defer keep(file)
+    let manifest = Sys.open_manifest(Manifest { size: 56, flags: 8, file: Sys.address(file, 0, 0), kind: 0, folder: 0, id: 124, app: 0, module: 0 })
+    if manifest == std.u64.MAX { return (0, 0) }
+    let before: u64 = 0
+    if Sys.use_manifest(manifest, mut before) != 0 { return (manifest, before) }
+    Sys.release_manifest(manifest)
+    (0, 0)
+}
+
+priv fn return_manifest(borrowed: (u64, u64)) needs { Sys } {
+    if borrowed.0 == 0 { return }
+    let _ = Sys.leave_manifest(0, borrowed.1)
+    Sys.release_manifest(borrowed.0)
+}
+
+/// Opens a dialog which leaves the app running. Pass it to [[Window.next]] until [[close_dialog]].
+/// `fill` takes all the room when resized. `required` must have text to enable OK.
+pub fn Resources.dialog(r: Resources, owner: u64, id: u64, fill: i32 = 0, required: i32 = 0, center: bool = false) -> u64 needs { Sys } {
+    let hwnd = themed({ => Sys.create_dialog(r.module, id, owner, Sys.dialog_proc(), fill.to_i64()) })
+    if hwnd != 0 {
+        if center {
+            let outer = NO_RECT
+            let inner = NO_RECT
+            let _ = Sys.window_rect(owner, mut outer)
+            let _ = Sys.window_rect(hwnd, mut inner)
+            let x = (outer.left + outer.right - inner.right + inner.left) / 2
+            let y = (outer.top + outer.bottom - inner.bottom + inner.top) / 2
+            let _ = Sys.place_window(hwnd, 0, x, y, 0, 0, 0x11)
+        }
+        if required != 0 {
+            let _ = Sys.set_style(hwnd, 16, Sys.control(hwnd, required).to_i64())
+            let _ = Sys.enable(Sys.control(hwnd, 1), 0)
+        }
+        let _ = Sys.enable(owner, 0)
+        let _ = Sys.show(hwnd, 5)
+    }
+    hwnd
+}
+
+pub fn close_dialog(hwnd: u64) needs { Sys } {
+    let _ = Sys.enable(Sys.parent(hwnd), 1)
+    let _ = Sys.destroy_window(hwnd)
+}
+
+@c_fn("win_dialog_proc")
+pub fn dialog_proc(hwnd: u64, msg: u32, w: u64, l: i64) -> i64 {
+    provide { Sys } {
+        match msg {
+            0x0110u32 => { let _ = Sys.set_style(hwnd, -21, l); 1 }
+            0x0005u32 if w != 1 => {
+                let id = Sys.style(hwnd, -21).to_i32()
+                if id != 0 { let _ = Sys.place_window(Sys.control(hwnd, id), 0, 0, 0, (l & 0xFFFF).to_i32(), (l >> 16 & 0xFFFF).to_i32(), 0x14) }
+                0
+            }
+            0x0111u32 if w >> 16 == 0x300 => {
+                if l != 0 && l == Sys.style(hwnd, 16) {
+                    let _ = Sys.enable(Sys.control(hwnd, 1), if Sys.send(l.to_u64(), 14, 0, 0) > 0 { 1 } else { 0 })
+                }
+                0
+            }
+            0x0111u32 if w == 1 || w == 2 => {
+                if w == 1 && Sys.control(hwnd, 1) == 0 { return 1 }
+                let _ = Sys.post(Sys.parent(hwnd), WM_ANSWER, w, 0)
+                1
+            }
+            _ => 0
+        }
+    }
+}
+
+/// A dialog as Windows' resources have it, in units of a letter of its font.
+pub struct Template { words: Vec<u16> }
+
+pub fn Template.new(style: u32, at: [u16; 4], title: str = "") -> Template {
+    // `DLGTEMPLATE`, with how many controls there are in the fifth word.
+    let t = Template { words: [(style & 0xFFFF).to_u16(), (style >> 16).to_u16(), 0, 0, 0, at[0], at[1], at[2], at[3], 0, 0] }
+    t.write(title)
+    t.words.push(8)
+    t.write("MS Shell Dlg")
+    t
+}
+
+/// Adds a control of a class.
+pub fn Template.add(mut t: Template, class: str, id: u16, text: str, at: [u16; 4], style: u32) {
+    if t.words.len() % 2 != 0 { t.words.push(0) }
+    t.words[4] += 1
+    let style = style | 0x50000000
+    for word in [(style & 0xFFFF).to_u16(), (style >> 16).to_u16(), 0, 0, at[0], at[1], at[2], at[3], id] { t.words.push(word) }
+    t.write(class)
+    t.write(text)
+    t.words.push(0)
+}
+
+/// Opens a dialog that is there while the app is busy. It is alive in [[ended]] only, and goes with [[close_dialog]].
+pub fn Template.open(t: Template, owner: u64) -> u64 needs { Sys } {
+    let hwnd = themed({ => Sys.create_dialog_of(0, t.words, owner, Sys.dialog_proc(), 0) })
+    let _ = Sys.enable(owner, 0)
+    hwnd
+}
+
+/// Whether the user has closed a dialog of [[Template.open]].
+pub fn ended(hwnd: u64) -> bool needs { Sys } {
+    let m: [u64; 6] = [0u64; 6]
+    while Sys.peek_message(mut m, hwnd, 0, 0, 1) != 0 { if Sys.dialog_message(hwnd, mut m) == 0 { let _ = Sys.dispatch(m) } }
+    Sys.peek_message(mut m, Sys.parent(hwnd), WM_ANSWER, WM_ANSWER, 1) != 0
+}
+
+priv fn Template.write(mut t: Template, text: str) { for unit in wide(text) { t.words.push(unit) } }

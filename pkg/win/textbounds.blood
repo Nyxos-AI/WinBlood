@@ -1,0 +1,101 @@
+/// Hit testing and bounding boxes use the same insertion points. Lines that
+/// were not drawn still participate in navigation but have no rectangle.
+namespace win
+
+priv fn TextPage.visible_line(p: TextPage, at: Rect, i: u32) -> TextRow needs { std.Unsafe } {
+    if p.lines == 0 { return TextRow { from: 0, to: p.units.length, at } }
+    let line = p.line(i)
+    line.to = std.num.min(p.units.length, line.to)
+    line.from = std.num.min(line.to, line.from)
+    if line.first > p.points || line.count > p.points - line.first { line.count = 0 }
+    line
+}
+
+priv fn TextPage.x(p: TextPage, line: TextRow, offset: u32, trailing: bool = false) -> i32 needs { std.Unsafe } {
+    if line.count != 0 {
+        let best = p.stop(line.first)
+        for i in 0u32..line.count {
+            let stop = p.stop(line.first + i)
+            if stop.offset == offset { return std.f32.round(stop.x).to_i32() }
+            if stop.offset < offset && (best.offset > offset || stop.offset > best.offset) { best = stop }
+            if stop.offset >= offset || i + 1 == line.count { continue }
+            let next = p.stop(line.first + i + 1)
+            if next.offset < offset || next.offset == offset && !trailing || next.offset <= stop.offset + 1 { continue }
+            // Inside a cluster, RichEdit divides its width among the units.
+            // A low surrogate instead shares the following insertion point.
+            let last = if trailing { offset - 1 } else { offset }
+            if p.units.get(last) & 0xFC00 == 0xDC00 {
+                let edge = if trailing && i + 2 < line.count { p.stop(line.first + i + 2) } else { next }
+                return std.f32.round(edge.x).to_i32()
+            }
+            let part = (last - stop.offset).to_f32() / (next.offset - stop.offset).to_f32()
+            let x = stop.x + (next.x - stop.x) * (part + if trailing { 1.0 } else { 0.0 })
+            return std.f32.round(x).to_i32()
+        }
+        return std.f32.round(best.x).to_i32()
+    }
+    if line.from == line.to { return line.at.left }
+    let ratio = (offset - line.from).to_f32() / (line.to - line.from).to_f32()
+    line.at.left + std.f32.round((line.at.right - line.at.left).to_f32() * ratio).to_i32()
+}
+
+priv fn TextPage.nearest(p: TextPage, line: TextRow, x: f32) -> u32 needs { std.Unsafe } {
+    if line.count != 0 {
+        let best = p.stop(line.first)
+        for i in 1u32..line.count {
+            let stop = p.stop(line.first + i)
+            if std.f32.abs(x - stop.x) < std.f32.abs(x - best.x) { best = stop }
+        }
+        return std.num.max(line.from, std.num.min(best.offset, line.to))
+    }
+    let width = std.num.max(1i32, line.at.right - line.at.left)
+    let ratio = std.num.min(1.0f32, std.num.max(0.0f32, (x - line.at.left.to_f32()) / width.to_f32()))
+    let offset = line.from + std.f32.round(ratio * (line.to - line.from).to_f32()).to_u32()
+    if offset > line.from && p.units.get(offset) & 0xFC00 == 0xDC00 { offset - 1 } else { offset }
+}
+
+fn TextPage.hit(p: TextPage, at: Rect, x: f32, y: f32) -> u32 needs { std.Unsafe } {
+    let (found, distance) = (0u32, 1.0e30f32)
+    for i in 0u32..std.num.max(1u32, p.lines) {
+        let row = p.visible_line(at, i)
+        let dy = std.num.max(0.0f32, std.num.max(row.at.top.to_f32() - y, y - row.at.bottom.to_f32() + 1.0))
+        let dx = std.num.max(0.0f32, std.num.max(row.at.left.to_f32() - x, x - row.at.right.to_f32()))
+        let d = dy * 65536.0 + dx
+        if d < distance { distance = d; found = i }
+    }
+    let row = p.visible_line(at, found)
+    let stop = p.nearest(row, x)
+    if stop == row.to && row.to > row.from + 1 && p.units.get(row.to - 1) is 10 | 13 { stop - 1 } else { stop }
+}
+
+fn TextPage.visible(p: TextPage, at: Rect) -> Vec<TextSpan> needs { std.Unsafe } {
+    let out: Vec<TextSpan> = []
+    for i in 0u32..std.num.max(1u32, p.lines) {
+        let row = p.visible_line(at, i)
+        if row.at.bottom <= at.top || row.at.top >= at.bottom { continue }
+        let a = if row.at.left >= at.left { row.from } else { p.nearest(row, at.left.to_f32()) }
+        let b = if row.at.right <= at.right { row.to } else { p.nearest(row, at.right.to_f32()) }
+        let span = TextSpan { first: std.num.min(a, b), last: std.num.max(a, b) }
+        let n = out.len()
+        if n > 0 && out[n - 1].last >= span.first { out[n - 1].last = std.num.max(out[n - 1].last, span.last) }
+        else { out.push(span) }
+    }
+    out
+}
+
+fn TextPage.boxes(p: TextPage, at: Rect, span: TextSpan) -> Vec<Rect> needs { std.Unsafe } {
+    let out: Vec<Rect> = []
+    for i in 0u32..std.num.max(1u32, p.lines) {
+        let row = p.visible_line(at, i)
+        let lo = std.num.max(row.from, span.first)
+        let hi = std.num.min(row.to, span.last)
+        if hi < lo || hi == lo && (span.first != span.last || lo == row.to && i + 1 < p.lines && p.line(i + 1).from == lo) { continue }
+        let (a, b) = (p.x(row, lo), p.x(row, hi, hi > lo))
+        let left = std.num.max(at.left, std.num.min(a, b))
+        let right = std.num.min(at.right, std.num.max(a, b) + if a == b { 1 } else { 0 })
+        let top = std.num.max(at.top, row.at.top)
+        let bottom = std.num.min(at.bottom, row.at.bottom)
+        if right > left && bottom > top { out.push(Rect { left, top, right, bottom }) }
+    }
+    out
+}

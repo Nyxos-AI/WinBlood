@@ -1,0 +1,204 @@
+/// Shell objects stay on the worker's COM thread. Only values cross back to the window.
+namespace win
+
+/// Something that happens again and again, for those who wait for it. A `std.sync.Semaphore` would wake them 18 times a second, a `Channel` is 24 KB of a program, and a wait in Windows would hold up other tasks.
+struct Change { flag: std.sync.Mutex<std.sync.Shared<std.sync.WaitFlag>> }
+
+fn Change.new() -> Change { Change { flag: std.sync.Mutex.new(std.sync.Shared.new(std.sync.WaitFlag.new())) } }
+
+/// Rises with the next change. Take it before looking whether there is still something to wait for.
+fn Change.next(c: Change) -> std.sync.Shared<std.sync.WaitFlag> { c.flag.with { flag => flag.share() } }
+
+fn Change.tell(c: Change) {
+    let flag = c.flag.with { mut flag => std.mem.replace(mut flag, std.sync.Shared.new(std.sync.WaitFlag.new())) }
+    flag.with { f => f.notify_all() }
+    std.sync.Shared.release(move flag)
+}
+
+fn Change.release(move c: Change) {
+    let Change { flag } = move c
+    std.sync.Shared.release(std.sync.Mutex.into_inner(move flag))
+}
+
+/// Values on their way from one thread to another. It tells when it stops being empty or full: nobody waits for anything else.
+pub struct Line<T> {
+    priv items: std.sync.Mutex<Vec<T>>
+    priv room: u64
+    priv closed: std.sync.Atomic<bool>
+    priv change: Change
+}
+
+/// It holds up to `room` values, with 0 any number.
+pub fn Line.new<T: std.Portable + std.Storable>(room: u64 = 0) -> Line<T> {
+    let items: Vec<T> = []
+    Line { items: std.sync.Mutex.new(move items), room, closed: std.sync.Atomic.new(false), change: Change.new() }
+}
+
+/// Waits for room. False if it is closed.
+pub fn Line.send<T: std.Portable + std.Storable>(l: Line<T>, move value: T) -> bool { l.put(move value, true) }
+
+/// False if there is no room now or it is closed.
+pub fn Line.try_send<T: std.Portable + std.Storable>(l: Line<T>, move value: T) -> bool { l.put(move value, false) }
+
+/// Adds a value, if it is open and has room, and wakes the window that takes it.
+pub fn Line.tell<T: std.Portable + std.Storable>(l: Line<T>, hwnd: u64, move value: T) needs { Sys } {
+    let _ = l.try_send(move value)
+    wake(hwnd)
+}
+
+priv fn Line.put<T: std.Portable + std.Storable>(l: Line<T>, move value: T, waits: bool) -> bool {
+    // A lock's block takes nothing with it, so the value comes out of a lock of its own.
+    let hand: std.sync.Mutex<Option<T>> = std.sync.Mutex.new(.Some(move value))
+    defer { let _ = std.sync.Mutex.into_inner(move hand) }
+    loop {
+        let change = l.change.next()
+        defer std.sync.Shared.release(move change)
+        let added = l.items.with { mut items =>
+            if l.closed.load(.Acquire) || l.room != 0 && items.len() >= l.room { return false }
+            if hand.with({ mut h => h.take() }) is .Some(x) { items.push(move x) }
+            if items.len() == 1 { l.change.tell() }
+            true
+        }
+        if added || !waits || l.closed.load(.Acquire) || !change.with({ c => c.wait_cancel(.None) }) { return added }
+    }
+}
+
+/// Waits for a value. None once it is closed and empty.
+pub fn Line.next<T: std.Portable + std.Storable>(l: Line<T>) -> Option<T> { l.wait(.None) }
+
+/// Like next, but also None if nothing has happened for `ns` nanoseconds.
+pub fn Line.next_within<T: std.Portable + std.Storable>(l: Line<T>, ns: u64) -> Option<T> { l.wait(.Some(ns)) }
+
+priv fn Line.wait<T: std.Portable + std.Storable>(l: Line<T>, ns: Option<u64>) -> Option<T> {
+    loop {
+        let change = l.change.next()
+        defer std.sync.Shared.release(move change)
+        let over = l.closed.load(.Acquire)
+        let item = l.take()
+        if item.is_some() || over || !change.with({ c => c.wait_cancel(ns) }) { return item }
+    }
+}
+
+pub fn Line.is_empty<T: std.Portable + std.Storable>(l: Line<T>) -> bool { l.items.with { items => items.is_empty() } }
+
+pub fn Line.take<T: std.Portable + std.Storable>(l: Line<T>) -> Option<T> {
+    l.items.with { mut items =>
+        let item = (try items.remove(0)).ok()
+        if item.is_some() && items.len() + 1 == l.room { l.change.tell() }
+        item
+    }
+}
+
+/// Takes no more values and ends all waiting. Those in it can still be taken.
+pub fn Line.close<T: std.Portable + std.Storable>(l: Line<T>) {
+    l.closed.store(true, .Release)
+    l.change.tell()
+}
+
+pub fn Line.release<T: std.Portable + std.Storable>(move l: Line<T>) {
+    let Line { items, change, .. } = move l
+    let _ = std.sync.Mutex.into_inner(move items)
+    Change.release(move change)
+}
+
+@derive(Copy)
+pub struct Ticket<T> { generation: u64, value: T }
+
+pub struct Worker<I, O> {
+    requests: Line<Ticket<I>>
+    ready: Line<Ticket<O>>
+    generation: std.sync.Atomic<u64>
+}
+
+pub fn Worker.new<I: std.Portable + std.Storable, O: std.Portable + std.Storable>(requests: u64 = 1, results: u64 = 1) -> Worker<I, O> {
+    Worker {
+        requests: Line.new(requests)
+        ready: Line.new(results)
+        generation: std.sync.Atomic.new(0u64)
+    }
+}
+
+pub fn Worker.ask<I: std.Portable + std.Storable, O: std.Portable + std.Storable>(p: Worker<I, O>, move value: I) -> bool {
+    p.requests.try_send(Ticket { generation: p.generation.load(.Acquire), value })
+}
+
+/// Takes back the requests that aren't needed anymore.
+pub fn Worker.recall<I: std.Portable + std.Storable, O: std.Portable + std.Storable>(p: Worker<I, O>, needed: (I) -> bool) {
+    let keep: Vec<Ticket<I>> = []
+    while p.requests.take() is .Some(job) { if needed(job.value) { keep.push(job) } }
+    for job in move keep { let _ = p.requests.try_send(move job) }
+}
+
+/// Answers the `urgent` requests before the others that wait.
+pub fn Worker.prefer<I: std.Portable + std.Storable, O: std.Portable + std.Storable>(p: Worker<I, O>, urgent: (I) -> bool) {
+    let (first, rest): (Vec<Ticket<I>>, Vec<Ticket<I>>) = ([], [])
+    while p.requests.take() is .Some(job) { if urgent(job.value) { first.push(job) } else { rest.push(job) } }
+    for job in move first { let _ = p.requests.try_send(move job) }
+    for job in move rest { let _ = p.requests.try_send(move job) }
+}
+
+/// A request may already be inside a shell extension. Discard its reply when it comes back.
+pub fn Worker.reset<I: std.Portable + std.Storable, O: std.Portable + std.Storable>(p: Worker<I, O>) {
+    let _ = p.generation.fetch_add(1, .AcqRel)
+    while p.requests.take().is_some() {}
+    while p.ready.take().is_some() {}
+}
+
+pub fn Worker.take<I: std.Portable + std.Storable, O: std.Portable + std.Storable>(p: Worker<I, O>) -> Option<O> {
+    while p.ready.take() is .Some(x) {
+        if x.generation == p.generation.load(.Acquire) { return .Some(x.value) }
+    }
+    .None
+}
+
+pub fn Worker.run<I: std.Portable + std.Storable, O: std.Portable + std.Storable>(p: Worker<I, O>, window: u64, work: (move I) -> O) needs { Sys } {
+    p.stream(window) { move request, batch =>
+        let result = work(move request)
+        let _ = p.reply(batch, move result)
+    }
+}
+
+@derive(Copy)
+pub struct Batch { priv generation: u64, priv window: u64 }
+
+/// The same request may answer several times, for example with a preview and the full picture.
+pub fn Worker.stream<I: std.Portable + std.Storable, O: std.Portable + std.Storable>(p: Worker<I, O>, window: u64, work: (move I, Batch) -> ()) needs { Sys } {
+    let apartment = Apartment.new()
+    defer apartment.close()
+    while true {
+        let Ticket { generation, value } = p.requests.next() ?? { break }
+        let batch = Batch { generation, window }
+        if !p.cancelled(batch) { work(move value, batch) }
+    }
+}
+
+pub fn Worker.cancelled<I: std.Portable + std.Storable, O: std.Portable + std.Storable>(p: Worker<I, O>, batch: Batch) -> bool {
+    batch.generation != p.generation.load(.Acquire)
+}
+
+pub fn Worker.reply<I: std.Portable + std.Storable, O: std.Portable + std.Storable>(p: Worker<I, O>, batch: Batch, move value: O) -> bool needs { Sys } {
+    if p.cancelled(batch) || !p.ready.send(Ticket { generation: batch.generation, value }) { return false }
+    if batch.window != 0 { wake(batch.window) }
+    true
+}
+
+/// Ends the program now, whatever its workers still wait for.
+pub fn quit() needs { Sys } { let _ = Sys.terminate(0xFFFFFFFFFFFFFFFF, 0) }
+
+/// Before a window waits for messages while its workers wait for requests: Blood's scheduler counts a thread as busy from a
+/// fork to a join, and looks after busy threads seven times a second.
+pub fn rest() needs { std.tasks.Tasks } { scope { std.tasks.Task.join_ok(fork {}) } }
+
+/// Close both lines before joining. The worker may be waiting on either.
+pub fn Worker.stop<I: std.Portable + std.Storable, O: std.Portable + std.Storable>(p: Worker<I, O>) {
+    let _ = p.generation.fetch_add(1, .AcqRel)
+    p.requests.close()
+    p.ready.close()
+}
+
+pub fn Worker.close<I: std.Portable + std.Storable, O: std.Portable + std.Storable>(move p: Worker<I, O>) {
+    let Worker { requests, ready, generation } = move p
+    Line.release(move requests)
+    Line.release(move ready)
+    let _ = std.sync.Atomic.into_inner(move generation)
+}

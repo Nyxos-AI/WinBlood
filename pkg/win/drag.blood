@@ -1,0 +1,164 @@
+/// Text and files that are dragged from one program to another.
+namespace win
+
+/// The same as in the clipboard.
+const TEXT_DATA: u64 = 13
+const FILE_DATA: u64 = 15
+
+pub const DROP_TARGET: [u64; 2] = [0x122, 0x46000000000000C0]
+priv const DROP_SOURCE: [u64; 2] = [0x121, 0x46000000000000C0]
+priv const DATA_OBJECT: [u64; 2] = [0x10E, 0x46000000000000C0]
+
+/// A FORMATETC for a block of memory.
+priv fn block_of(format: u64) -> [u64; 4] { [format, 0, 0xFFFFFFFF00000001, 1] }
+
+/// Windows holds its own reference to this IDropTarget until the window closes.
+pub fn Window.drop_target(w: Window, target: Object) -> bool needs { Sys, std.Unsafe } {
+    if shared(w.at).read().drops || Sys.start_ole(0) < 0 { return false }
+    if Sys.take_drops(w.hwnd, target.at) != 0 { Sys.end_ole(); return false }
+    let s = shared(w.at).read()
+    s.drops = true
+    shared(w.at).write(s)
+    true
+}
+
+/// Lets text be dropped in the area of [[Window.takes_text]], and files everywhere.
+/// With `files_only`, [[Event.Held]] reports a file drag instead of text.
+pub fn Window.takes_drops(w: Window, files_only: bool = false) needs { Sys, Ordinals, std.Unsafe } {
+    let methods = [Sys.drag_enter().raw(), Sys.drag_over().raw(), Sys.drag_leave().raw(), Sys.drag_drop().raw()]
+    let target = handler(DROP_TARGET, w.at, methods, 0, false) ?? { return }
+    if w.drop_target(target) && files_only {
+        let s = shared(w.at).read()
+        s.files_only = true
+        shared(w.at).write(s)
+    }
+    target.release()
+}
+
+/// Where text can be dropped, in pixels.
+pub fn Window.takes_text(w: Window, area: Rect) needs { std.Unsafe } {
+    let s = shared(w.at).read()
+    s.takes = area
+    shared(w.at).write(s)
+}
+
+/// Lets the user carry text away until the button is released. What another program does with it comes as [[Event.Carried]].
+/// If it is dropped on this window, that comes as [[Event.Dropped]] and is the app's to move.
+pub fn Window.carry(w: Window, text: str) needs { Sys, Ordinals, std.Unsafe } {
+    let at: u64 = 0
+    if Sys.new_data(0, 0, 0, 0, DATA_OBJECT, mut at) != 0 { return }
+    let data = Object { at }
+    // The object owns the memory from now on.
+    if Ordinals.store(data.method(7), at, block_of(TEXT_DATA), [1, memory_of(wide(text)), 0], 1) != 0 { return data.release() }
+    let s = shared(w.at).read()
+    s.carries = at
+    shared(w.at).write(s)
+    let _ = Sys.release_capture()
+    let _ = Sys.post(w.hwnd, WM_CARRY, 0, 0)
+}
+
+/// The text of an [[Event.Dropped]].
+pub fn dropped(memory: u64) -> str needs { Sys } {
+    let text = text_at(Sys.global_lock(memory))
+    let _ = Sys.global_unlock(memory)
+    let _ = Sys.global_free(memory)
+    text
+}
+
+/// Runs the loop of Windows in which the user carries something.
+fn carry(at: u64) needs { Sys, Ordinals, std.Unsafe } {
+    let data = Object { at: shared(at).read().carries }
+    let effect: u32 = 0
+    if handler(DROP_SOURCE, 0, [Sys.drag_continue().raw(), Sys.drag_feedback().raw()], 0, false) is .Some(source) {
+        let _ = Sys.drag(data.at, source.at, 3, mut effect)
+        source.release()
+    }
+    data.release()
+    let s = shared(at).read()
+    s.carries = 0
+    shared(at).write(s)
+    tell(at, WM_CARRIED, effect.to_u64(), 0)
+}
+
+@c_fn("win_drag_continue")
+pub fn drag_continue(_at: u64, escape: i32, keys: u32) -> i32 { if escape != 0 { 0x40101 } else if keys & 3 == 0 { 0x40100 } else { 0 } }
+
+/// The usual pointers.
+@c_fn("win_drag_feedback")
+pub fn drag_feedback(_at: u64, _effect: u32) -> i32 { 0x40102 }
+
+/// Reports the pointer while dragging. Files can only be copied.
+priv fn hold(at: u64, keys: u32, position: u64, allowed: u32) -> u32 needs { Sys, std.Unsafe } {
+    let s = shared(at).read()
+    let files = s.offers == FILE_DATA
+    if files && !s.files_only { return allowed & 1 }
+    let p = Point { x: (position & 0xFFFFFFFF).to_u32().to_i32(), y: (position >> 32).to_u32().to_i32() }
+    let _ = Sys.screen_to_client(s.hwnd, mut p)
+    let inside = if files { allowed & 1 != 0 } else { s.offers == TEXT_DATA && p.x >= s.takes.left && p.x < s.takes.right && p.y >= s.takes.top && p.y < s.takes.bottom }
+    let place = if inside { pack(p.x, p.y).to_i64() } else { -1 }
+    if place != s.held {
+        s.held = place
+        shared(at).write(s)
+        tell(at, WM_HELD, 0, place)
+    }
+    if !inside { 0 } else if files || keys & 8 != 0 || allowed & 2 == 0 { allowed & 1 } else { 2 }
+}
+
+@c_fn("win_drag_enter")
+pub fn drag_enter(object: u64, data: u64, keys: u32, position: u64, effect: std.ffi.MutPtr<u32>) -> i32 {
+    provide { std.Unsafe } { provide { Sys, Ordinals } {
+        let (at, d) = (context(object), Object { at: data })
+        let s = shared(at).read()
+        s.offers = 0
+        for format in [FILE_DATA, TEXT_DATA] {
+            if format == TEXT_DATA && s.files_only { break }
+            if Ordinals.offers(d.method(5), data, block_of(format)) == 0 { s.offers = format }
+        }
+        shared(at).write(s)
+        effect.write(hold(at, keys, position, effect.read()))
+        0
+    } }
+}
+
+@c_fn("win_drag_over")
+pub fn drag_over(object: u64, keys: u32, position: u64, effect: std.ffi.MutPtr<u32>) -> i32 {
+    provide { std.Unsafe } { provide { Sys } {
+        effect.write(hold(context(object), keys, position, effect.read()))
+        0
+    } }
+}
+
+@c_fn("win_drag_leave")
+pub fn drag_leave(object: u64) -> i32 {
+    provide { std.Unsafe } { provide { Sys } {
+        let s = shared(context(object)).read()
+        if s.held != -1 {
+            s.held = -1
+            shared(context(object)).write(s)
+            tell(context(object), WM_HELD, 0, -1)
+        }
+        0
+    } }
+}
+
+@c_fn("win_drag_drop")
+pub fn drag_drop(object: u64, data: u64, keys: u32, position: u64, effect: std.ffi.MutPtr<u32>) -> i32 {
+    provide { std.Unsafe } { provide { Sys, Ordinals } {
+        let at = context(object)
+        let does = hold(at, keys, position, effect.read())
+        let (s, d, medium): (Shared, Object, [u64; 3]) = (shared(at).read(), Object { at: data }, [0; 3])
+        // What the window itself carries is the app's to move.
+        effect.write(if s.carries != 0 { 0 } else { does })
+        if does != 0 && Ordinals.value(d.method(3), data, block_of(s.offers), mut medium) == 0 {
+            // The original belongs to the other program.
+            let copy = Sys.copy_medium(medium[1], s.offers.to_u16(), 0)
+            Sys.end_medium(mut medium)
+            if copy != 0 { if s.offers == FILE_DATA { tell(at, 0x0233, copy, 0) } else { tell(at, WM_DROPPED, copy, s.held) } }
+        }
+        s = shared(at).read()
+        s.held = -1
+        shared(at).write(s)
+        tell(at, WM_HELD, 0, -1)
+        0
+    } }
+}

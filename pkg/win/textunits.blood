@@ -1,0 +1,119 @@
+/// UI Automation moves one endpoint at a time between unit boundaries.
+/// A nonempty range moves as a unit enclosing its start.
+namespace win
+
+@repr(C) @derive(Copy, Eq)
+struct TextSpan { first: u32, last: u32 }
+
+fn TextSpan.end(s: TextSpan, endpoint: u32) -> u32 { if endpoint == 0 { s.first } else { s.last } }
+
+fn TextSpan.set(mut s: TextSpan, endpoint: u32, at: u32) {
+    if endpoint == 0 { s.first = at; s.last = std.num.max(at, s.last) }
+    else { s.first = std.num.min(s.first, at); s.last = at }
+}
+
+fn TextSpan.clipped(s: TextSpan, length: u32) -> TextSpan {
+    TextSpan { first: std.num.min(s.first, length), last: std.num.min(s.last, length) }
+}
+
+fn Units.letter(u: Units, offset: u32, ahead: bool) -> u32 needs { std.Unsafe } {
+    let edge = if ahead { std.num.min(u.length, offset + 1) } else if offset == 0 { 0u32 } else { offset - 1 }
+    if edge > 0 && edge < u.length && u.get(edge) & 0xFC00 == 0xDC00 && u.get(edge - 1) & 0xFC00 == 0xD800 {
+        if ahead { edge + 1 } else { edge - 1 }
+    } else { edge }
+}
+
+priv fn Units.boundary(u: Units, at: u32, word: bool) -> bool needs { Sys, std.Unsafe } {
+    if at == 0 || at >= u.length { return true }
+    let (a, b) = (u.get(at - 1), u.get(at))
+    if a == 10 || a == 13 { return a != 13 || b != 10 }
+    if !word { return false }
+    let (before, after) = (u.letter(at, false), u.letter(at, true))
+    parts(if before > 0 { u.sign(u.letter(before, false)) } else { 0 }, u.sign(before), u.sign(at), if after < u.length { u.sign(after) } else { 0 })
+}
+
+/// The character that starts at a unit.
+priv fn Units.sign(u: Units, at: u32) -> u32 needs { std.Unsafe } {
+    let c = u.get(at).to_u32()
+    if c & 0xFC00 == 0xD800 && at + 1 < u.length { 0x10000 + ((c & 0x3FF) << 10) + (u.get(at + 1).to_u32() & 0x3FF) } else { c }
+}
+
+priv fn TextPage.soft(p: TextPage, at: u32, ahead: bool) -> u32 needs { std.Unsafe } {
+    let (lo, hi) = (0u32, p.lines)
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        let start = p.line(mid).from
+        if start < at || start == at && ahead { lo = mid + 1 } else { hi = mid }
+    }
+    if ahead {
+        if lo < p.lines { std.num.min(p.line(lo).from, p.units.length) } else { p.units.length }
+    } else if lo > 0 { p.line(lo - 1).from } else { 0 }
+}
+
+priv fn TextPage.step(p: TextPage, at: u32, unit: u32, ahead: bool) -> u32 needs { Sys, std.Unsafe } {
+    let u = p.units
+    if ahead && at == u.length || !ahead && at == 0 { return at }
+    if unit == 0 { return u.letter(at, ahead) }
+    if unit == 1 {
+        if !ahead { return p.format(at - 1).at }
+        let i = p.following(at)
+        return if i < p.changes { std.num.min(p.change(i).at, u.length) } else { u.length }
+    }
+    let edge = if ahead { u.length } else { 0u32 }
+    if unit >= 5 { return edge }
+    if unit == 3 { edge = p.soft(at, ahead) }
+    let i = at
+    while i != edge {
+        i = u.letter(i, ahead)
+        if u.boundary(i, unit == 2) { break }
+        if ahead && i > edge || !ahead && i < edge { return edge }
+    }
+    i
+}
+
+fn TextPage.enclose(p: TextPage, offset: u32, unit: u32) -> TextSpan needs { Sys, std.Unsafe } {
+    let end = p.step(offset, unit, true)
+    TextSpan { first: p.step(end, unit, false), last: end }
+}
+
+fn TextPage.walk(p: TextPage, mut span: TextSpan, endpoint: u32, unit: u32, count: i32) -> i32 needs { Sys, std.Unsafe } {
+    let whole = endpoint == 2
+    let expands = whole && span.first != span.last
+    let at = if expands { p.enclose(span.first, unit).first } else if endpoint == 1 { span.last } else { span.first }
+    let n = 0i32
+    while n != count {
+        let next = p.step(at, unit, count > 0)
+        if at == next || expands && next == p.units.length { break }
+        at = next
+        n += if count > 0 { 1 } else { -1 }
+    }
+    // RichEdit reports zero and collapses at the document edge when asked
+    // for a format beyond the first or the last insertion point.
+    if unit == 1 && p.selectable && (count < n || count > n && count - n > (if expands { 1 } else { 0 })) {
+        let edge = if count < 0 { 0u32 } else { p.units.length }
+        if whole { span = TextSpan { first: edge, last: edge } } else { span.set(endpoint, edge) }
+        return 0
+    }
+    if whole {
+        if n != 0 { span = TextSpan { first: at, last: if expands { p.step(at, unit, true) } else { at } } }
+    } else { span.set(endpoint, at) }
+    n
+}
+
+test "text movement crosses a surrogate pair as one character and takes the spaces following a word" {
+    provide { Sys, std.Unsafe } {
+        let u = Units {}
+        defer { let _ = Sys.global_free(u.base) }
+        assert u.replace(0, 0, std.utf16.utf8_to_utf16("a  β 🐧.\r\rend"))
+        let p = TextPage { units: u }
+        let s = p.enclose(1, 2)
+        assert s.first == 0 && s.last == 3
+        assert p.walk(mut s, 2, 2, 1) == 1 && s.first == 3 && s.last == 5
+        assert p.walk(mut s, 0, 0, 3) == 3 && s.first == 7 && s.last == 7
+        assert p.walk(mut s, 1, 0, -1) == -1 && s.first == 5 && s.last == 5
+        assert p.walk(mut s, 2, 4, 1) == 1 && s.first == 9 && s.last == 9
+        assert p.enclose(9, 4) == TextSpan { first: 9, last: 10 }
+        assert p.walk(mut s, 1, 4, 50) == 2 && s.last == u.length
+        assert p.walk(mut s, 1, 6, -1) == -1 && s.first == 0 && s.last == 0
+    }
+}

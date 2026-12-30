@@ -1,0 +1,137 @@
+/// Printing on paper.
+namespace win
+
+pub shareable extern service Printer {
+    @indirect fn choose(f: u64, @ptr mut dialog: [u64]) -> i32;
+    fn open(@ptr driver: [u16], @ptr printer: [u16], port: u64, mode: u64) -> u64 = "CreateDCW";
+    @indirect fn set_up(f: u64, @ptr mut dialog: [u32]) -> i32;
+    @c_symbol("win_page_proc") fn page_proc() -> std.ffi.CFn<fn(u64, u32, u64, i64) -> i64>;
+    fn cap(dc: u64, index: i32) -> i32 = "GetDeviceCaps";
+    fn start(dc: u64, @ptr doc: [u64]) -> i32 = "StartDocW";
+    fn page(dc: u64) -> i32 = "StartPage";
+    fn finish(dc: u64) -> i32 = "EndPage";
+    fn send(dc: u64) -> i32 = "EndDoc";
+    fn abort(dc: u64) -> i32 = "AbortDoc";
+    fn close(dc: u64) -> i32 = "DeleteDC";
+}
+
+/// The printer and its settings, which last from one time to the next: `DEVMODE` and `DEVNAMES`.
+pub struct Paper { mode: u64 = 0, names: u64 = 0 }
+
+/// A document for a printer. In its pixels, of which `across` and `down` make an inch: what it can print on, and where on the sheet, `wide` and `high`, that starts.
+pub struct Print { dc: u64, w: i32, h: i32, across: i32, down: i32, left: i32, top: i32, wide: i32, high: i32, priv sent: bool = false }
+
+/// Lets the user choose a printer, or takes the usual one if it doesn't `ask`. Without one that works there is `.None`, and without the user's consent a print whose `dc` is 0.
+pub fn Paper.choose(mut p: Paper, hwnd: u64, ask: bool = true) -> Option<Print> needs { Printer, Sys } {
+    // `PRINTDLGEXW` without ranges of pages. The driver makes the copies.
+    let about: [u64; 17] = [136, hwnd, p.mode, p.names, 0, if ask { 0x94010C } else { 0x94050C }, 0, 0, 0, 0x100000001, 1, 0, 0, 0, 0, 0, 0xFFFFFFFF]
+    if themed({ => Printer.choose(function("comdlg32.dll", "PrintDlgExW"), mut about) }) != 0 { return .None }
+    let dc = about[4]
+    p.mode = about[2]
+    p.names = about[3]
+    if ask && about[16] >> 32 != 1 {
+        let _ = Printer.close(dc)
+        return .Some(Print { dc: 0, w: 0, h: 0, across: 0, down: 0, left: 0, top: 0, wide: 0, high: 0 })
+    }
+    printer(dc)
+}
+
+/// The printer of this name.
+pub fn named_printer(name: str) -> Option<Print> needs { Printer } { printer(Printer.open(wide("WINSPOOL"), wide(name), 0, 0)) }
+
+priv fn printer(dc: u64) -> Option<Print> needs { Printer } {
+    let c = Print { dc, w: Printer.cap(dc, 8), h: Printer.cap(dc, 10), across: Printer.cap(dc, 88), down: Printer.cap(dc, 90), left: Printer.cap(dc, 112), top: Printer.cap(dc, 113), wide: Printer.cap(dc, 110), high: Printer.cap(dc, 111) }
+    if c.w <= 0 || c.h <= 0 || c.across <= 0 || c.down <= 0 { c.close(); return .None }
+    .Some(move c)
+}
+
+/// What [[Paper.set_up]] asks for besides the paper: how far the text stays away from the left, the top, the right and the bottom of a sheet, in hundredths of a millimetre, and what is above and below it.
+@derive(Eq, Json)
+pub struct Sheet { margins: Vec<u32> = [2000, 2500, 2000, 2500], header: str = "", footer: str = "" }
+
+/// Shows the dialog for the paper as `look` has it, with the controls that [[page_proc]] knows. `margins` is above those, and `help` is what its link opens. Tells whether the user agreed.
+pub fn Paper.set_up(mut p: Paper, hwnd: u64, look: Template, margins: str, help: str, mut sheet: Sheet) -> bool needs { Printer, Sys } {
+    // Windows measures in thousandths of an inch where that is usual.
+    let inches = locale(0x0D) == "1"
+    let texts = Sys.alloc(0x40, 6 * TEXT + 2 * help.len() + 2)
+    defer { let _ = Sys.global_free(texts) }
+    for (text, at) in [(margins.clone(), 4 * TEXT), (help.clone(), 6 * TEXT)] {
+        let text = wide(text)
+        let _ = Sys.copy(texts + at, text, 2 * text.len())
+    }
+    let form = Sys.alloc(0x40, 2 * look.words.len())
+    defer { let _ = Sys.global_free(form) }
+    let _ = Sys.copy(form, look.words, 2 * look.words.len())
+    // `PAGESETUPDLGW`
+    let about: [u32; 32] = [0u32; 32]
+    let put = [(0u64, 128u64), (2, hwnd), (4, p.mode), (6, p.names), (8, if inches { 0x22006 } else { 0x2200A }), (22, texts), (24, Printer.page_proc().raw()), (30, form)]
+    for (i, x) in put {
+        about[i] = (x & 0xFFFFFFFF).to_u32()
+        about[i + 1] = (x >> 32).to_u32()
+    }
+    for i in 0..4 { about[15 + i] = if inches { (sheet.margins[i] * 100 + 127) / 254 } else { sheet.margins[i] } }
+    let agreed = themed({ => Printer.set_up(function("comdlg32.dll", "PageSetupDlgW"), mut about) != 0 })
+    p.mode = about[4].to_u64() | about[5].to_u64() << 32
+    p.names = about[6].to_u64() | about[7].to_u64() << 32
+    if !agreed { return false }
+    for i in 0..4 { sheet.margins[i] = if inches { (about[15 + i] * 254 + 50) / 100 } else { about[15 + i] } }
+    sheet.header = text_at(texts)
+    sheet.footer = text_at(texts + 2 * TEXT)
+    true
+}
+
+/// How long what is above and below pages can be.
+const TEXT: u64 = 256
+
+@c_fn("win_page_proc")
+pub fn page_proc(hwnd: u64, msg: u32, w: u64, l: i64) -> i64 {
+    provide { Sys, std.Unsafe } {
+        match msg {
+            0x0110u32 => {
+                let texts = std.ffi.Ptr.from_raw<i64>(l.to_u64()).read_at(11)
+                let _ = Sys.set_style(hwnd, -21, texts)
+                // Windows has put its own words there.
+                let _ = Sys.set_title(Sys.control(hwnd, 1075), wide(text_at(texts.to_u64() + 4 * TEXT)))
+                // The first control gets the keys.
+                return 1
+            }
+            0x0111u32 if w == 1 => {
+                let texts = Sys.style(hwnd, -21).to_u64()
+                for (id, at) in [(30i32, 0u64), (31, 2 * TEXT)] { let _ = Sys.control_text(hwnd, id, texts + at, TEXT.to_i32()) }
+            }
+            // A click on the link, or Enter.
+            0x004Eu32 => {
+                let code = std.ffi.Ptr.from_raw<i32>(l.to_u64()).read_at(4)
+                if code == -2 || code == -4 { let _ = Sys.execute(hwnd, 0, wide(text_at(Sys.style(hwnd, -21).to_u64() + 6 * TEXT)), wide(""), 0, 1) }
+            }
+            _ => {}
+        }
+        0
+    }
+}
+
+pub fn Paper.forget(mut p: Paper) needs { Sys } {
+    for h in [p.mode, p.names] { if h != 0 { let _ = Sys.global_free(h) } }
+    p = Paper {}
+}
+
+pub fn Print.start(p: Print, name: str) -> bool needs { Printer, Sys } {
+    let title = wide(name)
+    defer keep(title)
+    Printer.start(p.dc, [40, Sys.address(title, 0, 0), 0, 0, 0]) > 0
+}
+
+/// Prints a page, which `draw` puts on the printer.
+pub fn Print.page(p: Print, draw: () -> bool) -> bool needs { Printer } { Printer.page(p.dc) > 0 && draw() && Printer.finish(p.dc) > 0 }
+
+/// Lets the printer begin once all pages are there. Until then [[Print.close]] takes them back.
+pub fn Print.send(mut p: Print) -> bool needs { Printer } {
+    p.sent = Printer.send(p.dc) > 0
+    p.sent
+}
+
+pub fn Print.close(p: Print) needs { Printer } {
+    if p.dc == 0 { return }
+    if !p.sent { let _ = Printer.abort(p.dc) }
+    let _ = Printer.close(p.dc)
+}

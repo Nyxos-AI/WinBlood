@@ -1,0 +1,62 @@
+namespace win
+
+test "a new selection cancels a preview in progress and can return two pictures" {
+    provide { Sys, std.tasks.PoolTasks } {
+        let w: Worker<u64, u64> = Worker.new()
+        defer Worker.close(move w)
+        let resume: std.sync.Channel<bool> = std.sync.Channel.new(1)
+        defer std.sync.Channel.release(move resume)
+        let stopped: std.sync.Channel<bool> = std.sync.Channel.new(1)
+        defer std.sync.Channel.release(move stopped)
+        assert w.ask(10)
+        scope {
+            let worker = fork {
+                w.stream(0) { move n, batch =>
+                    let _ = w.reply(batch, n)
+                    if n == 10 {
+                        let _ = resume.recv() ?? false
+                        let _ = stopped.send(w.cancelled(batch) && !w.reply(batch, n + 1))
+                    } else { let _ = w.reply(batch, n + 1) }
+                }
+            }
+            let first = w.ready.next_within(5_000_000_000)
+            w.reset()
+            let asked = w.ask(20)
+            let _ = resume.send(true)
+            let cancelled = stopped.recv_timeout(5_000_000_000)
+            let preview = w.ready.next_within(5_000_000_000)
+            let final = w.ready.next_within(5_000_000_000)
+            w.stop()
+            std.tasks.Task.join_ok(move worker)
+            assert first is .Some(a) && a.value == 10 && asked && cancelled is .Ok(true)
+            assert preview is .Some(b) && b.value == 20 && final is .Some(c) && c.value == 21
+        }
+    }
+}
+
+test "a line keeps the order, refuses what finds no room and gives out the rest once closed" {
+    let l: Line<u64> = Line.new(2)
+    defer Line.release(move l)
+    assert l.try_send(1) && l.try_send(2) && !l.try_send(3)
+    assert l.take() == .Some(1) && l.try_send(4)
+    l.close()
+    assert !l.try_send(5) && !l.send(6)
+    assert l.next() == .Some(2) && l.next_within(1) == .Some(4) && l.next().is_none() && l.take().is_none()
+}
+
+test "a line of little room brings each value of several senders to one of several receivers" {
+    provide { std.tasks.PoolTasks } {
+        let l: Line<u64> = Line.new(2)
+        defer Line.release(move l)
+        let left = std.sync.Atomic.new(3u64)
+        let sum = std.sync.Atomic.new(0u64)
+        std.tasks.par_for([0u64, 1, 2, 3, 4]) { who =>
+            if who < 2 { while l.next() is .Some(n) { let _ = sum.fetch_add(n, .Relaxed) } }
+            else {
+                for i in 0..5000u64 { let _ = l.send(i) }
+                if left.fetch_sub(1, .AcqRel) == 1 { l.close() }
+            }
+        }
+        assert sum.load(.Relaxed) == 3 * 4999 * 5000 / 2
+    }
+}

@@ -1,0 +1,70 @@
+/// COM callbacks can outlive their owner.
+namespace win
+
+@repr(C) @derive(Copy)
+struct Handler { table: u64, context: u64, interface: [u64; 2], destroy: u64, agile: bool }
+
+/// Makes one whose `methods` follow those of `IUnknown`. They get at `context` with [[context]], which `destroy` is called with in the end unless it is 0.
+/// Set `agile` to false for an object that must be called in its own COM apartment.
+pub fn handler(interface: [u64; 2], context: u64, methods: [u64], destroy: u64 = 0, agile: bool = true) -> Option<Object> needs { Sys, std.Unsafe } {
+    // The lock and the count of references are in front of it.
+    let block = Sys.alloc(0x40, 16 + std.mem.size_of<Handler>() + 8 * (3 + methods.len))
+    if block == 0 { return .None }
+    let at = block + 16
+    let table = at + std.mem.size_of<Handler>()
+    std.ffi.MutPtr.from_raw<u32>(block + 8).write(1)
+    std.ffi.MutPtr.from_raw<Handler>(at).write(Handler { table, context, interface, destroy, agile })
+    let entries = std.ffi.MutPtr.from_raw<u64>(table)
+    entries.write(Sys.query().raw())
+    entries.write_at(1, Sys.retain().raw())
+    entries.write_at(2, Sys.release().raw())
+    for i in 0..methods.len { entries.write_at(i + 3, methods[i]) }
+    .Some(Object { at })
+}
+
+/// What a method was given to work with. `at` is the first thing it is called with.
+pub fn context(at: u64) -> u64 needs { std.Unsafe } { std.ffi.Ptr.from_raw<Handler>(at).read().context }
+
+/// Which interface a callback implements when one method serves several of them.
+pub fn handler_id(at: u64) -> [u64; 2] needs { std.Unsafe } { std.ffi.Ptr.from_raw<Handler>(at).read().interface }
+
+@c_fn("win_query")
+pub fn query(at: u64, iid: std.ffi.Ptr<[u64; 2]>, out: std.ffi.MutPtr<u64>) -> i32 {
+    provide { std.Unsafe } {
+        let id = iid.read()
+        let h = std.ffi.Ptr.from_raw<Handler>(at).read()
+        if id == h.interface || id == [0, 0x46000000000000C0] || h.agile && id == [0x49E0E9CC94EA2B94, 0x905B8FCA64EEFFC0] {
+            let _ = retain(at)
+            out.write(at)
+            return 0
+        }
+        out.write(0)
+        -2147467262
+    }
+}
+
+/// How many hold an object that has a lock and their number before it, after one more or one less does.
+fn count_refs(at: u64, add: bool) -> u32 needs { Sys, std.Unsafe } {
+    let count = std.ffi.MutPtr.from_raw<u32>(at - 8)
+    Sys.lock(at - 16)
+    let n = if add { count.read() + 1 } else { count.read() - 1 }
+    count.write(n)
+    Sys.unlock(at - 16)
+    n
+}
+
+priv fn refs(at: u64, add: bool) -> u32 needs { Sys, Ordinals, std.Unsafe } {
+    let n = count_refs(at, add)
+    if n == 0 {
+        let h = std.ffi.Ptr.from_raw<Handler>(at).read()
+        if h.destroy != 0 { Ordinals.destroy(h.destroy, h.context) }
+        let _ = Sys.global_free(at - 16)
+    }
+    n
+}
+
+@c_fn("win_retain")
+pub fn retain(at: u64) -> u32 { provide { std.Unsafe } { provide { Sys, Ordinals } { refs(at, true) } } }
+
+@c_fn("win_release")
+pub fn release(at: u64) -> u32 { provide { std.Unsafe } { provide { Sys, Ordinals } { refs(at, false) } } }

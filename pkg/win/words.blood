@@ -1,0 +1,73 @@
+/// Where words end, as RichEdit sees it.
+namespace win
+
+@derive(Copy, Eq)
+priv enum Sort { Blank, End, Letter, Sign, Kin, Lone, Mark }
+
+priv fn sort_of(c: u32) -> Sort needs { Sys } {
+    if c == ' ' || c == 0xA0 || c == 0x3000 { return .Blank }
+    if c == 10 || c == 13 { return .End }
+    // Tabs and Korean syllables, which Windows calls letters.
+    if c < ' ' || c >= 0xAC00 && c < 0xD7A4 { return .Lone }
+    if c is 0xAD | 0x200D { return .Mark }
+    // Pictures stay together.
+    if c > 0xFFFF { return if c >= 0x1F000 { .Kin } else { .Letter } }
+    let (kind, more): ([u16; 1], [u16; 1]) = ([0], [0])
+    let _ = Sys.letter_type(1, [c.to_u16()], 1, mut kind)
+    let _ = Sys.letter_type(4, [c.to_u16()], 1, mut more)
+    // So do Katakana,
+    if more[0] & 0x10 != 0 { return .Kin }
+    // Letters with a mark, such as é, count as marks for Windows too.
+    if more[0] & 0x8001 == 1 { return .Mark }
+    if more[0] & 0x120 != 0 { return .Lone }
+    if kind[0] & 0x10 != 0 { return .Sign }
+    // and spaces of other widths.
+    if kind[0] & 8 != 0 { .Kin } else { .Letter }
+}
+
+/// Whether a word ends between the characters `a` and `b`, which stand between two others.
+fn parts(first: u32, a: u32, b: u32, last: u32) -> bool needs { Sys } {
+    let (before, after) = (sort_of(a), sort_of(b))
+    if after is .Blank | .Mark || before == .End { return before == .End }
+    // An apostrophe between letters is one of them.
+    if b is 0x27 | 0x2019 && before is .Letter | .Mark { return sort_of(last) != .Letter }
+    if a is 0x27 | 0x2019 && after == .Letter { return !(sort_of(first) is .Letter | .Mark) }
+    after is .End | .Lone || before != after && !(before == .Mark && after is .Letter | .Kin)
+}
+
+/// Whether a text starts with a letter or something else that words are made of.
+pub fn is_letter(text: str) -> bool needs { Sys } { text != "" && !(sort_of(std.text.decode_char(text, 0).c + 0) is .Blank | .End | .Sign) && text.byte(0) >= ' ' }
+
+/// Whether a space is at a byte of a text.
+pub fn is_blank(text: str, at: u64) -> bool needs { Sys } { at < text.len() && sort_of(std.text.decode_char(text, at).c + 0) == .Blank }
+
+/// Whether a word with the spaces behind it ends at a byte inside of a text.
+pub fn ends_word(text: str, at: u64) -> bool needs { Sys } {
+    let a = text.floor_char_boundary(at - 1)
+    let b = std.text.decode_char(text, at)
+    let next = at + b.len
+    parts(if a > 0 { std.text.decode_char(text, text.floor_char_boundary(a - 1)).c + 0 } else { 0 }, std.text.decode_char(text, a).c + 0, b.c + 0, if next < text.len() { std.text.decode_char(text, next).c + 0 } else { 0 })
+}
+
+test "words end where RichEdit ends them" {
+    provide { Sys } {
+        for (text, words) in [
+            ("he said: \"(no)\", isn't... 'tis 1,5 3-4", "he |said|: |\"(|no|)\", |isn't|... |'|tis |1|,|5 |3|-|4")
+            ("x_y a://b l\u{2019}s \u{201C}q\u{201D} \u{20AC}5 5% d''e", "x|_|y |a|://|b |l\u{2019}s |\u{201C}|q|\u{201D} |\u{20AC}5 |5|% |d|''|e")
+            ("a\t\t b\n \nc", "a|\t|\t |b|\n| |\n|c")
+            ("a\u{1F600}b \u{1F468}\u{200D}\u{1F469}x \u{1D49C}b", "a|\u{1F600}|b |\u{1F468}\u{200D}\u{1F469}|x |\u{1D49C}b")
+            ("für über \u{BD} été", "für |über |\u{BD} |été")
+            ("soft\u{AD}er\u{AD} x", "soft\u{AD}er\u{AD} |x")
+            ("漢字か。カタカナ\u{3000}한글 e\u{301}a", "漢|字|か|。|カタカナ\u{3000}|한|글 |e\u{301}a")
+        ] {
+            let (out, i) = ("", 0u64)
+            while i < text.len() {
+                if i > 0 && ends_word(text, i) { out.push("|") }
+                let next = i + std.text.decode_char(text, i).len
+                out.push(text[i..next])
+                i = next
+            }
+            assert out == words
+        }
+    }
+}

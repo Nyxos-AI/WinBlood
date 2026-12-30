@@ -1,0 +1,94 @@
+/// A range with several looks can still have a single font size or weight.
+/// Compare only the attribute being asked about.
+namespace win
+
+priv fn TextPage.attribute(p: TextPage, key: u32, style: TextStyle, locked: bool) -> Variant needs { std.Unsafe } {
+    match key {
+        40002u32 => integer(match style.mark { .None => 0, .Dot => 2, .Number => 0xFFFFFFFF })
+        40005u32 => Variant { tag: 8, data: p.family_at(style.family) }
+        40006u32 => real_value(style.size)
+        40007u32 => Variant { tag: 3, data: style.weight.to_u64() }
+        40008u32 => {
+            let c = style.color
+            Variant { tag: 3, data: (c >> 16 & 255 | c & 0xFF00 | (c & 255) << 16).to_u64() }
+        }
+        40009u32 => integer(match style.align { .Left => 0, .Middle => 1, .Right => 2 })
+        40010u32 => real_value(style.first)
+        40011u32 => real_value(style.indent)
+        40013u32 => boolean(false)
+        40014u32 => boolean(style.italic)
+        40015u32 => boolean(locked)
+        40026u32 => choice(style.strike)
+        40030u32 => choice(style.underline)
+        _ => Variant {}
+    }
+}
+
+priv fn Variant.matches(a: Variant, b: Variant) -> bool needs { std.Unsafe } {
+    if a.tag != b.tag { return false }
+    match a.tag {
+        8u64 => same_string(a.data, b.data)
+        3u64 => a.data & 0xFFFFFFFF == b.data & 0xFFFFFFFF
+        11u64 => a.data & 0xFFFF == b.data & 0xFFFF
+        5u64 => a.data == b.data
+        _ => false
+    }
+}
+
+priv fn AutomationApi.special(api: AutomationApi, mixed: bool, out: std.ffi.MutPtr<Variant>) -> i32 needs { UIA, std.Unsafe } {
+    let value = 0u64
+    let hr = UIA.reserved(if mixed { api.mixed } else { api.unsupported }, mut value)
+    if hr >= 0 { out.write(Variant { tag: 13, data: value }) }
+    hr
+}
+
+@c_fn("win_uia_range_attribute")
+pub fn uia_range_attribute(at: u64, key: u32, out: std.ffi.MutPtr<Variant>) -> i32 {
+    provide { std.Unsafe } { provide { Sys, UIA, Ordinals } {
+        out.write(Variant {})
+        read_range(at, { host, row, p, mut s =>
+            let locked = row.read_only || row.kind == 50020
+            let api = host.api
+            let value = p.attribute(key, p.format(s.first), locked)
+            if value.tag == 0 { return api.special(false, out) }
+            for i in p.following(s.first)..p.changes {
+                let style = p.change(i)
+                if style.at >= s.last { break }
+                if !value.matches(p.attribute(key, style, locked)) { return api.special(true, out) }
+            }
+            if value.tag == 8 {
+                value.data = if value.data == 0 { api.bstr("Segoe UI") } else { api.clone_bstr(value.data) }
+                if value.data == 0 { return NO_MEMORY }
+            }
+            out.write(value)
+            0
+        })
+    } }
+}
+
+@c_fn("win_uia_range_find_attribute")
+pub fn uia_range_find_attribute(at: u64, key: u32, value: std.ffi.Ptr<Variant>, backward: i32, out: std.ffi.MutPtr<u64>) -> i32 {
+    provide { std.Unsafe } { provide { Sys } {
+        out.write(0)
+        read_range(at, { _, row, p, mut s =>
+            let locked = row.read_only || row.kind == 50020
+            let sought = value.read()
+            let found: Option<TextSpan> = .None
+            let next = p.following(s.first)
+            let start = s.first
+            let style = p.format(start)
+            while start < s.last {
+                let stop = if next == p.changes { s.last } else { std.num.min(s.last, p.change(next).at) }
+                if sought.matches(p.attribute(key, style, locked)) {
+                    let first = if found is .Some(prev) && prev.last == start { prev.first } else { start }
+                    found = .Some(TextSpan { first, last: stop })
+                } else if found.is_some() && backward == 0 { break }
+                if stop == s.last { break }
+                start = stop
+                style = p.change(next)
+                next += 1
+            }
+            if found is .Some(span) { give_range(at, span, out) } else { 0 }
+        })
+    } }
+}

@@ -1,0 +1,186 @@
+/// Several windows of an app, each of which is a process, and the files they get.
+namespace win
+
+/// Take this before looking for [[siblings]]. Call [[Launch.done]] when the new window can answer them.
+pub struct Launch { priv lock: u64 }
+
+pub fn Launch.of(name: str) -> Launch needs { Sys } {
+    let lock = Sys.mutex(0, 0, wide("Local\\$name"))
+    // WAIT_ABANDONED means that a previous launch died while opening its window. One that hangs isn't waited for.
+    if lock != 0 && !(Sys.wait(lock, 10000) is 0 | 0x80) {
+        let _ = Sys.close_handle(lock)
+        return Launch { lock: 0 }
+    }
+    Launch { lock }
+}
+
+pub fn Launch.done(move launch: Launch) needs { Sys } {
+    if launch.lock == 0 { return }
+    let _ = Sys.release_mutex(launch.lock)
+    let _ = Sys.close_handle(launch.lock)
+}
+
+/// The other windows of `class` that are ours too, from the one that was used last.
+pub fn siblings(class: str, but: u64 = 0) -> Vec<u64> needs { Sys } {
+    let out: Vec<u64> = []
+    let hwnd: u64 = 0
+    while true {
+        hwnd = Sys.next_window(0, hwnd, wide(class), 0)
+        if hwnd == 0 || out.contains(hwnd) { return out }
+        let answer: u64 = 0
+        // Other programs can use the same class. Give a busy window time to answer.
+        if hwnd != but && Sys.ask(hwnd, WM_WHO, 0, 0, 2, 5000, mut answer) != 0 && answer == 1 { out.push(hwnd) }
+    }
+    out
+}
+
+/// Gives a file to a window.
+pub fn give(hwnd: u64, path: str) needs { Sys } {
+    give_files(hwnd, [path.clone()])
+}
+
+/// Keeps one selection together, in the order Explorer gave it.
+pub fn give_files(hwnd: u64, paths: [str]) needs { Sys } {
+    let block = file_drop(paths)
+    // Not dropped by the pointer, see [[by_pointer]].
+    block[6] = 1
+    let _ = Sys.send_data(hwnd, 0x4A, 0, [0, 2 * block.len(), Sys.address(block, 0, 0)])
+    block.clear()
+    show_window(hwnd)
+}
+
+/// DROPFILES followed by a double-null terminated list of UTF-16 paths.
+fn file_drop(paths: [str]) -> Vec<u16> {
+    let block: Vec<u16> = [20, 0, 0, 0, 0, 0, 0, 0, 1, 0]
+    for path in paths { block.append_copy(wide(path)) }
+    block.push(0)
+    move block
+}
+
+/// Lets a window look at the settings again, close, or end without questions.
+pub fn look_again(hwnd: u64) needs { Sys } {
+    // Windows refuses to post WM_SETTINGCHANGE even with a null lParam.
+    let _ = Sys.post(hwnd, WM_LOOK, 0, 0)
+}
+pub fn close(hwnd: u64) needs { Sys } { let _ = Sys.post(hwnd, 0x10, 0, 0) }
+pub fn end(hwnd: u64) needs { Sys } { let _ = Sys.post(hwnd, 0x16, 1, 0) }
+
+/// Whether a window would let Windows end.
+pub fn may_end(hwnd: u64) -> bool needs { Sys } {
+    let answer: u64 = 0
+    // WM_QUERYENDSESSION with ENDSESSION_CLOSEAPP
+    Sys.ask(hwnd, 0x11, 0, 1, 2, 5000, mut answer) != 0 && answer != 0
+}
+
+/// Whether the files of an [[Event.Given]] were dropped here, not opened by another start of the app. Ask before [[given]].
+pub fn by_pointer(files: u64) -> bool needs { Sys } {
+    let at = 0u64
+    Sys.drop_point(files, mut at) != 0
+}
+
+/// The files of an [[Event.Given]].
+pub fn given(files: u64) -> Vec<str> needs { Sys } {
+    let out = [given_one(files, i) for i in 0..Sys.drop_length(files, std.u32.MAX, 0, 0)]
+    Sys.end_drop(files)
+    out
+}
+
+priv fn given_one(files: u64, i: u32) -> str needs { Sys } {
+    let n = Sys.drop_length(files, i, 0, 0) + 1
+    let units: Vec<u16> = Vec.filled(n.to_u64(), 0u16)
+    let _ = Sys.dropped(files, i, mut units, n)
+    narrow(units)
+}
+
+/// Where this program is.
+pub fn program() -> str needs { Sys } {
+    let out: Vec<u16> = Vec.filled(1024, 0u16)
+    let _ = Sys.program(0, mut out, 1024)
+    narrow(out)
+}
+
+/// A path from the drive on.
+pub fn full_path(path: str) -> str needs { Sys } {
+    let name = wide(path)
+    let cap = name.len().to_u32() + 260
+    let out: Vec<u16> = Vec.filled(cap.to_u64(), 0u16)
+    let n = Sys.full_path(name, cap, mut out, 0)
+    if n > cap {
+        out = Vec.filled(n.to_u64(), 0u16)
+        let _ = Sys.full_path(name, n, mut out, 0)
+    }
+    narrow(out)
+}
+
+/// An address as Windows writes it. A path from the drive on may be one too, and what is none stays as it is.
+pub fn address(text: str) -> str needs { Sys } {
+    let url = wide(if text.len() > 2 && text.byte(1) == ':' { "file:///$text" } else { text })
+    let n = 3 * url.len().to_u32() + 16
+    let out: Vec<u16> = Vec.filled(n.to_u64(), 0u16)
+    // URL_ESCAPE_SPACES_ONLY.
+    if Sys.canonical_url(url, mut out, mut n, 0x04000000) < 0 { text.clone() } else { narrow(out) }
+}
+
+/// An address with the letters that its escapes stand for.
+pub fn address_text(address: str) -> str needs { Sys } {
+    let url = wide(address)
+    let n = url.len().to_u32()
+    let out: Vec<u16> = Vec.filled(n.to_u64(), 0u16)
+    // URL_UNESCAPE_AS_UTF8.
+    if Sys.plain_url(url, mut out, mut n, 0x40000) < 0 { address.clone() } else { narrow(out) }
+}
+
+/// The path in the address of a file.
+pub fn address_path(address: str) -> str needs { Sys } {
+    // Windows itself takes each byte of an escaped letter for one of its own.
+    let url = wide(address_text(address))
+    let n = url.len().to_u32() + 16
+    let out: Vec<u16> = Vec.filled(n.to_u64(), 0u16)
+    if Sys.url_path(url, mut out, mut n, 0) < 0 { "" } else { narrow(out) }
+}
+
+test "addresses are written like Windows does, and paths become some" {
+    provide { std.Unsafe } { provide { Sys } {
+        assert address("HTTPS://EXAMPLE.com/A b") == "https://example.com/A%20b"
+        assert address("mailto:a@b.c") == "mailto:a@b.c" && address("a/b.txt") == "a/b.txt" && address("#a") == "#a"
+        assert address_path(address("C:/a b\\c%20d.txt")) == "C:\\a b\\c d.txt"
+        assert address_path(address("\\\\server\\a.txt")) == "\\\\server\\a.txt" && address_path("file:///C:/%C3%A4.txt#b") == "C:\\ä.txt#b"
+        assert address_text("a%20b/%C3%A4%.txt#c") == "a b/ä%.txt#c"
+    } }
+}
+
+/// The windows that can be seen, from front to back, and where their visible borders are on the screen. Those that belong to `hwnd`, like menus, are left out.
+pub fn stack(hwnd: u64) -> Vec<(u64, Rect)> needs { Sys } {
+    let out: Vec<(u64, Rect)> = []
+    let next = Sys.top_window(0)
+    // Windows can change the order meanwhile.
+    for _ in 0..4096 {
+        let h = next
+        if h == 0 { break }
+        next = Sys.related(h, 2)
+        if Sys.is_visible(h) == 0 || Sys.is_iconic(h) != 0 || Sys.related(h, 4) == hwnd { continue }
+        let at = NO_RECT
+        // Those of other desktops and suspended apps are cloaked.
+        if Sys.dwm_rect(h, 14, mut at, 4) == 0 && at.left != 0 { continue }
+        if Sys.dwm_rect(h, 9, mut at, 16) != 0 && Sys.window_rect(h, mut at) == 0 { continue }
+        out.push((h, at))
+    }
+    out
+}
+
+/// The window at a place on the screen, but for those that belong to `hwnd`, or 0.
+pub fn window_at(p: Point, hwnd: u64) -> u64 needs { Sys } {
+    for (h, at) in stack(hwnd) { if p.x >= at.left && p.x < at.right && p.y >= at.top && p.y < at.bottom { return h } }
+    0
+}
+
+/// Tells another window of this app that something is held over it at a place on the screen, or not anymore. That comes as [[Event.Held]].
+pub fn hold_over(hwnd: u64, at: Option<Point>) needs { Sys } {
+    let place = -1i64
+    if at is .Some(p) {
+        let q = p
+        let _ = Sys.screen_to_client(hwnd, mut q)
+        place = pack(q.x, q.y).to_i64()
+    }
+    let _ = Sys.post(hwnd, WM_HELD, 0, place)
+}

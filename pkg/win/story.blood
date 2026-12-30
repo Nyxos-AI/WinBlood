@@ -1,0 +1,137 @@
+/// The text and the part of its layout a screen reader needs. Positions are
+/// offsets in UTF-16. Rectangles are pixels of the client area.
+namespace win
+
+/// What stands in front of a paragraph.
+@derive(Copy, Eq)
+pub enum TextMark { None, Dot, Number }
+
+@derive(Copy, Eq)
+pub enum TextAlign { Left, Middle, Right }
+
+@repr(C) @derive(Copy, Eq)
+pub struct TextStyle {
+    at: u32 = 0
+    /// Zero uses the main family, one the first alternative.
+    family: u32 = 0
+    size: f64 = 10.5
+    weight: i32 = 400
+    color: u32 = 0xFF000000
+    italic: bool = false
+    strike: bool = false
+    underline: bool = false
+    mark: TextMark = .None
+    align: TextAlign = .Left
+    /// How far the paragraph is from the edge, and how much further its first row, in typographic points.
+    indent: f64 = 0.0
+    first: f64 = 0.0
+}
+
+@repr(C) @derive(Copy)
+pub struct TextRow {
+    from: u32
+    to: u32
+    at: Rect
+    /// Optional caret stops in visual order for variable-width text.
+    first: u32 = 0
+    count: u32 = 0
+}
+
+@repr(C) @derive(Copy)
+pub struct TextStop { offset: u32, x: f32 }
+
+pub struct Story {
+    /// A document supplies its text on first use and when the version changes.
+    /// For an edit box or label the control's value or name already has it.
+    version: u64 = 0
+    text: Vec<u16> = []
+    /// A replacement of just this range of the preceding version.
+    replaces: Option<(u32, u32)> = .None
+    selection: Option<(u32, u32)> = .None
+    family: str = "Segoe UI"
+    alternatives: Vec<str> = []
+    style: TextStyle = TextStyle {}
+    styles: Vec<TextStyle> = []
+    rows: Vec<TextRow> = []
+    stops: Vec<TextStop> = []
+}
+
+@derive(Copy, Eq)
+pub enum TextAction { Select, Top, Bottom }
+
+@derive(Copy, Eq)
+pub struct TextRequest { action: TextAction, from: u32, to: u32 }
+
+/// A document can be many megabytes. Keep spare room where the user types.
+/// An edit or label borrows its BSTR with an empty gap.
+@repr(C) @derive(Copy)
+struct Units {
+    base: u64 = 0
+    length: u32 = 0
+    split: u32 = 0
+    spare: u32 = 0
+}
+
+fn Units.at(s: Units, offset: u32) -> u64 {
+    let extra = if offset < s.split { 0u32 } else { s.spare }
+    s.base + 2 * (offset.to_u64() + extra.to_u64())
+}
+
+fn Units.get(s: Units, offset: u32) -> u16 needs { std.Unsafe } {
+    if offset >= s.length { return 0 }
+    std.ffi.Ptr.from_raw<u16>(s.at(offset)).read()
+}
+
+fn Units.write_to(s: Units, dst: u64, from: u32, to: u32) needs { Sys } {
+    let mid = std.num.max(from, std.num.min(s.split, to))
+    let n = 2 * (mid - from).to_u64()
+    if from < mid { let _ = Sys.transfer(dst, s.at(from), n) }
+    if mid < to { let _ = Sys.transfer(dst + n, s.at(mid), 2 * (to - mid).to_u64()) }
+}
+
+fn Units.replace(mut s: Units, from: u32, to: u32, text: [u16]) -> bool needs { Sys } {
+    if from > to || to > s.length || text.len + s.length.to_u64() - (to - from).to_u64() > 0x7FFFFFFF { return false }
+    let n = text.len.to_u32()
+    let keep = s.length - to
+    let size = from + n + keep
+    let space = s.length + s.spare
+    if size > space {
+        let spare = std.num.max(2048u32, size / 32)
+        let base = Sys.alloc(0, 2 * (size + spare).to_u64())
+        if base == 0 { return false }
+        s.write_to(base, 0, from)
+        s.write_to(base + 2 * (from + n + spare).to_u64(), to, s.length)
+        if s.base != 0 { let _ = Sys.global_free(s.base) }
+        s.base = base
+        s.spare = spare
+    } else {
+        if from > s.split {
+            let _ = Sys.transfer(s.base + 2 * s.split.to_u64(), s.at(s.split), 2 * (from - s.split).to_u64())
+        } else if to < s.split {
+            let _ = Sys.transfer(s.base + 2 * (to + s.spare).to_u64(), s.at(to), 2 * (s.split - to).to_u64())
+        }
+        s.spare = space - size
+    }
+    if n > 0 { let _ = Sys.copy(s.base + 2 * from.to_u64(), text, 2 * n.to_u64()) }
+    s.length = size
+    s.split = from + n
+    true
+}
+
+test "updates before, after and across the gap preserve UTF-16 offsets" {
+    provide { Sys, std.Unsafe } {
+        let u = Units {}
+        defer { let _ = Sys.global_free(u.base) }
+        assert u.replace(0, 0, std.utf16.utf8_to_utf16("first\r🐧 last"))
+        let base = u.base
+        assert u.replace(1, 4, std.utf16.utf8_to_utf16("i"))
+        assert u.replace(9, 10, std.utf16.utf8_to_utf16("st"))
+        assert u.base == base && u.length == 12
+        assert u.replace(2, 12, std.utf16.utf8_to_utf16("n"))
+        assert u.length == 3 && u.get(0) == 'f' && u.get(1) == 'i' && u.get(2) == 'n'
+        assert !u.replace(1, 4, [])
+        assert u.replace(1, 1, Vec.filled(4096, 65u16))
+        assert u.get(4096) == 'A' && u.get(4097) == 'i' && u.get(4098) == 'n'
+        assert u.replace(0, u.length, []) && u.length == 0
+    }
+}

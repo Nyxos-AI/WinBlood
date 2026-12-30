@@ -1,0 +1,278 @@
+namespace win
+
+test "a link can name an absolute file but cannot address a device, stream or share" {
+    assert valid_local_path("C:\\Camera Roll\\Äpfel #5.jpg") && valid_local_path("d:/a.png")
+    for name in ["C:/COM1.jpg", "C:/x.png:meta", "//server/x.png", "C:/../a.png", "C:foo", "0:/x", "C:/x\0.png", "\\\\?\\C:\\x.png", "C:/", "C://x.jpg"] {
+        assert !valid_local_path(name)
+    }
+}
+
+test "the Recycle Bin's Automation date and the file system's FILETIME agree" {
+    provide { Sys } {
+        // Noon on 1 January 1970, 25569.5 days since 30 December 1899.
+        let ticks = 116445168000000000u64
+        assert variant_number([7, 0x40D8F86000000000, 0]) == ticks
+        assert variant_number([64, ticks, 0]) == ticks
+    }
+}
+
+test "a file selection keeps path boundaries and non-ASCII names" {
+    let paths = ["C:\\Juli 1.png", "D:\\一\\😺.jpg"]
+    let block = file_drop(paths)
+    assert block[0] == 20 && block[8] == 1
+    let next = 10 + wide(paths[0]).len()
+    assert narrow(block[10..next]) == paths[0]
+    assert narrow(block[next..block.len()]) == paths[1]
+    assert block.len() == next + wide(paths[1]).len() + 1
+    assert block[block.len() - 1] == 0
+}
+
+test "path operations keep the drive separator and the case of the extension" {
+    let path = "C:\\Music.2026/Grün.Demo.MP3"
+    assert file_name(path) == "Grün.Demo.MP3" && stem(path) == "Grün.Demo"
+    assert extension(path) == ".MP3" && folder_of(path) == "C:\\Music.2026/"
+    assert folder_of("C:\\X.jpg") == "C:\\" && extension("a.png\\x") == ""
+    assert file_name("a/") == "" && stem("曲") == "曲" && extension_start("") == 0
+}
+
+test "a file name cannot address streams, devices or a different directory" {
+    for bad in ["..", "C:\\", "a/b", "one:two", "com1", "LPT5.a", "com².b", "lpt³", "con.", "Nul", "a?", "  ", "x ", "a|b", "conin$.txt"] {
+        assert !valid_name(bad)
+    }
+    assert valid_name("COM10.png") && valid_name("Ärzte (live) 1.2")
+    assert valid_name("🎙ä", 3) && !valid_name("🎙ä", 2)
+}
+
+test "a suggested name skips folders and files and keeps the last extension" {
+    provide { Sys, std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("unused")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let folder = dir.path()
+        assert numbered_path(folder, "Grün.V2.JPG", 1) == .Some("$folder\\Grün.V2.JPG")
+        assert numbered_path("$folder\\", "Grün.V2.JPG", 12) == .Some("$folder\\Grün.V2 (12).JPG")
+        assert numbered_path(folder, ".hidden", 2) == .Some("$folder\\.hidden (2)")
+        assert numbered_path(folder, "NUL.jpg", 2).is_none() && numbered_path(folder, "x", 0).is_none()
+        assert unused_path(folder, "Grün.V2.JPG") == .Some("$folder\\Grün.V2.JPG")
+        std.sys.write_text("$folder\\Grün.V2.JPG", "first")?
+        assert make_folder("$folder\\Grün.V2 (2).JPG")
+        assert unused_path("$folder\\", "Grün.V2.JPG") == .Some("$folder\\Grün.V2 (3).JPG")
+        std.sys.write_text("$folder\\.hidden", "second")?
+        assert unused_path(folder, ".hidden") == .Some("$folder\\.hidden (2)")
+        assert unused_path(folder, "..\\other").is_none() && unused_path(folder, "NUL.jpg").is_none()
+    }
+}
+
+test "shell parameters decode UTF-8 once and reject ambiguous paths" {
+    let uri = "ms-photos:viewer?fileName=C%3a%5cB%C3%BCro%20%26%20%23+1%2520.jpg&x=3#view"
+    assert parameter(uri, "filename") == .Some("C:\\Büro & #+1%20.jpg")
+    for invalid in ["x?f=a&F=b", "x?f=%00", "x?f=%A", "x?f=%gg", "x?f=%c0%80", "x#?f=b"] {
+        assert parameter(invalid, "f").is_none()
+    }
+}
+
+test "rounded corners scale all four premultiplied channels and fit the short side" {
+    let c = 0x80604020u32
+    for (w, h) in [(7i32, 4i32), (4, 7)] {
+        let p = Image { w, h, pixels: Vec.filled(28, c) }
+        p.round_corners(0.0)
+        assert p.pixels.all({ v => v == c })
+        p.round_corners(100.0)
+        for i in [0u64, w.to_u64() - 1, 28 - w.to_u64(), 27] { assert p.pixels[i] == 0x3024180C }
+        assert p.pixels[w.to_u64() + 1] == c
+        assert p.pixels[1] == 0x76583B1D
+    }
+    let tile = Image { w: 5, h: 5, pixels: Vec.filled(25, 0xFFFFFFFFu32) }
+    tile.pixels[0] = 0
+    tile.round_corners(2.5)
+    assert tile.pixels[0] == 0 && tile.pixels[4] == 0x2C2C2C2C && tile.pixels[2] == 0xFFFFFFFF
+    let line = Image { w: 1, h: 3, pixels: [0, c, 0xFFFFFFFF] }
+    line.round_corners(2.0)
+    assert line.pixels == [0, c, 0xFFFFFFFF]
+}
+
+test "an icon keeps the pixels of its picture" {
+    provide { std.Unsafe } { provide { Sys } {
+        let pixels: Vec<u32> = [0, 0xFF123456, 0x80604020, 0x01010001, 0x40102030, 0xC8C80064]
+        let icon = Image { w: 3, h: 2, pixels: pixels.clone() }.icon()
+        defer { let _ = Sys.destroy_icon(icon) }
+        if icon_pixels(icon) is .Some(kept) { assert kept.pixels == pixels } else { assert false }
+    } }
+}
+
+test "a program file has a description and an icon" {
+    provide { Sys } {
+        let explorer = "${windows()}\\explorer.exe"
+        assert description(explorer).contains("Explorer")
+        let info = FileInfo {}
+        assert Sys.file_info(wide(explorer), 0x80, mut info, 696, 0x610) != 0
+        assert narrow(info.name).lower().starts_with("explorer") && narrow(info.kind) != ""
+        let icon = file_icon(explorer)
+        assert icon is .Some(_)
+        if icon is .Some(i) { assert i.pixels.len() == (i.w * i.h).to_u64() && i.w >= 16 }
+        assert description("C:\\missing.exe") == ""
+    }
+}
+
+test "a type icon needs only the name and a cloud shortcut stays unopened" {
+    provide { std.Unsafe } { provide { Sys, Ordinals } {
+        assert expanded("%SystemRoot%").lower() == windows().lower()
+        assert expanded("100%").ends_with("%")
+        assert type_icon("Missing.exe").is_some() && type_icon("Missing.png", true).is_some()
+        assert cloud_target("Missing.LNK", 0x401620).is_none()
+        assert cloud_target("Missing.lnk", std.u32.MAX).is_none()
+        assert cloud_target("Missing.txt", 0x20).is_none()
+    } }
+}
+
+test "a shell command can name an icon resource in a quoted file" {
+    provide { std.Unsafe } { provide { Sys, Ordinals } {
+        let file = "${windows()}\\System32\\imageres.dll"
+        let named = command_icon("\"$file\", -98")
+        let group = system_icon("imageres.dll", 98)
+        assert named.is_some() && group.is_some()
+        if named is .Some(a) && group is .Some(b) { assert a.pixels == b.pixels }
+        assert command_icon("$file,0").is_some()
+    } }
+}
+
+test "device paths become drive paths" {
+    let d = Drives { letters: ["C:", "D:"], devices: ["\\Device\\HarddiskVolume1", "\\Device\\HarddiskVolume12"] }
+    assert d.path("\\Device\\HarddiskVolume12\\a.exe") == "D:\\a.exe"
+    assert d.path("\\Device\\Mup\\x") == "\\Device\\Mup\\x"
+}
+
+test "directory entries keep both halves of file sizes and dates" {
+    let data: [u16; 296] = [0; 296]
+    data[2] = 0x2345
+    data[4] = 0x6789
+    data[13] = 0xABCD
+    data[14] = 2
+    data[16] = 17
+    let item = entry(data)
+    assert item.created == 0x678900002345 && item.modified == 0xABCD000000000000
+    assert item.size == 0x200000011
+    // A junction, a synced folder and an online-only file.
+    data[0] = 1024
+    data[18] = 3
+    data[19] = 0xA000
+    assert entry(data).attributes == 1024 && !entry(data).synced
+    data[0] = 0x410
+    data[18] = 0x601A
+    data[19] = 0x9000
+    let local = entry(data)
+    assert local.synced && local.attributes == 16 && !in_cloud(local.attributes)
+    data[0] = 0x1620
+    data[1] = 0x40
+    data[18] = 0x401A
+    let away = entry(data)
+    assert away.synced && away.attributes == 0x401220 && in_cloud(away.attributes)
+    assert in_cloud(0x1000) && in_cloud(0x40000) && in_cloud(0x400000) && !in_cloud(std.u32.MAX)
+    provide { Sys, std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("find")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("Ä.png")?
+        std.sys.write_text(path, "abcd")?
+        let folder = Directory.open(dir.path()) ?? { assert false; return }
+        defer folder.close()
+        let found = folder.next() ?? { assert false; return }
+        let one = Entry.at(path) ?? { assert false; return }
+        assert found.name == "Ä.png" && one.modified == found.modified && found.size == 4 && folder.next().is_none()
+        std.sys.write_text(dir.join("Ä.jpg")?, "jpeg")?
+        let png = Directory.open(dir.path(), "*.png") ?? { assert false; return }
+        defer png.close()
+        let picture = png.next() ?? { assert false; return }
+        assert picture.name == "Ä.png" && png.next().is_none()
+    }
+}
+
+test "a local path and the file it opens have the same volume serial" {
+    provide { Sys, std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("volume")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("Ä.jpg")?
+        std.sys.write_text(path, "photo")?
+        let file = Sys.open_file(wide(path), 0, 7, 0, 3, 0x200000, 0)
+        assert file != std.u64.MAX
+        defer { let _ = Sys.close_handle(file) }
+        let info: [u32; 13] = [0; 13]
+        assert Sys.file_identity(file, mut info) != 0
+        assert local_volume(path) == .Some(info[7])
+        assert local_volume(dir.path()) == .Some(info[7])
+    }
+}
+
+test "the file limit counts bytes and text needs valid UTF-8" {
+    provide { Sys, std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("read")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("Ä.txt")?
+        assert file_bytes(path, 10).is_none()
+        std.sys.write_text(path, "")?
+        assert file_text(path, 0) == .Some("")
+        std.sys.write_text(path, "Grün")?
+        assert file_text(path, 5) == .Some("Grün")
+        assert file_bytes(path, 4).is_none()
+        assert file_bytes(path, 2, true) == .Some([71u8, 114])
+        assert file_bytes(path, 8, true) == .Some(std.bytes.of_str("Grün"))
+        assert file_text("$path\0.txt", 5).is_none()
+        std.sys.Fs.write(path, [0u8, 255])?
+        assert file_bytes(path, 2) == .Some([0u8, 255])
+        assert file_text(path, 2).is_none()
+    }
+}
+
+test "a pending write protects files that appear or change before publication" {
+    provide { std.Unsafe } { provide { Sys, Ordinals, std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("publish")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("a.bin")?
+        for value in ["first", "a different file"] {
+            let before = FileStamp.at(path)
+            let file = Pending.open(path) ?? { assert false; return }
+            assert file.write([1u8, 2, 3])
+            std.sys.write_text(path, value)?
+            assert !file.finish(true, can_replace(path, before)) && file_text(path, 32) == .Some(value.clone())
+            assert std.sys.Fs.list(dir.path())?.len() == 1
+        }
+        let other = dir.join("b.bin")?
+        let old = Entry.at(path) ?? { assert false; return }
+        assert copy_file(path, other) && !copy_file(path, other)
+        assert write_text(path, "changed") && !old.stamp().current(path)
+        assert copy_file(path, other, true) && file_text(other, 32) == .Some("changed")
+        assert Sys.set_attributes(wide(path), 1) != 0 && Sys.set_attributes(wide(other), 1) != 0
+        defer { let _ = Sys.set_attributes(wide(path), 128); let _ = Sys.set_attributes(wide(other), 128) }
+        assert !copy_file(path, other, true)
+        assert std.sys.Fs.list(dir.path())?.len() == 2
+    } }
+}
+
+test "a failed replacement keeps the old file and removes its temporary neighbour" {
+    provide { std.Unsafe } { provide { Sys, Ordinals, std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("write")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("Ä\\Child\\data.txt")?
+        assert write_text(path, "Grün")
+        assert !make_folder(path) && !write_text("$path\0.txt", "wrong")
+        let held = Sys.open_file(wide(path), 0x80000000, 1, 0, 3, 0, 0)
+        assert held != std.u64.MAX
+        let changed = write_text(path, "new")
+        let _ = Sys.close_handle(held)
+        assert !changed && file_text(path, 5) == .Some("Grün")
+        let folder = Directory.open(folder_of(path)) ?? { assert false; return }
+        defer folder.close()
+        assert folder.next().is_some() && folder.next().is_none()
+        assert write_bytes(path, []) && file_text(path, 0) == .Some("")
+    } }
+}
+
+test "writing over a file keeps its other streams, and a shorter text leaves nothing of the longer one" {
+    provide { std.Unsafe } { provide { Sys, Ordinals, std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("over")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("Ä.txt")?
+        assert overwrite(path, std.bytes.of_str("a longer text")) && overwrite("$path:mark", std.bytes.of_str("kept"))
+        assert overwrite(path, std.bytes.of_str("short")) && file_text(path, 100) == .Some("short")
+        assert file_text("$path:mark", 100) == .Some("kept")
+        assert !overwrite("${folder_of(path)}none\\a.txt", [])
+    } }
+}

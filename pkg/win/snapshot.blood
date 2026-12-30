@@ -1,0 +1,382 @@
+/// A frame belongs to the window thread until publication. UI Automation may
+/// call on other threads, so the shared rows contain no managed Blood values.
+namespace win
+
+@repr(C) @derive(Copy)
+struct Row {
+    peer: u64
+    key: u32 = 0
+    before: u32 = 0
+    parent: u32 = 0
+    previous: u32 = 0
+    next: u32 = 0
+    first: u32 = 0
+    last: u32 = 0
+    at: Rect = NO_RECT
+    bounds: Rect = NO_RECT
+    kind: u32 = 0
+    action: bool = false
+    repeat: bool = false
+    disabled: bool = false
+    selected: bool = false
+    expansion: u32 = 0
+    read_only: bool = false
+    replace: bool = false
+    live: bool = false
+    offscreen: bool = false
+    focusable: bool = false
+    dialog: bool = false
+    name: u64 = 0
+    automation_id: u64 = 0
+    class_name: u64 = 0
+    help: u64 = 0
+    shortcut: u64 = 0
+    access: u64 = 0
+    value: u64 = 0
+    validate: u64 = 0
+    range: Range = Range { value: 0.0 }
+    scroll: [ScrollAxis; 2] = [ScrollAxis {}; 2]
+    provider: u64 = 0
+    pattern: u32 = 0
+    page: u64 = 0
+}
+
+fn Snapshot.row(s: Snapshot, i: u32) -> std.ffi.MutPtr<Row> needs { std.Unsafe } {
+    std.ffi.MutPtr.from_raw<Row>(s.rows).add(i.to_u64())
+}
+
+/// The caller holds the tree lock. Once removed, an element never points to its replacement.
+fn current_row(at: u64) -> Option<Row> needs { std.Unsafe } {
+    let s = snapshot(peer_id(at).read().tree).read()
+    let i = slot(at).read()
+    if i >= s.count { return .None }
+    let r = s.row(i).read()
+    if r.peer == peer(at) { .Some(r) } else { .None }
+}
+
+priv fn patterns(e: Element) -> u64 {
+    let value: u64 = if e.control.value_pattern { 1 << VALUE } else { 0 }
+    let selection: u64 = if e.control.selectable { 1 << SELECT } else { 0 }
+    if e.control.role == .Custom && e.action && e.control.value != "" { return value }
+    let press = match e.control.role {
+        .Document | .Edit | .Window | .ToolTip | .ScrollBar => false
+        .Pane => e.control.class_name == "Flyout"
+        .Group => e.control.class_name == "AutoSuggestBox"
+        _ => true
+    }
+    let mask: u64 = if e.action && e.control.invoke && press { 1 << INVOKE } else { 0 }
+    if e.scroll[0].view > 0.0 || e.scroll[1].view > 0.0 { mask |= 1 << SCROLL }
+    if e.control.expandable || e.control.role == .SplitButton { mask |= 1 << EXPAND }
+    if (e.control.read_only || e.control.role == .ListItem) && e.control.value != "" { mask |= value }
+    if e.control.role == .Slider && (e.control.empty_value || e.control.value != "") { mask |= value }
+    if e.control.toggle { return mask | 1 << TOGGLE }
+    mask | match e.control.role {
+        .CheckBox | .Toggle => 1 << TOGGLE
+        .ComboBox => 1 << EXPAND | value | if !e.control.editable && e.control.selectable { 1 << SELECTION } else { 0 }
+        .TreeItem => 1 << EXPAND | selection
+        .Radio | .Tab | .ListItem => selection
+        .DataItem if e.action => selection
+        .Edit => value | 1 << TEXT_PATTERN | 1 << TEXT_CARET
+        .Document => 1 << TEXT_PATTERN | 1 << TEXT_CARET | if e.story != 0 { value } else { 0 }
+        .Text => 1 << TEXT_PATTERN
+        .Slider | .Progress | .Spinner | .ScrollBar => 1 << RANGE
+        _ => 0
+    }
+}
+
+/// A slider's formatted description is read-only. RangeValue sets the number.
+fn Row.fixed_value(r: Row) -> bool { r.read_only || r.kind == Role.Slider.control_type() }
+
+test "a slider can describe its position while keeping its numeric range writable" {
+    let e = Element { key: 1, at: NO_RECT, control: Control { role: .Slider, invoke: false } }
+    assert patterns(e) == 1 << RANGE
+    e.control.empty_value = true
+    assert patterns(e) == (1 << RANGE | 1 << VALUE)
+    e.control.empty_value = false
+    e.control.value = "1 minute and 23 seconds"
+    assert patterns(e) == (1 << RANGE | 1 << VALUE)
+    let r = Row { peer: 0, kind: e.control.role.control_type() }
+    assert r.fixed_value() && !r.read_only
+}
+
+test "only editable combo boxes accept a value through automation" {
+    provide { std.Unsafe } { provide { Sys, Ordinals, UIA } {
+        let api = AutomationApi.open() ?? { assert false; return }
+        defer api.close()
+        let e = Element { key: 1, at: NO_RECT, action: true, control: Control { role: .ComboBox, invoke: false } }
+        assert patterns(e) == (1 << EXPAND | 1 << VALUE | 1 << SELECTION)
+        assert Row.make(api, 0, e, 0).fixed_value()
+        e.control.editable = true
+        assert patterns(e) == (1 << EXPAND | 1 << VALUE)
+        assert !Row.make(api, 0, e, 0).fixed_value()
+        e.control.read_only = true
+        assert Row.make(api, 0, e, 0).fixed_value()
+    } }
+}
+
+test "a control inherits the class of its role unless the widget names a more specific one" {
+    provide { std.Unsafe } { provide { Sys, Ordinals, UIA } {
+        let api = AutomationApi.open() ?? { assert false; return }
+        defer api.close()
+        for (role, name, want) in [(Role.Toggle, "", "ToggleButton"), (.Toggle, "ToggleSwitch", "ToggleSwitch"), (.Window, "SplitViewPane", "SplitViewPane"), (.ToolTip, "", "ToolTip"), (.Dialog, "", "ContentDialog")] {
+            let e = Element { key: 1, at: NO_RECT, control: Control { role, class_name: name.clone() } }
+            let r = Row.make(api, 0, e, 0)
+            if role is .Window | .Dialog { assert r.kind == 50032 && r.dialog == (role == .Dialog) }
+            let actual = r.class_text(api, patterns(e))
+            let expected = api.bstr(want)
+            assert actual != 0 && same_string(actual, expected)
+            for b in [actual, expected, r.class_name] { if b != 0 { Ordinals.dispose(api.dispose, b) } }
+        }
+    } }
+}
+
+test "a focusable row and a rich text editor can omit selection and plain value actions" {
+    let e = Element { key: 1, at: NO_RECT, control: Control { role: .ListItem, invoke: false } }
+    assert patterns(e) == 1 << SELECT
+    e.control.selectable = false
+    assert patterns(e) == 0
+    e.control = Control { role: .Edit, value: "x", value_pattern: false }
+    assert patterns(e) == (1 << TEXT_PATTERN | 1 << TEXT_CARET)
+    e.control.read_only = true
+    assert patterns(e) == (1 << TEXT_PATTERN | 1 << TEXT_CARET)
+}
+
+test "only a search group with an action can submit a query" {
+    let e = Element { key: 1, at: NO_RECT, action: true, control: Control { role: .Group, focusable: false } }
+    assert patterns(e) == 0
+    e.control.class_name = "AutoSuggestBox"
+    assert patterns(e) == 1 << INVOKE
+    e.action = false
+    assert patterns(e) == 0
+}
+
+test "a pane offers Invoke only for a flyout with an action" {
+    let e = Element { key: 1, at: NO_RECT, action: true, control: Control { role: .Pane } }
+    assert patterns(e) == 0
+    e.control.class_name = "Flyout"
+    assert patterns(e) == 1 << INVOKE
+    e.control.invoke = false
+    assert patterns(e) == 0
+    e.control.invoke = true
+    e.action = false
+    assert patterns(e) == 0
+}
+
+test "a custom picker exposes its editable value without becoming a text field" {
+    let c = Element { key: 1, at: NO_RECT, action: true, control: Control { role: .Custom } }
+    assert patterns(c) & (1 << VALUE) == 0
+    c.control.value = "07"
+    assert patterns(c) == 1 << VALUE
+}
+
+test "only actionable data rows without their own toggle offer selection" {
+    let item = Element { key: 1, at: NO_RECT, action: false, control: Control { role: .DataItem } }
+    assert patterns(item) == 0
+    item.action = true
+    assert patterns(item) == (1 << SELECT | 1 << INVOKE)
+    item.control.invoke = false
+    assert patterns(item) == 1 << SELECT
+    item.control.toggle = true
+    assert patterns(item) == 1 << TOGGLE
+}
+
+test "a tree item stays selectable at a leaf and gains a collapsed or expanded state on a branch" {
+    let c = Control { role: .TreeItem }
+    let item = Element { key: 1, at: NO_RECT, control: c.clone() }
+    assert patterns(item) & (1 << EXPAND | 1 << SELECT) == (1 << EXPAND | 1 << SELECT)
+    assert c.expansion() == LEAF
+    c.expandable = true
+    assert c.expansion() == 0
+    c.expanded = true
+    assert c.expansion() == 1
+}
+
+fn AutomationApi.bstr(api: AutomationApi, value: str) -> u64 needs { Sys, Ordinals, std.Unsafe } {
+    if value == "" { return 0 }
+    let text = std.utf16.utf8_to_utf16(value)
+    Ordinals.uia_string(api.string, text, text.len().to_u32())
+}
+
+fn bstr_length(s: u64) -> u32 needs { std.Unsafe } {
+    if s == 0 { 0 } else { std.ffi.Ptr.from_raw<u32>(s - 4).read() / 2 }
+}
+
+fn same_string(a: u64, b: u64) -> bool needs { std.Unsafe } {
+    if a == b { return true }
+    let n = bstr_length(a)
+    if n != bstr_length(b) { return false }
+    let (left, right) = (std.ffi.Ptr.from_raw<u16>(a), std.ffi.Ptr.from_raw<u16>(b))
+    for i in 0..n.to_u64() { if left.read_at(i) != right.read_at(i) { return false } }
+    true
+}
+
+fn pattern_reference(at: u64, add: bool) needs { Sys, Ordinals, std.Unsafe } {
+    if at == 0 { return }
+    let provider = Object { at }
+    let _ = provider.call(if add { 1 } else { 2 })
+}
+
+/// ExpandCollapseState distinguishes a leaf from a collapsed branch.
+const LEAF: u32 = 3
+
+priv fn Control.expansion(c: Control) -> u32 {
+    if c.role == .TreeItem && !c.expandable { LEAF } else if c.expanded { 1 } else { 0 }
+}
+
+priv fn Row.make(api: AutomationApi, at: u64, e: Element, before: u32) -> Row needs { Sys, Ordinals, std.Unsafe } {
+    let c = e.control
+    let hit = if e.offscreen { NO_RECT } else { e.at }
+    pattern_reference(c.provider, true)
+    Row {
+        peer: at, before, key: e.key, parent: e.parent, action: e.action, kind: c.role.control_type()
+        offscreen: e.offscreen, at: hit, bounds: e.bounds ?? hit
+        focusable: e.action && c.focusable && !c.disabled && !(c.role is .ScrollBar | .RepeatButton)
+        disabled: c.disabled, selected: c.selected, expansion: c.expansion()
+        read_only: c.read_only || c.role == .Progress || c.role == .ComboBox && !c.editable
+        replace: c.replace || c.role != .Edit
+        scroll: e.scroll
+        repeat: c.role == .RepeatButton, dialog: c.role == .Dialog, live: c.live, range: c.range, provider: c.provider, pattern: c.pattern
+        name: api.bstr(c.name), automation_id: api.bstr(c.automation_id), class_name: api.bstr(c.class_name), help: api.bstr(c.help)
+        shortcut: api.bstr(c.shortcut), access: api.bstr(c.access), value: api.bstr(c.value), validate: c.validate
+    }
+}
+
+fn Snapshot.discard(s: Snapshot, api: AutomationApi) needs { Sys, Ordinals, std.Unsafe } {
+    if s.popup != 0 { let _ = references(s.popup, false) }
+    if s.rows == 0 { return }
+    for i in 1u32..s.count {
+        let r = s.row(i).read()
+        r.drop_page(api)
+        for b in [r.name, r.automation_id, r.class_name, r.help, r.shortcut, r.access, r.value] {
+            if b != 0 { Ordinals.dispose(api.dispose, b) }
+        }
+        pattern_reference(r.provider, false)
+        let _ = references(r.peer, false)
+    }
+    let _ = Sys.global_free(s.rows)
+}
+
+priv fn Snapshot.append(mut frame: Snapshot, move row: Row) needs { std.Unsafe } {
+    let i = frame.count
+    let parent = frame.row(row.parent)
+    let p = parent.read()
+    row.previous = p.last
+    if p.last == 0 { p.first = i }
+    else {
+        let prior = frame.row(p.last)
+        prior.write(Row { next: i, ..prior.read() })
+    }
+    parent.write(Row { last: i, ..p })
+    frame.row(i).write(row)
+    frame.count += 1
+}
+
+/// No lock is held while allocating strings or raising an event, which can re-enter a provider.
+fn publish(at: u64, elements: [Element], menu: bool, stories: [Story]) needs { Sys, Ordinals, std.Unsafe } {
+    let host = tree(at).read()
+    let old = snapshot(at).read()
+    let rows = Sys.alloc(0x40, (elements.len + 1) * std.mem.size_of<Row>())
+    if rows == 0 { return }
+    let frame = Snapshot { rows, count: 1, menu }
+    frame.row(0).write(Row { peer: host.root })
+    let last = Map.new<u64, u64>()
+    for i in 1u32..old.count { last.insert(old.row(i).read().key.to_u64(), i.to_u64()) }
+    for e in elements {
+        if e.parent >= frame.count || e.key == 0 { frame.discard(host.api); return }
+        let mask = patterns(e)
+        let before = (last.remove(e.key.to_u64()) ?? 0).to_u32()
+        let child = if before == 0 { 0u64 } else { old.row(before).read().peer }
+        if child != 0 && peer_id(child).read().patterns == mask && old.row(before).read().kind == e.control.role.control_type() {
+            let _ = references(child, true)
+        } else {
+            before = 0
+            child = new_peer(at, e.key, mask)
+            if child == 0 { frame.discard(host.api); return }
+        }
+        if e.focused && !e.control.disabled { frame.focus = frame.count }
+        if e.control.role == .Menu { frame.menu = true }
+        let row = Row.make(host.api, child, e, before)
+        if e.story != 0 && e.story.to_u64() <= stories.len { row.page = stories[e.story.to_u64() - 1].layout(host.api) }
+        frame.append(move row)
+    }
+    Sys.lock(at - 8)
+    for i in 1u32..frame.count {
+        let r = frame.row(i).read()
+        if r.kind is 50004 | 50020 { r.track_text(old) }
+        else if r.page != 0 { r.refresh(old, stories[elements[i.to_u64() - 1].story.to_u64() - 1]) }
+        slot(r.peer).write(i)
+    }
+    // The owner publishes first. Keep its reference until the popup publishes or closes.
+    if frame.focus == 0 { frame.popup = old.popup; old.popup = 0 }
+    snapshot(at).write(frame)
+    Sys.unlock(at - 8)
+    if host.hwnd != host.owner { popup_focus(at, host.owner, if frame.focus != 0 { frame.row(frame.focus).read().peer } else { 0 }) }
+    if old.count > 0 && Ordinals.uia_listeners(host.api.listeners) != 0 { report_changes(host, old, frame) }
+    old.discard(host.api)
+}
+
+fn boolean(on: bool) -> Variant { Variant { tag: 11, data: if on { 65535 } else { 0 } } }
+fn integer(n: u32) -> Variant { Variant { tag: 3, data: n.to_u64() } }
+fn choice(on: bool) -> Variant { integer(if on { 1 } else { 0 }) }
+fn real_value(v: f64) -> Variant { Variant { tag: 5, data: std.f64.to_bits(v) } }
+
+priv fn AutomationApi.raise(api: AutomationApi, at: u64, property: u32, was: Variant, now: Variant) needs { Sys, Ordinals, std.Unsafe } {
+    let _ = Ordinals.uia_changed(api.changed, at, property, was, now)
+}
+
+priv fn report_changes(host: Tree, old: Snapshot, frame: Snapshot) needs { Sys, Ordinals, std.Unsafe } {
+    let api = host.api
+    let structure = old.count != frame.count
+    let menu = host.root
+    for i in 1u32..frame.count {
+        let r = frame.row(i).read()
+        if r.kind == 50009 { menu = r.peer }
+        if i != r.before { structure = true }
+        if r.before == 0 {
+            if r.live && r.name != 0 { let _ = Ordinals.uia_event(api.event, r.peer, 20024) }
+            continue
+        }
+        let was = old.row(r.before).read()
+        if r.disabled != was.disabled { api.raise(r.peer, 30010, boolean(!was.disabled), boolean(!r.disabled)) }
+        if r.offscreen != was.offscreen && Sys.is_iconic(host.owner) == 0 { api.raise(r.peer, 30022, boolean(was.offscreen), boolean(r.offscreen)) }
+        if r.selected != was.selected {
+            if peer_id(r.peer).read().patterns & (1 << TOGGLE) != 0 {
+                api.raise(r.peer, 30086, choice(was.selected), choice(r.selected))
+            } else {
+                api.raise(r.peer, 30079, boolean(was.selected), boolean(r.selected))
+                if r.selected { let _ = Ordinals.uia_event(api.event, r.peer, 20012) }
+            }
+        }
+        if r.expansion != was.expansion { api.raise(r.peer, 30070, integer(was.expansion), integer(r.expansion)) }
+        if r.range.value != was.range.value { api.raise(r.peer, 30047, real_value(was.range.value), real_value(r.range.value)) }
+        if r.scroll[0].view > 0.0 || r.scroll[1].view > 0.0 {
+            for property in 30053u32..30059 {
+                let (a, b) = (was.scroll_property(old, property), r.scroll_property(frame, property))
+                if a.data != b.data { api.raise(r.peer, property, a, b) }
+            }
+        }
+        let named = !same_string(was.name, r.name)
+        let valued = !same_string(was.value, r.value)
+        if named { api.raise(r.peer, 30005, Variant { tag: 8, data: was.name }, Variant { tag: 8, data: r.name }) }
+        if valued { api.raise(r.peer, 30045, Variant { tag: 8, data: was.value }, Variant { tag: 8, data: r.value }) }
+        if r.kind is 50004 | 50020 | 50030 {
+            let (a, b) = (was.text(), r.text())
+            if a.version != b.version || if r.kind == 50020 { named } else { valued } {
+                let _ = Ordinals.uia_event(api.event, r.peer, 20015)
+            }
+            if b.selectable && (a.anchor != b.anchor || a.caret != b.caret) { let _ = Ordinals.uia_event(api.event, r.peer, 20014) }
+        }
+        if r.live && (named || valued) { let _ = Ordinals.uia_event(api.event, r.peer, 20024) }
+    }
+    if structure { let _ = Ordinals.uia_structure(api.structure, host.root, 2, 0, 0) }
+    // Windows announces menus in a new popup itself. Its HWND is gone by
+    // the time the menu closes, so the owner sends the closing event.
+    if host.hwnd == host.owner {
+        if menu != host.root && !old.menu { let _ = Ordinals.uia_event(api.event, menu, 20003) }
+        if !frame.menu && old.menu { let _ = Ordinals.uia_event(api.event, host.root, 20007) }
+    }
+    if frame.focus != 0 {
+        let r = frame.row(frame.focus).read()
+        if old.focus == 0 || old.focus != r.before { let _ = Ordinals.uia_event(api.event, r.peer, 20005) }
+    }
+}

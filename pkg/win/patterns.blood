@@ -1,0 +1,385 @@
+/// UI Automation calls on a client thread. Post the stable key back to the
+/// window and let Pane use its usual focus, press and click paths.
+namespace win
+
+@derive(Copy, Eq)
+pub enum Action { Focus, Press, Click, Select, Add, Remove, Expand(bool), Position(f64), Text(TextRequest), Replace }
+
+// A position carries the original RangeValue, including very small values
+// in ranges spanning zero. Shift only nonnegative bit patterns past the
+// discrete actions. The internal press code (-1) is a NaN.
+const FIRST_POSITION: i64 = 7
+const ACTIONS: [Action; 7] = [.Focus, .Click, .Select, .Add, .Remove, .Expand(true), .Expand(false)]
+
+fn Action.code(a: Action) -> i64 {
+    if a is .Position(x) {
+        let bits = std.f64.to_bits(x).to_i64()
+        return if bits < 0 { bits } else { FIRST_POSITION + bits }
+    }
+    for i in 0..ACTIONS.len() { if a == ACTIONS[i] { return i.to_i64() } }
+    -1
+}
+
+fn Action.from_code(code: i64) -> Action {
+    if code >= 0 && code < FIRST_POSITION { return ACTIONS[code.to_u64()] }
+    let bits = if code < 0 { code } else { code - FIRST_POSITION }
+    let value = std.f64.from_bits(bits.to_u64())
+    if std.f64.is_finite(value) { .Position(value) } else { .Press }
+}
+
+fn send_action(owner: u64, key: u32, action: Action) -> i32 needs { Sys } {
+    if Sys.post(owner, WM_ACCESS, key.to_u64(), action.code()) == 0 { UNAVAILABLE } else { 0 }
+}
+
+priv fn operate(at: u64, action: Action) -> i32 needs { Sys, std.Unsafe } {
+    let host = peer_id(at).read().tree
+    let owner = tree(host).read().owner
+    Sys.lock(host - 8)
+    defer Sys.unlock(host - 8)
+    let r = current_row(at) ?? { return UNAVAILABLE }
+    if r.disabled { return DISABLED }
+    if action is .Expand(on) {
+        if r.expansion == LEAF { return INVALID }
+        if (r.expansion != 0) == on { return 0 }
+    }
+    // Selecting one row in a list also clears any others. Adding it leaves them alone.
+    if r.selected && (action is .Add || action is .Select && r.kind != 50007) { return 0 }
+    if action is .Remove {
+        if !r.selected { return 0 }
+        if r.kind != 50007 { return INVALID }
+    }
+    if !r.action && !(action is .Focus) { return INVALID }
+    send_action(owner, r.key, action)
+}
+
+@c_fn("win_uia_focus")
+pub fn uia_focus(at: u64) -> i32 { provide { std.Unsafe } { provide { Sys } { operate(at, .Focus) } } }
+
+@c_fn("win_uia_invoke")
+pub fn uia_invoke(at: u64) -> i32 { provide { std.Unsafe } { provide { Sys } { operate(at, .Click) } } }
+
+@c_fn("win_uia_expand")
+pub fn uia_expand(at: u64) -> i32 { provide { std.Unsafe } { provide { Sys } { operate(at, .Expand(true)) } } }
+
+@c_fn("win_uia_collapse")
+pub fn uia_collapse(at: u64) -> i32 { provide { std.Unsafe } { provide { Sys } { operate(at, .Expand(false)) } } }
+
+@c_fn("win_uia_select")
+pub fn uia_select(at: u64) -> i32 { provide { std.Unsafe } { provide { Sys } { operate(at, .Select) } } }
+
+@c_fn("win_uia_add")
+pub fn uia_add(at: u64) -> i32 { provide { std.Unsafe } { provide { Sys } { operate(at, .Add) } } }
+
+@c_fn("win_uia_remove")
+pub fn uia_remove(at: u64) -> i32 { provide { std.Unsafe } { provide { Sys } { operate(at, .Remove) } } }
+
+@c_fn("win_uia_state")
+pub fn uia_state(at: u64, out: std.ffi.MutPtr<i32>) -> i32 {
+    provide { std.Unsafe } { provide { Sys } {
+        let host = peer_id(at).read().tree
+        Sys.lock(host - 8)
+        defer Sys.unlock(host - 8)
+        let r = current_row(at) ?? { return UNAVAILABLE }
+        out.write(if at == part_of(at, EXPAND) { r.expansion.to_i32() } else if r.selected { 1 } else { 0 })
+        0
+    } }
+}
+
+@c_fn("win_uia_container")
+pub fn uia_container(at: u64, out: std.ffi.MutPtr<u64>) -> i32 {
+    provide { std.Unsafe } { provide { Sys } {
+        out.write(0)
+        let host = peer_id(at).read().tree
+        Sys.lock(host - 8)
+        defer Sys.unlock(host - 8)
+        let r = current_row(at) ?? { return UNAVAILABLE }
+        if r.parent == 0 { return 0 }
+        hand_out(snapshot(host).read().row(r.parent).read().peer, out)
+    } }
+}
+
+/// Highlighting a row in an open combo box leaves its selection unchanged.
+priv fn selected_item(at: u64) -> Option<u64> needs { Sys, std.Unsafe } {
+    let host = peer_id(at).read().tree
+    Sys.lock(host - 8)
+    defer Sys.unlock(host - 8)
+    let box = current_row(at) ?? { return .None }
+    let frame = snapshot(host).read()
+    let next = box.first
+    while next != 0 {
+        let child = frame.row(next).read()
+        if child.selected && child.kind == Role.ListItem.control_type() {
+            let _ = references(child.peer, true)
+            return .Some(child.peer)
+        }
+        next = child.next
+    }
+    .Some(0)
+}
+
+@c_fn("win_uia_selected")
+pub fn uia_selected(at: u64, out: std.ffi.MutPtr<u64>) -> i32 {
+    provide { std.Unsafe } { provide { Sys, UIA } {
+        out.write(0)
+        let item = selected_item(at) ?? { return UNAVAILABLE }
+        let api = tree(peer_id(at).read().tree).read().api
+        if item == 0 { return api.interfaces([], out) }
+        defer { let _ = references(item, false) }
+        api.interfaces([item], out)
+    } }
+}
+
+priv fn selection_rule(at: u64, out: std.ffi.MutPtr<i32>, required: bool) -> i32 needs { Sys, std.Unsafe } {
+    let host = peer_id(at).read().tree
+    Sys.lock(host - 8)
+    defer Sys.unlock(host - 8)
+    if current_row(at).is_none() { return UNAVAILABLE }
+    out.write(if required { 1 } else { 0 })
+    0
+}
+
+@c_fn("win_uia_multiple")
+pub fn uia_multiple(at: u64, out: std.ffi.MutPtr<i32>) -> i32 {
+    provide { std.Unsafe } { provide { Sys } { selection_rule(at, out, false) } }
+}
+
+@c_fn("win_uia_required")
+pub fn uia_required(at: u64, out: std.ffi.MutPtr<i32>) -> i32 {
+    provide { std.Unsafe } { provide { Sys } { selection_rule(at, out, true) } }
+}
+
+@c_fn("win_uia_value")
+pub fn uia_value(at: u64, out: std.ffi.MutPtr<u64>) -> i32 {
+    provide { std.Unsafe } { provide { Sys, UIA } {
+        out.write(0)
+        let host = peer_id(at).read().tree
+        Sys.lock(host - 8)
+        defer Sys.unlock(host - 8)
+        let r = current_row(at) ?? { return UNAVAILABLE }
+        out.write(r.value_text(tree(host).read().api))
+        0
+    } }
+}
+
+@c_fn("win_uia_readonly")
+pub fn uia_readonly(at: u64, out: std.ffi.MutPtr<i32>) -> i32 {
+    provide { std.Unsafe } { provide { Sys } {
+        let host = peer_id(at).read().tree
+        Sys.lock(host - 8)
+        defer Sys.unlock(host - 8)
+        let r = current_row(at) ?? { return UNAVAILABLE }
+        let locked = if at == part_of(at, VALUE) { r.fixed_value() } else { r.read_only }
+        out.write(if locked { 1 } else { 0 })
+        0
+    } }
+}
+
+// Queue whole edits, never pointers supplied through a window message. The two
+// links and an SRW lock live immediately before Tree. The lock protects both.
+const PREFIX: u64 = 24
+
+@repr(C) @derive(Copy)
+priv struct Edit {
+    next: u64 = 0
+    key: u32
+    length: i32
+    position: i32 = -3
+    kind: u32
+    replace: bool
+}
+
+priv fn edit_at(at: u64) -> std.ffi.MutPtr<Edit> needs { std.Unsafe } { std.ffi.MutPtr.from_raw<Edit>(at) }
+
+fn edit_text(at: u64) -> str needs { Sys } {
+    if at == 0 { "" } else { text_at(at + std.mem.size_of<Edit>()) }
+}
+
+fn take_edit(host: u64, closing: bool = false) -> u64 needs { Sys, std.Unsafe } {
+    Sys.lock(host - 8)
+    defer Sys.unlock(host - 8)
+    let queue = std.ffi.MutPtr.from_raw<u64>(host - PREFIX)
+    let first = queue.read()
+    if first != 0 {
+        let edit = edit_at(first).read()
+        queue.write(edit.next)
+        if edit.next == 0 { queue.write_at(1, 0) }
+        if !closing {
+            let frame = snapshot(host).read()
+            for i in 1u32..frame.count {
+                let r = frame.row(i).read()
+                if r.key == edit.key && r.kind == edit.kind && r.replace == edit.replace && r.action && !r.disabled && !r.read_only { return first }
+            }
+            let _ = Sys.global_free(first)
+            return 0
+        }
+    }
+    first
+}
+
+fn edit_event(mut at: u64, mut replacement: u64) -> Event needs { Sys, std.Unsafe } {
+    let edit = edit_at(at).read()
+    if edit.replace {
+        replacement = at
+        at = 0
+        return .Access { key: edit.key, action: .Replace }
+    }
+    let event = match edit.position {
+        -3i32 => Event.Access { key: edit.key, action: .Focus }
+        -2i32 => Event.Key { code: 65, keys: Keys { ctrl: true, ..NO_KEYS } }
+        // VK_PACKET separates the Unicode input from the preceding accelerator.
+        -1i32 => Event.Key { code: if edit.length == 0 { 46 } else { 0xE7 }, keys: NO_KEYS }
+        n if n == edit.length => Event.Access { key: edit.key, action: .Text(TextRequest { action: .Select, from: 0, to: 0 }) }
+        _ => Event.Char(std.ffi.Ptr.from_raw<u16>(at + std.mem.size_of<Edit>()).read_at(edit.position.to_u64()))
+    }
+    if edit.position == edit.length {
+        let _ = Sys.global_free(at)
+        at = 0
+    } else { edit_at(at).write(Edit { position: edit.position + 1, ..edit }) }
+    event
+}
+
+@c_fn("win_uia_set_value")
+pub fn uia_set_value(at: u64, value: u64) -> i32 {
+    provide { std.Unsafe } { provide { Sys, UIA } {
+        if value == 0 { return -2147024809 }
+        let host = peer_id(at).read().tree
+        let hwnd = tree(host).read().hwnd
+        Sys.lock(host - 8)
+        defer Sys.unlock(host - 8)
+        let r = current_row(at) ?? { return UNAVAILABLE }
+        if r.disabled { return DISABLED }
+        if r.fixed_value() || !r.action { return INVALID }
+        if r.validate != 0 {
+            let hr = UIA.validate(r.validate, value)
+            if hr < 0 {
+                let _ = send_action(tree(host).read().owner, r.key, .Focus)
+                return hr
+            }
+        }
+        let length = Sys.text_length(value)
+        let bytes = (length.to_u64() + 1) * 2
+        let block = Sys.alloc(0, std.mem.size_of<Edit>() + bytes)
+        if block == 0 { return -2147024882 }
+        edit_at(block).write(Edit { key: r.key, length, kind: r.kind, replace: r.replace })
+        let _ = Sys.transfer(block + std.mem.size_of<Edit>(), value, bytes)
+        if Sys.post(hwnd, WM_REPLACE, 0, 0) == 0 { let _ = Sys.global_free(block); return UNAVAILABLE }
+        let queue = std.ffi.MutPtr.from_raw<u64>(host - PREFIX)
+        let tail = queue.read_at(1)
+        if tail == 0 { queue.write(block) }
+        else {
+            let last = edit_at(tail)
+            last.write(Edit { next: block, ..last.read() })
+        }
+        queue.write_at(1, block)
+        0
+    } }
+}
+
+@c_fn("win_uia_set_number")
+pub fn uia_set_number(at: u64, value: f64) -> i32 {
+    provide { std.Unsafe } { provide { Sys } {
+        let host = peer_id(at).read().tree
+        Sys.lock(host - 8)
+        let row = current_row(at)
+        Sys.unlock(host - 8)
+        let .Some(r) = row else { return UNAVAILABLE }
+        if r.disabled { return DISABLED }
+        if r.read_only { return INVALID }
+        let v = r.range
+        if !(value >= v.min && value <= v.max && v.max > v.min) { return -2147024809 }
+        operate(at, .Position(value))
+    } }
+}
+
+priv fn range_member(at: u64, out: std.ffi.MutPtr<f64>, part: u32) -> i32 needs { Sys, std.Unsafe } {
+    let host = peer_id(at).read().tree
+    Sys.lock(host - 8)
+    defer Sys.unlock(host - 8)
+    let v = (current_row(at) ?? { return UNAVAILABLE }).range
+    out.write(match part { 0u32 => v.value, 1u32 => v.max, 2u32 => v.min, 3u32 => v.large, _ => v.small })
+    0
+}
+
+@c_fn("win_uia_number")
+pub fn uia_number(at: u64, out: std.ffi.MutPtr<f64>) -> i32 { provide { std.Unsafe } { provide { Sys } { range_member(at, out, 0) } } }
+
+@c_fn("win_uia_maximum")
+pub fn uia_maximum(at: u64, out: std.ffi.MutPtr<f64>) -> i32 { provide { std.Unsafe } { provide { Sys } { range_member(at, out, 1) } } }
+
+@c_fn("win_uia_minimum")
+pub fn uia_minimum(at: u64, out: std.ffi.MutPtr<f64>) -> i32 { provide { std.Unsafe } { provide { Sys } { range_member(at, out, 2) } } }
+
+@c_fn("win_uia_large")
+pub fn uia_large(at: u64, out: std.ffi.MutPtr<f64>) -> i32 { provide { std.Unsafe } { provide { Sys } { range_member(at, out, 3) } } }
+
+@c_fn("win_uia_small")
+pub fn uia_small(at: u64, out: std.ffi.MutPtr<f64>) -> i32 { provide { std.Unsafe } { provide { Sys } { range_member(at, out, 4) } } }
+
+test "a combo reports the selected child across previews, changes and removal" {
+    provide { std.Unsafe } { provide { Sys, Ordinals, UIA } {
+        let w = Window.open(Start { class: "BloodSelectionTest", title: "", dark: false, panel: true })
+        defer { let _ = Sys.destroy_window(w.hwnd) }
+        let host = new_tree(w.hwnd, w.hwnd)
+        assert host != 0
+        let box = Element { key: 1, at: NO_RECT, control: Control { role: .ComboBox, value_pattern: false } }
+        let a = Element { key: 2, at: NO_RECT, parent: 1, control: Control { role: .ListItem, selected: true } }
+        let b = Element { key: 3, focused: true, ..a.clone() }
+        b.control.selected = false
+        w.publish([box.clone(), a.clone(), b.clone()], false, [])
+        let owner = part_of(snapshot(host).read().row(1).read().peer, SELECTION)
+        let _ = references(owner, true)
+        defer { let _ = references(owner, false) }
+        let first = selected_item(owner) ?? { assert false; return }
+        assert first != 0 && peer_id(first).read().key == 2
+        let _ = references(first, false)
+        a.control.selected = false
+        b.control.selected = true
+        w.publish([box.clone(), a, b], false, [])
+        let next = selected_item(owner) ?? { assert false; return }
+        assert next != 0 && peer_id(next).read().key == 3
+        let _ = references(next, false)
+        w.publish([box], false, [])
+        assert selected_item(owner) == .Some(0)
+        w.publish([], false, [])
+        assert selected_item(owner).is_none()
+    } }
+}
+
+test "queued edits keep their delivery mode and expire when the field changes" {
+    provide { std.Unsafe } { provide { Sys, Ordinals, UIA } {
+        let w = Window.open(Start { class: "BloodValueTest", title: "", dark: false, panel: true })
+        defer { let _ = Sys.destroy_window(w.hwnd) }
+        let host = new_tree(w.hwnd, w.hwnd)
+        assert host != 0
+        let e = Element { key: 1, at: NO_RECT, control: Control { role: .Edit, replace: true } }
+        w.publish([e.clone()], false, [])
+        let field = part_of(snapshot(host).read().row(1).read().peer, VALUE)
+        let text = wide("Résumé")
+        assert uia_set_value(field, Sys.address(text, 0, 0)) == 0
+        let (at, replacement) = (take_edit(host), 0u64)
+        assert at != 0
+        assert edit_event(mut at, mut replacement) is .Access { key: 1, action: .Replace }
+        assert at == 0 && edit_text(replacement) == "Résumé"
+        let _ = Sys.global_free(replacement)
+        assert uia_set_value(field, Sys.address(text, 0, 0)) == 0
+        e.control.replace = false
+        w.publish([e], false, [])
+        assert take_edit(host) == 0
+        field = part_of(snapshot(host).read().row(1).read().peer, VALUE)
+        assert uia_set_value(field, Sys.address(text, 0, 0)) == 0
+        at = take_edit(host)
+        assert at != 0 && edit_text(at) == narrow(text)
+        assert edit_event(mut at, mut replacement) is .Access { key: 1, action: .Focus }
+        let _ = Sys.global_free(at)
+    } }
+}
+
+test "slider positions keep every bit through the window alongside focus and selection" {
+    for n in [-1e300f64, -2.33, -1e-45, -0.0, 0.0, 1e-45, 0.633, 1.0, 1e300] {
+        let .Position(value) = Action.from_code(Action.Position(n).code()) else { assert false; return }
+        assert std.f64.to_bits(value) == std.f64.to_bits(n)
+    }
+    assert Action.from_code(Action.Press.code()) == .Press
+    assert FIRST_POSITION == ACTIONS.len().to_i64()
+    for action in ACTIONS { assert Action.from_code(action.code()) == action }
+}
