@@ -1,0 +1,212 @@
+namespace clock
+
+fn State.new_name(mut s: State, timer: bool) -> str needs { win.Sys } {
+    let pattern = if timer { s.words.get("TimerDefaultName", "Timer ({0})", "Zeitgeber ({0})") }
+        else { s.words.get("AlarmDefaultName", "Alarm ({0})", "Alarm ({0})") }
+    for i in 1..s.c.timers.len() + s.c.alarms.len() + 2 {
+        let name = pattern.replace("{0}", "$i")
+        let used = false
+        if timer { for t in s.c.timers { if t.name == name { used = true; break } } }
+        else { for a in s.c.alarms { if a.name == name { used = true; break } } }
+        if !used { return name }
+    }
+    ""
+}
+
+fn State.edit_item(mut s: State, mut p: pane.Pane<Spot>, row: Option<u64>) needs { win.Sys } {
+    let timer = s.c.page == .Timers
+    let name = ""
+    if timer {
+        let length = 0i64
+        if row is .Some(i) {
+            if i >= s.c.timers.len() { return }
+            name = s.c.timers[i].name.clone()
+            length = s.c.timers[i].duration
+        }
+        s.form = Form { kind: .Timer, row, time: TimeEdit.duration(length) }
+    } else {
+        let alarm = Alarm { id: 0, name: "" }
+        if row is .Some(i) {
+            if i >= s.c.alarms.len() { return }
+            alarm = s.c.alarms[i].clone()
+            name = alarm.name.clone()
+        }
+        s.form = Form { kind: .Alarm, row, time: TimeEdit.alarm(alarm.minute, s.twelve),
+                       repeat: alarm.days != 0, days: alarm.days, chime: alarm.chime, snooze: alarm.snooze }
+    }
+    if name == "" { name = s.new_name(timer) }
+    s.form.name.set(name)
+    s.form.back = if row is .Some(i) { .Some(.Card(i)) } else if timer { p.focus } else { .Some(.Add) }
+    p.focus = .Some(.Number(0))
+}
+
+fn State.save_item(mut s: State) needs { win.Sys, Times } {
+    let timer = s.form.kind == .Timer
+    let name = s.form.name.text.trim().clone()
+    if name == "" { name = s.new_name(timer) }
+    if timer {
+        let duration = s.form.time.ms()
+        if s.form.row is .Some(i) {
+            s.c.timers[i].name = name
+            if s.c.timers[i].duration != duration {
+                s.c.timers[i].duration = duration
+                s.c.timers[i].run = Run {}
+            }
+        } else {
+            let id = s.c.id()
+            s.c.timers.push(Timer { id, name, duration })
+        }
+    } else {
+        let id = if s.form.row is .Some(i) { s.c.alarms[i].id } else { s.c.id() }
+        let days = if s.form.repeat { s.form.days } else { 0u32 }
+        let alarm = Alarm { id, name, minute: s.form.time.minutes(), days, chime: s.form.chime, snooze: s.form.snooze }
+        alarm.arm(s.utc, s.zone)
+        if s.form.row is .Some(i) { s.c.alarms[i] = alarm } else { s.c.alarms.push(alarm) }
+    }
+    s.change(true)
+}
+
+fn State.remove(mut s: State, mut p: pane.Pane<Spot>, row: u64) {
+    if s.c.page == .Timers { let _ = s.c.timers.remove(row) ?? { return } }
+    else if s.c.page == .Alarms { let _ = s.c.alarms.remove(row) ?? { return } }
+    let count = if s.c.page == .Timers { s.c.timers.len() } else { s.c.alarms.len() }
+    if count == 0 { s.editing = false }
+    s.form = Form {}
+    s.change(true)
+    if count == 0 { p.focus = .Some(.Add) }
+    else {
+        let next = std.num.min(row, count - 1)
+        p.focus = .Some(if s.editing { .Remove(next) } else { .Card(next) })
+    }
+}
+
+fn State.item_form(mut s: State, mut p: pane.Pane<Spot>, at: pane.Rect) needs { pane.Ink, Times } {
+    let timer = s.form.kind == .Timer
+    let t = s.theme
+    s.time_editor(mut p, at)
+    let y = at.y + if timer { 192.0 } else { 180.0 }
+    let hint = if timer { s.words.get("EditTimerPlaceholder", "Timer name", "Timername") }
+        else { s.words.get("EditAlarmPlaceholder", "Alarm name", "Alarmname") }
+    draw_glyph(mut p, 0xE932, 16.0, t.text(), pane.rect(at.x, y, 16.0, 32.0))
+    let name = pane.rect(at.x + 24.0, y, at.w - 24.0, NAME_HEIGHT)
+    t.text_box(mut p, name, mut s.form.name, hint, .Name, .ClearName, fluent.BoxOptions { uwp: true })
+    let about = if timer { s.tooltip("TimerNameTextbox", "Timer Name", "Name des Zeitgebers") } else { s.tooltip("AlarmNameTextbox", "Alarm Name", "Name des Alarms") }
+    s.explain(mut p, .Name, about)
+    if timer { return }
+    let y = y + name.h - 32.0
+    let label = s.words.get("RepeatCheckBox/Content", "Repeat alarm", "Alarm wiederholen")
+    s.check(mut p, .Repeat, at.x - 1.0, y + 56.0, label, s.form.repeat)
+    let start = first_weekday()
+    let stop = match p.focus {
+        .Some(.Day(day)) => day
+        .Some(.List(.Chime)) => (start + 6) % 7
+        _ => start
+    }
+    let pitch = (at.w - 32.0) / 6.0
+    for i in 0i32..7i32 {
+        let day = (i + start) % 7
+        let box = pane.rect(at.x + std.f32.round(i.to_f32() * pitch), y + 96.0, 32.0, 32.0)
+        let id = Spot.Day(day)
+        let lit = p.spot(box, id)
+        let on = s.form.repeat && s.form.days & (1u32 << day.to_u32()) != 0
+        if p.reading {
+            let key = WEEK[day.to_u64()]
+            let name = s.automation("Day${key}Checkbox", key, DE_DAYS[day.to_u64()])
+            p.describe(id, win.Control { role: .ListItem, toggle: true, invoke: false, name, selected: on })
+        }
+        if on { p.round(box, 16.0, t.accent()) }
+        else {
+            p.round(box, 16.0, if lit.over { t.hover() } else { t.card_fill() })
+            p.ring(box, 16.0, t.accent(), 1.0)
+        }
+        let text = s.weekday(day)
+        p.text(text, fluent.CAPTION, if on { t.text_on_accent() } else { t.accent() }, pane.rect(box.x, box.y + 8.0, 32.0, 17.0), .Middle)
+        if day == stop { t.stop(mut p, box, id, 16.0) }
+    }
+    let sound = sound_name(mut s.words, s.form.chime)
+    let snooze = snooze_name(mut s.words, s.form.snooze)
+    for (field, icon, top, value) in [(Pick.Chime, 0xEC4Fu16, y + 152.0, sound), (Pick.Snooze, 0xF4BDu16, y + 208.0, snooze)] {
+        draw_glyph(mut p, icon, 16.0, t.text(), pane.rect(at.x, top, 16.0, 32.0))
+        let box = pane.rect(at.x + 24.0, top, at.w - 24.0, 32.0)
+        t.choice(mut p, box, .List(field), value)
+        s.explain(mut p, .List(field), if field == .Chime { s.tooltip("ChimeCombobox", "Alarm Chime", "Alarmsignal") } else { s.tooltip("SnoozeCombobox", "Snooze Time", "Erinnerungszeit") })
+        if p.reading {
+            let sound = field == .Chime
+            let id = if sound { "ChimeComboBox" } else { "SnoozeComboBox" }
+            let name = if sound { s.automation("ChimeCombobox", "Alarm sound. Space plays the sound, Enter selects it.", "Alarmton. Die Leertaste spielt den Ton ab, die Eingabetaste wählt ihn aus.") }
+                       else { s.automation("SnoozeCombobox", "Snooze time", "Erinnerungszeit") }
+            s.read_choice(mut p, field, id, name, value, box)
+        }
+    }
+}
+
+fn State.time_editor(mut s: State, mut p: pane.Pane<Spot>, at: pane.Rect) needs { pane.Ink, Times } {
+    let t = s.theme
+    let e = s.form.time
+    let count = e.count()
+    let active = p.focus is .Some(.Number(_))
+    let box = pane.rect(at.x, at.y + 44.0, at.w, 80.0)
+    if active {
+        p.ring(box, 4.0, t.pick(0x0F000000, 0x12FFFFFF), 2.0)
+        p.round(box.within(2.0), 2.0, t.pick(0xFFFFFFFF, 0xB31E1E1E))
+        t.typing_line(mut p, box)
+    } else { t.input(mut p, box, COLD, false) }
+    // The numbers stay together when a long name widens the form.
+    let pitch = if count == 3 { (std.num.min(at.w, if e.timer { 288.0 } else { 272.0 }) - 80.0) / 2.0 } else { 120.0f32 }
+    if p.reading {
+        let value = e.readout(day(s.zone.local(s.utc)))
+        let validate = if e.timer { Times.duration().raw() } else { Times.alarm().raw() }
+        let class_name = if e.timer { "DurationPicker" } else { "TimePicker" }
+        p.element(pane.rect(at.x, at.y + 8.0, at.w, 152.0), win.Control {
+            role: .Custom, automation_id: "DurationPicker", class_name, value, validate, focusable: false
+        }, .Some(.Time))
+    }
+    for i in 0..count {
+        let x = at.x + at.w / 2.0 + pitch * (i.to_f32() - (count - 1).to_f32() / 2.0)
+        let field = pane.rect(x - 36.0, box.y + 4.0, 72.0, 72.0)
+        let id = Spot.Number(i)
+        let column = pane.rect(field.x, at.y + 8.0, field.w, 152.0)
+        let lit = p.spot(column, id)
+        p.wheel(column, id)
+        p.grip(column)
+        let selected = p.focus == .Some(id)
+        if selected || lit.over { p.round(field, 3.0, t.hover()) }
+        let after = i == 2 && e.twelve
+        let text = if after { win.locale(if e.h < 12 { 0x28 } else { 0x29 }) }
+                   else if e.written[i] != "" { e.written[i].clone() } else { pair(e.value(i).to_i64()) }
+        let name = if !p.reading { "" }
+                   else if after { s.words.get("", "AM or PM", "Vormittag oder Nachmittag") }
+                   else if i == 0 { s.words.get("TimeHours", "Hours", "Stunden") }
+                   else if i == 1 { s.words.get("TimeMinutes", "Minutes", "Minuten") }
+                   else { s.words.get("TimeSeconds", "Seconds", "Sekunden") }
+        if p.reading {
+            let key = if e.timer { "" } else { ["HourPicker", "MinutePicker", "PeriodPicker"][i].clone() }
+            let validate = if after { 0u64 } else { Times.column().raw() }
+            p.describe(id, win.Control { role: .Custom, class_name: "LoopingPicker", automation_id: key, name: name.clone(), value: text.clone(), validate })
+        }
+        let font = pane.Font { face: 6, size: if after { 24.0 } else { 40.0 } }
+        let y = box.y + if after { 23.0 } else { 12.0 }
+        p.text(text, font, if selected { t.ink() } else { t.pick(0x99000000, 0x99FFFFFF) }, pane.rect(field.x, y, 72.0, 56.0), .Middle)
+        if p.stop(id) { p.ring(field, 4.0, t.ink(), 2.0) }
+        if i > 0 && !after {
+            for y in [box.y + 33.0, box.y + 47.0] { p.round(pane.rect(x - pitch / 2.0 - 2.5, y - 2.5, 5.0, 5.0), 2.5, t.pick(0x89000000, 0x99FFFFFF)) }
+        }
+        for up in [true, false] {
+            let button = pane.rect(x - 16.0, at.y + if up { 8.0 } else { 128.0 }, 32.0, 32.0)
+            let state = p.spot(button, .Step(i, up))
+            if p.reading {
+                let action = if up { s.words.get("", "Increase", "Erhöhen") } else { s.words.get("", "Decrease", "Verringern") }
+                p.describe(.Step(i, up), win.Control { name: "$action $name" })
+            }
+            t.subtle_button(mut p, button, state)
+            let (sign, size, aside): (str, f32, f32) = if up { ("\u{E971}", 18.0, 0.75) } else { ("\u{E70D}", 16.0, 0.0) }
+            p.text(sign, fluent.glyphs(size), t.text_secondary(), pane.rect(button.x + aside, button.y + 16.0 - size / 2.0, 32.0, size), .Middle)
+        }
+    }
+}
+
+fn State.step_time(mut s: State, mut p: pane.Pane<Spot>, i: u64, step: i32) {
+    s.form.time.focus(i)
+    s.form.time.step(step)
+    p.focus = .Some(.Number(i))
+}

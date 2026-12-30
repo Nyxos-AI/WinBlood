@@ -1,0 +1,226 @@
+namespace clock
+
+fn State.current_pick(s: State) -> fluent.Picker needs { win.Sys } {
+    if s.compare is .Some(c) {
+        let date = fluent.Date.from_time(time_of(c.utc + c.offset))
+        fluent.Picker.calendar(date, win.locale(0x21))
+    } else { fluent.Picker { time: s.form.reset } }
+}
+
+fn State.picked(mut s: State, mut p: pane.Pane<Spot>, value: fluent.Picker, result: Option<bool>) {
+    let save = result ?? { s.picker = .Some(value); return }
+    s.picker = .None
+    if save {
+        if value.date is .Some(day) && s.compare is .Some(current) {
+            let c = current
+            c.choose(day)
+            s.compare = .Some(c)
+        } else { s.form.reset = value.time }
+    }
+    p.focus = .Some(.PickValue)
+}
+
+fn State.move_hour(mut s: State, mut p: pane.Pane<Spot>, city: u64, step: i32) {
+    let .Some(c) = s.compare else { return }
+    c.slide(step, win.now(), s.theme.animated)
+    s.compare = .Some(c)
+    p.focus = .Some(.Hour(city, c.column()))
+}
+
+fn State.touch_hour(mut s: State, mut p: pane.Pane<Spot>, city: u64, column: Option<i32>, kind: pane.TouchKind) {
+    let .Some(c) = s.compare else { return }
+    match kind {
+        .Drag { dx, .. } => { c.x = dx; c.motion = .Drag }
+        .Wheel { dx, dy } => c.roll(dy - dx, win.now())
+        .Press if column.is_none() => { p.focus = .Some(.Card(city)); return }
+        .Drop | .Click => {
+            if c.motion == .Drag && std.f32.abs(c.x) > 5.0 { return s.move_hour(mut p, city, c.steps()) }
+            if kind == .Click && column is .Some(i) { return s.move_hour(mut p, city, hour_step(i - c.column())) }
+            c.slide(0, win.now(), s.theme.animated)
+        }
+        _ => return
+    }
+    s.compare = .Some(c)
+}
+
+fn State.compare_key(mut s: State, mut p: pane.Pane<Spot>, code: u32, keys: win.Keys) -> bool needs { Times, win.Sys } {
+    if p.focus == .Some(.PickValue) && (code == 40 || code == 38) { s.picker = .Some(s.current_pick()); return true }
+    let c = s.compare ?? { return false }
+    if code == 9 {
+        if p.focus is .Some(.Hour(city, _)) { p.focus = .Some(.Hour(city, c.column())) }
+        p.step(keys.shift)
+    }
+    let id = p.focus ?? { return false }
+    let city = match id { .Card(i) | .Hour(i, _) => i, _ => return code == 9 }
+    if code == 9 || code == 38 || code == 40 {
+        let clocks = s.world.read(c.utc)
+        if clocks.is_empty() { return false }
+        let index = city_row(clocks, city)
+        let row = city_step(index, clocks.len(), code, 1)
+        if row != index { p.focus = .Some(.Card(clocks[row].place)) }
+        s.scroll.show(row.to_f32() * 76.0, 104.0, s.view, s.all)
+        return true
+    }
+    let .Hour(_, column) = id else {
+        if code == 39 { p.focus = .Some(.Hour(city, c.column())) }
+        return true
+    }
+    let next = match code {
+        37u32 => column - 1
+        39u32 => column + 1
+        33u32 | 36u32 => 0
+        34u32 | 35u32 => 23
+        13u32 | 32u32 => column
+        _ => return false
+    }
+    if next == column && code != 13 && code != 32 { return true }
+    if next < 0 || next >= 24 {
+        // Wrapping list focus leaves the selection where it was.
+        p.focus = .Some(.Hour(city, (next + 24) % 24))
+    } else { s.move_hour(mut p, city, hour_step(next - c.column())) }
+    true
+}
+
+fn State.compare_page(mut s: State, mut p: pane.Pane<Spot>, current: Comparison) needs { Drawing } {
+    let c = current
+    let now = win.now()
+    if c.motion == .Wheel {
+        if now < c.since + 350 { p.later((c.since + 350 - now).to_u32()) }
+        else {
+            c.slide(c.steps(), now, s.theme.animated)
+            if p.focus is .Some(.Hour(i, _)) { p.focus = .Some(.Hour(i, c.column())) }
+            s.compare = .Some(c)
+        }
+    }
+    if s.world.places.is_empty() { s.world = World.open(s.c.places, s.zone, mut s.words) }
+    let t = s.theme
+    let wide = p.w >= 888.0
+    let x = if wide { 56.0f32 } else { 16.0f32 }
+    let y = if wide { 61.0f32 } else { 53.0f32 }
+    let picker = s.current_pick()
+    let field = pane.rect(x, y, 296.0, 30.0)
+    if p.reading {
+        let name = s.words.get("", "Calendar date picker", "Datumsauswahl im Kalender")
+        p.element(field, win.Control { role: .Group, class_name: "DatePicker", automation_id: "DatePicker", name })
+    }
+    picker.show(mut p, s.theme, field, s.twelve, .PickValue)
+    if p.reading && picker.date is .Some(date) {
+        let name = s.words.get("", "Select date", "Datumsauswahl")
+        let label = s.words.get("", "Calendar date picker", "Datumsauswahl im Kalender")
+        let long = date.format(win.locale(0x20).replace("dddd, ", "").replace("dddd", "").trim())
+        p.identify(.PickValue, "FlyoutButton", "$name $label ${spoken_date(long)}")
+    }
+    let clocks = s.world.read(c.utc)
+    if clocks.is_empty() { return }
+    let stop = match p.focus { .Some(.Hour(i, _)) | .Some(.Card(i)) => i, _ => clocks[0].place }
+    let _ = p.stop(.Card(stop))
+    let _ = p.stop(.Hour(stop, c.column()))
+    c.measure(clocks)
+    s.compare = .Some(c)
+    let view = pane.rect(0.0, y + 30.0, p.w, p.h - y - 30.0)
+    let height = clocks.len().to_f32() * 76.0 - 4.0
+    let offset = s.offset(mut p, view, height + 32.0)
+    let top = view.y + 16.0 - offset
+    let width = p.w - 2.0 * x
+    let center = x + 184.0 + std.f32.round((width - 196.0) / 2.0)
+    let drag = c.displacement(now)
+    if c.motion == .Slide && drag != 0.0 { p.moves = true }
+    let base = clocks[0].local - clocks[0].difference
+    let adjust = midnight(day(c.utc + c.offset) - day(base))
+    let suns = [Sun.at(c.hour(i)) for i in 0i32..24i32]
+    p.viewer(view, win.Control { role: .Pane, class_name: "ScrollViewer" }, { mut p =>
+        for j in 0..clocks.len() {
+            let clock = clocks[j]
+            clock.local += adjust
+            let row = pane.rect(x, top + j.to_f32() * 76.0, width, 72.0)
+            if !p.reading && (row.y + row.h <= view.y || row.y >= p.h) { continue }
+            let city = s.world.places[clock.place]
+            let strip = pane.rect(row.x + 188.0, row.y + 8.0, row.w - 196.0, 56.0)
+            let id = Spot.Card(clock.place)
+            let target = if j == 0 { pane.Rect { h: 74.0, ..row } }
+                         else if j + 1 == clocks.len() { pane.Rect { y: row.y - 2.0, h: 74.0, ..row } }
+                         else { pane.Rect { y: row.y - 4.0, h: 80.0, ..row } }
+            let _ = p.spot(target, id)
+            if p.reading {
+                let name = clock.spoken(city.label, mut s.words, s.twelve)
+                p.describe(id, win.Control { role: .DataItem, class_name: "ToggleButton", name, toggle: true, invoke: false })
+            }
+            p.shadow(row, 4.0, 6.0, 2.0, 0.028)
+            p.round(row, 4.0, t.pick(0x80FFFFFF, 0x0DFFFFFF))
+            p.ring(row, 4.0, t.card_line())
+            if p.marks(id) { t.focus(mut p, row) }
+            p.round(strip, 4.0, t.card_fill())
+            let lines = p.lines(clock.date(mut s.words), fluent.CAPTION, 160.0, 2)
+            let label_y = row.y + if lines.len() == 1 { 17.0 } else { 9.0 }
+            // The row already speaks both lines.
+            let reading = p.reading
+            p.reading = false
+            p.text(city.label, fluent.BODY_STRONG, t.text(), pane.rect(row.x + 16.0, label_y, 160.0, 20.0))
+            for i in 0..lines.len() {
+                p.text(lines[i], fluent.CAPTION, t.text(), pane.rect(row.x + 16.0, label_y + 23.0 + 16.0 * i.to_f32(), 160.0, 16.0))
+            }
+            p.reading = reading
+            s.hours(mut p, c, clock.place, strip, drag, suns)
+        }
+        p.ring(pane.rect(center - 32.0, top, 64.0, height), 5.0, t.accents[3], 2.0)
+    })
+    s.bar(mut p, view, offset)
+}
+
+priv fn State.hours(s: State, mut p: pane.Pane<Spot>, c: Comparison, place: u64, strip: pane.Rect, drag: f32, suns: [Sun]) needs { Drawing } {
+    let t = s.theme
+    let city = s.world.places[place]
+    let pitch = c.pitch
+    let exact = pitch > 64.0
+    let center = strip.x + std.f32.round(strip.w / 2.0) - 4.0
+    let moved = std.f32.round(drag / pitch).to_i32()
+    let list = win.Control { role: .List, class_name: "ListView", automation_id: "WorldClockCompareClockUnitListView" }
+    let _ = p.spot(strip, .HourStrip(place), false)
+    p.wheel(strip, .HourStrip(place))
+    p.grip(strip)
+    p.viewer(strip, move list, { mut p =>
+        let view = pane.rect(center + 4.0 - 12.0 * pitch, strip.y, 24.0 * pitch, strip.h)
+        p.within(view, { mut p =>
+            // A wide strip shows the same hour at both edges. It belongs to the list just once.
+            let reading = p.reading
+            for i in 0i32..25i32 {
+                let column = if i == 24 { hour_step(c.column() - moved) + 12 } else { i }
+                let h = if i == 24 { 12 } else { hour_step(column - c.column() + moved) }
+                let x = center + (h - moved).to_f32() * pitch + drag
+                let box = if exact { pane.rect(x - 32.0, strip.y + 8.0, 64.0, 40.0) }
+                          else { pane.rect(x - 28.0, strip.y + 4.0, 56.0, 48.0) }
+                p.reading = reading && i < 24
+                if !p.reading && (box.x + box.w <= strip.x || box.x >= strip.x + strip.w) { continue }
+                let id = Spot.Hour(place, column)
+                let lit = p.spot(box, id)
+                let chosen = c.motion == .Slide && column == c.column()
+                let ink = if chosen { t.accent() } else { t.text_of(lit) }
+                if chosen { p.round(box, 4.0, t.hover()) }
+                else { t.subtle(mut p, box, lit) }
+                let utc = c.hour(column)
+                let local = city.zone.local(utc)
+                let sun = day(local) == day(utc) && suns[column.to_u64()].daylight(city.lat, city.lon)
+                draw_glyph(mut p, if sun { 0xE706 } else { 0xE708 }, 12.0, ink, pane.rect(box.x, strip.y + 12.0, box.w, 12.0))
+                let text = if exact { win.clock(time_of(local)) } else { world_time(local, s.twelve) }
+                if p.reading {
+                    let name = if exact { "\u{200E}${spoken_clock(text)}" } else { "\u{200E}$text\u{200E} " }
+                    p.describe(id, win.Control { role: .ListItem, name: name.clone(), selected: column == c.column(), invoke: false })
+                    let width = std.f32.ceil(p.width(text, fluent.CAPTION))
+                    p.element(pane.rect(x - std.f32.floor(width / 2.0), strip.y + 12.0, width, 32.0), win.Control { role: .Group, name })
+                }
+                p.text(text, fluent.CAPTION, ink, pane.rect(box.x, strip.y + 28.0, box.w, 17.0), .Middle)
+                if p.marks(id) { t.focus(mut p, box.within(if exact { 3.0 } else { 0.0 })) }
+            }
+            p.reading = reading
+        })
+        if p.is_over(strip) {
+            for (step, x, glyph) in [(-1i32, strip.x, "\u{EDD9}"), (1, strip.x + strip.w - 18.0, "\u{EDDA}")] {
+                let arrow = pane.rect(x, strip.y + 11.0, 18.0, 34.0)
+                let lit = p.spot(arrow, .HourStep(place, step), false)
+                p.inside(arrow, 4.0, t.flyout())
+                p.ring(arrow, 4.0, t.divider())
+                p.text(glyph, fluent.glyphs(8.0), t.text_of(lit), pane.rect(x + 5.0, arrow.y + 13.0, 8.0, 8.0))
+            }
+        }
+    }, .None, false)
+}

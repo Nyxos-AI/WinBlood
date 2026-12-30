@@ -1,0 +1,172 @@
+namespace clock
+
+@derive(Copy, Eq)
+enum Edit { Closed, Goal, Timer, Alarm, City }
+
+struct Form {
+    kind: Edit = .Closed
+    row: Option<u64> = .None
+    back: Option<Spot> = .None
+    name: pane.Field = pane.Field.new()
+    search: Search = Search {}
+    time: TimeEdit = TimeEdit.duration(0)
+    repeat: bool = false
+    days: u32 = 0
+    chime: u32 = 1
+    snooze: i32 = 10
+    goal: i32 = 0
+    reset: i32 = 0
+    weekends: bool = false
+    scroll: fluent.Scroll = fluent.Scroll {}
+    view: f32 = 0.0
+    all: f32 = 0.0
+}
+
+fn State.form_title(mut s: State) -> str needs { win.Sys } {
+    match s.form.kind {
+        .Timer if s.form.row.is_some() => s.words.get("EditTimerText", "Edit timer", "Zeitgeber bearbeiten")
+        .Timer => s.words.get("NewTimerText", "Add new timer", "Neuen Zeitgeber hinzufügen")
+        .Alarm if s.form.row.is_some() => s.words.get("EditAlarmText", "Edit alarm", "Alarm bearbeiten")
+        .Alarm => s.words.get("NewAlarmText", "Add new alarm", "Neuen Alarm hinzufügen")
+        .Goal => s.words.get("FocusSessionEditGoalTitle", "Edit your daily goal", "Ihr Tagesziel bearbeiten")
+        .City => s.words.get("AddLocationTitle", "Add new location", "Neuen Standort hinzufügen")
+        _ => ""
+    }
+}
+
+const NAME_HEIGHT: f32 = 32.0
+
+fn State.form_view(mut s: State, mut p: pane.Pane<Spot>) needs { Drawing } {
+    if s.form.kind == .Closed { return }
+    p.cover()
+    let t = s.theme
+    let screen = pane.rect(0.0, 1.0, p.w, p.h - 1.0)
+    let _ = p.spot(screen, .Cancel)
+    if p.reading { p.describe(.Cancel, win.Control { class_name: "PopupRoot", automation_id: "Light Dismiss", name: s.words.get("", "Close", "Schließen"), focusable: false }) }
+    p.fill(screen, t.pick(0x99FFFFFF, 0x99000000))
+    let (width, high): (f32, f32) = match s.form.kind {
+        .Goal if s.form.goal == 0 => (314.0f32, 135.0f32)
+        .Goal => (341.0f32, 243.0f32)
+        .Timer => (338.0f32, 236.0f32)
+        .Alarm => (322.0f32, 400.0 + NAME_HEIGHT)
+        .City => { s.search_city(); (SUGGEST_WIDTH + 50.0, 24.0 + NAME_HEIGHT) }
+        _ => return
+    }
+    // A name that doesn't fit makes room for itself, 16 points at most.
+    if s.form.kind is .Timer | .Alarm { width += std.num.clamp(std.f32.ceil(p.width(s.form.name.text, fluent.BODY)) + 48.0 - (width - 74.0), 0.0, 16.0) }
+    let title = s.form_title()
+    let w = std.num.min(p.w, width)
+    let h = std.num.min(p.h - 1.0, high + 159.0)
+    let x = std.f32.round((p.w - w) / 2.0)
+    let y = std.f32.round((p.h + 1.0 - h) / 2.0)
+    let at = pane.rect(x, y, w, h)
+    let clip = pane.rect(x + 1.0, y + 64.0, w - 2.0, h - 159.0)
+    s.form.view = clip.h
+    s.form.all = high
+    s.form.scroll.fit(clip.h, high)
+    let offset = s.form.scroll.place(win.now())
+    if s.form.scroll.to != offset { p.moves = true }
+    let part = if t.animated { std.num.min(1.0f32, p.age(.Form) / 167.0) } else { 1.0f32 }
+    if part < 1.0 { p.moves = true }
+    t.popup(mut p, at, at, part, { mut p =>
+        let _ = p.spot(at, .Form)
+        let _ = p.stop(.Form)
+        let area = clip
+        if p.reading {
+            let key = match s.form.kind { .Goal => "EditGoalFlyout", .City => "AddFlyout", _ => "EditFlyout" }
+            p.describe(.Form, win.Control { role: .Pane, class_name: "Flyout", automation_id: key })
+            if s.form.search.open {
+                area.h = 12.0 + s.form.search.height()
+                p.bounds(.Form, pane.Rect { h: std.num.max(at.h, area.y + area.h - at.y), ..at })
+            }
+        }
+        p.text(title, fluent.SUBTITLE, t.text(), pane.rect(x + 23.0, y + 25.0, w - 46.0, 28.0))
+        if s.form.row is .Some(i) { s.trash(mut p, i, x + w - 45.0, y + 13.0) }
+        let body = pane.rect(x + 25.0, clip.y - std.f32.round(offset), w - 50.0, high)
+        p.wheel(clip, .FormBar(.Thumb))
+        p.viewer(area, win.Control { role: .Pane, class_name: "ScrollViewer", automation_id: "ContentScrollViewer" }, { mut p =>
+            match s.form.kind {
+                .Goal => s.goal_form(mut p, body)
+                .Timer | .Alarm => s.item_form(mut p, body)
+                .City => s.city_form(mut p, body)
+                _ => {}
+            }
+        })
+        if high > clip.h { t.scroll_bar(mut p, clip.within(1.0), high - 2.0, offset, { part => .FormBar(part) }, .Right, .Long, true) }
+        let foot = y + h - 83.0
+        p.fill(pane.rect(x + 1.0, foot, w - 2.0, 1.0), 0x0F000000)
+        let wide = std.f32.round((w - 58.0) / 2.0)
+        let city = s.form.kind == .City
+        let save = if city { s.words.get("AddButtonLabel", "Add", "Hinzufügen") } else { s.words.get("SaveButtonLabel", "Save", "Speichern") }
+        let cancel = s.words.get("CancelButtonLabel", "Cancel", "Abbrechen")
+        s.command(mut p, .Save, pane.rect(x + 25.0, foot + 25.0, wide, 33.0), if city { 0xE710 } else { 0xE74E }, save, true)
+        s.command(mut p, .Cancel, pane.rect(x + 33.0 + wide, foot + 25.0, w - wide - 58.0, 33.0), 0xE711, cancel, false)
+    }, .Some(t.base_acrylic()))
+    if s.form.kind == .City {
+        s.suggestions(mut p)
+        for id in [Spot.Name, .Search] {
+            if p.explains(id) is .Some(near) && !near.only_name { s.explain(mut p, id, s.words.get("", "Search", "Suchen")) }
+        }
+    }
+}
+
+fn State.close_form(mut s: State, mut p: pane.Pane<Spot>, save: bool) needs { Times, win.Sys } {
+    if save {
+        match s.form.kind {
+            .Goal => {
+                s.c.goal.minutes = s.form.goal
+                s.c.goal.reset = s.form.reset
+                s.c.goal.weekends = s.form.weekends
+                s.next = 0
+                s.change(s.c.session.is_some())
+            }
+            .Timer | .Alarm => s.save_item()
+            .City => if !s.add_city() { return }
+            .Closed => return
+        }
+    }
+    p.focus = s.form.back
+    s.list.opened.clear()
+    s.form = Form {}
+}
+
+fn State.form_key(mut s: State, mut p: pane.Pane<Spot>, code: u32, keys: win.Keys, hwnd: u64) -> bool needs { Drawing } {
+    if s.form.kind == .Closed { return false }
+    if p.focus == .Some(.Name) {
+        if s.form.kind == .City {
+            s.search_city()
+            if s.form.find_key(code) { return true }
+        }
+        if keys.menu(code) {
+            s.menus.show_field(mut p, .Name, s.form.name, { key => .NameKey(key) }, true)
+            return true
+        }
+    }
+    if code == 27 { s.close_form(mut p, false); return true }
+    if code == 9 {
+        p.step(keys.shift)
+        if p.focus is .Some(.Number(i)) {
+            s.form.time.focus(i)
+            s.form.scroll.jump(0.0, s.form.view, s.form.all)
+        }
+        if p.focus == .Some(.List(.Chime)) || p.focus == .Some(.List(.Snooze)) {
+            let bottom = if p.focus == .Some(.List(.Chime)) { 388.0f32 } else { s.form.all }
+            if bottom > s.form.scroll.to + s.form.view { s.form.scroll.jump(bottom - s.form.view, s.form.view, s.form.all) }
+        }
+        if p.focus == .Some(.Name) { s.form.name.select_all() }
+        return true
+    }
+    if p.focus is .Some(.Day(day)) && (code == 37 || code == 39) {
+        let first = first_weekday()
+        let index = (day + 7 - first) % 7
+        let next = std.num.clamp(index + if code == 37 { -1 } else { 1 }, 0, 6)
+        p.focus = .Some(.Day((first + next) % 7))
+        return true
+    }
+    if p.focus == .Some(.Name) && s.form.name.press(code, keys, hwnd) { return true }
+    if p.focus is .Some(.Number(i)) {
+        if code == 38 || code == 40 { s.step_time(mut p, i, if code == 38 { 1 } else { -1 }); return true }
+        if code == 8 || code == 46 || code >= 33 && code <= 39 { s.form.time.focus(i); return true }
+    }
+    false
+}

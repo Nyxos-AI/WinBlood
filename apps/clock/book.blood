@@ -1,0 +1,129 @@
+namespace clock
+
+@derive(Copy, Eq, win.Json)
+enum Page { Focus, Timers, Alarms, Stopwatch, World }
+
+@derive(Copy, win.Json)
+struct Sound { number: u32, muted: bool = false }
+
+fn Sound.play(s: Sound) -> u32 { if s.muted { 0 } else { s.number } }
+
+@derive(win.Json)
+struct Clock {
+    first: bool = true
+    page: Page = .Focus
+    theme: u32 = 0
+    bounds: Vec<i32> = []
+    zoomed: bool = false
+    small_w: i32 = 0
+    small_h: i32 = 0
+    remaining: bool = true
+    collapse_tasks: bool = false
+    spotify: bool = true
+    focus_sound: Sound = Sound { number: 4 }
+    break_sound: Sound = Sound { number: 7 }
+    plan: Plan = Plan {}
+    goal: Goal = Goal {}
+    session: Option<Session> = .None
+    timers: Vec<Timer> = []
+    alarms: Vec<Alarm> = []
+    watch: Stopwatch = Stopwatch {}
+    places: Vec<str> = []
+    /// Whether Windows may hold notifications of the clock.
+    scheduled: bool = true
+    serial: u64 = 0
+    former: u64 = 0
+}
+
+fn Clock.id(mut c: Clock) -> u64 {
+    c.serial += 1
+    c.serial
+}
+
+/// An old notification must not dismiss a later run of the same timer.
+fn Clock.toggle_timer(mut c: Clock, i: u64, utc: i64) {
+    if (c.timers[i].run == Run {}) {
+        let id = c.id()
+        c.timers[i].id = id
+    }
+    c.timers[i].toggle(utc)
+}
+
+/// Running timers start the interval over. Resetting a paused or finished timer stops it.
+fn Clock.reset_timer(mut c: Clock, i: u64, utc: i64) {
+    let running = c.timers[i].run.running()
+    c.timers[i].run = Run {}
+    if running { c.toggle_timer(i, utc) }
+}
+
+fn Clock.dismiss_timer(mut c: Clock, id: u64, utc: i64) -> bool {
+    for i in 0..c.timers.len() {
+        let t = c.timers[i]
+        if t.id == id && t.duration > 0 && t.remaining(utc) == 0 {
+            c.timers[i].run = Run {}
+            return true
+        }
+    }
+    false
+}
+
+fn Clock.new(mut words: suite.Labels) -> Clock needs { win.Sys } {
+    let c = Clock {}
+    for m in [1i64, 3, 5, 10] {
+        let name = words.get("Default${m}MinTimerName", "$m min", "$m Min.")
+        let id = c.id()
+        c.timers.push(Timer { id, name, duration: m * MINUTE })
+    }
+    let id = c.id()
+    c.alarms.push(Alarm { id, name: words.get("FirstAlarmName", "Good morning", "Guten Morgen"), days: 127 })
+    c.places.push("USA_REDMOND_WA")
+    c
+}
+
+/// A missed deadline must not restart a timer or repeat a single alarm.
+fn Clock.advance(mut c: Clock, utc: i64, z: Zone) -> bool needs { Times } {
+    let changed = false
+    for i in 0..c.timers.len() {
+        if c.timers[i].run.running() && c.timers[i].remaining(utc) == 0 {
+            c.timers[i].run = Run { elapsed: c.timers[i].duration }
+            changed = true
+        }
+    }
+    for i in 0..c.alarms.len() {
+        if c.alarms[i].enabled && c.alarms[i].days == 0 && c.alarms[i].next(utc, z).is_none() {
+            c.alarms[i].enabled = false
+            changed = true
+        }
+    }
+    if c.session.take() is .Some(s) {
+        if s.advance(mut c.goal, utc, z) { changed = true }
+        else { c.session = .Some(s) }
+    }
+    changed
+}
+
+fn Clock.pending(c: Clock) -> bool {
+    if c.session is .Some(s) && s.run.running() { return true }
+    for t in c.timers { if t.run.running() { return true } }
+    for a in c.alarms { if a.enabled { return true } }
+    false
+}
+
+fn Clock.valid(c: Clock) -> bool {
+    if !c.plan.valid() || c.goal.reset < 0 || c.goal.reset >= 1440 { return false }
+    for sound in [c.focus_sound, c.break_sound] { if sound.number == 0 || sound.number > 10 { return false } }
+    if c.session is .Some(s) && !s.plan.valid(1) { return false }
+    for t in c.timers { if t.duration < 0 || t.duration / 1000 > MAX_SECONDS { return false } }
+    for a in c.alarms { if a.minute < 0 || a.minute >= 1440 || a.days > 127 || a.chime > 10 { return false } }
+    true
+}
+
+fn Clock.load(dir: str) -> Option<Clock> needs { win.Sys } {
+    let text = win.file_text("$dir\\clock.json", std.u32.MAX)?
+    let c = win.from_json<Clock>(text) ?? { return .None }
+    if c.valid() { .Some(c) } else { .None }
+}
+
+fn Clock.save(c: Clock, dir: str) -> bool needs { win.Sys, win.Ordinals } {
+    win.write_text("$dir\\clock.json", win.to_json(c))
+}

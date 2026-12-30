@@ -1,0 +1,143 @@
+namespace clock
+
+const SUGGEST_WIDTH: f32 = 312.0
+
+struct Search {
+    query: str = ""
+    found: Vec<Match> = []
+    open: bool = false
+    selected: Option<u64> = .None
+    choice: Option<u64> = .None
+    scroll: fluent.Scroll = fluent.Scroll {}
+}
+
+fn Search.all(s: Search) -> f32 { std.num.max(1u64, s.found.len()).to_f32() * 40.0 }
+
+fn Search.view(s: Search) -> f32 { std.num.min(s.all(), 374.0) }
+
+fn Search.height(s: Search) -> f32 { 32.0 + if s.open { s.view() + 5.0 } else { 0.0 } }
+
+fn Search.submit(mut s: Search) {
+    s.open = false
+    let i = s.selected ?? 0
+    s.choice = if i < s.found.len() { .Some(s.found[i].index) } else { .None }
+}
+
+fn State.search_city(mut s: State) needs { Times, win.Sys } {
+    let query = s.form.name.text
+    if s.form.search.selected is .Some(i) && i < s.form.search.found.len() {
+        if query == s.form.search.found[i].label { return }
+    } else if query == s.form.search.query { return }
+    let found = s.world.matches(mut s.words, query)
+    s.form.search = Search { query: query.clone(), found, open: query.trim() != "" }
+}
+
+fn State.location(mut s: State, mut p: pane.Pane<Spot>) needs { win.Sys, win.Ordinals } {
+    s.words.resources.prefetch([city.id.clone() for city in s.world.all])
+    s.form = Form { kind: .City, back: p.focus }
+    p.focus = .Some(.Name)
+}
+
+/// Arrow keys preview a result. The gap between the last and first restores the typed query.
+fn Form.preview(mut f: Form, index: Option<u64>) {
+    f.search.selected = index
+    if index is .Some(i) && i < f.search.found.len() {
+        f.name.set(f.search.found[i].label)
+        f.search.scroll.show(i.to_f32() * 40.0, 40.0, f.search.view(), f.search.all())
+    } else {
+        if f.name.text != f.search.query { f.name.set(f.search.query) }
+        f.search.scroll = fluent.Scroll {}
+    }
+}
+
+fn State.add_city(mut s: State) -> bool needs { win.Sys, Times } {
+    s.search_city()
+    s.form.search.open = false
+    let i = s.form.search.choice ?? { return false }
+    if i >= s.world.all.len() { return false }
+    let city = s.world.all[i].clone()
+    if s.world.add(city, mut s.words) { s.c.places.push(city.id.clone()); s.change() }
+    true
+}
+
+fn Form.find_key(mut f: Form, code: u32) -> bool {
+    if code == 13 { f.search.submit(); return true }
+    if !f.search.open { return code == 27 }
+    if code == 40 || code == 38 {
+        let n = std.num.max(1u64, f.search.found.len())
+        let i = f.search.selected ?? n
+        let next = if n == 1 { 0u64 } else if code == 40 { (i + 1) % (n + 1) } else { (i + n) % (n + 1) }
+        f.preview(if next == n { .None } else { .Some(next) })
+        return true
+    }
+    if code == 9 || code == 27 {
+        f.preview(.None)
+        f.search.open = false
+        return code != 9
+    }
+    false
+}
+
+fn State.city_form(mut s: State, mut p: pane.Pane<Spot>, at: pane.Rect) needs { pane.Ink } {
+    let hint = s.words.get("AddClockAutoSuggestBox/PlaceholderText", "Enter a location", "Standort eingeben")
+    let field = pane.rect(at.x, at.y + 12.0, at.w, NAME_HEIGHT)
+    if p.reading {
+        p.element(field, win.Control { role: .Group, class_name: "AutoSuggestBox", automation_id: "AddClockAutoSuggestBox",
+                                      name: hint.clone(), focusable: false }, .Some(.Search))
+        if s.form.search.open { p.bounds(.Search, pane.Rect { w: SUGGEST_WIDTH, h: s.form.search.height(), ..field }) }
+    }
+    s.theme.text_box(mut p, field, mut s.form.name, hint, .Name, .ClearName, fluent.BoxOptions { rest: 36.0, uwp: true })
+    if p.reading { p.identify(.Name, "TextBox", hint) }
+    let btn = pane.rect(at.x + at.w - 36.0, field.y + 3.0, 32.0, 26.0)
+    let lit = p.spot(btn, .Search, false)
+    s.theme.subtle_button(mut p, btn, lit)
+    p.text("\u{E721}", fluent.glyphs(12.0), s.theme.text_secondary(), pane.rect(btn.x + 1.0, btn.y + 7.0, btn.w, 12.0), .Middle)
+}
+
+fn State.suggestions(mut s: State, mut p: pane.Pane<Spot>) needs { pane.Ink } {
+    if !s.form.search.open { return }
+    let list = s.form.search
+    let box = p.place(.Name) ?? { return }
+    let t = s.theme
+    let h = list.view() + 6.0
+    let y = box.y + box.h - 1.0
+    if y + h > p.room.y + p.room.h && box.y - h > p.room.y { y = box.y - h }
+    let at = pane.rect(box.x, y, SUGGEST_WIDTH, h)
+    let view = pane.rect(at.x, y + 3.0, at.w, list.view())
+    let offset = list.scroll.place(win.now())
+    if offset != list.scroll.to { p.moves = true }
+    let empty = if list.found.is_empty() {
+        s.words.get("NO_RESULT_FOUND", "Unavailable. Try a larger city nearby.", "Nicht verfügbar. Versuchen Sie es mit einer größeren Stadt in der Nähe.")
+    } else { "" }
+    t.popup(mut p, at, at, 1.0, { mut p =>
+        let _ = p.spot(at, .Form, false)
+        p.wheel(view, .SuggestBar(.Thumb))
+        if p.reading { p.element(at, win.Control { role: .Window, automation_id: "SuggestionsPopup", class_name: "Popup", name: "Popup" }) }
+        p.within(view, { mut p =>
+            let top = view.y - std.f32.round(offset)
+            if p.reading {
+                let area = pane.Rect { y: top, h: list.all(), ..view }
+                p.element(area, win.Control { role: .List, automation_id: "SuggestionsList" }, .None, true)
+            }
+            for i in 0..std.num.max(1u64, list.found.len()) {
+                let item = pane.rect(at.x, top + 40.0 * i.to_f32(), at.w, 40.0)
+                let row = pane.rect(at.x + 4.0, item.y + 2.0, at.w - 8.0, 36.0)
+                let lit = p.spot(item, .Suggest(i), false)
+                let selected = list.selected == .Some(i)
+                let text = if list.found.is_empty() { empty } else { list.found[i].label }
+                let width = std.f32.ceil(p.width(text, fluent.BODY))
+                let label = pane.rect(at.x + 16.0, item.y + 11.0, std.num.min(width, item.w - 28.0), 19.0)
+                if p.reading {
+                    p.element(item, win.Control { role: .ListItem, selected, name: text.clone() }, .Some(.Suggest(i)), true)
+                    p.element(label, win.Control { role: .Text, name: text.clone() }, .None, true)
+                }
+                if selected {
+                    p.round(row, 4.0, t.hover())
+                    p.round(pane.rect(row.x, row.y + 10.0, 3.0, 16.0), 1.5, t.accent())
+                } else { t.subtle(mut p, row, lit) }
+                p.within(label, { mut p => p.text(text, fluent.BODY, t.text_of(lit), pane.Rect { w: width + 1.0, ..label }) })
+            }
+        })
+        if list.all() > view.h { t.scroll_bar(mut p, view, list.all(), offset, { part => .SuggestBar(part) }) }
+    })
+}

@@ -1,0 +1,101 @@
+namespace clock
+
+const WEEK: [str; 7] = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"]
+const DE_DAYS: [str; 7] = ["Mo", "Di", "Mi", "Do", "Fr", "Sa", "So"]
+
+fn first_weekday() -> i32 needs { win.Sys } {
+    let n = std.num.parse_i64(win.locale(0x100C)) ?? 0
+    std.num.clamp(n, 0, 6).to_i32()
+}
+
+fn State.weekday(mut s: State, day: i32) -> str needs { win.Sys } {
+    let i = day.to_u64()
+    let name = WEEK[i]
+    s.words.get("${name}CompactText", name[0..3].clone(), DE_DAYS[i])
+}
+
+/// Clock has a localized sentence for each combination of days, hours and minutes.
+fn in_time(mut words: suite.Labels, duration: i64) -> str needs { win.Sys } {
+    let count = std.num.max(1i64, (duration + MINUTE - 1) / MINUTE)
+    let id = "In"
+    let (en, de) = ("in ", "in ")
+    let values: Vec<i64> = []
+    for (n, key, single, plural) in [(count / 1440, "Day", "Tag", "Tagen"),
+            (count / 60 % 24, "Hour", "Stunde", "Stunden"), (count % 60, "Minute", "Minute", "Minuten")] {
+        if n == 0 { continue }
+        if !values.is_empty() { en.push(", "); de.push(", ") }
+        id.push(if n == 1 { "1" } else if n < 5 { "2To4" } else { "GreaterThanOrEqualTo5" })
+        id.push(key)
+        en.push("$n ${key.lower()}")
+        de.push("$n ")
+        if n == 1 { de.push(single) } else { id.push("s"); en.push("s"); de.push(plural) }
+        values.push(n)
+    }
+    let text = words.get("${id}Text", en, de)
+    for i in 0..values.len() { text = text.replace("{$i}", "${values[i]}") }
+    text
+}
+
+fn State.alarms(mut s: State, mut p: pane.Pane<Spot>, at: pane.Rect) needs { Drawing } {
+    s.card_grid(mut p, at, false)
+    p.later((MINUTE - s.utc % MINUTE).to_u32())
+}
+
+fn State.alarm_card(mut s: State, mut p: pane.Pane<Spot>, at: pane.Rect, i: u64) needs { Drawing } {
+    let t = s.theme
+    let a = s.c.alarms[i]
+    let on = a.enabled && !s.editing
+    let ink = if on { t.ink() } else { t.text_disabled() }
+    let hour = hour_part(a.minute, 0, s.twelve)
+    let time = "$hour:${pair((a.minute % 60).to_i64())}"
+    if p.reading {
+        let stamp = if s.twelve { "$time ${hour_part(a.minute, 2, true)}" } else { time.clone() }
+        s.describe_alarm(mut p, at, i, stamp)
+    }
+    let font = pane.Font { face: STRONG_DIGITS, size: 68.0 }
+    digits(mut p, time, font, font.face, at.x + 14.0, at.y - 9.0, ink)
+    if s.twelve {
+        let x = at.x + 22.0 + p.width(time, font)
+        let period = hour_part(a.minute, 2, true)
+        let box = pane.rect(x, at.y + 43.0, at.x + at.w - x - 68.0, 28.0)
+        text_node(mut p, box, "AlarmPeriod", period)
+        p.text(period, fluent.SUBTITLE, ink, box)
+    }
+    if !s.editing {
+        t.toggle(mut p, at.x + at.w - 60.0, at.y + 14.0, .Enable(i), a.enabled, "", false, true)
+        s.explain(mut p, .Enable(i), s.on_off(a.enabled))
+        if p.reading {
+            let label = s.automation("AlarmToggleSwitch", "Alarm on or off", "Weckton ein- oder ausschalten")
+            p.describe(.Enable(i), win.Control { role: .Toggle, name: label, automation_id: "AlarmToggleSwitch", selected: a.enabled, invoke: false })
+        }
+    }
+    let preview = a.clone()
+    if !preview.enabled { preview.arm(s.utc, s.zone) }
+    if preview.next(s.utc, s.zone) is .Some(due) {
+        let delta = in_time(mut s.words, due - s.utc)
+        draw_glyph(mut p, 0xEA8F, 12.0, t.text_secondary(), pane.rect(at.x + 16.0, at.y + 72.0, 12.0, 20.0))
+        p.text(delta, fluent.CAPTION, t.text_secondary(), pane.rect(at.x + 36.0, at.y + 74.0, at.w - 52.0, 17.0))
+    }
+    p.text(a.name, fluent.SUBTITLE, ink, pane.rect(at.x + 16.0, at.y + 96.0, at.w - 32.0, 27.0))
+    let start = first_weekday()
+    for j in 0i32..7i32 {
+        let date = (j + start) % 7
+        let enabled = a.on(date)
+        let x = at.x + 16.0 + 36.0 * j.to_f32()
+        let box = pane.rect(x, at.y + 131.0, 28.0, 28.0)
+        if enabled { p.round(box.within(0.5), 13.5, if on { t.accent() } else { t.pick(0x37000000, 0x28FFFFFF) }) }
+        let color = if !enabled { t.text_secondary() } else if on { t.text_on_accent() } else { t.pick(0xFFFFFFFF, 0x87FFFFFF) }
+        p.text(s.weekday(date), fluent.CAPTION, color, pane.rect(x, box.y + 6.0, 28.0, 16.0), .Middle)
+    }
+}
+
+fn State.enable(mut s: State, i: u64) needs { Times } {
+    if i >= s.c.alarms.len() { return }
+    if s.c.alarms[i].enabled { s.c.alarms[i].enabled = false }
+    else { s.c.alarms[i].arm(s.utc, s.zone) }
+    s.change(true)
+}
+
+fn State.on_off(mut s: State, on: bool) -> str needs { win.Sys } {
+    if on { s.words.get("AlarmToggleSwitchOnContent", "On", "Ein") } else { s.words.get("AlarmToggleSwitchOffContent", "Off", "Aus") }
+}

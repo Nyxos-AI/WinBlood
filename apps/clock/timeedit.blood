@@ -1,0 +1,114 @@
+namespace clock
+
+/// Keyboard and wheel steps wrap each column independently.
+struct TimeEdit {
+    timer: bool
+    twelve: bool = false
+    h: i32
+    m: i32
+    s: i32 = 0
+    fraction: i32 = 0
+    days: i32 = 0
+    offset: i32 = 0
+    column: u64 = 0
+    tens: i32 = 0
+    written: [str; 3] = ["", "", ""]
+}
+
+fn TimeEdit.duration(ms: i64) -> TimeEdit {
+    let n = (ms / 1000).to_i32()
+    TimeEdit { timer: true, h: n / 3600, m: n / 60 % 60, s: n % 60, fraction: (ms % 1000).to_i32() * 10000 }
+}
+
+fn TimeEdit.alarm(minute: i32, twelve: bool) -> TimeEdit {
+    TimeEdit { timer: false, twelve, h: minute / 60, m: minute % 60 }
+}
+
+fn TimeEdit.count(e: TimeEdit) -> u64 { if e.timer || e.twelve { 3 } else { 2 } }
+
+fn TimeEdit.hour(e: TimeEdit) -> i32 { if e.twelve { (e.h + 11) % 12 + 1 } else { e.h } }
+fn TimeEdit.minutes(e: TimeEdit) -> i32 { e.h * 60 + e.m }
+fn TimeEdit.ms(e: TimeEdit) -> i64 { std.num.min(MAX_SECONDS, e.minutes().to_i64() * 60 + e.s.to_i64()) * 1000 + (e.fraction / 10000).to_i64() }
+
+fn TimeEdit.readout(e: TimeEdit, today: i32 = 0) -> str needs { win.Sys } {
+    let n = e.ms() / 1000
+    let value = hms(n % 86400)
+    if !e.timer {
+        let date = fluent.Date.from_ordinal(today + e.days) ?? { return "" }
+        let sign = if e.offset < 0 { "-" } else { "+" }
+        let minutes = if e.offset < 0 { -e.offset.to_i64() } else { e.offset.to_i64() }
+        return "${date.format()} $value $sign${pair(minutes / 60)}:${pair(minutes % 60)}"
+    }
+    if n >= 86400 { value = "${n / 86400}.$value" }
+    if e.fraction != 0 {
+        let digits = "${10000000 + e.fraction}"
+        value.push(".${digits[1..]}")
+    }
+    value
+}
+
+fn TimeEdit.value(e: TimeEdit, column: u64) -> i32 {
+    if column == 0 { e.hour() } else if column == 1 { e.m } else if e.twelve { e.h / 12 } else { e.s }
+}
+
+fn TimeEdit.high(e: TimeEdit) -> i32 {
+    if e.column == 0 { if e.timer { 99 } else if e.twelve { 12 } else { 23 } }
+    else if e.column == 2 && e.twelve { 1 } else { 59 }
+}
+
+fn TimeEdit.set(mut e: TimeEdit, number: i64) {
+    if !e.timer { e.days = 0; e.offset = 0; e.s = 0 }
+    e.fraction = 0
+    e.written = ["", "", ""]
+    let count = if e.column == 0 && e.twelve { 12i32 } else { e.high() + 1 }
+    let value = ((number % count.to_i64()).to_i32() + count) % count
+    if e.column == 0 { e.h = if e.twelve { e.h / 12 * 12 + value } else { value } }
+    else if e.column == 1 { e.m = value }
+    else if e.twelve { e.h = e.h % 12 + value * 12 }
+    else { e.s = value }
+    e.tens = 0
+}
+
+fn TimeEdit.focus(mut e: TimeEdit, column: u64) {
+    e.column = column
+    e.tens = 0
+}
+
+fn TimeEdit.step(mut e: TimeEdit, amount: i32) {
+    e.set(e.value(e.column).to_i64() + amount.to_i64())
+}
+
+fn TimeEdit.digit(mut e: TimeEdit, digit: i32) {
+    if e.twelve && e.column == 2 { return }
+    let pair = e.tens * 10 + digit
+    e.set(if pair <= e.high() { pair.to_i64() } else { digit.to_i64() })
+    e.tens = digit
+}
+
+/// A ValuePattern write replaces the unit in the whole interval, so excess minutes carry.
+fn TimeEdit.replace(mut e: TimeEdit, text: str, today: i32 = 0) needs { win.Sys } {
+    let column = e.column
+    if e.twelve && column == 2 {
+        if text == win.locale(0x28) { e.set(0) }
+        else if text == win.locale(0x29) { e.set(1) }
+        return
+    }
+    let value = column_value(text) ?? { return }
+    // A write of the existing number leaves the spelling supplied by the caller.
+    if value == e.value(column) { e.written[column] = text.clone(); return }
+    if e.timer {
+        let scale = [3600i64, 60, 1][column]
+        let n = e.ms() / 1000 + (value.to_i64() - e.value(column).to_i64()) * scale
+        if n < 0 || n > MAX_SECONDS { return }
+        e = TimeEdit.duration(n * 1000)
+    } else if column == 0 && e.twelve { e.set(value.to_i64()) }
+    else {
+        let raw = if column == 0 { value.to_i64() * 60 + e.m.to_i64() } else { e.h.to_i64() * 60 + value.to_i64() }
+        let minute = ((raw % 1440 + 1440) % 1440).to_i32()
+        if minute == e.minutes() {
+            let days = e.days.to_i64() + (raw - minute.to_i64()) / 1440
+            if fluent.Date.from_ordinal(today + days.to_i32()).is_some() { e.days = days.to_i32() }
+        } else { e = TimeEdit.alarm(minute, e.twelve) }
+    }
+    e.focus(column)
+}

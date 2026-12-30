@@ -1,0 +1,197 @@
+namespace clock
+
+priv fn Setting.extra(row: Setting, width: f32) -> f32 {
+    match row.section {
+        .Periods => if width < 480.0 { 151.0 } else { 103.0 }
+        .FocusSound | .BreakSound => if width < 480.0 { 75.0 } else { 51.0 }
+        .Appearance => 136.0
+        .About => 80.0
+        _ => 0.0
+    }
+}
+
+priv fn State.accessory(mut s: State, mut p: pane.Pane<Spot>, row: Setting, x: f32, y: f32, width: f32, stacked: bool) needs { pane.Ink } {
+    let t = s.theme
+    let at = pane.rect(x, y - 16.0, width, 32.0)
+    match row.section {
+        .SignIn => {
+            t.button(mut p, at, row.value, .SignIn)
+            s.setting_focus(mut p, .SignIn, at)
+            s.describe(mut p, .SignIn, at, row.value)
+        }
+        .FocusSound | .BreakSound | .Spotify => {
+            let (id, on) = match row.section {
+                .FocusSound => (Spot.Sound(true), !s.c.focus_sound.muted)
+                .BreakSound => (Spot.Sound(false), !s.c.break_sound.muted)
+                _ => (Spot.ShowMusic, s.c.spotify)
+            }
+            t.toggle(mut p, x + width - 40.0, y - 10.0, id, on, s.on_off(true), true, true, s.on_off(false))
+            let box = pane.rect(x, y - 10.0, width, 20.0)
+            s.setting_focus(mut p, id, box)
+            if p.reading {
+                let name = if row.section == .Spotify { row.title.clone() } else { row.caption.clone() }
+                p.describe(id, win.Control { role: .Toggle, name, selected: on, invoke: false })
+                p.bounds(id, box)
+            }
+        }
+        .Alerts => s.link(mut p, .Notifications, row.value, x, y - 10.0, width)
+        .Privacy => {
+            let left = x + if stacked && s.prefs.cleared { 20.0 } else { 0.0 }
+            if s.prefs.cleared { draw_glyph(mut p, 0xE73E, 10.0, t.text(), pane.rect(left - 20.0, y - 5.0, 12.0, 10.0)) }
+            t.button(mut p, pane.Rect { x: left, ..at }, row.value, .Erase, if s.prefs.cleared { .Disabled } else { .Plain })
+            s.setting_focus(mut p, .Erase, at)
+            if p.reading {
+                if s.prefs.cleared { p.describe_at(at, win.Control { automation_id: "ClearHistoryButton", name: row.value.clone(), disabled: true }) }
+                else { p.identify(.Erase, s.identifier(.Erase), row.value) }
+            }
+        }
+        .Appearance | .About => {
+            let ink = if row.section == .About { t.text_secondary() } else { t.text() }
+            let label = pane.rect(x, y - 9.0, width, 19.0)
+            p.text(row.value, fluent.BODY, ink, label)
+            if row.section == .About { text_node(mut p, label, "AboutControlVersion", row.value) }
+        }
+        .Periods => {}
+    }
+}
+
+priv fn State.setting_card(mut s: State, mut p: pane.Pane<Spot>, at: pane.Rect, row: Setting) -> f32 needs { Drawing } {
+    let t = s.theme
+    let section = row.section
+    let extra = row.extra(at.w)
+    if section == .Appearance && s.c.theme != s.initial_theme {
+        extra += 20.0 + std.f32.ceil(s.restart_note(mut p, at.w).len().to_f32() * 18.66667)
+    }
+    let id = Spot.Section(section)
+    let open = s.prefs.open.contains(section)
+    let part = if extra == 0.0 { 0.0f32 } else { p.turned(id, open, 0.0, 0.0, t.lasts(if open { 333.0 } else { 167.0 })) }
+    let usable = at.w - if extra > 0.0 { 42.0 } else { 0.0 }
+    let icon = usable >= 320.0
+    let x = at.x + if icon { 59.0 } else { 17.0 }
+    let right = at.x + at.w - if extra > 0.0 { 45.0 } else { 17.0 }
+    let width = match section {
+        .SignIn => 138.0f32
+        .Privacy => std.num.max(120.0f32, std.f32.ceil(p.width(row.value, fluent.BODY)) + 24.0)
+        .FocusSound | .BreakSound | .Spotify => 75.0f32
+        _ => std.f32.ceil(p.width(row.value, fluent.BODY))
+    }
+    let stacked = usable < 460.0 && width > 0.0
+    let w = if usable < 460.0 { right - x } else {
+        right - x - width - if section == .Privacy && s.prefs.cleared { 44.0 } else { 24.0 }
+    }
+    let title = p.wrap(row.title, fluent.BODY, w)
+    let caption = if row.caption == "" { [] } else { p.wrap(row.caption, fluent.CAPTION, w) }
+    let total = std.f32.ceil(title.len().to_f32() * 56.0 / 3.0) + caption.len().to_f32() * 16.0
+    let foot = if !stacked { 0.0f32 } else { match section {
+        .FocusSound | .BreakSound | .Spotify => 44.0f32
+        .Appearance | .About => 27.0f32
+        _ => 40.0f32
+    } }
+    let h = std.num.max(if extra > 0.0 || section == .Spotify { 70.0f32 } else { 68.0f32 }, total + foot + 34.0)
+    let head = pane.Rect { h, ..at }
+    let box = pane.Rect { h: if part > 0.0 { h + extra } else { h }, ..at }
+    if p.reading {
+        let automation_id = match section {
+            .SignIn => "NotLoggedInContainer"
+            .Periods => "FocusSessionsSection"
+            .FocusSound => "FocusChimeSection"
+            .Spotify => if s.spotify_installed == .Some(true) { "SpotifyExpander" } else { "NotDetectedSpotifyExpander" }
+            .Appearance => "ThemeSection"
+            .About => "AboutCard"
+            _ => ""
+        }
+        let class_name = if extra > 0.0 { "SettingsExpander" } else { "SettingsCard" }
+        p.element(box, win.Control { role: .Group, class_name, automation_id, name: row.title.clone() })
+    }
+    let lit = if extra > 0.0 { p.spot(head, id, false) } else { COLD }
+    if lit.over && part == 0.0 { t.control(mut p, box, lit) }
+    else {
+        p.ring(box, t.round, t.card_line())
+        p.within(head, { mut p => p.inside(box, t.round, if lit.over { t.control_fill(lit) } else { t.card_fill() }) })
+        p.within(pane.Rect { y: at.y + h, h: box.h - h, ..box }, { mut p => p.inside(box, t.round, t.card_fill()) })
+    }
+    if part > 0.0 { p.fill(pane.rect(at.x + 1.0, at.y + h - 1.0, at.w - 2.0, 1.0), t.card_line()) }
+    if extra > 0.0 {
+        if p.reading {
+            let item = win.Control { role: .Group, class_name: "Microsoft.UI.Xaml.Controls.Expander", name: row.title.clone(), expandable: true, expanded: open }
+            p.element(box, move item, .Some(id))
+        }
+        t.fold_sign(mut p, at.x + at.w - 25.3, at.y + h * 0.5, fluent.settled(part, open), 1.4)
+        t.stop(mut p, head, id)
+        s.setting_focus(mut p, id, head)
+    }
+    if icon {
+        let place = pane.rect(at.x + 19.0, at.y + p.snap((h - foot) / 2.0) - 10.0, 20.0, 20.0)
+        if section == .About && p.kept(ICON).is_some() { p.image(ICON, place) }
+        else if section == .Spotify { s.spotify_logo(mut p, place) }
+        else { draw_glyph(mut p, row.icon, 20.0, t.text(), place) }
+    }
+    let y = at.y + p.snap((h - total - foot) * 0.5)
+    // Lines below each other start at half a point.
+    let lower = if title.len() > 1 { 0.5f32 } else { 0.0f32 }
+    for line in title {
+        p.text(line, fluent.BODY, t.text(), pane.rect(x, y + lower, w + 1.0, 19.0))
+        y += 18.66667
+    }
+    for line in caption {
+        p.text(line, fluent.CAPTION, t.text_secondary(), pane.rect(x, y, w + 1.0, 16.0))
+        y += 16.0
+    }
+    if width > 0.0 {
+        let cx = if stacked { x } else { right - width }
+        let cy = if stacked { std.f32.ceil(y + foot / 2.0 + 4.0) } else { at.y + p.snap(h * 0.5) }
+        s.accessory(mut p, row, cx, cy, std.num.min(width, right - cx), stacked)
+    }
+    if part > 0.0 {
+        let below = pane.rect(at.x, at.y + h, at.w, extra)
+        // It slides out from under the head of the card, which has all of its height at once.
+        let hidden = if open { 1.0 - pane.ease(part, 0.0, 0.0, 0.0, 1.0) } else { pane.ease(1.0 - part, 1.0, 1.0, 0.0, 1.0) }
+        p.within(below, { mut p => p.shift(0.0, -p.snap(extra * hidden), { mut p => s.details(mut p, below, section) }) })
+    }
+    // The cards below make room, or wait until it is empty and close up.
+    let below = p.turned(id, open, 0.0, t.lasts(167.0), t.lasts(450.0), 2)
+    at.y + h + p.snap(extra * fluent.glide(below, open))
+}
+
+fn State.options(mut s: State, mut p: pane.Pane<Spot>, at: pane.Rect) needs { Drawing } {
+    let t = s.theme
+    let view = pane.rect(at.x, at.y + 78.0, at.w, at.h - 78.0)
+    let margin = if p.w >= 644.0 { 56.0f32 } else { 16.0f32 }
+    let x = at.x + margin
+    let w = at.w - 2.0 * margin
+    let title = s.words.get("SettingsTitle", "Settings", "Einstellungen")
+    let heading = pane.rect(x, at.y, w, 54.0)
+    p.text(title, pane.Font { face: 1, size: 40.0 }, t.text(), heading)
+    text_node(mut p, pane.rect(x, at.y, at.w - margin, 54.0), "SettingHeaderBlock", title)
+    let offset = s.offset(mut p, view, s.all)
+    let y = view.y + 29.0 - offset
+    let reveal: Option<f32> = .None
+    p.viewer(view, win.Control { role: .Pane, class_name: "ScrollViewer", automation_id: "ScrollViewer" }, { mut p =>
+        for section in [Section.SignIn, .Periods, .FocusSound, .BreakSound, .Spotify, .Appearance, .Alerts, .Privacy, .About] {
+            let group = match section {
+                .SignIn => s.words.get("AccountText", "Account", "Konto")
+                .Periods => Page.Focus.label(mut s.words)
+                .Appearance => s.words.get("SettingsGeneralText", "General", "Allgemein")
+                .About => s.words.get("SettingsAboutText", "About", "Info")
+                _ => ""
+            }
+            if group != "" {
+                if section != .SignIn { y += if section == .Appearance { 32.0 } else { 29.0 } }
+                p.text(group, fluent.BODY_STRONG, t.text(), pane.rect(x + 1.0, y, w, 19.0))
+                y += 27.0
+            }
+            let installed = section == .Spotify && s.has_spotify()
+            if s.prefs.reveal == .Some(section) { reveal = .Some(y - view.y + offset) }
+            let row = setting(mut s.words, section, s.c, s.title, installed)
+            y = s.setting_card(mut p, pane.rect(x, y, w, 0.0), row) + 3.0
+        }
+        let feedback = s.words.get("AboutSendFeedbackButton/Content", "Send feedback", "Feedback senden")
+        s.link(mut p, .Feedback, feedback, x, y + 18.0, w)
+    })
+    s.all = y + 68.0 - view.y + offset
+    let before = s.scroll.to
+    if reveal is .Some(target) { s.prefs.reveal = .None; s.scroll.jump(target, view.h, s.all) }
+    else { s.scroll.fit(view.h, s.all) }
+    if s.scroll.to != before { p.moves = true }
+    s.bar(mut p, view, offset)
+}

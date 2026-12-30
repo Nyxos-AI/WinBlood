@@ -1,0 +1,86 @@
+namespace clock
+
+/// A circular track with its stroke inside the outline, shared by timers and daily progress, in the dark theme in the colour `rest`.
+fn track(mut p: pane.Pane<Spot>, t: fluent.Theme, cx: f32, cy: f32, r: f32, thick: f32, fraction: f32, color: u32 = 0, rest: u32 = 0x0FFFFFFF) {
+    let at = pane.rect(cx - r, cy - r, 2.0 * r, 2.0 * r)
+    if t.contrast.is_none() { p.ring(at, r, t.pick(0x09000000, rest), thick) }
+    let fine = r / 105.0
+    // In a contrast theme these lines are black, whatever its colours are.
+    p.as_is({ mut p => for (at, r) in [(at, r), (at.within(thick), r - thick)] {
+        p.ring(at, r, t.any(0x0F000000, 0x0F000000, { _ => 0xFF000000 }), fine)
+    } })
+    if fraction <= 0.0 { return }
+    let active = if color == 0 { t.accent() } else { color }
+    if fraction >= 1.0 { p.ring(at, r, active, thick); return }
+    let count = std.num.max(2u64, std.f32.ceil(r * fraction * 1.6).to_u64())
+    let points: Vec<(f32, f32)> = []
+    let radius = r - thick / 2.0
+    for i in 0..count + 1 {
+        let a = 6.28318530718 * fraction * i.to_f32() / count.to_f32()
+        points.push((cx + std.f32.sin(a) * radius, cy - std.f32.cos(a) * radius))
+    }
+    p.stroke(points, thick, active)
+    for (x, y) in [points[0], points[count]] {
+        p.round(pane.rect(x - thick / 2.0, y - thick / 2.0, thick, thick), thick / 2.0, active)
+    }
+}
+
+fn duration_text(mut w: suite.Labels, minutes: i32) -> str needs { win.Sys } {
+    let h = minutes / 60
+    let m = minutes % 60
+    let hours = if h == 1 { w.get("FocusSummarySingleHourTimeString", "1 hour", "1 Stunde") }
+        else { w.get("FocusSummaryHoursTimeString", "{0} hours", "{0} Stunden").replace("{0}", "$h") }
+    if m == 0 && h > 0 { return hours }
+    let rest = if m == 1 { w.get("FocusSummarySingleMinuteTimeString", "1 minute", "1 Minute") }
+        else { w.get("FocusSummaryMinutesTimeString", "{0} minutes", "{0} Minuten").replace("{0}", "$m") }
+    if h == 0 { return rest }
+    w.get("FocusSummaryHoursWithMinutesFormatText", "{0}, {1}", "{0}, {1}").replace("{0}", hours).replace("{1}", rest)
+}
+
+priv fn figure(mut p: pane.Pane<Spot>, ink: u32, x: f32, y: f32, title: str, amount: str, unit: str) needs { pane.Ink } {
+    p.text(title, fluent.BODY, ink, pane.rect(x - 74.0, y - 42.0, 148.0, 19.0), .Middle, true)
+    p.text(amount, pane.Font { face: 1, size: 34.0 }, ink, pane.rect(x - 72.0, y - 23.0, 144.0, 47.0), .Middle, true)
+    p.text(unit, fluent.BODY, ink, pane.rect(x - 66.0, y + 23.0, 132.0, 19.0), .Middle, true)
+}
+
+fn State.time_figure(mut s: State, mut p: pane.Pane<Spot>, x: f32, y: f32, title: str, minutes: i32) needs { pane.Ink } {
+    let amount = "$minutes"
+    let unit = if minutes == 1 { s.words.get("FocusSummaryMinute", "minute", "Minute") }
+               else { s.words.get("FocusSummaryMinutes", "minutes", "Minuten") }
+    if minutes >= 60 {
+        let hours = minutes / 60
+        amount = if minutes % 60 == 0 { "$hours" } else { "$hours:${pair((minutes % 60).to_i64())}" }
+        unit = if minutes == 60 { s.words.get("FocusSummaryHour", "hour", "Stunde") }
+               else { s.words.get("FocusSummaryHours", "hours", "Stunden") }
+    }
+    figure(mut p, s.theme.text(), x, y, title, amount, unit)
+}
+
+fn State.progress(mut s: State, mut p: pane.Pane<Spot>, at: pane.Rect) needs { pane.Ink } {
+    let t = s.theme
+    s.focus_card(mut p, at, .Summary)
+    let title = s.words.get("FocusSummaryTileTitle", "Daily progress", "Täglicher Fortschritt")
+    p.text(title, fluent.BODY_STRONG, t.text(), pane.rect(at.x + 16.0, at.y + 10.0, at.w - 56.0, 30.0))
+    let edit = s.words.get("FocusSessionEditGoalTitle", "Edit your daily goal", "Ihr Tagesziel bearbeiten")
+    s.tool(mut p, .Goals, 0xE70F, pane.rect(at.x + at.w - 36.0, at.y + 4.0, 32.0, 32.0), edit)
+    let x = std.f32.round(at.x + at.w / 2.0)
+    let y = at.y + if at.h > 300.0 { 152.0 } else { 141.0 }
+    let radius = if at.h > 300.0 { 103.0f32 } else { 80.0f32 }
+    let goal = s.c.goal.minutes
+    let done = (s.c.goal.time(s.day) / MINUTE).to_i32()
+    track(mut p, t, x, y, radius, 18.0, if goal > 0 { done.to_f32() / goal.to_f32() } else { 0.0 }, 0xFF17CEA2, 0x33FFFFFF)
+    let last = s.words.get("FocusSummaryYesterday", "Yesterday", "Gestern")
+    let yesterday = (s.c.goal.time(s.day - 1) / MINUTE).to_i32()
+    let inset = std.f32.round(at.w / 8.0)
+    s.time_figure(mut p, at.x + inset, y, last, yesterday)
+    let days = s.words.get("FocusSummaryDays", "days", "Tage")
+    let streak = s.words.get("FocusSummaryStreak", "Streak", "Serie")
+    figure(mut p, t.text(), at.x + at.w - inset, y, streak, "${s.c.goal.streak(s.day)}", days)
+    let daily = s.words.get("FocusSummaryDailyGoal", "Daily goal", "Tägliches Ziel")
+    if goal == 0 {
+        figure(mut p, t.text(), x, y, daily, s.words.get("DailyGoalOffText", "Off", "Aus"), "")
+    } else { s.time_figure(mut p, x, y, daily, goal) }
+    let status = s.words.get("FocusSummaryCompletedTime", "Completed: {0}", "Abgeschlossen: {0}")
+    let text = status.replace("{0}", duration_text(mut s.words, done))
+    p.text(text, fluent.BODY, t.text(), pane.rect(at.x, y + radius + 9.0, at.w, 19.0), .Middle, true)
+}

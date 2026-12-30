@@ -1,0 +1,141 @@
+namespace clock
+
+const COLD: pane.Lit = pane.Lit { over: false, down: false }
+
+fn card(mut p: pane.Pane<Spot>, t: fluent.Theme, at: pane.Rect, lit: pane.Lit = COLD) {
+    p.shadow(at, 8.0, 6.0, 2.0, if lit.over { 0.065 } else { 0.028 })
+    p.ring(at, 8.0, t.card_line())
+    p.inside(at, 8.0, if lit.over { t.card_low() } else { t.card_fill() })
+}
+
+fn State.tool_bounds(s: State, id: Spot, at: pane.Rect) -> pane.Rect {
+    match id {
+        .Edit | .Add | .Compare => pane.Rect { y: at.y - 4.0, h: at.h + 8.0, ..at }
+        .Expand(.Watch) | .Compact(.Watch) if s.small.is_none() => at.within(-4.0)
+        _ => at
+    }
+}
+
+/// The small buttons on cards, darker under the pointer than those of WinUI.
+fn State.light(s: State, mut p: pane.Pane<Spot>, at: pane.Rect, lit: pane.Lit) {
+    s.theme.subtle_button(mut p, at, lit, .Some(s.theme.pick(0x19000000, 0x19FFFFFF)))
+}
+
+/// The tooltips of the pages have the letters of older apps, those of the navigation the ones of WinUI.
+fn State.explain(s: State, mut p: pane.Pane<Spot>, id: Spot, text: str) needs { pane.Ink } {
+    if p.explains(id) is .Some(near) { s.theme.tip(mut p, id, near, .Above, text, 0.0, fluent.WEB_CAPTION) }
+}
+
+fn State.tool(s: State, mut p: pane.Pane<Spot>, id: Spot, code: u16, at: pane.Rect, text: str, size: f32 = 16.0) needs { pane.Ink } {
+    let lit = p.spot(s.tool_bounds(id, at), id)
+    if p.reading { s.describe(mut p, id, at, text) }
+    if id is .Edit | .Add | .Compare { s.theme.subtle_button(mut p, at, lit) } else { s.light(mut p, at, lit) }
+    draw_glyph(mut p, code, size, s.theme.text_of(lit), at)
+    s.theme.stop(mut p, if id is .Edit | .Add | .Compare { at.within(2.0) } else { s.tool_bounds(id, at) }, id)
+    s.explain(mut p, id, text)
+}
+
+fn State.pin(mut s: State, mut p: pane.Pane<Spot>, id: Activity, x: f32, y: f32) needs { pane.Ink } {
+    let text = s.words.get("KeepOnTopTooltip", "Keep on top", "Immer im Vordergrund")
+    s.tool(mut p, .Compact(id), 0xEE49, pane.rect(x, y, 32.0, 32.0), text)
+}
+
+fn State.more(mut s: State, mut p: pane.Pane<Spot>, id: Spot, x: f32, y: f32) needs { pane.Ink } {
+    let text = s.words.get("MoreOptionsTooltip", "See more", "Mehr anzeigen")
+    s.tool(mut p, id, 0xE712, pane.rect(x, y, 32.0, 32.0), text)
+}
+
+fn State.check(s: State, mut p: pane.Pane<Spot>, id: Spot, x: f32, y: f32, text: str, on: bool, enabled: bool = true) needs { pane.Ink } {
+    let at = pane.rect(x + 1.0, y, std.f32.ceil(p.width(text, fluent.BODY)) + 28.0, 32.0)
+    let lit = if enabled { p.spot(at, id) } else { COLD }
+    if p.reading && !enabled { p.element(at, win.Control { role: .CheckBox }) }
+    s.theme.tick(mut p, x + 1.0, y + 6.0, lit, on, enabled)
+    if p.reading {
+        p.describe_at(at, win.Control { role: .CheckBox, name: text.clone(), automation_id: s.identifier(id), selected: on, disabled: !enabled, invoke: false })
+    }
+    p.text(text, fluent.BODY, if enabled { s.theme.text_of(lit) } else { s.theme.text_disabled() }, pane.rect(x + 29.0, y + 5.0, at.w - 26.0, 20.0))
+    if enabled { s.theme.stop(mut p, pane.rect(at.x - 4.0, at.y, at.w + 8.0, at.h), id, 6.0) }
+}
+
+/// A round face within a faint line, which lies on the page and not on the face.
+fn disc(mut p: pane.Pane<Spot>, t: fluent.Theme, at: pane.Rect, line: f32, fill: u32, usable: bool = true) {
+    let line = std.num.max(1.0f32, std.f32.round(line))
+    let r = at.w / 2.0
+    p.ring(at, r, t.any(0x0F000000, 0x12FFFFFF, { c => if usable { c.text } else { c.grey } }), line)
+    p.round(at.within(line), r - line, fill)
+}
+
+/// The round buttons at the foot of a clock face. The coloured one starts or pauses it.
+fn State.round_button(mut s: State, mut p: pane.Pane<Spot>, id: Spot, code: u16, at: pane.Rect, text: str, on: bool = true, accent: bool = false) needs { pane.Ink } {
+    let t = s.theme
+    let r = at.w / 2.0
+    let lit = if on { p.spot(at, id) } else { COLD }
+    if p.reading {
+        let name = match id {
+            .Lap => s.automation("LapButton", "Laps and splits", "Runden- und Zwischenzeiten")
+            .Play(.Timer(i)) if s.c.timers[i].run.running() => "${s.words.get("TimerRunningText", "Timer running", "Zeitgeber läuft")}, $text"
+            .Play(.Timer(i)) if s.c.timers[i].run.elapsed > 0 => "${s.words.get("TimerPausedText", "Timer paused", "Zeitgeber angehalten")}, $text"
+            _ => text.clone()
+        }
+        s.describe(mut p, id, at, name, on)
+    }
+    let ink = if accent { t.text_on_accent() } else if !on { t.text_disabled() } else { t.text_of(lit) }
+    if !on && accent { p.round(at, r, t.pick(0x37000000, 0x28FFFFFF)) }
+    else if accent { p.round(at, r, t.accent() & if lit.down { 0xCCFFFFFFu32 } else if lit.over { 0xE6FFFFFFu32 } else { 0xFFFFFFFFu32 }) }
+    else if on && at.w < 40.0 { t.control(mut p, at, lit, r) }
+    else { disc(mut p, t, at, r / 16.0, if on { t.control_fill(lit) } else { t.pick(0x4DF9F9F9, 0x0BFFFFFF) }, on) }
+    // The flag of ClockIcons isn't in the middle of its glyph.
+    let mark = if id == .Lap { pane.rect(at.x + at.w / 32.0, at.y + at.h / 32.0, at.w, at.h) } else { at }
+    let part = if id is .Play(.Timer(_)) || id is .Reset(.Timer(_)) { 0.4 } else { 0.375 }
+    draw_glyph(mut p, code, std.f32.round(at.w * part), ink, mark)
+    if !on { return }
+    if p.stop(id) {
+        // The coloured button has it inside, the others around them.
+        let unit = at.w / 30.0
+        let outer = if accent { 0.0 } else { -3.0 * unit }
+        p.ring(at.within(outer), r - outer, t.pick(0xE4000000, 0xFFFFFFFF), 2.0 * unit)
+        p.ring(at.within(outer + 2.0 * unit), r - outer - 2.0 * unit, t.pick(0xB3FFFFFF, 0xB3000000), unit)
+    }
+    s.explain(mut p, id, text)
+}
+
+fn State.toggle_button(mut s: State, mut p: pane.Pane<Spot>, id: Activity, at: pane.Rect, run: Run, enabled: bool = true) needs { pane.Ink } {
+    let playing = run.running()
+    let text = if id == .Focus {
+        if playing { s.words.get("PauseFocusSession", "Pause focus session", "Fokussitzung anhalten") }
+        else { s.words.get("ResumeFocusSession", "Resume focus session", "Fokussitzung fortsetzen") }
+    } else if playing { s.words.get("Pause", "Pause", "Anhalten") }
+    else { s.words.get("TimerPlayButton/Tag", "Start", "Start") }
+    s.round_button(mut p, .Play(id), if playing { 0xE769 } else { 0xF5B0 }, at, text, enabled, true)
+}
+
+fn State.reset_button(mut s: State, mut p: pane.Pane<Spot>, id: Activity, at: pane.Rect, enabled: bool) needs { pane.Ink } {
+    let text = if id == .Focus { s.words.get("ResetFocusSession", "Reset focus session", "Fokussitzung zurücksetzen") }
+               else { s.tooltip("ResetButton", "Reset", "Zurücksetzen") }
+    s.round_button(mut p, .Reset(id), 0xE72C, at, text, enabled)
+}
+
+fn State.command(s: State, mut p: pane.Pane<Spot>, id: Spot, at: pane.Rect, code: u16, text: str, accent: bool, usable: bool = true) needs { pane.Ink } {
+    let t = s.theme
+    let lit = if usable { p.spot(at, id) } else { COLD }
+    if p.reading { s.describe(mut p, id, at, text, usable) }
+    let ink = if !usable { t.text_disabled() } else if accent { t.text_on_accent() } else { t.text_of(lit) }
+    if !usable { p.round(at, 4.0, t.pick(0x37000000, 0x28FFFFFF)) }
+    else if accent { t.accent_control(mut p, at, lit) } else { t.control(mut p, at, lit) }
+    let width = std.num.min(std.f32.ceil(p.width(text, fluent.BODY)), at.w - if id == .Play(.Focus) { 48.0 } else { 36.0 })
+    let x = p.snap(at.x + (at.w - width - 24.0) / 2.0)
+    if p.reading && id == .Play(.Focus) {
+        text_node(mut p, pane.rect(x + 24.0, at.y + 11.0, width, 10.0), "StartButtonText", text)
+    }
+    draw_glyph(mut p, code, 16.0, ink, pane.rect(x, at.y, 16.0, 32.0))
+    p.text(text, fluent.BODY, ink, pane.rect(x + 24.0, at.y + 6.0, width + 1.0, 20.0))
+    if usable { t.stop(mut p, at, id) }
+}
+
+fn State.menu(mut s: State, p: pane.Pane<Spot>, id: Spot, move items: Vec<fluent.Item<Spot>>) {
+    let at = fluent.Anchor { rises: id == .SessionMenu, ..fluent.beside(p.place(id) ?? { return }, 4.0, .Middle) }
+    at.below += 2.0
+    // Where the menu of the focus card has no room above its button, it covers that.
+    if id == .SessionMenu { at.above = std.num.max(at.above, 71.0) }
+    s.menus.show(move items, at, 96.0, 32.0, p.marks(id))
+}

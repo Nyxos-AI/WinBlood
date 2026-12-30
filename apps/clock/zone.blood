@@ -1,0 +1,82 @@
+/// Calendar time in milliseconds from the Windows epoch.
+namespace clock
+
+pub extern service Times {
+    @c_symbol("clock_focus_changed") fn focus_changed() -> std.ffi.CFn<fn(u64, u64, u64) -> i32>;
+    @c_symbol("clock_duration") fn duration() -> std.ffi.CFn<fn(u64) -> i32>;
+    @c_symbol("clock_alarm") fn alarm() -> std.ffi.CFn<fn(u64) -> i32>;
+    @c_symbol("clock_column") fn column() -> std.ffi.CFn<fn(u64) -> i32>;
+    fn parse_date(@ptr text: [u16], locale: u32, flags: u32, mut value: f64) -> i32 = "VarDateFromStr";
+    fn date_time(value: f64, @ptr mut parts: [u16]) -> i32 = "VariantTimeToSystemTime";
+    fn file_time(mut time: i64) = "GetSystemTimePreciseAsFileTime";
+    fn interrupt_time(mut time: i64) = "QueryInterruptTimePrecise";
+    fn system_info(class: i32, @ptr mut out: [u64], bytes: u32, length: u64) -> i32 = "NtQuerySystemInformation";
+    fn zone(@ptr mut info: [u16]) -> u32 = "GetDynamicTimeZoneInformation";
+    fn rules(year: u16, @ptr zone: [u16], @ptr mut info: [u16]) -> i32 = "GetTimeZoneInformationForYear";
+    fn local(@ptr info: [u16], @ptr utc: [u16], @ptr mut time: [u16]) -> i32 = "SystemTimeToTzSpecificLocalTimeEx";
+    fn utc(@ptr info: [u16], @ptr time: [u16], @ptr mut utc: [u16]) -> i32 = "TzSpecificLocalTimeToSystemTimeEx";
+    fn country(@ptr code: [u16], field: u32, @ptr mut text: [u16], capacity: i32) -> i32 = "GetGeoInfoEx";
+    fn find(locale: u64, flags: u32, @ptr text: [u16], len: i32, @ptr value: [u16], n: i32, found: u64, version: u64, reserved: u64, param: u64) -> i32 = "FindNLSStringEx";
+}
+
+fn now() -> i64 needs { Times } {
+    let ticks = 0i64
+    Times.file_time(mut ticks)
+    ticks / 10000
+}
+
+fn day(t: i64) -> i32 { (t / DAY).to_i32() }
+
+fn midnight(d: i32) -> i64 { d.to_i64() * DAY }
+
+fn time_of(t: i64) -> [u16; 8] {
+    let date = fluent.Date.from_ordinal(day(t)) ?? { return [0; 8] }
+    [date.year.to_u16(), date.month.to_u16(), ((day(t) + 1) % 7).to_u16(), date.day.to_u16(),
+     (t / MINUTE / 60 % 24).to_u16(), (t / MINUTE % 60).to_u16(), (t / 1000 % 60).to_u16(), (t % 1000).to_u16()]
+}
+
+fn wall(t: [u16; 8]) -> i64 {
+    midnight(fluent.Date.from_time(t).ordinal()) +
+        (t[4].to_i64() * 60 + t[5].to_i64()) * MINUTE + t[6].to_i64() * 1000 + t[7].to_i64()
+}
+
+/// DYNAMIC_TIME_ZONE_INFORMATION includes the registry key for historical DST rules.
+struct Zone { info: [u16; 216] = [0; 216] }
+
+fn Zone.current() -> Zone needs { Times } {
+    let z = Zone {}
+    let _ = Times.zone(mut z.info)
+    z
+}
+
+fn Zone.key(z: Zone) -> str { win.narrow(z.info[86..214]) }
+
+fn Zone.named(key: str) -> Option<Zone> needs { Times } {
+    let z = Zone {}
+    let name = win.wide(key)
+    if name.len() < 2 || name.len() > 128 { return .None }
+    for i in 0..name.len() { z.info[86 + i] = name[i] }
+    let rules: [u16; 86] = [0; 86]
+    if Times.rules(time_of(now())[0], z.info, mut rules) != 0 {
+        for i in 0..86u64 { z.info[i] = rules[i] }
+        return .Some(z)
+    }
+    // Older Windows installations may still have the Canadian provinces under their former zones.
+    match key {
+        "Alberta Standard Time" => Zone.named("Mountain Standard Time")
+        "Manitoba Standard Time" => Zone.named("Central Standard Time")
+        "British Columbia Standard Time" => Zone.named("Pacific Standard Time")
+        _ => .None
+    }
+}
+
+fn Zone.local(z: Zone, utc: i64) -> i64 needs { Times } {
+    let time: [u16; 8] = [0; 8]
+    if Times.local(z.info, time_of(utc), mut time) != 0 { wall(time) } else { utc }
+}
+
+/// Windows advances a skipped time through the gap and uses the first of two repeated times.
+fn Zone.utc(z: Zone, local: i64) -> i64 needs { Times } {
+    let time: [u16; 8] = [0; 8]
+    if Times.utc(z.info, time_of(local), mut time) != 0 { wall(time) } else { local }
+}

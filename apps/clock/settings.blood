@@ -1,0 +1,179 @@
+namespace clock
+
+@derive(Copy, Eq)
+enum Section { SignIn, Periods, FocusSound, BreakSound, Spotify, Appearance, Alerts, Privacy, About }
+
+struct Preferences {
+    open: Vec<Section> = []
+    cleared: bool = false
+    reveal: Option<Section> = .None
+}
+
+fn Preferences.toggle(mut prefs: Preferences, section: Section) {
+    if prefs.open.contains(section) { prefs.open.retain({ item => item != section }) }
+    else { prefs.open.push(section) }
+}
+
+fn State.apply_theme(mut s: State, mode: u32) {
+    s.c.theme = mode
+    s.change()
+}
+
+priv fn theme_label(mut words: suite.Labels, mode: u32) -> str needs { win.Sys } {
+    match mode {
+        1u32 => words.get("LightText", "Light", "Hell")
+        2u32 => words.get("DarkText", "Dark", "Dunkel")
+        _ => words.get("WindowsDefaultText", "Use system setting", "Systemeinstellung verwenden")
+    }
+}
+
+fn State.setting_focus(mut s: State, mut p: pane.Pane<Spot>, id: Spot, at: pane.Rect) {
+    if !s.follow || p.focus != .Some(id) { return }
+    let up = p.h - s.view - at.y
+    let down = at.y + at.h - p.h
+    if up > 0.0 || down > 0.0 {
+        s.scroll.jump(s.scroll.to + if up > 0.0 { -up - 20.0 } else { down + 20.0 }, s.view, s.all)
+        p.moves = true
+    }
+}
+
+fn State.link(mut s: State, mut p: pane.Pane<Spot>, id: Spot, label: str, x: f32, y: f32, w: f32) needs { pane.Ink } {
+    let box = pane.rect(x, y, std.num.min(w, std.f32.ceil(p.width(label, fluent.BODY))), 19.0)
+    let lit = p.spot(box, id)
+    if p.reading {
+        p.describe(id, win.Control { role: .Link, class_name: "Hyperlink", name: label.clone() })
+        text_node(mut p, box, "", label)
+    }
+    p.text(label, fluent.BODY, s.theme.link(lit), box)
+    if lit.over { p.fill(pane.rect(x, y + 18.0, box.w, 1.0), s.theme.link(lit)) }
+    s.theme.stop(mut p, pane.rect(x, y - 6.0, box.w, 32.0), id, fluent.SQUARE)
+    s.setting_focus(mut p, id, box)
+}
+
+fn State.restart_note(mut s: State, mut p: pane.Pane<Spot>, width: f32) -> Vec<str> needs { pane.Ink } {
+    if s.c.theme == s.initial_theme { return [] }
+    let msg = s.words.get("RestartWarningText", "Changes take effect the next time you start the app.", "Die Änderungen werden beim nächsten Start der App wirksam.")
+    p.wrap(msg, fluent.BODY, width - 76.0)
+}
+
+priv fn State.setting_choice(mut s: State, mut p: pane.Pane<Spot>, at: pane.Rect, field: Pick) needs { pane.Ink } {
+    let label = match field {
+        .Work => s.words.get("FocusSessionSettingComboBoxHeader", "Focus period", "Fokuszeitraum")
+        .Rest => s.words.get("BreakComboBoxHeader", "Break period", "Pausenzeitraum")
+        _ => s.words.get("ChimeComboBoxHeader", "Alarm sound", "Alarmton")
+    }
+    let narrow = at.w < 480.0
+    let x = at.x + 59.0
+    let y = at.y + if narrow { 7.0 } else { 15.0 }
+    p.text(label, fluent.BODY, s.theme.text(), pane.rect(x, y, at.w - 76.0, 20.0))
+    let selected = match field {
+        .Work => period_name(mut s.words, s.c.plan.work)
+        .Rest => period_name(mut s.words, s.c.plan.rest)
+        .FocusSound | .BreakSound => {
+            let sound = if field == .FocusSound { s.c.focus_sound } else { s.c.break_sound }
+            if sound.muted { return }
+            sound_name(mut s.words, sound.number)
+        }
+        _ => return
+    }
+    let open = s.list.menu.is_open() && s.list.field == field
+    let content = if open { 0.0f32 } else { std.f32.ceil(p.width(selected, fluent.BODY)) + 50.0 }
+    let width = std.num.min(at.w - 76.0, std.num.max(120.0, content))
+    let left = if narrow { x } else { at.x + at.w - width - 45.0 }
+    let top = at.y + if narrow { 34.0 } else { 9.0 }
+    let box = pane.rect(left, top, width, 32.0)
+    if open { s.list.menu.box = box; s.list.menu.wide = width }
+    s.theme.choice(mut p, box, .List(field), selected)
+    s.setting_focus(mut p, .List(field), box.within(-4.0))
+    if p.reading {
+        let (key, name) = match field {
+            .Work => ("FocusTimeSessionLengthComboBox", s.words.get("EditFocusPeriod", "Edit focus period", "Fokuszeitraum bearbeiten"))
+            .Rest => ("BreakComboBox", s.words.get("EditBreakPeriod", "Edit break period", "Pausenzeitraum bearbeiten"))
+            .FocusSound => ("EndFocusTimeChimeComboBox", s.words.get("EditFocusTimerChime", "Edit end of session sound", "Ton am Ende der Fokussitzung bearbeiten"))
+            _ => ("EndBreakChimeComboBox", s.words.get("EditBreakChime", "Edit end of break sound", "Ton am Ende der Pause bearbeiten"))
+        }
+        s.read_choice(mut p, field, key, name, selected, box)
+    }
+}
+
+fn State.details(mut s: State, mut p: pane.Pane<Spot>, at: pane.Rect, section: Section) needs { pane.Ink } {
+    let x = at.x + 59.0
+    match section {
+        .Periods => {
+            let half = std.f32.ceil(at.h * 0.5)
+            p.fill(pane.rect(at.x + 1.0, at.y + half - 1.0, at.w - 2.0, 1.0), s.theme.card_line())
+            s.setting_choice(mut p, at, .Work)
+            s.setting_choice(mut p, pane.Rect { y: at.y + half, ..at }, .Rest)
+        }
+        .FocusSound => s.setting_choice(mut p, at, .FocusSound)
+        .BreakSound => s.setting_choice(mut p, at, .BreakSound)
+        .Appearance => {
+            let labels = [theme_label(mut s.words, mode) for mode in [1u32, 2u32, 0u32]]
+            if p.reading {
+                let w = 120.0f32
+                for text in labels { w = std.num.max(w, std.f32.ceil(p.width(text, fluent.BODY)) + 28.0) }
+                let area = pane.rect(x, at.y + 15.0, std.num.min(at.w - 76.0, w), 112.0)
+                p.element(area, win.Control { role: .Group, class_name: "Microsoft.UI.Xaml.Controls.RadioButtons", automation_id: "RadioButtons" })
+            }
+            for i in 0u32..3u32 {
+                let mode = (i + 1) % 3
+                let id = Spot.Theme(mode)
+                let name = labels[i.to_u64()]
+                let selected = s.c.theme == mode
+                let y = at.y + 21.0 + 40.0 * i.to_f32()
+                s.theme.dot(mut p, x, y, id, selected, name)
+                s.setting_focus(mut p, id, pane.rect(x, y - 6.0, 120.0, 32.0))
+                if p.reading { p.describe(id, win.Control { role: .Radio, automation_id: s.identifier(id), name: name.clone(), selected, invoke: false }) }
+            }
+            let lines = s.restart_note(mut p, at.w)
+            for i in 0..lines.len() {
+                p.text(lines[i], fluent.BODY, s.theme.text_secondary(), pane.rect(x, at.y + 139.0 + 18.66667 * i.to_f32(), at.w - 76.0, 19.0))
+            }
+        }
+        .About => {
+            let links = s.words.links()
+            s.link(mut p, .License, links[0], x, at.y + 13.0, at.w - 76.0)
+            s.link(mut p, .Website, links[2], x, at.y + 45.0, at.w - 76.0)
+        }
+        _ => {}
+    }
+}
+
+struct Setting {
+    section: Section
+    icon: u16
+    title: str
+    caption: str = ""
+    value: str = ""
+}
+
+fn setting(mut w: suite.Labels, section: Section, c: Clock, title: str, installed: bool) -> Setting needs { win.Sys } {
+    match section {
+        .SignIn => Setting { section, icon: 0xE77B,
+            title: w.get("SettingsSignInTipText", "Sign in with a work, school, or Microsoft account.", "Melden Sie sich mit einem Geschäfts-, Schul- oder Microsoft-Konto an."),
+            value: w.get("ToDoSignInText", "Sign in", "Anmelden") }
+        .Periods => Setting { section, icon: 0xE917,
+            title: w.get("FocusPeriodsText", "Focus periods", "Fokuszeiten"),
+            caption: w.get("FocusSessionSettingsDescription", "Change the lengths of focus periods and breaks.", "Passen Sie die Länge Ihrer Fokuszeiten und Pausen an.") }
+        .FocusSound => Setting { section, icon: 0xEA8F,
+            title: w.get("EndSessionSoundText", "End of session sound", "Sound am Ende der Sitzung"),
+            caption: w.get("PlayAlarmAfterFocusTimeText", "Play an alarm when a focus period ends.", "Alarm am Ende eines Fokuszeitraums abspielen.") }
+        .BreakSound => Setting { section, icon: 0xEA8F,
+            title: w.get("EndBreakSoundText", "End of break sound", "Sound am Ende der Pause"),
+            caption: w.get("PlayAlarmAfterBreakText", "Play an alarm when a break ends.", "Alarm am Ende einer Pause abspielen.") }
+        .Spotify => Setting { section, icon: 0xE8D6, title: w.get("SpotifyText", "Spotify", "Spotify"), caption: music_note(mut w, installed) }
+        .Appearance => Setting { section, icon: 0xE790,
+            title: w.get("SettingsAppModeText", "App theme", "App-Design"),
+            caption: w.get("SettingsAppThemeDescription", "Choose your preferred app theme", "Wählen Sie Ihr bevorzugtes App-Design"),
+            value: theme_label(mut w, c.theme) }
+        .Alerts => Setting { section, icon: 0xEA8F,
+            title: w.get("SettingsNotificationsText", "Notifications", "Benachrichtigungen"),
+            caption: w.get("SettingsNotificationsDescription", "Modify your notification settings", "Ändern Sie Ihre Benachrichtigungseinstellungen"),
+            value: w.get("ChangeNotificationSettingsLinkText", "Change notification settings", "Benachrichtigungseinstellungen ändern") }
+        .Privacy => Setting { section, icon: 0xEA18,
+            title: w.get("SettingsPrivacyText", "Privacy", "Datenschutz"),
+            caption: w.get("SettingsPrivacyDescription", "Your focus history is kept on this device for 90 days. Select Clear history to remove it.", "Ihr Fokusverlauf bleibt 90 Tage auf diesem Gerät. Mit „Verlauf löschen“ können Sie die Daten entfernen."),
+            value: w.get("ClearHistoryText", "Clear history", "Verlauf löschen") }
+        .About => Setting { section, icon: 0xE917, title: suite.product(title), caption: suite.COPYRIGHT, value: w.version() }
+    }
+}

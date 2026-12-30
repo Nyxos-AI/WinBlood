@@ -1,0 +1,170 @@
+namespace clock
+
+struct City {
+    id: str
+    area: str
+    lat: f32
+    lon: f32
+    en: str
+    de: str
+    zone: str
+}
+
+fn cities() -> Vec<City> {
+    let list: Vec<City> = []
+    for (zone, names) in REGIONS {
+        for line in names.split("\n") {
+            let f = line.trim().split("|")
+            let lat = std.num.parse_f64(f[2]) ?? { continue }
+            let lon = std.num.parse_f64(f[3]) ?? { continue }
+            list.push(City { id: f[0].clone(), area: f[1].clone(), lat: lat.to_f32(), lon: lon.to_f32(),
+                             en: f[4].clone(), de: if f.len() == 6 { f[5].clone() } else { "" }, zone: zone.clone() })
+        }
+    }
+    list
+}
+
+priv fn country(area: str) -> str needs { Times } {
+    let code = area[0..2]
+    if code == "US" { return "USA" }
+    let text: [u16; 128] = [0; 128]
+    if Times.country(win.wide(code), 8, mut text, 128) > 0 { win.narrow(text) } else { code.clone() }
+}
+
+fn City.name(city: City, mut words: suite.Labels) -> str needs { win.Sys } {
+    words.get("${city.id}_SHORT", city.en, if city.de == "" { city.en } else { city.de })
+}
+
+fn City.label(city: City, mut words: suite.Labels) -> str needs { Times, win.Sys } {
+    if city.id == "UTC" { return words.get("UTC", "(UTC) Coordinated Universal Time", "(UTC) Koordinierte Weltzeit") }
+    let label = words.get(city.id, "", "")
+    if label != "" { return label }
+    let suffix = if city.area.len() > 2 { ", ${city.area[3..]}" } else { "" }
+    "${city.name(mut words)}$suffix, ${country(city.area)}"
+}
+
+struct Match { index: u64, label: str, priority: i32, order: str }
+
+/// City prefixes precede further word prefixes, then matches inside a word.
+priv fn priority(label: str, query: [u16]) -> Option<i32> needs { Times } {
+    let text = win.wide(label)
+    let pos = Times.find(0, 0x400003, text, -1, query, -1, 0, 0, 0, 0)
+    if pos < 0 { return .None }
+    if pos == 0 { return .Some(0) }
+    if text[pos.to_u64() - 1] == 32 { return .Some(1) }
+    .Some(2)
+}
+
+struct Place {
+    id: str
+    name: str
+    label: str
+    zone: Zone
+    lat: f32
+    lon: f32
+}
+
+struct World {
+    all: Vec<City> = []
+    places: Vec<Place> = []
+    selected: Option<u64> = .None
+    reveal: Option<u64> = .None
+}
+
+fn World.matches(world: World, mut words: suite.Labels, query: str) -> Vec<Match> needs { Times, win.Sys } {
+    let matches: Vec<Match> = []
+    let value = query.trim()
+    if value == "" { return matches }
+    let units = win.wide(value)
+    for i in 0..world.all.len() {
+        let city = world.all[i]
+        let label = city.label(mut words)
+        let rank = priority(label, units) ?? { continue }
+        let order = win.sort_key(label)
+        matches.push(Match { index: i, label, priority: rank, order })
+    }
+    let places = win.sorted(matches.len(), { (a, b) -> std.Ordering =>
+        if matches[a].priority != matches[b].priority { matches[a].priority.cmp(matches[b].priority) } else { matches[a].order.cmp(matches[b].order) }
+    })
+    [matches[i].clone() for i in places[0..std.num.min(places.len(), 15)]]
+}
+
+fn World.add(mut world: World, city: City, mut words: suite.Labels) -> bool needs { Times, win.Sys } {
+    for p in world.places { if p.id == city.id { return false } }
+    let zone = Zone.named(city.zone) ?? { return false }
+    let name = city.name(mut words)
+    let label = city.label(mut words)
+    world.places.push(Place { id: city.id.clone(), name, label, zone, lat: city.lat, lon: city.lon })
+    true
+}
+
+fn World.open(ids: [str], local: Zone, mut words: suite.Labels) -> World needs { Times, win.Sys } {
+    let world = World { all: cities() }
+    let key = local.key()
+    let home = win.home()
+    let (lat, lon) = (0.0f32, 0.0f32)
+    let best = -1i32
+    for city in world.all {
+        if city.zone != key { continue }
+        let area = city.area[0..2]
+        let score = if home.ends_with("-$area") { 1i32 } else { 0i32 }
+        if score > best {
+            // The local clock uses the Europe/Berlin zone coordinates, distinct from a saved Berlin pin.
+            if city.id == "GERMANY_BERLIN" { lat = 52.50; lon = 13.366 }
+            else { lat = city.lat; lon = city.lon }
+            best = score
+        }
+    }
+    let name = words.get("LocalTime", "Local time", "Lokale Uhrzeit")
+    world.places.push(Place { id: "", name: name.clone(), label: name, zone: local.clone(), lat, lon })
+    for id in ids {
+        for i in 0..world.all.len() {
+            if world.all[i].id == id {
+                let city = world.all[i].clone()
+                let _ = world.add(city, mut words)
+                break
+            }
+        }
+    }
+    world
+}
+
+@derive(Copy, Eq)
+struct Moment { place: u64, local: i64, difference: i64 }
+
+/// The local clock is always place zero. Sort for the instant chosen for comparison.
+fn World.read(world: World, utc: i64) -> Vec<Moment> needs { Times } {
+    let moments: Vec<Moment> = []
+    if world.places.is_empty() { return moments }
+    let base = world.places[0].zone.local(utc)
+    for i in 0..world.places.len() {
+        let local = if i == 0 { base } else { world.places[i].zone.local(utc) }
+        moments.push(Moment { place: i, local, difference: local - base })
+    }
+    let places = win.sorted(moments.len(), { (a, b) -> std.Ordering =>
+        let (a, b) = (moments[a], moments[b])
+        if a.local != b.local { return a.local.cmp(b.local) }
+        let (x, y) = (world.places[a.place].lon, world.places[b.place].lon)
+        if x < y { .Less } else if x > y { .Greater } else { b.place.cmp(a.place) }
+    })
+    [moments[i] for i in places]
+}
+
+/// Place numbers stay with cities when the display order changes at a daylight transition.
+fn city_row(moments: [Moment], place: u64) -> u64 {
+    for i in 0..moments.len { if moments[i].place == place { return i } }
+    0
+}
+
+fn city_step(index: u64, count: u64, code: u32, page: u64) -> u64 {
+    if count == 0 { return 0 }
+    match code {
+        36u32 => 0
+        35u32 => count - 1
+        33u32 => index - std.num.min(index, page)
+        34u32 => std.num.min(index + page, count - 1)
+        38u32 if index > 0 => index - 1
+        40u32 if index + 1 < count => index + 1
+        _ => index
+    }
+}

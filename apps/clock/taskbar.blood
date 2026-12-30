@@ -1,0 +1,112 @@
+namespace clock
+
+const FOCUS_CHANGED: u64 = 8
+const CREATE_FOCUS: u64 = 1u64 << 63
+const FORCE_FOCUS: u64 = 1u64 << 61
+const SKIP_BREAKS: u64 = 1u64 << 60
+const COMPACT_FOCUS: u64 = 1u64 << 59
+const END_TIME: u64 = (1u64 << 48) - 1
+const UNIX: i64 = 11644473600000
+
+/// Pass the taskbar request to the existing window in one message. The low
+/// 48 bits are Unix milliseconds followed by eight bits for the duration.
+fn focus_link(uri: str) -> u64 {
+    let start = uri.find("?") ?? { return CREATE_FOCUS }
+    let end = uri.find("#") ?? uri.len()
+    if start >= end { return CREATE_FOCUS }
+    let code = CREATE_FOCUS
+    let seen: Vec<str> = []
+    for part in uri[start + 1..end].clone().split("&") {
+        let equal = part.find("=") ?? { continue }
+        let name = part[0..equal].clone()
+        if seen.contains(name) { return 1 }
+        seen.push(name.clone())
+        let value = win.parameter("?$part", name) ?? { return 1 }
+        if value == "" { continue }
+        match name {
+            "duration" => {
+                let minutes = std.num.parse_i32(value) ?? { return 1 }
+                code |= std.num.clamp(minutes, 1, 240).to_u64() << 48
+            }
+            "endTime" => {
+                let deadline = std.num.parse_i64(value) ?? { return 1 }
+                if deadline > 0 && deadline.to_u64() <= END_TIME { code |= deadline.to_u64() }
+            }
+            "force" | "skipBreaks" => {
+                if value == "true" { code |= if name == "force" { FORCE_FOCUS } else { SKIP_BREAKS } }
+                else if value != "false" { return 1 }
+            }
+            "displayMode" => if value == "aot" { code |= COMPACT_FOCUS }
+            _ => {}
+        }
+    }
+    code
+}
+
+fn linked_session(code: u64, base: Plan, utc: i64, system: bool) -> Option<Session> {
+    if !system && code & FORCE_FOCUS == 0 { return .None }
+    let remaining = (code & END_TIME).to_i64() + UNIX - utc
+    if remaining < 0 || remaining > 240 * MINUTE { remaining = 0 }
+    let requested = ((code >> 48) & 255).to_i64()
+    let minutes = std.num.max(requested, (remaining + MINUTE - 1) / MINUTE).to_i32()
+    let plan = Plan { minutes: if minutes == 0 { 30 } else { std.num.min(minutes, 240i32) }, skip: code & SKIP_BREAKS != 0, ..base }
+    let elapsed = if remaining > 0 { plan.duration() - remaining } else { 0i64 }
+    .Some(Session { plan, run: Run { since: utc, elapsed }, credited: elapsed, system })
+}
+
+/// The taskbar sends a URI to start a session, then raises IsFocusActiveChanged to stop it.
+struct SystemFocus { manager: win.Object, token: u64 }
+
+fn SystemFocus.observe(hwnd: u64) -> Option<SystemFocus> needs { winrt.Scheduling, Times } {
+    let factory = winrt.factory("Windows.UI.Shell.FocusSessionManager", [0x5D0ACB9A834DF764, 0x9593244FDF739FAA])?
+    defer factory.release()
+    let supported = 0u64
+    let at = 0u64
+    if factory.get(7, mut supported) != 0 || supported == 0 || factory.get(6, mut at) != 0 || at == 0 { return .None }
+    let manager = win.Object { at }
+    if hwnd == 0 { return .Some(SystemFocus { manager, token: 0 }) }
+    let callback = win.handler([0x59CD220D88EBDC98, 0x986FC3274AA3EF9C], hwnd, [Times.focus_changed().raw()])
+    if callback is .Some(handler) {
+        defer handler.release()
+        let token = 0u64
+        if manager.ask(11, handler.at, mut token) == 0 {
+            return .Some(SystemFocus { manager, token })
+        }
+    }
+    manager.release()
+    .None
+}
+
+fn SystemFocus.active(f: SystemFocus) -> bool needs { win.Sys, win.Ordinals } {
+    let active = 0u64
+    f.manager.get(6, mut active) == 0 && active != 0
+}
+
+fn SystemFocus.close(f: SystemFocus) needs { win.Sys, win.Ordinals } {
+    if f.token != 0 { let _ = f.manager.call(12, f.token) }
+    f.manager.release()
+}
+
+@c_fn("clock_focus_changed")
+pub fn focus_changed(at: u64, _sender: u64, _args: u64) -> i32 {
+    provide { std.Unsafe } { provide { win.Sys } { win.signal(win.context(at), FOCUS_CHANGED) } }
+    0
+}
+
+fn State.detach(mut s: State) needs { win.Sys, win.Ordinals } {
+    if s.system.take() is .Some(focus) { focus.close() }
+}
+
+fn State.follow_system(mut s: State, hwnd: u64) -> bool needs { winrt.Scheduling, Times } {
+    if s.system.is_none() { s.system = SystemFocus.observe(hwnd) }
+    if s.system is .Some(focus) && focus.active() { return true }
+    s.detach()
+    false
+}
+
+fn State.restore_session(mut s: State, hwnd: u64) needs { winrt.Scheduling, Times } {
+    if s.c.session is .Some(session) && session.system && !s.follow_system(hwnd) {
+        s.c.session = .None
+        s.change(true)
+    }
+}

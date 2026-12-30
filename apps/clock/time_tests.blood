@@ -1,0 +1,90 @@
+namespace clock
+
+test "a paused timer keeps the fraction of a second and has no notification due" {
+    let timer = Timer { id: 8, name: "", duration: MINUTE }
+    timer.toggle(1100)
+    assert timer.due() == .Some(61100)
+    timer.toggle(2159)
+    assert timer.due().is_none()
+    assert timer.remaining(180000) == 58941
+    let restored = win.from_json<Timer>(win.to_json(timer)) ?? { assert false; return }
+    restored.toggle(360000)
+    assert restored.due() == .Some(418941)
+    assert restored.remaining(418940) == 1
+    assert restored.remaining(418942) == 0
+    restored.toggle(600000)
+    assert restored.remaining(600000) == 0 && restored.due().is_none()
+    restored.run = Run {}
+    restored.toggle(600000)
+    assert restored.remaining(600000) == MINUTE
+    assert hms(restored.remaining(600001) / 1000) == "00:00:59"
+}
+
+@derive(Copy, std.Json)
+priv struct LapButton { canLap: bool }
+@derive(Copy, std.Json)
+priv struct WatchPause { frozen: bool }
+@derive(Copy, std.Json)
+priv struct WatchReference { stopped: LapButton, running: LapButton, paused: WatchPause, reset: LapButton }
+
+@tag("stopwatch")
+test "lap availability and elapsed time follow the Windows stopwatch" {
+    provide { std.sys.Host } {
+        let expected = std.json.decode<WatchReference>(std.sys.Fs.read_text("tests/references/clock.json")?)?
+        let watch = Stopwatch {}
+        watch.lap(1000)
+        assert !watch.splits.is_empty() == expected.stopped.canLap
+        watch.run.toggle(1100)
+        watch.lap(1200)
+        assert !watch.splits.is_empty() == expected.running.canLap
+        watch.run.toggle(1400)
+        assert (watch.run.at(1400) == watch.run.at(2200) && watch.run.at(2200) > 0) == expected.paused.frozen
+        watch = Stopwatch {}
+        watch.lap(2300)
+        assert !watch.splits.is_empty() == expected.reset.canLap
+    }
+}
+
+test "lap intervals exclude pauses and split times stay cumulative" {
+    let watch = Stopwatch {}
+    watch.run.toggle(1300)
+    watch.lap(2390)
+    watch.run.toggle(2400)
+    watch.lap(2900)
+    watch.run.toggle(5400)
+    watch.lap(5820)
+    watch.lap(6680)
+    assert watch.splits.len() == 3
+    assert watch.splits[2] == 2380
+    assert watch.interval(0) == 1090
+    assert watch.interval(1) == 430
+    assert watch.interval(2) == 860
+    assert watch.extremes() == .Some((1u64, 0u64))
+    assert watch.run.at(6840) == 2540
+}
+
+test "a stopwatch follows sleep, wall clock changes and a new boot without reversing a split" {
+    let watch = Stopwatch { run: Run { since: 5000, elapsed: 2000 }, wall: 10 * DAY, boot: Boot { low: 3, high: 5 }, splits: [2250] }
+    watch.recover(9 * DAY, 5000 + 2 * MINUTE, Boot { low: 3, high: 5 })
+    assert watch.run.elapsed == 122000
+    watch.recover(15 * DAY, 5100 + 2 * MINUTE, Boot { low: 3, high: 5 })
+    assert watch.run.elapsed == 122100
+    watch.lap(5200 + 2 * MINUTE)
+    watch.recover(14 * DAY, 720, Boot { low: 7, high: 9 })
+    assert watch.run.elapsed == 122200
+    watch.recover(14 * DAY + MINUTE, 5500, Boot { low: 8, high: 9 })
+    assert watch.run.at(5600) == 182300
+    watch = Stopwatch { run: Run { since: 10 * DAY } }
+    watch.recover(10 * DAY + MINUTE, 300, Boot {})
+    assert watch.run.at(350) == MINUTE + 50
+}
+
+test "clipboard sections include the current measurement, followed by newest laps first" {
+    let watch = Stopwatch { run: Run { elapsed: 4241 }, splits: [626, 1947, 2350] }
+    let laps = "Laps\r\n00∶00∶03,61\r\n00∶00∶00,40\r\n00∶00∶01,32\r\n00∶00∶00,62\r\n"
+    let splits = "Time\r\n00∶00∶04,24\r\n00∶00∶02,35\r\n00∶00∶01,94\r\n00∶00∶00,62\r\n"
+    assert watch.report(.Intervals, 9001, ",", "Laps", "Time") == laps
+    assert watch.report(.Splits, 9001, ",", "Laps", "Time") == splits
+    assert watch.report(.Both, 9001, ",", "Laps", "Time") == "$laps\r\n$splits"
+    assert watch_time(360000123, ".") == "100∶00∶00.12"
+}

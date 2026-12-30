@@ -1,0 +1,85 @@
+namespace clock
+
+const WORK: [i32; 10] = [0, 10, 15, 20, 25, 30, 35, 40, 45, 60]
+const BREAKS: [i32; 3] = [5, 10, 15]
+
+@derive(Copy, Eq, win.Json)
+struct Plan {
+    minutes: i32 = 25
+    work: i32 = 0
+    rest: i32 = 5
+    skip: bool = false
+}
+
+@derive(Copy, Eq)
+struct Period { start: i64, end: i64, rest: bool }
+
+fn Plan.duration(p: Plan) -> i64 { p.minutes.to_i64() * MINUTE }
+
+fn Plan.valid(p: Plan, minimum: i32 = 10) -> bool {
+    if p.minutes < minimum || p.minutes > 240 { return false }
+    for rest in BREAKS {
+        if p.rest != rest { continue }
+        for work in WORK { if p.work == work { return true } }
+    }
+    false
+}
+
+fn Plan.breaks(p: Plan) -> i32 {
+    if p.skip { return 0 }
+    if p.work != 0 { return p.minutes / (p.work + p.rest) }
+    if p.minutes <= 20 + p.rest { return 0 }
+    std.num.max(1i32, p.minutes / (20 + p.rest) - 1)
+}
+
+/// Fixed periods count complete work/break pairs. Automatic periods divide
+/// the work equally except for a minimum first stretch of twenty minutes.
+fn Plan.periods(p: Plan) -> Vec<Period> {
+    let count = p.breaks().to_i64()
+    let rest = p.rest.to_i64() * MINUTE
+    let work = p.duration() - rest * count
+    let periods: Vec<Period> = []
+    let start = 0i64
+    for i in 1i64..count + 1 {
+        let spent = if p.work == 0 { std.num.max(20 * MINUTE, work * i / (count + 1)) }
+                    else { p.work.to_i64() * i * MINUTE }
+        let end = spent + (i - 1) * rest
+        periods.push(Period { start, end, rest: false })
+        start = end + rest
+        periods.push(Period { start: end, end: start, rest: true })
+    }
+    if start < p.duration() { periods.push(Period { start, end: p.duration(), rest: false }) }
+    periods
+}
+
+@derive(win.Json)
+struct Session {
+    plan: Plan
+    run: Run
+    credited: i64 = 0
+    system: bool = false
+}
+
+fn Session.start(p: Plan, utc: i64) -> Session { Session { plan: p, run: Run { since: utc } } }
+
+fn Session.period(s: Session, utc: i64) -> Option<Period> {
+    let elapsed = s.run.at(utc)
+    for period in s.plan.periods() { if elapsed < period.end { return .Some(period) } }
+    .None
+}
+
+/// Credit only the work since the last checkpoint. Call before pausing or resetting.
+fn Session.advance(mut s: Session, mut goal: Goal, utc: i64, zone: Zone) -> bool needs { Times } {
+    let elapsed = std.num.min(s.plan.duration(), s.run.at(utc))
+    if s.run.running() && elapsed > s.credited {
+        let base = s.run.since - s.run.elapsed
+        for period in s.plan.periods() {
+            if period.rest { continue }
+            let start = std.num.max(period.start, s.credited)
+            let end = std.num.min(period.end, elapsed)
+            if end > start { goal.credit(base + start, base + end, zone) }
+        }
+        s.credited = elapsed
+    }
+    elapsed == s.plan.duration()
+}

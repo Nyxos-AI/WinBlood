@@ -1,0 +1,77 @@
+namespace clock
+
+test "automatic focus periods share fractional minutes and end on the requested minute" {
+    let p = Plan {}
+    for rest in [5i32, 10, 15] {
+        p.rest = rest
+        p.minutes = 20 + rest
+        assert p.breaks() == 0
+        p.minutes += 1
+        let first = p.periods()
+        assert first.len() == 3 && first[0].end == 20 * MINUTE
+        assert first[1].rest && first[2].end - first[2].start == MINUTE
+        for minutes in 10i32..241i32 {
+            p.minutes = minutes
+            let last = 0i64
+            for part in p.periods() {
+                assert part.start == last && part.end > last
+                if part.rest { assert part.end - last == rest.to_i64() * MINUTE }
+                last = part.end
+            }
+            assert last == p.duration()
+        }
+    }
+    p = Plan { minutes: 75 }
+    let parts = p.periods()
+    assert p.breaks() == 2 && parts.len() == 5
+    assert parts[0].end == 1300000 && parts[2].end == 2900000
+    p.minutes = 240
+    assert p.breaks() == 8
+    p.skip = true
+    assert p.periods().len() == 1
+}
+
+test "fixed focus periods absorb a short remainder and may end with a break" {
+    let p = Plan { minutes: 56, work: 25 }
+    assert p.periods().len() == 3
+    assert p.periods()[2] == Period { start: 30 * MINUTE, end: 56 * MINUTE, rest: false }
+    p.minutes = 60
+    assert p.periods().len() == 4 && p.periods()[3].rest
+}
+
+test "resuming or reopening credits only new work and splits at the daily reset" {
+    provide { Times } {
+        let zone = Zone.named("UTC") ?? { assert false; return }
+        let start = wall([2024, 3, 0, 3, 23, 55, 0, 0])
+        let today = day(start)
+        let g = Goal { reset: 10 }
+        let s = Session.start(Plan { minutes: 35 }, start)
+        let pause = start + 5 * MINUTE
+        assert !s.advance(mut g, pause, zone)
+        s.run.toggle(pause)
+        assert !s.advance(mut g, pause + MINUTE, zone)
+        s.run.toggle(pause + 8 * MINUTE)
+        assert !s.advance(mut g, start + 28 * MINUTE, zone)
+        assert s.period(start + 28 * MINUTE) is .Some(Period { rest: true, .. })
+        let t = win.from_json<Session>(win.to_json(s)) ?? { assert false; return }
+        assert t.advance(mut g, start + 2 * DAY, zone)
+        assert t.advance(mut g, start + 3 * DAY, zone)
+        assert g.time(today) == 7 * MINUTE && g.time(today + 1) == 23 * MINUTE
+        assert g.days.len() == 2
+        g.trim(today + 90)
+        assert g.days.len() == 1 && g.time(today) == 0
+    }
+}
+
+test "an unfinished day leaves the previous streak intact and weekends are optional" {
+    let monday = 140i32
+    let g = Goal {}
+    g.add(monday - 4, 90 * MINUTE)
+    g.add(monday - 3, 60 * MINUTE)
+    assert g.streak(monday) == 2
+    g.add(monday, 60 * MINUTE)
+    assert g.streak(monday) == 3
+    g.weekends = true
+    assert g.streak(monday) == 1
+    assert g.streak(monday + 2) == 0
+}

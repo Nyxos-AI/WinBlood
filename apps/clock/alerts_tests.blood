@@ -1,0 +1,70 @@
+namespace clock
+
+test "a pause or reset removes only its own pending notifications" {
+    provide { std.Unsafe } { provide { Times, win.Sys, win.Ordinals, std.sys.MemFs } {
+        let w = suite.Labels.open("WinBlood.Test", "app")
+        let z = Zone.named("W. Europe Standard Time") ?? { assert false; return }
+        let start = wall([2024, 3, 0, 30, 2, 0, 0, 0])
+        let c = Clock.new(mut w)
+        c.timers[0].name = "Coffee & <tea>"
+        c.timers[0].toggle(start)
+        c.alarms[0].arm(start, z)
+        c.session = .Some(Session.start(Plan { minutes: 65 }, start))
+        let all = c.deliveries(mut w, start, z)
+        assert all.len() == 11
+        assert all[0].ticks == (start + MINUTE) * 10000
+        assert all[0].xml.contains("Coffee &amp; &lt;tea&gt;")
+        assert all[0].xml.contains("winblood-clock:dismiss/1") && !all[0].xml.contains("system")
+        assert all[0].xml.contains("Alarm9") && !all[0].xml.contains("snooze")
+        assert all[1].xml.contains("snooze") && all[1].xml.contains("defaultInput=\"10\"")
+        assert all[1].xml.contains("selection id=\"30\"") && !all[1].xml.contains("selection id=\"60\"")
+        assert all[2].ticks - all[1].ticks == (DAY - 60 * MINUTE) * 10000
+        assert all[8].ticks == (start + 30 * MINUTE) * 10000 && all[8].xml.contains("Alarm4")
+        assert all[9].ticks == (start + 35 * MINUTE) * 10000 && all[9].xml.contains("Alarm7")
+        assert all[10].ticks == (start + 65 * MINUTE) * 10000 && all[10].xml.contains("Alarm7")
+        assert c.deliveries(mut w, start, z)[10] == all[10]
+        c.session = .Some(Session.start(Plan { minutes: 65 }, start + 5000))
+        assert c.deliveries(mut w, start + 5000, z)[10].xml.contains("Alarm4")
+        c.session = .Some(Session.start(Plan { minutes: 65 }, start))
+        c.goal.minutes = 90
+        assert c.deliveries(mut w, start, z)[10].xml.contains("Alarm4")
+        c.focus_sound.muted = true
+        let silent = c.deliveries(mut w, start, z)
+        assert silent[8].xml.contains("silent=\"true\"") && silent[9] == all[9]
+        assert silent[10].xml.contains("silent=\"true\"")
+        c.timers[0].toggle(start + 2000)
+        c.session = .None
+        let alarms = c.deliveries(mut w, start + 3000, z)
+        assert alarms.len() == 7 && alarms[0] == all[1]
+        c.alarms[0].days = 65
+        let sun_mon = c.deliveries(mut w, start, z)
+        assert sun_mon.len() == 2 && sun_mon[0] == alarms[1] && sun_mon[1] == alarms[2]
+        c.alarms[0].days = 1
+        assert c.deliveries(mut w, start, z).len() == 1
+        c.alarms[0].snooze = 60
+        let hour = c.deliveries(mut w, start + 3000, z)[0].xml
+        assert hour.contains("defaultInput=\"60\"") && hour.contains("selection id=\"60\"") && !hour.contains("selection id=\"30\"")
+        c.alarms[0].enabled = false
+        assert c.deliveries(mut w, start + 4000, z).is_empty()
+    } }
+}
+
+test "daily alarms at the same time keep separate notifications for the whole week" {
+    provide { std.Unsafe } { provide { Times, win.Sys, win.Ordinals, std.sys.MemFs } {
+        let w = suite.Labels.open("WinBlood.Test", "app")
+        let z = Zone.named("UTC") ?? { assert false; return }
+        let start = wall([2024, 12, 0, 29, 0, 0, 0, 0])
+        let c = Clock {}
+        for id in 1u64..73 {
+            c.alarms.push(Alarm { id, name: "Alarm $id", days: 127, enabled: true })
+        }
+        let all = c.deliveries(mut w, start, z)
+        assert all.len() == 72 * 7
+        for i in 0..all.len() {
+            let id = i / 7 + 1
+            let due = start + (i % 7).to_i64() * DAY + 420 * MINUTE
+            assert all[i].tag == "a$id-${day(due)}"
+            assert all[i].ticks == due * 10000
+        }
+    } }
+}

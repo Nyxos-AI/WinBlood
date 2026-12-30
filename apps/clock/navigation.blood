@@ -1,0 +1,178 @@
+namespace clock
+
+const PAGES: [Page; 5] = [.Focus, .Timers, .Alarms, .Stopwatch, .World]
+
+fn Page.label(page: Page, mut words: suite.Labels) -> str needs { win.Sys } {
+    match page {
+        .Focus => words.get("FocusButton/Content", "Focus sessions", "Fokussitzungen")
+        .Timers => words.get("TimerButton/Content", "Timer", "Timer")
+        .Alarms => words.get("AlarmButton/Content", "Alarm", "Wecker")
+        .Stopwatch => words.get("StopwatchButton/Content", "Stopwatch", "Stoppuhr")
+        .World => words.get("ClockButton/Content", "World clock", "Weltuhr")
+    }
+}
+
+fn Page.icon(page: Page) -> u16 {
+    match page { .Focus => 0xE917, .Timers => 0xE916, .Alarms => 0xEA8F, .Stopwatch => 0xE916, .World => 0xE909 }
+}
+
+priv fn destination_at(i: u64) -> Spot {
+    if i < PAGES.len() { .Nav(PAGES[i]) } else if i == PAGES.len() { .Account } else { .Settings }
+}
+
+fn navigate(mut p: pane.Pane<Spot>, code: u32) -> bool {
+    if code == 35 || code == 36 {
+        if !(p.focus is .Some(.Nav(_))) { return false }
+        p.focus = .Some(.Nav(if code == 35 { .World } else { .Focus }))
+        return true
+    }
+    if code != 38 && code != 40 { return false }
+    let last = PAGES.len() + 1
+    for i in 0..last + 1 {
+        if p.focus != .Some(destination_at(i)) { continue }
+        if code == 40 && i < last { p.focus = .Some(destination_at(i + 1)) }
+        if code == 38 && i > 0 { p.focus = .Some(destination_at(i - 1)) }
+        return true
+    }
+    false
+}
+
+fn State.caption(mut s: State, mut p: pane.Pane<Spot>, narrow: bool, closing: bool = false) needs { pane.Ink } {
+    let x = if narrow { 54.0f32 } else { 14.0f32 }
+    let at = pane.rect(x, 9.0, 20.0, 20.0)
+    if p.kept(ICON).is_some() { p.image(ICON, at) }
+    else { draw_glyph(mut p, 0xE917, 16.0, s.theme.text(), at) }
+    if p.reading && !closing {
+        let w = std.f32.ceil(p.width(s.title, fluent.CAPTION))
+        text_node(mut p, pane.rect(x + 32.0, 11.0, w, 16.0), "AppName", s.title)
+    }
+    p.text(s.title, fluent.CAPTION, s.theme.text(), pane.rect(x + 32.0, 11.0, p.w - x - 174.0, 16.0))
+    if narrow {
+        if closing { s.theme.menu_sign(mut p, 16.0, 11.0, COLD); return }
+        let button = pane.rect(4.0, 3.0, 40.0, 32.0)
+        if s.compare.is_some() {
+            let lit = p.spot(button, .Back)
+            if p.reading { p.identify(.Back, "BackButton", s.words.get("", "Back", "Zurück")) }
+            s.theme.subtle_button(mut p, button, lit)
+            p.text("\u{E72B}", fluent.glyphs(12.0), s.theme.text_of(lit), pane.rect(button.x, 13.0, button.w, 12.0), .Middle)
+            s.theme.stop(mut p, button, .Back)
+            return
+        }
+        let lit = p.spot(button, .Browse)
+        if p.reading { p.identify(.Browse, "MenuButton", s.words.get("ToggleNavigation", "Toggle navigation", "Navigation umschalten")) }
+        if lit.over { s.theme.control(mut p, button, lit) }
+        s.theme.menu_sign(mut p, 16.0, 11.0, lit)
+        if !s.drawer { s.theme.stop(mut p, button, .Browse) }
+        if p.explains(.Browse) is .Some(near) {
+            let text = if s.drawer { s.words.get("", "Close navigation", "Navigation schließen") }
+                       else { s.words.get("", "Open navigation", "Navigation öffnen") }
+            s.theme.tip(mut p, .Browse, near, .Below, text)
+        }
+    }
+}
+
+fn State.destination(mut s: State, mut p: pane.Pane<Spot>, width: f32, y: f32, id: Spot, glyph: u16, text: str, closing: bool) needs { pane.Ink } {
+    let (t, y) = (s.theme, p.snap(y))
+    let at = pane.rect(4.0, y, width - 8.0, 36.0)
+    let target = if id != .Account && p.marks(id) { pane.rect(0.0, y - 2.0, width, 40.0) } else { at }
+    let lit = if closing { COLD } else { p.spot(target, id) }
+    let active = id == match s.turn {
+        .Some(turn) if turn.to is .Nav(_) | .Settings => turn.to
+        _ => s.place()
+    }
+    if p.reading && !closing {
+        if id == .Account { p.identify(id, s.identifier(id), text) }
+        else {
+            p.describe(id, win.Control { role: .ListItem, class_name: "Microsoft.UI.Xaml.Controls.NavigationViewItem",
+                       automation_id: s.identifier(id), name: text.clone(), selected: active, invoke: false })
+        }
+    }
+    if active { p.round(at, 4.0, if lit.over && !lit.down { t.pressed() } else { t.hover() }) } else { t.subtle(mut p, at, lit) }
+    let half = 8.0 - 3.0 * p.turned(id, active && lit.down, 0.0, 0.0, t.lasts(167.0))
+    s.marker(mut p, id, active, y + 18.0, half)
+    if id == .Settings { t.cog(mut p, 16.0, y + 10.0, lit) }
+    else { draw_glyph(mut p, glyph, 16.0, t.text_of(lit), pane.rect(4.0, if id == .Account { y + 1.0 } else { y }, 40.0, 36.0)) }
+    if width > 48.0 { p.text(text, fluent.BODY, t.text_of(lit), pane.rect(48.0, y + 9.0, width - 56.0, 19.0)) }
+    else if p.explains(id) is .Some(near) { t.tip(mut p, id, near, .Right, text) }
+    if closing { return }
+    if id is .Nav(page) {
+        let stop = match p.focus {
+            .Some(.Nav(current)) => current
+            .Some(.Account) => if s.settings { Page.World } else { s.c.page }
+            .Some(.Settings) if s.drawer && !s.settings => s.c.page
+            _ => Page.Focus
+        }
+        if stop != page { return }
+    }
+    // An item of NavigationView has the mark of the keyboard on its own edge, a button around it.
+    if id == .Account { t.stop(mut p, at, id) } else { t.stop(mut p, pane.rect(3.0, y + 1.0, width - 6.0, 34.0), id, 2.0) }
+}
+
+fn State.rail(mut s: State, mut p: pane.Pane<Spot>, width: f32, overlay: bool) needs { pane.Ink } {
+    let top = if p.w < RAIL_MIN { 43.0f32 } else { 39.0f32 }
+    let closing = overlay && !s.drawer
+    if p.reading && !closing {
+        p.element(pane.rect(0.0, 1.0, width, p.h - 1.0), win.Control { role: .Window, automation_id: "PaneRoot", class_name: "SplitViewPane" })
+        let start = if p.w < PANE_MIN { 5.0f32 } else { 37.0f32 }
+        scroll_node(mut p, pane.rect(0.0, start, width, p.h - 84.0 - start), "MenuItemsScrollViewer")
+        p.element(pane.rect(4.0, top, width - 8.0, 196.0), win.Control { role: .Group, automation_id: "MenuItemsHost" })
+    }
+    for i in 0..PAGES.len() {
+        let page = PAGES[i]
+        let label = page.label(mut s.words)
+        s.destination(mut p, width, top + i.to_f32() * 40.0, .Nav(page), page.icon(), label, closing)
+    }
+    let signin = s.words.get("ToDoSignInText", "Sign in", "Anmelden")
+    let settings = s.words.get("SettingsTitle", "Settings", "Einstellungen")
+    s.destination(mut p, width, p.h - 84.0, .Account, 0xE77B, signin, closing)
+    if p.reading && !closing {
+        let w = if width > 48.0 { std.f32.ceil(p.width(signin, fluent.BODY)) } else { 0.0f32 }
+        text_node(mut p, pane.rect(48.0, p.h - 75.0, w, 19.0), "TipBlock", signin)
+        scroll_node(mut p, pane.rect(0.0, p.h - 44.0, width, 40.0), "FooterItemsScrollViewer")
+        p.element(pane.rect(4.0, p.h - 42.0, width - 8.0, 36.0), win.Control { role: .Group, automation_id: "FooterMenuItemsHost" })
+    }
+    s.destination(mut p, width, p.h - 42.0, .Settings, 0, settings, closing)
+}
+
+const RAIL_MIN: f32 = 669.0
+const PANE_MIN: f32 = 865.0
+
+fn State.navigation(mut s: State, mut p: pane.Pane<Spot>) -> pane.Rect needs { pane.Ink } {
+    let narrow = p.w < PANE_MIN
+    if !narrow { s.drawer = false }
+    let width = if !narrow { 280.0f32 } else if p.w >= RAIL_MIN { 48.0f32 } else { 0.0f32 }
+    let x = if width > 0.0 { width + 1.0 } else { 0.0 }
+    let y = if !narrow { 33.0f32 } else if width == 0.0 { 38.0f32 } else { 37.0f32 }
+    if width > 0.0 { p.fill(pane.rect(width, 0.0, 1.0, p.h), s.theme.card_line()) }
+    p.fill(pane.rect(x, 0.0, p.w - x, p.h), s.theme.content())
+    if p.reading { p.element(pane.rect(0.0, 1.0, p.w, p.h - 1.0), win.Control { role: .Custom, automation_id: "NavView" }) }
+    s.caption(mut p, narrow)
+    if width > 0.0 { s.rail(mut p, width, false) }
+    if p.reading {
+        let map = !s.settings && s.c.page == .World && shows_map(p)
+        let start = if map { 1.0 } else { y }
+        scroll_node(mut p, pane.rect(x, start, p.w - x, p.h - start), "PART_Pane1ScrollViewer")
+    }
+    pane.rect(p.snap(x), y, std.f32.floor((p.w - x) * p.scale) / p.scale, p.h - y)
+}
+
+fn State.overlay(mut s: State, mut p: pane.Pane<Spot>) needs { pane.Ink } {
+    let part = p.turned(.Browse, s.drawer, 0.0, 0.0, s.theme.lasts(if s.drawer { 350.0 } else { 120.0 }))
+    if !s.drawer && part <= 0.0 { return }
+    if s.drawer {
+        p.cover()
+        let _ = p.spot(pane.rect(0.0, 0.0, p.w, p.h), .Dismiss, false)
+    }
+    let left = if p.w >= RAIL_MIN { 48.0f32 } else { 0.0f32 }
+    let wide = left + (280.0 - left) * fluent.glide(part, s.drawer)
+    // From the edge of the window it comes as a whole, from the rail it is uncovered.
+    let out = if left == 0.0 { wide - 280.0 } else { 0.0 }
+    p.area(pane.rect(0.0, 0.0, wide + 1.0, p.h), { mut p => p.shift(out, 0.0, { mut p =>
+        let at = pane.rect(-10.0, 1.0, 10.0 + wide - out, p.h + 8.0)
+        p.round(at, 8.0, s.theme.base())
+        p.ring(at, 8.0, s.theme.divider())
+        if s.drawer { let _ = p.spot(at, .Dismiss, false) }
+        s.caption(mut p, true, !s.drawer)
+        s.rail(mut p, 280.0, true)
+    }) })
+}

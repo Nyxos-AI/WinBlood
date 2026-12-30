@@ -1,0 +1,120 @@
+namespace clock
+
+const ID: str = "WinBlood.Clock"
+const SNOOZE: [i32; 7] = [0, 5, 10, 15, 20, 30, 60]
+
+fn snooze_name(mut w: suite.Labels, minutes: i32) -> str needs { win.Sys } {
+    if minutes == 0 { return w.get("Snooze0", "Disabled", "Deaktiviert") }
+    if minutes == 60 { return w.get("Snooze60", "1 hour", "1 Stunde") }
+    w.get("Snooze$minutes", "$minutes minutes", "$minutes Minuten")
+}
+
+priv fn snooze_actions(mut w: suite.Labels, minutes: i32) -> str needs { win.Sys } {
+    if minutes == 0 { return "" }
+    let label = winrt.escape(w.get("SnoozeFor", "Snooze for", "Erneut erinnern in"))
+    let text = "<input type=\"selection\" id=\"delay\" title=\"$label\" defaultInput=\"$minutes\">"
+    // The notification accepts only five choices. An hour replaces the half hour.
+    let omit = if minutes == 60 { 30i32 } else { 60i32 }
+    for m in SNOOZE {
+        if m == 0 || m == omit { continue }
+        text.push("<selection id=\"$m\" content=\"${winrt.escape(snooze_name(mut w, m))}\"/>")
+    }
+    text.push("</input><action activationType=\"system\" arguments=\"snooze\" content=\"\" hint-inputId=\"delay\"/>")
+    text
+}
+
+priv fn alert(page: str, title: str, line: str, detail: str, sound: u32, actions: str) -> str {
+    let alarm = page != "focus"
+    let scenario = if alarm { " scenario=\"alarm\"" } else { "" }
+    let text = "<toast$scenario activationType=\"protocol\" launch=\"winblood-clock:$page\"><visual><binding template=\"ToastGeneric\">"
+    for value in [title.clone(), line.clone(), detail.clone()] {
+        if value != "" { text.push("<text>${winrt.escape(value)}</text>") }
+    }
+    text.push("</binding></visual>")
+    if sound == 0 { text.push("<audio silent=\"true\"/>") }
+    else {
+        let suffix = if sound == 1 { "" } else { "$sound" }
+        let repeat = if alarm { " loop=\"true\"" } else { "" }
+        text.push("<audio src=\"ms-winsoundevent:Notification.Looping.Alarm$suffix\"$repeat/>")
+    }
+    text.push("<actions>$actions")
+    if page != "timer" { text.push("<action activationType=\"system\" arguments=\"dismiss\" content=\"\"/>") }
+    text.push("</actions></toast>")
+    text
+}
+
+priv fn focus_action(mut w: suite.Labels, session: Session, done: bool) -> str needs { win.Sys } {
+    let link = if done { "focus" } else { "stop/${session.run.since}" }
+    let label = if done { w.get("FocusSessionCompletedReturnAction", "Return to focus sessions", "Zurück zu Fokussitzungen") }
+                else { w.get("FocusPeriodStopSessionText", "Stop session", "Sitzung beenden") }
+    clock_action(link, label)
+}
+
+priv fn clock_action(link: str, label: str) -> str {
+    "<action activationType=\"protocol\" arguments=\"winblood-clock:$link\" content=\"${winrt.escape(label)}\"/>"
+}
+
+priv fn Clock.focus_alerts(mut c: Clock, s: Session, mut out: Vec<winrt.Delivery>, mut w: suite.Labels, utc: i64, z: Zone) needs { Times, win.Sys } {
+    if !s.run.running() { return }
+    let parts = s.plan.periods()
+    for i in 0..parts.len() {
+        let due = s.run.due(parts[i].end) ?? { continue }
+        if due <= utc { continue }
+        let done = i + 1 == parts.len()
+        let title = w.get("FocusSessionCompletedTitle", "Great job!", "Gut gemacht!")
+        let (body, detail) = ("", "")
+        let sound = if parts[i].rest { c.break_sound } else { c.focus_sound }
+        if done {
+            let goal = c.goal.clone()
+            let preview = s.clone()
+            let _ = preview.advance(mut goal, due, z)
+            let date = goal.date(due, z)
+            let last = c.goal.announced
+            if goal.met(date) && !c.goal.met(date) && (last.date != date || last.minutes < goal.minutes || last.since == s.run.since) {
+                c.goal.announced = Milestone { date, minutes: goal.minutes, since: s.run.since }
+                sound = c.break_sound
+                title = w.get("FocusSessionDailyGoalMetTitle", "Great job!", "Gut gemacht!")
+                body = w.get("FocusSessionDailyGoalMetDescription", "You reached your goal for today.", "Sie haben Ihr Tagesziel erreicht.")
+            } else {
+                body = w.get("FocusSessionCompletedTextLine1", "Your focus session is complete.", "Ihre Fokussitzung ist abgeschlossen.")
+            }
+        } else if parts[i].rest {
+            title = w.get("FocusPeriodStartTitle", "Time to focus", "Zeit für Fokus")
+            let minutes = (parts[i + 1].end - parts[i + 1].start) / MINUTE
+            body = w.get("FocusPeriodStartTextLine1", "Your {0} minute focus period starts now.", "Ihr Fokuszeitraum ({0} Min.) beginnt jetzt.").replace("{0}", "$minutes")
+        } else {
+            body = w.get("FocusPeriodBreakTextLine1", "You completed a focus period.", "Sie haben einen Fokuszeitraum abgeschlossen.")
+            detail = w.get("FocusPeriodBreakTextLine2", "Your {0} minute break starts now.", "Ihre Pause ({0} Min.) beginnt jetzt.").replace("{0}", "${s.plan.rest}")
+        }
+        let xml = alert("focus", title, body, detail, sound.play(), focus_action(mut w, s, done))
+        out.push(winrt.Delivery { tag: "f$i", ticks: due * 10000, xml })
+    }
+}
+
+/// Keep the same seven occurrences per repeating alarm as Clock. Windows owns snooze and dismiss.
+fn Clock.deliveries(mut c: Clock, mut w: suite.Labels, utc: i64, z: Zone) -> Vec<winrt.Delivery> needs { Times, win.Sys } {
+    let out: Vec<winrt.Delivery> = []
+    for t in c.timers {
+        let due = t.due() ?? { continue }
+        if due <= utc { continue }
+        let title = w.get("TimerDoneText", "Timer done", "Timer abgelaufen")
+        let close = clock_action("dismiss/${t.id}", w.get("Dismiss", "Dismiss", "Schließen"))
+        let xml = alert("timer", title, t.name, spoken_clock(win.clock(time_of(z.local(due)))), 9, close)
+        out.push(winrt.Delivery { tag: "t${t.id}", ticks: due * 10000, xml })
+    }
+    for a in c.alarms {
+        if !a.enabled { continue }
+        let title = w.get("AlarmButton/Content", "Alarm", "Wecker")
+        let actions = snooze_actions(mut w, a.snooze)
+        let after = utc
+        for _ in 0..std.num.max(1u32, a.days.popcount()) {
+            let due = a.next(after, z) ?? { break }
+            let at = z.local(due)
+            let xml = alert("alarm", title, a.name, spoken_clock(win.clock(time_of(at))), a.chime, actions)
+            out.push(winrt.Delivery { tag: "a${a.id}-${day(at)}", ticks: due * 10000, xml })
+            after = due
+        }
+    }
+    if c.session is .Some(s) { c.focus_alerts(s, mut out, mut w, utc, z) }
+    out
+}

@@ -1,0 +1,89 @@
+namespace clock
+
+test "activation accepts only Clock pages and complete focus timestamps" {
+    assert activation([]) == 0
+    assert activation(["ms-clock://WorldClock"]) == 5
+    assert activation(["winblood-clock:timer"]) == 2
+    assert activation(["winblood-clock:dismiss/25"]) == (DISMISS_TIMER | 25)
+    assert activation(["winblood-clock:dismiss/0"]) == 0
+    assert activation(["winblood-clock:alarm"]) == 3
+    assert activation(["winblood-clock:focus"]) == 1
+    assert activation(["winblood-clock:stop/13413001556901"]) == 13413001556901
+    assert activation(["winblood-clock:stop/4"]) == 0
+    assert activation(["winblood-clock:stop/1234/42"]) == 0
+    assert activation(["ms-clock://ALARMS/?id=123"]) == 3
+    assert activation(["ms-clock://worldclock?city=London"]) == 5
+    assert activation(["ms-clock://worldclocktest"]) == 2
+    assert activation(["ms-clock:worldclock"]) == 2
+    assert activation(["ms-clock://stopwatch"]) == 2
+    assert activation(["ms-clock:unknown"]) == 2
+    assert activation(["ms-clock:stop/13413001556901"]) == 2
+    assert activation(["--refresh"]) == REFRESH
+}
+
+test "calendar links follow the Windows session and preserve its deadline" {
+    let utc = UNIX + 1798345000000
+    let link = activation(["ms-clock://createfocustimer?skipBreaks=false&displayMode=aot&force=false&endTime=1798346798000&duration=30"])
+    assert link & COMPACT_FOCUS != 0 && link & DISMISS_TIMER == 0
+    assert linked_session(link, Plan {}, utc, false).is_none()
+    let s = linked_session(link, Plan {}, utc, true) ?? { assert false; return }
+    assert s.system && s.run.elapsed == 2000 && s.credited == 2000
+    assert s.plan.minutes == 30 && s.plan.breaks() == 1
+    assert s.run.due(s.plan.duration()) == .Some(utc + 1798000)
+    let late = activation(["MS-CLOCK://CreateFocusTimer?force=true&duration=15&skipBreaks=true&endTime=1798346830000"])
+    let longer = linked_session(late, Plan {}, utc, false) ?? { assert false; return }
+    assert !longer.system && longer.plan.minutes == 31 && longer.plan.skip && longer.run.elapsed == 30000
+    let five = activation(["ms-clock://createfocustimer?duration=5&force=true"])
+    let short = linked_session(five, Plan {}, utc, false) ?? { assert false; return }
+    assert short.plan.minutes == 5 && short.plan.valid(1) && !short.plan.valid()
+    assert activation(["ms-clock://createfocustimer?force=True&FORCE=true"]) & FORCE_FOCUS == 0
+    assert activation(["ms-clock://createfocustimer?force=true&duration=bad"]) == 1
+    assert activation(["ms-clock://createfocustimer?duration=15&duration=20&force=true"]) == 1
+    assert activation(["ms-clock://createfocustimer?force=true&skipBreaks=TRUE"]) == 1
+    let far = activation(["ms-clock://createfocustimer?duration=%31%35&force=true&endTime=1798359450000"])
+    let local = linked_session(far, Plan {}, utc, false) ?? { assert false; return }
+    assert local.plan.minutes == 15 && local.run.elapsed == 0
+}
+
+test "arrow keys stay in the grid and bring the next timer into view" {
+    let wide = Cards.layout(pane.rect(281.0, 33.0, 919.0, 846.0), 4, 324.0)
+    assert wide.neighbor(0, 39, 4) == 1
+    assert wide.neighbor(1, 39, 4) == 1
+    assert wide.neighbor(1, 40, 4) == 3
+    assert wide.neighbor(2, 37, 4) == 2
+    assert wide.neighbor(3, 38, 4) == 1
+    let narrow = Cards.layout(pane.rect(0.0, 38.0, 520.0, 571.0), 4, 324.0)
+    let scroll = fluent.Scroll {}
+    narrow.reveal(1, mut scroll, 571.0)
+    assert narrow.cell(1, scroll.to).y == 265.0
+    narrow.reveal(3, mut scroll, 571.0)
+    assert narrow.cell(3, scroll.to).y == 265.0
+    narrow.reveal(2, mut scroll, 571.0)
+    assert narrow.cell(2, scroll.to).y == 58.0
+    narrow.reveal(0, mut scroll, 571.0)
+    assert scroll.to == 0.0
+}
+
+test "the minute step changes above 45 and the displayed minutes round half up" {
+    let f = FocusCard.new(45)
+    let up = f.commit(45, ",", minute_step(45))
+    assert up == 50
+    assert f.commit(up, ",", -minute_step(up)) == 35
+    f.edit.set(" 20,50 ")
+    assert f.commit(35, ",") == 21 && f.edit.text == "21"
+    assert f.value == .Some(20.5)
+    assert f.commit(21, ",", 5) == 26 && f.value == .Some(26.0)
+    f.edit.set("25.75")
+    assert f.commit(26, ",") == 26
+    f.edit.set("25.75")
+    assert f.commit(26, ".") == 26 && f.value == .Some(25.75)
+    f.edit.set("467")
+    assert f.commit(26, ".") == 240
+    f.edit.set("-1")
+    assert f.commit(240, ".") == 10
+    f.edit.set("2e1")
+    assert f.commit(10, ".") == 10
+    f.edit.set("")
+    assert f.commit(10, ".") == 10 && f.value.is_none()
+    assert f.commit(10, ".", 30) == 10 && f.edit.text == ""
+}

@@ -1,0 +1,104 @@
+namespace clock
+
+const CHIMES: [str; 10] = ["Chimes", "Xylophone", "Chords", "Tap", "Jingle", "Transition", "Descending", "Bounce", "Echo", "Ascending"]
+const CHIMES_DE: [str; 10] = ["Glockenspiel", "Xylophon", "Akkorde", "Klopfen", "Jingle", "Übergang", "Absteigend", "Springen", "Echo", "Aufsteigend"]
+
+fn sound_name(mut words: suite.Labels, n: u32) -> str needs { win.Sys } {
+    if n == 0 || n > 10 { return words.get("DailyGoalOffText", "Off", "Aus") }
+    let i = (n - 1).to_u64()
+    words.get("Alarm$n/SoundName", CHIMES[i], CHIMES_DE[i])
+}
+
+struct Chimes {
+    player: Option<media.Engine> = .None
+    selected: u32 = 0
+    scroll: fluent.Scroll = fluent.Scroll {}
+    view: f32 = 0.0
+}
+
+fn Chimes.stop(mut c: Chimes) needs { media.Media } {
+    if c.player.take() is .Some(player) { player.close() }
+    c.selected = 0
+}
+
+fn Chimes.preview(mut c: Chimes, hwnd: u64, n: u32) needs { media.Media, winrt.Runtime } {
+    if c.selected == n { c.stop(); return }
+    let player = c.player.take() ?? (media.Engine.new(hwnd) ?? { return })
+    let name = "${win.windows()}\\Media\\Alarm${pair(n.to_i64())}.wav"
+    if player.open(name) >= 0 && player.play() >= 0 {
+        c.selected = n
+        c.player = .Some(player)
+    } else { player.close(); c.selected = 0 }
+}
+
+const CHIME_ROW: f32 = 54.0
+const CHIME_HEIGHT: f32 = CHIME_ROW * 10.0
+
+fn Chimes.open(mut c: Chimes, i: u64, room: f32, field: Pick, themed: bool) {
+    // The focus list clips the last row, the alarm in an explicit theme shows a little more.
+    let extra = match field { .FocusSound => -8.0f32, .Chime if themed => 6.0, _ => 0.0 }
+    let rows = std.num.clamp(std.f32.floor((room - 10.0 - extra) / CHIME_ROW), 1.0, 9.0)
+    c.view = rows * CHIME_ROW + extra
+    c.scroll.jump((i.to_f32() - std.f32.floor(rows / 2.0)) * CHIME_ROW, std.num.max(rows * CHIME_ROW, c.view), CHIME_HEIGHT)
+}
+
+fn Chimes.reveal(mut c: Chimes, i: u64) { c.scroll.show(i.to_f32() * CHIME_ROW, CHIME_ROW, c.view, CHIME_HEIGHT) }
+
+/// Page keys first reach the last fully visible row in that direction.
+fn Chimes.page(mut c: Chimes, mut menu: fluent.Choices, code: u32) -> bool {
+    let i = menu.page(code, c.scroll.to, c.view, CHIME_ROW) ?? { return false }
+    menu.active = .Some(i)
+    c.reveal(i)
+    true
+}
+
+test "the focus sound list opens on whole rows and pages to the last complete one" {
+    let c = Chimes {}
+    let menu = fluent.Choices.uwp()
+    menu.show([name.clone() for name in CHIMES], .Some(3), pane.rect(0.0, 0.0, 120.0, 32.0), 120.0)
+    c.open(3, 900.0, .FocusSound, false)
+    assert c.page(mut menu, 34) && menu.active == .Some(7) && c.scroll.to == 0.0
+    assert c.page(mut menu, 34) && menu.active == .Some(9) && c.scroll.to == 62.0
+    c.open(9, 900.0, .FocusSound, true)
+    assert c.scroll.to == 54.0
+    c.open(9, 900.0, .BreakSound, true)
+    assert c.view == 486.0 && c.scroll.to == 54.0
+    c.open(9, 900.0, .Chime, true)
+    assert c.view == 492.0 && c.scroll.to == 48.0
+}
+
+fn State.chime_list(mut s: State, mut p: pane.Pane<Spot>, owner: (Spot, win.Control)) needs { pane.Ink } {
+    let t = s.theme
+    let box = s.list.menu.box
+    if s.chimes.player.is_some() { p.later(250) }
+    let w = std.num.min(p.room.w, std.num.max(326.0f32, box.w))
+    let h = s.chimes.view + 10.0
+    let x = std.num.clamp(box.x, p.room.x, p.room.x + p.room.w - w)
+    let rows = std.f32.round(s.chimes.view / CHIME_ROW)
+    let latest = (s.list.menu.chosen ?? 0).to_f32() + rows - CHIMES.len.to_f32()
+    let y = box.y - 15.0 - std.num.max(latest, std.f32.floor(rows / 2.0)) * CHIME_ROW
+    if y < p.room.y { y += std.f32.ceil((p.room.y - y) / CHIME_ROW) * CHIME_ROW }
+    let at = pane.rect(x, std.num.min(y, p.room.y + p.room.h - h), w, h)
+    let offset = std.f32.round(s.chimes.scroll.place(win.now()))
+    if offset != std.f32.round(s.chimes.scroll.to) { p.moves = true }
+    let play = if p.reading { s.words.get("Play", "Play", "Wiedergabe") } else { "" }
+    s.list.menu.panel(mut p, t, owner, at, box.y + 16.0, (.Choice(.Around), .Choice(.Back)), { mut p, marked =>
+        p.within(at.within(1.0), { mut p =>
+            for i in 0..CHIMES.len {
+                let row = pane.rect(x + 6.0, at.y + 7.0 + i.to_f32() * CHIME_ROW - offset, w - 12.0, 50.0)
+                let lit = s.list.menu.row(mut p, t, row, i, .Choice(.Row(i)), marked)
+                let button = pane.rect(row.x + 1.0, row.y + 1.0, 48.0, 48.0)
+                let label = pane.rect(row.x + 61.0, row.y + 16.0, row.w - 74.0, 19.0)
+                let name = s.list.menu.texts[i]
+                if p.reading { p.element(pane.Rect { w: row.w - 14.0, ..button }, win.Control { role: .Group, name: name.clone() }) }
+                let n = i.to_u32() + 1
+                let listen = p.spot(button, .Listen(n))
+                if p.reading { p.identify(.Listen(n), "ChimePlayPauseButton", play) }
+                t.subtle_button(mut p, button.within(5.0), listen)
+                draw_glyph(mut p, if s.chimes.selected == n { 0xEE95 } else { 0xF5B0 }, 16.0, t.text_of(listen), button)
+                text_node(mut p, label, "AlarmSoundsOptionText", name)
+                p.text(name, fluent.BODY, t.text_of(lit), label)
+            }
+        })
+    })
+}

@@ -1,0 +1,111 @@
+namespace clock
+
+@derive(Copy, Eq)
+enum Activity { Focus, Watch, Timer(u64) }
+
+fn State.expand_button(mut s: State, mut p: pane.Pane<Spot>, item: Activity, x: f32, y: f32) needs { pane.Ink } {
+    let full = s.expanded.is_some()
+    let text = if full { s.tooltip("GlanceRestore", "Restore", "Wiederherstellen") }
+               else { s.tooltip("GlanceExpand", "Expand", "Erweitern") }
+    s.tool(mut p, .Expand(item), if full { 0xE73F } else { 0xE740 }, pane.rect(x, y, 32.0, 32.0), text)
+}
+
+fn slim_focus(width: f32, height: f32) -> bool { width < 170.0 || height < 234.0 }
+
+priv fn full_input(width: f32, height: f32) -> bool { width > 270.0 && height > 261.0 }
+
+fn State.compact(mut s: State, mut w: win.Window, mut p: pane.Pane<Spot>, activity: Activity) needs { pane.Ink } {
+    let k = w.scale()
+    if s.small.is_none() {
+        let free = w.screen().free
+        s.small = .Some(activity)
+        s.was_zoomed = w.zoomed()
+        if s.was_zoomed { let _ = win.Sys.show(w.hwnd, 9) }
+        let (width, height) = if s.c.small_w == 0 {
+            if activity == .Focus { (272.0f32, 301.0f32) } else { (168.0f32, 157.0f32) }
+        } else { (std.num.clamp(s.c.small_w, 150, 500).to_f32(), std.num.clamp(s.c.small_h, 151, 501).to_f32()) }
+        w.keep_above(150.0, 151.0, [500.0, 501.0])
+        w.can_grow(false)
+        w.shrink(width, height)
+        w.put(free.right - win.px(width + 30.0, k) - 2, free.top + win.px(30.0, k))
+        w.stay_on_top(true)
+        if activity == .Focus && s.c.session.is_none() && full_input(width, height) {
+            p.focus = .Some(.Duration)
+            s.edit_minutes()
+        } else { p.focus = .Some(.Play(activity)) }
+    } else {
+        let r = w.place()
+        w.stay_on_top(false)
+        w.can_grow(true)
+        w.keep_above(320.0, 501.0)
+        w.grow()
+        let _ = win.Sys.place_window(w.hwnd, 0, r.left, r.top, 0, 0, 0x15)
+        if s.was_zoomed { let _ = win.Sys.show(w.hwnd, 3) }
+        s.small = .None
+        p.focus = .Some(.Compact(activity))
+    }
+    p.stale = true
+}
+
+fn State.small_face(mut s: State, mut p: pane.Pane<Spot>, activity: Activity) needs { Drawing } {
+    let t = s.theme
+    let label = s.words.get("BackToFullViewTopTooltip", "Back to full view", "Zurück zum Vollbildmodus")
+    s.tool(mut p, .Compact(activity), 0xEE47, pane.rect(4.0, 4.0, 32.0, 32.0), label)
+    let close = pane.rect(p.w - 46.0, 0.0, 46.0, 32.0)
+    let lit = p.spot(close, .Close)
+    if p.reading { p.identify(.Close, "Close", s.words.get("", "Close", "Schließen")) }
+    if lit.over { p.fill(close, if lit.down { 0xFFC84049 } else { 0xFFC42B1C }) }
+    p.text("\u{E8BB}", fluent.glyphs(10.0), if lit.over { 0xFFFFFFFF } else { t.text() }, pane.rect(close.x, 12.0, 46.0, 12.0), .Middle)
+    let all = pane.rect(0.0, 0.0, p.w, p.h)
+    match activity {
+        .Focus if s.c.session.is_some() => s.session_face(mut p, all, true)
+        .Focus => s.small_start(mut p)
+        .Watch => s.stopwatch(mut p, all)
+        .Timer(_) => s.timers(mut p, all)
+    }
+}
+
+fn State.small_start(mut s: State, mut p: pane.Pane<Spot>) needs { pane.Ink } {
+    let x = std.f32.round(p.w / 2.0)
+    let full = full_input(p.w, p.h)
+    let brief = slim_focus(p.w, p.h)
+    let y = std.f32.floor(p.h / 2.0 - if full { 89.5 } else if brief { 40.5 } else { 62.5 })
+    if full { s.duration(mut p, x - 80.0, y) }
+    else {
+        let w = std.num.min(p.w - 32.0, 168.0f32)
+        s.slim_duration(mut p, pane.rect(x - w / 2.0, y, w, 35.0))
+    }
+    let top = y + if full { 104.0 } else if brief { 43.0 } else { 51.0 }
+    let inset = if brief { 16.0f32 } else { 5.0f32 }
+    s.session_controls(mut p, pane.rect(inset, 0.0, p.w - 2.0 * inset, p.h), x, top, brief)
+}
+
+fn State.slim_duration(mut s: State, mut p: pane.Pane<Spot>, box: pane.Rect) needs { pane.Ink } {
+    let t = s.theme
+    s.duration_input(mut p, box, false)
+    let x = box.x + 15.0 + std.f32.ceil(p.width(s.focus.edit.text, fluent.TYPED))
+    let right = box.x + box.w
+    let edge = right - if s.focus.typing { 59.0 } else { 26.0 }
+    if x < edge {
+        let unit = s.words.get("MinuteSlimIdentifier", "min", "Min.")
+        p.text(unit, fluent.BODY, t.text_secondary(), pane.rect(x, box.y + 7.0, edge - x, 19.0))
+    }
+    if !s.focus.typing || !p.active {
+        for up in [true, false] {
+            let at = pane.rect(right - 26.0, box.y + if up { 5.0 } else { 13.0 }, 24.0, 16.0)
+            draw_glyph(mut p, if up { 0xE70E } else { 0xE70D }, 10.0, t.text_secondary(), at)
+        }
+        return
+    }
+    let popup = pane.rect(right - 20.0, box.y - 26.0, 48.0, 88.0)
+    t.popup(mut p, popup, popup, 1.0, { mut p =>
+        for up in [true, false] {
+            let at = pane.rect(popup.x + 3.0, popup.y + if up { 4.0 } else { 44.0 }, 42.0, 40.0)
+            let enabled = s.focus.edit.text != ""
+            let lit = if enabled { s.spin_button(mut p, at, up, false) } else { COLD }
+            t.subtle_button(mut p, at, lit)
+            let ink = if enabled { t.text_secondary() } else { t.text_disabled() }
+            draw_glyph(mut p, if up { 0xE70E } else { 0xE70D }, 16.0, ink, at)
+        }
+    })
+}

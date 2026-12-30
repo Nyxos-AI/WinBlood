@@ -1,0 +1,151 @@
+namespace clock
+
+priv fn continents(w: i32, h: i32, dark: bool) -> win.Image needs { pane.Ink } {
+    let surface: pane.Pane<u8> = pane.Pane.new([])
+    let k = h.to_f32() / 900.0
+    surface.render(w, h, { mut p =>
+        for line in LAND.split("\n") {
+            let f = line.split(" ")
+            let path: Vec<(f32, f32)> = []
+            for i in 0..f.len() / 2 {
+                let x = std.num.parse_u64(f[i * 2]) ?? { continue }
+                let y = std.num.parse_u64(f[i * 2 + 1]) ?? { continue }
+                path.push((x.to_f32() * k, y.to_f32() * k))
+            }
+            p.shape(path, if dark { 0xFF656565 } else { 0x39696A6A })
+        }
+    })
+}
+
+/// The map compresses the seasonal tilt to 20° and softens the terminator more in longitude.
+fn Sun.map(sun: Sun, land: win.Image, w: i32, h: i32, dark: bool) -> win.Image {
+    let side = (w - land.w + 1) / 2
+    let row: Vec<f32> = []
+    let step = (180.0 * RAD).to_f32() / h.to_f32()
+    let north = sun.north.to_f32() * 0.86
+    let equator = std.f32.sqrt(1.0 - north * north)
+    for x in 0i32..w {
+        row.push(std.f32.cos((x.to_f32() - w.to_f32() * 0.5) * step - sun.longitude.to_f32()))
+    }
+    let pixels = Vec.filled((w * h).to_u64(), 0u32)
+    let strength = if dark { 51.0f32 } else { 13.0f32 }
+    for y in 0i32..h {
+        let angle = (h.to_f32() * 0.5 - y.to_f32()) * step - (1.25 * RAD).to_f32()
+        let lat = std.f32.cos(angle)
+        let a = std.f32.sin(angle) * north
+        let b = lat * equator
+        let vertical = 0.05 * north / std.num.max(0.0001f32, std.num.max(lat, std.f32.abs(north)))
+        let horizontal = std.num.max(0.0f32, lat * lat - north * north)
+        let gradient = 1.0 / std.num.max(0.0001f32, std.f32.sqrt(vertical * vertical + 0.24 * 0.24 * horizontal))
+        for x in 0i32..w {
+            let inside = x >= side && x < side + land.w
+            let color = if inside { land.pixels[(y * land.w + x - side).to_u64()] } else { 0u32 }
+            let height = a + b * row[x.to_u64()]
+            let amount = std.num.clamp(0.5f32 - height * gradient, 0.0, 1.0)
+            let alpha = (strength * amount * amount * (3.0 - 2.0 * amount) + 0.5).to_u32()
+            pixels[(y * w + x).to_u64()] = pane.mix(color, 0, alpha)
+        }
+    }
+    win.Image { w, h, pixels }
+}
+
+fn State.city_tip(mut s: State, mut p: pane.Pane<Spot>, m: Moment, near: pane.Near, sun: Sun) needs { pane.Ink } {
+    let name = s.world.places[m.place].name.clone()
+    let time = world_time(m.local, s.twelve)
+    let date = m.date(mut s.words)
+    let digits = std.f32.ceil(p.width(time, fluent.CAPTION)) + 4.0
+    let w = std.f32.ceil(std.num.max(digits + 20.0, std.num.max(p.width(date, fluent.CAPTION), p.width(name, fluent.CAPTION))))
+    let t = s.theme
+    t.tip_box(mut p, .Pin(m.place), near, .Above, w + 16.0, 65.0, { mut p, at =>
+        let city = s.world.places[m.place]
+        let value = pane.rect(at.x + 8.0, at.y + 8.0, digits, 16.0)
+        let label = pane.rect(value.x, value.y + 16.0, w, 16.0)
+        let detail = pane.rect(value.x, value.y + 32.0, w, 16.0)
+        if p.reading {
+            let full = m.spoken(city.label, mut s.words, s.twelve)
+            p.element(at, win.Control { role: .ToolTip })
+            p.element(pane.Rect { h: 64.0, ..at }, win.Control { role: .ListItem, name: full, selectable: false })
+            p.element(value, win.Control { role: .Text, class_name: "TimeTextBlock", name: time.clone() })
+            text_node(mut p, label, "", name)
+            text_node(mut p, detail, "", m.date(mut s.words, true))
+        }
+        p.text(time, fluent.CAPTION, t.text_secondary(), value)
+        p.text(name, fluent.CAPTION, t.text(), label)
+        p.text(date, fluent.CAPTION, t.text_secondary(), detail)
+        draw_glyph(mut p, if sun.daylight(city.lat, city.lon) { 0xE706 } else { 0xE708 }, 12.0, t.text(), pane.rect(value.x + w - 12.0, value.y, 12.0, 12.0))
+    })
+}
+
+/// Place pins west to east, reserving room for those still to come from the north.
+/// Keep subpixel coordinates until the last pin has been placed.
+fn map_pin(pins: [(f32, f32)], i: u64, height: f32) -> (f32, f32) {
+    let (x, y) = pins[i]
+    for (dx, dy) in [(0.0f32, 0.0f32), (0.0, 8.0), (-8.0, 0.0), (-8.0, 8.0)] {
+        if pin_space(pins, i, x + dx, y + dy) { return (x + dx, y + dy) }
+    }
+    // In a dense cluster extend the search north and south along this meridian.
+    let d = 1.0f32
+    while d < height {
+        for v in [y - d, y + 8.0 + d] {
+            if v >= 12.0 && v <= height - 4.0 && pin_space(pins, i, x, v) { return (x, v) }
+        }
+        d += 1.0
+    }
+    (x, y)
+}
+
+priv fn pin_space(pins: [(f32, f32)], i: u64, x: f32, y: f32) -> bool {
+    for j in 0..pins.len {
+        let (u, v) = pins[j]
+        if i != j && (j < i || v < y) && std.f32.abs(x - u) < 8.0 && std.f32.abs(y - v) < 8.0 { return false }
+    }
+    true
+}
+
+fn State.day_map(mut s: State, mut p: pane.Pane<Spot>, at: pane.Rect, sun: Sun, clocks: [Moment]) needs { Drawing } {
+    let w = win.px(at.w, p.scale)
+    let h = win.px(at.h, p.scale)
+    if w <= 0 || h <= 0 { return }
+    let earth = (w, h, s.theme.dark)
+    if s.earth != .Some(earth) {
+        p.keep(EARTH, continents(std.num.min(w, 2 * h), h, s.theme.dark))
+        s.earth = .Some(earth)
+        s.map = .None
+    }
+    let minute = s.utc / MINUTE
+    if s.map != .Some(minute) {
+        let map = sun.map(p.kept(EARTH) ?? { return }, w, h, s.theme.dark)
+        p.keep(MAP, move map)
+        s.map = .Some(minute)
+    }
+    p.image(MAP, at)
+    let list = if p.reading { p.node(at, win.Control { role: .List, automation_id: "ClockCardListView" }) } else { 0u64 }
+    if clocks.len == 0 { return }
+    let stop = match p.focus { .Some(.Pin(i)) | .Some(.Card(i)) => i, _ => s.world.selected ?? clocks[0].place }
+    let _ = p.stop(.Pin(stop))
+    let width = std.num.min(at.w, at.h * 2.0)
+    let left = at.x + std.f32.round((at.w - width) * 0.5)
+    let active = if p.hot is .Some(.Pin(_)) | .Some(.Card(_)) { p.hot } else { p.focus }
+    let pins = Vec.with_capacity<(f32, f32)>(clocks.len)
+    for clock in clocks {
+        let city = s.world.places[clock.place]
+        pins.push(((179.0 + city.lon) * width / 360.0, (85.0 - city.lat) * at.h / 180.0))
+    }
+    for i in 0..clocks.len {
+        let clock = clocks[i]
+        let (x, y) = map_pin(pins, i, at.h)
+        pins[i] = (x, y)
+        let mark = pane.rect(left + std.f32.floor(x) - 4.0, at.y + std.f32.floor(y) - 12.0, 16.0, 16.0)
+        let id = Spot.Pin(clock.place)
+        let _ = p.spot(mark, id, false)
+        let selected = active == .Some(id) || active == .Some(.Card(clock.place))
+        if p.reading {
+            let name = clock.spoken(s.world.places[clock.place].label, mut s.words, s.twelve)
+            let _ = p.node(mark, win.Control { role: .ListItem, name, selected }, list, .Some(id))
+        }
+        let ink = if selected { s.theme.accents[3] } else { s.theme.pick(0x70000000, 0xA6FFFFFF) }
+        draw_glyph(mut p, 0xE707, 16.0, ink, mark)
+        if p.marks(id) { s.theme.focus(mut p, mark.within(-1.0), fluent.SQUARE) }
+        if p.explains(id) is .Some(near) && !near.only_name { s.city_tip(mut p, clock, near, sun) }
+    }
+}

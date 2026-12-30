@@ -1,0 +1,107 @@
+namespace clock
+
+@derive(Copy, Eq)
+enum Pick { Goal, Chime, Snooze, Work, Rest, FocusSound, BreakSound }
+
+fn Pick.sound(field: Pick) -> bool { field == .Chime || field == .FocusSound || field == .BreakSound }
+
+fn Pick.bounds(field: Pick, at: pane.Rect) -> pane.Rect {
+    let bounds = at.within(-4.0)
+    if field == .Goal { bounds.y -= 27.0; bounds.h += 27.0 }
+    bounds
+}
+
+fn period_name(mut w: suite.Labels, minutes: i32) -> str needs { win.Sys } {
+    if minutes == 0 { w.get("AutomaticComboBoxOption", "Automatic", "Automatisch") }
+    else { duration_text(mut w, minutes) }
+}
+
+struct List {
+    field: Pick = .Goal
+    menu: fluent.Choices
+    opened: Vec<Pick> = []
+}
+
+priv fn position(values: [i32], n: i32) -> (u64, u64) {
+    for i in 0..values.len { if values[i] == n { return (i, values.len) } }
+    (0, values.len)
+}
+
+priv fn State.selection(s: State, field: Pick) -> (u64, u64) {
+    match field {
+        .Goal => position(GOALS, s.form.goal)
+        .Work => position(WORK, s.c.plan.work)
+        .Rest => position(BREAKS, s.c.plan.rest)
+        .Snooze => position(SNOOZE, s.form.snooze)
+        _ => {
+            let sound = match field {
+                .FocusSound => s.c.focus_sound.number
+                .BreakSound => s.c.break_sound.number
+                _ => s.form.chime
+            }
+            (std.num.clamp(sound.to_u64(), 1, CHIMES.len) - 1, CHIMES.len)
+        }
+    }
+}
+
+fn State.choices(mut s: State, p: pane.Pane<Spot>, field: Pick) needs { win.Sys } {
+    let box = p.place(.List(field)) ?? { return }
+    let (index, count) = s.selection(field)
+    let texts = Vec.with_capacity<str>(count)
+    for i in 0..count {
+        texts.push(match field {
+            .Goal => goal_text(mut s.words, GOALS[i])
+            .Work => period_name(mut s.words, WORK[i])
+            .Rest => period_name(mut s.words, BREAKS[i])
+            .Snooze => snooze_name(mut s.words, SNOOZE[i])
+            _ => sound_name(mut s.words, i.to_u32() + 1)
+        })
+    }
+    if field.sound() { s.chimes.open(index, p.room.h, field, s.initial_theme != 0) }
+    if !s.list.opened.contains(field) { s.list.opened.push(field) }
+    s.list.field = field
+    s.list.menu.show(move texts, .Some(index), box, box.w)
+}
+
+priv fn State.take_choice(mut s: State, field: Pick, i: u64) {
+    match field {
+        .Goal => s.form.goal = GOALS[i]
+        .Chime => s.form.chime = i.to_u32() + 1
+        .Snooze => s.form.snooze = SNOOZE[i]
+        .Work => { s.c.plan.work = WORK[i]; s.change() }
+        .Rest => { s.c.plan.rest = BREAKS[i]; s.change() }
+        .FocusSound => { s.c.focus_sound.number = i.to_u32() + 1; s.change(s.c.session.is_some()) }
+        .BreakSound => { s.c.break_sound.number = i.to_u32() + 1; s.change(s.c.session.is_some()) }
+    }
+}
+
+fn State.choose(mut s: State, mut p: pane.Pane<Spot>, index: Option<u64>) needs { media.Media } {
+    s.chimes.stop()
+    s.list.menu.close()
+    p.focus = .Some(.List(s.list.field))
+    if index is .Some(i) && index != s.list.menu.chosen { s.take_choice(s.list.field, i) }
+}
+
+fn State.choice_key(mut s: State, mut p: pane.Pane<Spot>, code: u32, keys: win.Keys, hwnd: u64) -> bool needs { winrt.Runtime, media.Media } {
+    if !s.list.menu.is_open() {
+        let .Some(.List(field)) = p.focus else { return false }
+        if fluent.Choices.toggle(code, keys) { s.choices(p, field); return true }
+        let (index, count) = s.selection(field)
+        let next = fluent.choice_step(code, index, count) ?? { return false }
+        if next != index { s.take_choice(field, next) }
+        return true
+    }
+    let sound = s.list.field.sound()
+    if sound && code == 32 {
+        s.chimes.preview(hwnd, (s.list.menu.current() ?? 0).to_u32() + 1)
+        return true
+    }
+    if s.list.menu.active.is_some() || code == 27 { p.lead() }
+    if sound && s.chimes.page(mut s.list.menu, code) { return true }
+    match s.list.menu.key(code, keys) {
+        .Take(i) => s.choose(mut p, .Some(i))
+        .Cancel => { s.choose(mut p, .None); return code != 9 }
+        .Stay => if sound && s.list.menu.active is .Some(i) { s.chimes.reveal(i) }
+    }
+    true
+}

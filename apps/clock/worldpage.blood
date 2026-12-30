@@ -1,0 +1,209 @@
+namespace clock
+
+/// WinUI separates the fields of a spoken date with directional marks.
+fn spoken_date(value: str) -> str {
+    let units: Vec<u16> = []
+    let space = true
+    for c in std.utf16.utf8_to_utf16(value) {
+        let separator = c == 32 || c >= 44 && c <= 47
+        if space != separator { units.push(0x200E) }
+        units.push(c)
+        space = separator
+    }
+    win.narrow(units)
+}
+
+fn Moment.date(m: Moment, mut words: suite.Labels, spoken: bool = false) -> str needs { win.Sys } {
+    let date = fluent.Date.from_ordinal(day(m.local)) ?? { return "" }
+    let text = date.format()
+    if spoken { text = spoken_date(text) }
+    if m.difference == 0 { return if spoken { "\u{200E}$text" } else { text } }
+    let d = if m.difference > 0 { m.difference } else { -m.difference }
+    let hours = (d / MINUTE / 60).to_u64()
+    let minutes = (d / MINUTE % 60).to_u64()
+    let way = if m.difference > 0 { "Ahead" } else { "Behind" }
+    let sign = if m.difference > 0 { "+" } else { "-" }
+    if hours != 0 && minutes != 0 {
+        let pattern = "{0}, $sign{1} {2}"
+        let template = words.get("DateWithHoursAndMinutes${way}Template", pattern, pattern)
+        let h = words.get("HourWithNumberFormatText", if hours == 1 { "# hour" } else { "# hours" },
+                          if hours == 1 { "# Stunde" } else { "# Stunden" })
+        let n = words.get("MinuteWithNumberFormatText", "# minutes", "# Minuten")
+        template.replace("{0}", text).replace("{1}", win.counted(h, hours)).replace("{2}", win.counted(n, minutes))
+    } else {
+        let pattern = "{0}, $sign{1}"
+        let template = words.get("DateWithHoursOrMinutes${way}Template", pattern, pattern)
+        let unit = if hours > 0 { words.get("HourWithNumberFormatShortText", if hours == 1 { "# hr" } else { "# hrs" }, "# Std") }
+                   else { words.get("MinuteWithNumberFormatShortText", "# mins", "# Minuten") }
+        template.replace("{0}", text).replace("{1}", win.counted(unit, hours + minutes))
+    }
+}
+
+fn world_time(ms: i64, twelve: bool) -> str needs { win.Sys } {
+    let m = (ms % DAY / MINUTE).to_i32()
+    let hour = hour_part(m, 0, twelve)
+    let time = "$hour:${pair((m % 60).to_i64())}"
+    if twelve { "$time ${hour_part(m, 2, true)}" } else { time }
+}
+
+/// Read a city's full name and its offset from home, including fractional hours.
+fn Moment.spoken(m: Moment, city: str, mut words: suite.Labels, twelve: bool) -> str needs { win.Sys } {
+    let date = spoken_date(fluent.Date.from_time(time_of(m.local)).format(win.locale(0x20)))
+    let time = spoken_clock(world_time(m.local, twelve))
+    let name = "$city, $time\u{200E}, \u{200E}$date"
+    if m.difference == 0 { return name }
+    let offset = if m.difference > 0 { m.difference } else { -m.difference }
+    let hours = (offset / HOUR).to_u64()
+    let minutes = (offset / MINUTE % 60).to_u64()
+    let key = if hours > 0 && minutes > 0 { "HoursWithMinutes" } else { "HoursOrMinutes" }
+    let amounts: Vec<str> = []
+    if hours > 0 {
+        let unit = words.get("HourWithNumberFormatText", if hours == 1 { "# hour" } else { "# hours" },
+                             if hours == 1 { "# Stunde" } else { "# Stunden" })
+        amounts.push(win.counted(unit, hours))
+    }
+    if minutes > 0 {
+        let unit = words.get("MinuteWithNumberFormatText", "# minutes", "# Minuten")
+        amounts.push(win.counted(unit, minutes))
+    }
+    let value = if amounts.len() == 2 { "{0} {1}" } else { "{0}" }
+    let result = if m.difference > 0 { words.get("${key}AheadTemplate", "$value ahead", "$value voraus") }
+                 else { words.get("${key}BehindTemplate", "$value behind", "$value hinter") }
+    for i in 0..amounts.len() { result = result.replace("{$i}", amounts[i]) }
+    "$name, $result"
+}
+
+fn shows_map(p: pane.Pane<Spot>) -> bool { p.w >= 1440.0 || p.w >= 500.0 && p.h >= 621.0 }
+
+fn State.world_clock(mut s: State, mut p: pane.Pane<Spot>, at: pane.Rect) needs { Drawing } {
+    if s.world.places.is_empty() { s.world = World.open(s.c.places, s.zone, mut s.words) }
+    let moments = s.world.read(s.utc)
+    let sun = Sun.at(s.utc)
+    let y = at.y + 8.0
+    let split = p.w >= 1440.0
+    if split {
+        let w = at.w - 566.0
+        let h = std.num.min(p.h - 2.0, std.f32.round(w / 2.0))
+        s.day_map(mut p, pane.rect(at.x, std.f32.floor((p.h - h) / 2.0) - 1.0, w, h), sun, moments)
+        y = 53.0
+    } else if shows_map(p) {
+        let map_y = if at.x == 0.0 { 2.0f32 } else if at.x < 200.0 { 1.0f32 } else { 33.0f32 }
+        let h = std.num.min(368.0f32, std.f32.round(at.w / 2.0))
+        s.day_map(mut p, pane.rect(at.x, map_y, at.w, h), sun, moments)
+        y = map_y + h + 44.0
+    }
+    let area = if split { pane.rect(p.w - 566.0, y, 566.0, p.h - y) } else { pane.rect(at.x, y, at.w, p.h - y) }
+    let margin = if split { 32.0f32 } else if area.w >= 600.0 { 64.0f32 } else { 16.0f32 }
+    let wide = area.w - 2.0 * margin >= 548.0
+    let pitch = if wide { 68.0f32 } else { 70.0f32 }
+    let height = moments.len().to_f32() * pitch + 80.0
+    let selected = match p.focus { .Some(.Card(i)) | .Some(.Remove(i)) => i, _ => s.world.selected ?? moments[0].place }
+    if s.follow && p.focus is .Some(.Card(_) | .Remove(_)) { s.world.reveal = .Some(selected) }
+    if s.world.reveal.take() is .Some(i) {
+        s.scroll.show(city_row(moments, i).to_f32() * pitch, pitch + 72.0, area.h, height)
+    }
+    let offset = s.offset(mut p, area, height)
+    let _ = p.stop(.Card(selected))
+    if s.editing && selected != 0 { let _ = p.stop(.Remove(selected)) }
+    p.viewer(area, win.Control { role: .List, automation_id: "ClockDetailListView" }, { mut p =>
+        for j in 0..moments.len() {
+            let at = pane.rect(area.x + margin, area.y + 4.0 + pitch * j.to_f32() - offset, area.w - 2.0 * margin, pitch - 4.0)
+            if !p.reading && (at.y + at.h <= area.y || at.y >= p.h) { continue }
+            s.city_card(mut p, at, moments[j], wide, sun)
+        }
+    })
+    s.bar(mut p, area, offset)
+    s.commands(mut p, moments.len() > 1, p.h)
+    p.later((MINUTE - s.utc % MINUTE).to_u32())
+}
+
+fn State.city_card(mut s: State, mut p: pane.Pane<Spot>, at: pane.Rect, m: Moment, wide: bool, sun: Sun) needs { pane.Ink } {
+    let t = s.theme
+    let id = Spot.Card(m.place)
+    let lit = p.spot(at, id, false)
+    let ink = t.text_of(lit)
+    p.round(at, 4.0, if lit.over { t.card_low() } else { t.card_fill() })
+    p.ring(at, 4.0, t.card_line())
+    let city = s.world.places[m.place]
+    let tip = p.explains(id)
+    if p.reading || tip.is_some() {
+        let full = m.spoken(city.label, mut s.words, s.twelve)
+        if p.reading {
+            p.element(at, win.Control { role: .ListItem, name: full.clone(), invoke: false, selected: s.world.selected == .Some(m.place) }, .Some(id), true)
+        }
+        if tip.is_some() { s.explain(mut p, id, full) }
+    }
+    let name = city.name.clone()
+    let time = world_time(m.local, s.twelve).replace(":", "∶")
+    let detail = m.date(mut s.words)
+    let x = at.x + if wide { 32.0 } else { 24.0 }
+    let y = at.y + at.h / 2.0
+    if s.editing && m.place != 0 { s.trash(mut p, m.place, x - 16.0, y - 16.0) }
+    else { draw_glyph(mut p, if sun.daylight(city.lat, city.lon) { 0xE706 } else { 0xE708 }, 16.0, ink, pane.rect(x - 8.0, y - 8.0, 16.0, 16.0)) }
+    let font = pane.Font { face: BOLD_DIGITS, size: if wide { 28.0 } else { 20.0 } }
+    let numbers = if wide { pane.rect(x + 24.0, y - 20.0, 102.0, 40.0) } else { pane.rect(x + 14.0, y - 14.0, 82.0, 28.0) }
+    if p.reading {
+        let w = std.f32.ceil(p.width(time, font) - p.letters.lead(time, font) + 4.5)
+        let h = if wide { 24.0f32 } else { 19.0f32 }
+        let value = pane.rect(numbers.x + numbers.w - w + 4.0, y - h / 2.0 + 2.0, w, h)
+        p.element(value, win.Control { role: .Text, class_name: "TimeTextBlock", automation_id: "TimeBlock", name: time.replace("∶", ":") }, .None, true)
+        let detail_x = if wide { at.x + 198.0 + (at.w - 222.0) / 2.0 } else { at.x + 160.0 }
+        let detail_y = if wide { y - 9.0 } else { y + 2.0 }
+        let width = std.f32.ceil(p.width(detail, fluent.BODY))
+        let label = pane.rect(at.x + if wide { 198.0 } else { 160.0 }, y - if wide { 9.0 } else { 21.0 }, std.f32.ceil(p.width(name, fluent.BODY)), 19.0)
+        p.element(label, win.Control { role: .Text, name: name.clone() }, .None, true)
+        let reading = m.date(mut s.words, true)
+        let key = if wide { "WideDiffBlock" } else { "NarrowDiffBlock" }
+        p.element(pane.rect(detail_x, detail_y, width, 19.0), win.Control { role: .Text, automation_id: key, name: reading }, .None, true)
+    }
+    p.text(time, font, t.text_secondary(), numbers, .Right, true)
+    if wide {
+        let left = at.x + 198.0
+        let half = (at.w - 222.0) / 2.0
+        p.text(name, fluent.BODY, ink, pane.rect(left, y - 9.0, half - 12.0, 19.0))
+        p.text(detail, fluent.BODY, t.text_secondary(), pane.rect(left + half, y - 9.0, half, 19.0))
+    } else {
+        p.text(name, fluent.BODY, ink, pane.rect(at.x + 160.0, y - 21.0, at.w - 168.0, 19.0))
+        p.text(detail, fluent.BODY, t.text_secondary(), pane.rect(at.x + 160.0, y + 2.0, at.w - 168.0, 19.0))
+    }
+    if p.marks(id) { t.focus(mut p, at.within(3.0), 1.0) }
+}
+
+fn State.edit_cities(mut s: State, mut p: pane.Pane<Spot>) needs { Times } {
+    let cities = s.world.read(s.utc)
+    if cities.is_empty() { return }
+    let city = cities[0].place
+    s.world.selected = .None
+    if p.place(.Pin(city)).is_some() { p.focus = .Some(.Pin(city)) }
+    else { s.follow = true; p.focus = .Some(.Card(city)) }
+}
+
+fn State.world_key(mut s: State, mut p: pane.Pane<Spot>, code: u32, back: bool) -> bool needs { Times } {
+    if s.world.places.is_empty() { return false }
+    if code == 9 {
+        p.step(back)
+        s.follow = true
+        return true
+    }
+    let id = p.focus ?? { return false }
+    if code < 33 || code > 40 { return false }
+    let place = match id { .Pin(i) | .Card(i) | .Remove(i) => i, _ => return false }
+    let clocks = s.world.read(s.utc)
+    let pitch = std.num.max(68.0f32, (s.all - 80.0) / clocks.len().to_f32())
+    let page = std.num.max(1u64, (s.view / pitch).to_u64())
+    let next = city_step(city_row(clocks, place), clocks.len(), code, page)
+    let city = clocks[next].place
+    if id is .Pin(_) { p.focus = .Some(.Pin(city)) }
+    else { s.follow = true; s.world.selected = .Some(city); p.focus = .Some(.Card(city)) }
+    true
+}
+
+fn State.remove_city(mut s: State, mut p: pane.Pane<Spot>, index: u64) {
+    if index == 0 { return }
+    let place = s.world.places.remove(index) ?? { return }
+    s.world.selected = .None
+    s.c.places.retain({ name => name != place.id })
+    if s.world.places.len() <= 1 { s.editing = false }
+    p.focus = .Some(.Add)
+    s.change()
+}

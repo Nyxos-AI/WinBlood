@@ -1,0 +1,294 @@
+namespace clock
+
+struct FocusCard {
+    edit: pane.Field = pane.Field.new()
+    typing: bool = false
+    value: Option<f64>
+}
+
+fn FocusCard.new(minutes: i32) -> FocusCard {
+    let f = FocusCard { value: .Some(minutes.to_f64()) }
+    f.edit.set("$minutes")
+    f
+}
+
+fn minute_step(minutes: i32) -> i32 { if minutes > 45 { 15 } else { 5 } }
+
+priv fn read_minutes(input: str, separator: str) -> Option<f64> {
+    if separator != "." && input.contains(".") { return .None }
+    let text = input.replace(separator, ".")
+    for i in 0..text.len() {
+        let c = text.byte(i)
+        if c >= 48 && c <= 57 || c == 46 || i == 0 && (c == 43 || c == 45) { continue }
+        return .None
+    }
+    let value = std.num.parse_f64(text) ?? { return .None }
+    .Some(std.num.clamp(value, 10.0, 240.0))
+}
+
+/// NumberBox keeps the fractional part until a spin. An empty box has no value,
+/// and leaves the last usable plan in place.
+fn FocusCard.commit(mut f: FocusCard, current: i32, separator: str, delta: i32 = 0) -> i32 {
+    let text = f.edit.text.trim()
+    if text.is_empty() { f.value = .None }
+    else if f.value.is_none() || text != "$current" {
+        if read_minutes(text, separator) is .Some(v) { f.value = .Some(v) }
+    }
+    let value = f.value ?? { f.edit.set(""); return current }
+    let minutes = std.num.clamp(std.f64.round(value).to_i32() + delta, 10, 240)
+    if delta != 0 { f.value = .Some(minutes.to_f64()) }
+    if f.edit.text != "$minutes" {
+        f.edit.set("$minutes")
+        if delta == 0 { f.edit.caret = 0; f.edit.anchor = 0 }
+    }
+    minutes
+}
+
+/// A card narrower than the first has the small input for the minutes, and keeps it until it is as wide as the second.
+const SLIM: [f32; 2] = [278.0, 348.0]
+
+fn State.dashboard(mut s: State, mut p: pane.Pane<Spot>, at: pane.Rect) needs { Drawing } {
+    let split = p.w >= 656.0
+    let inset = if at.w >= 640.0 || p.w >= PANE_MIN { 32.0f32 } else { 12.0f32 }
+    let top = if inset > 12.0 { 12.0f32 } else { 0.0f32 }
+    let width = if split { std.num.min(450.0f32, std.f32.round((at.w - 2.0 * inset - 12.0) / 2.0)) } else { at.w - 2.0 * inset }
+    let heading = s.words.get("FocusHeaderText", "Get ready to focus", "Bereiten Sie sich auf den Fokus vor")
+    let head = p.wrap(heading, fluent.SUBTITLE, width - 32.0)
+    let body = p.wrap(s.intro(), fluent.BODY, width - 32.0)
+    let text = head.len().to_f32() * 27.0 + std.f32.ceil(body.len().to_f32() * 18.66666)
+    s.slim = width < SLIM[if s.slim { 1u64 } else { 0 }]
+    let height = if s.c.session.is_some() || s.slim { 424.0f32 } else { std.num.max(424.0f32, text + 323.0) }
+    let task_h = if s.c.collapse_tasks { 40.0f32 } else { 208.0f32 }
+    let goal_h = if width >= 360.0 { 311.0f32 } else { 288.0f32 }
+    let music_h = 208.0f32
+    let other = if split { 0.0f32 } else { height + task_h + 24.0 }
+    let right = goal_h + other + if s.c.spotify { music_h + 12.0 } else { 0.0 }
+    let all = top + std.num.max(height + task_h + 12.0, right) + if inset > 12.0 { 20.0 } else { 12.0 }
+    if s.follow && p.focus is .Some(id) {
+        let (y, h) = match id {
+            .FocusPanel | .Compact(.Focus) | .SessionMenu | .Duration | .Spin(_) | .Skip | .Play(.Focus) | .Reset(.Focus) => (top, height)
+            .Summary | .Goals => (top + other, goal_h)
+            .Tasks | .TaskMenu => (top + height + 12.0, task_h)
+            .Music | .MusicMenu | .OpenSpotify => (top + other + goal_h + 12.0, music_h)
+            _ => (0.0f32, 0.0f32)
+        }
+        if h > 0.0 {
+            if y < s.scroll.to { s.scroll.jump(y - 12.0, at.h, all) }
+            else if y + h > s.scroll.to + at.h { s.scroll.jump(y + h - at.h + 20.0, at.h, all) }
+        }
+    }
+    let offset = s.offset(mut p, at, all)
+    let panel = pane.rect(at.x + inset, at.y + top - offset, width, height)
+    let goal = pane.rect(panel.x + if split { width + 12.0 } else { 0.0 }, panel.y + other, width, goal_h)
+    p.viewer(at, win.Control { role: .Pane, class_name: "ScrollViewer" }, { mut p =>
+        s.focus_card(mut p, panel, .FocusPanel)
+        if s.c.session.is_some() { s.session_face(mut p, panel, false) }
+        else { s.setup_session(mut p, panel, head, body) }
+        if split { s.progress(mut p, goal) }
+        s.tasks(mut p, pane.rect(panel.x, panel.y + height + 12.0, width, task_h))
+        if !split { s.progress(mut p, goal) }
+        if s.c.spotify { s.music(mut p, pane.rect(goal.x, goal.y + goal.h + 12.0, width, music_h)) }
+    })
+    s.bar(mut p, at, offset)
+}
+
+fn State.focus_card(mut s: State, mut p: pane.Pane<Spot>, at: pane.Rect, id: Spot) needs { pane.Ink } {
+    card(mut p, s.theme, at)
+    let _ = p.spot(at, id)
+    s.theme.stop(mut p, at, id, 8.0)
+    if p.reading {
+        let name = match id {
+            .FocusPanel => s.words.get("FocusTimerViewTitle", "Focus timer view", "Fokuszeitgeberansicht")
+            .Summary => s.words.get("FocusSummaryViewTitle", "Focus summary view", "Fokuszusammenfassungsansicht")
+            .Music => s.words.get("AmbientMusicViewTitle", "Ambient music view", "Umgebungsmusikansicht")
+            _ => s.words.get("TodoViewTitle", "To Do task view", "To-Do-Aufgabenansicht")
+        }
+        let automation_id = if id == .Tasks { "PanelContainer" } else { "" }
+        p.describe(id, win.Control { role: .Group, automation_id, name })
+    }
+}
+
+fn State.tasks(mut s: State, mut p: pane.Pane<Spot>, at: pane.Rect) needs { Drawing } {
+    let t = s.theme
+    s.focus_card(mut p, at, .Tasks)
+    let icon = pane.rect(at.x + 16.0, at.y + 12.0, 20.0, 16.0)
+    draw_glyph(mut p, 0xE73E, 16.0, t.accent(), icon)
+    let title = s.words.get("ToDoTitle", "To Do", "To Do")
+    let box = pane.rect(at.x + 44.0, at.y + 11.0, at.w - 84.0, 20.0)
+    if p.reading {
+        let width = std.f32.ceil(p.width(title, fluent.BODY_STRONG))
+        text_node(mut p, pane.Rect { w: width, h: 19.0, ..box }, "PlaceholderTitleBlock", title)
+    }
+    p.text(title, fluent.BODY_STRONG, t.text(), box)
+    s.more(mut p, .TaskMenu, at.x + at.w - 36.0, at.y + 4.0)
+    if s.c.collapse_tasks { return }
+    let text = s.words.get("TaskTileSignInTipText", "Sign in to Microsoft To Do to create tasks and choose a task for your focus session.", "Melden Sie sich bei Microsoft To Do an, um Aufgaben zu erstellen und eine für Ihre Fokussitzung auszuwählen.")
+    let _ = tile_note(mut p, at, t, text, true)
+}
+
+priv fn tile_note(mut p: pane.Pane<Spot>, at: pane.Rect, t: fluent.Theme, text: str, task: bool) -> f32 needs { pane.Ink } {
+    let space = at.w - if task { 32.0 } else { 56.0 }
+    let lines = p.wrap(text, fluent.BODY, std.num.min(space, 340.0))
+    let h = std.f32.ceil(lines.len().to_f32() * fluent.BODY_LINE)
+    let y = if task { std.f32.floor(at.y + 122.5 - h / 2.0) } else { at.y + 64.0 }
+    if p.reading {
+        let w = 0.0f32
+        for line in lines { w = std.num.max(w, std.f32.ceil(p.width(line, fluent.BODY))) }
+        text_node(mut p, pane.rect(at.x + (at.w - w) / 2.0, y, w, h), if task { "SignInTipBlock" } else { "" }, text)
+    }
+    paragraph(mut p, lines, pane.rect(at.x, y, at.w, at.h), fluent.BODY, t.text())
+    y + h
+}
+
+fn State.has_spotify(mut s: State) -> bool needs { win.Sys } {
+    if s.spotify_installed is .Some(installed) { return installed }
+    let installed = !win.association("spotify", 20, 0x1000).is_empty()
+    s.spotify_installed = .Some(installed)
+    installed
+}
+
+fn music_note(mut w: suite.Labels, installed: bool) -> str needs { win.Sys } {
+    if installed { w.get("SpotifySignInBody", "Enhance your focus with music and podcasts from Spotify", "Musik und Podcasts von Spotify für Ihre Fokussitzungen") }
+    else { w.get("NotDetectedSpotifyBody", "You need the Spotify app to enhance your focus sessions with music and podcasts.", "Um Ihre Fokussitzungen mit Musik und Podcasts aufzupeppen, benötigen Sie die App Spotify.") }
+}
+
+fn State.spotify_logo(mut s: State, mut p: pane.Pane<Spot>, at: pane.Rect) needs { Drawing } {
+    if at.w > at.h { p.text("Spotify", fluent.BODY_STRONG, s.theme.text(), at) }
+    else { draw_glyph(mut p, 0xE8D6, 20.0, s.theme.text(), at) }
+}
+
+fn State.music(mut s: State, mut p: pane.Pane<Spot>, at: pane.Rect) needs { Drawing } {
+    s.focus_card(mut p, at, .Music)
+    let icon = pane.rect(at.x + 16.0, at.y + 9.0, 72.0, 21.0)
+    s.spotify_logo(mut p, icon)
+    if p.reading { p.element(icon, win.Control { role: .Image, automation_id: "SpotifyLogo" }) }
+    s.more(mut p, .MusicMenu, at.x + at.w - 36.0, at.y + 4.0)
+    let installed = s.has_spotify()
+    let text = music_note(mut s.words, installed)
+    let end = tile_note(mut p, at, s.theme, text, false)
+    let label = if installed { s.words.get("FocusSessionOpenSpotify", "Launch Spotify app", "Spotify-App starten") }
+        else { s.words.get("InstallSpotifyButton", "Install Spotify", "Installieren Sie Spotify") }
+    let width = std.num.min(at.w - 32.0, std.f32.ceil(p.width(label, fluent.BODY)) + 24.0)
+    let button = pane.rect(at.x + p.snap((at.w - width) / 2.0), end + 20.0, width, 32.0)
+    s.theme.button(mut p, button, label, .OpenSpotify)
+    s.describe(mut p, .OpenSpotify, button, label)
+}
+
+fn State.setup_session(mut s: State, mut p: pane.Pane<Spot>, at: pane.Rect, head: [str], body: [str]) needs { pane.Ink } {
+    let t = s.theme
+    let middle = p.snap(at.x + at.w / 2.0)
+    s.pin(mut p, .Focus, at.x + at.w - 72.0, at.y + 4.0)
+    s.more(mut p, .SessionMenu, at.x + at.w - 36.0, at.y + 4.0)
+    let top = at.y + 36.0
+    // The block is centred, but its lines start at its left, where the first letter has no space of its own.
+    let wide = 0.0f32
+    for line in head { wide = std.num.max(wide, std.f32.ceil(p.width(line, fluent.SUBTITLE))) }
+    for i in 0..head.len {
+        let left = p.snap(at.x + (at.w - wide) / 2.0) - p.letters.lead(head[i], fluent.SUBTITLE)
+        p.text(head[i], fluent.SUBTITLE, t.text(), pane.rect(left, top + i.to_f32() * 27.0, wide + 4.0, 27.0), .Left, true)
+    }
+    let sub = top + head.len.to_f32() * 27.0 + 8.0
+    paragraph(mut p, body, pane.rect(at.x, sub + 0.5, at.w, 19.0), fluent.BODY, t.text_secondary())
+    let y = sub + std.f32.ceil(body.len.to_f32() * 18.66666) + 24.0
+    if s.slim {
+        s.slim_duration(mut p, pane.rect(p.snap(at.x + at.w / 2.0 - 84.0), y, 168.0, 35.0))
+        s.session_controls(mut p, at, middle, y + 43.0, true)
+        return
+    }
+    s.duration(mut p, middle - 80.0, y)
+    s.session_controls(mut p, at, middle, y + 104.0)
+}
+
+fn State.session_controls(mut s: State, mut p: pane.Pane<Spot>, at: pane.Rect, middle: f32, top: f32, brief: bool = false) needs { pane.Ink } {
+    let label = s.breaks_label()
+    if p.reading {
+        let w = std.num.min(at.w, std.f32.ceil(p.width(label, fluent.BODY)))
+        text_node(mut p, pane.rect(middle - w / 2.0, top, w, 19.0), "BreakBlock", label)
+    }
+    let margin = if brief { 0.0f32 } else { 11.0 }
+    p.text(label, fluent.BODY, s.theme.text(), pane.rect(at.x + margin, top, at.w - 2.0 * margin, 19.0), .Middle)
+    if !brief {
+        let text = s.words.get("SkipFocusBreak", "Skip breaks", "Pausen überspringen")
+        let x = p.snap(middle - (p.width(text, fluent.BODY) + 30.0) / 2.0)
+        let can = Plan { skip: false, ..s.c.plan }.breaks() > 0
+        s.check(mut p, .Skip, x, top + 27.0, text, s.c.plan.skip && can, can)
+    }
+    let name = s.words.get("FocusStartText", "Start focus session", "Fokussitzung starten")
+    let start = if brief { s.words.get("FocusStartTextSmall", "Start session", "Sitzung starten") } else { name.clone() }
+    let width = std.num.min(at.w, std.f32.ceil(p.width(start, fluent.BODY)) + 48.0)
+    let y = top + if brief { 34.0 } else { 83.0 }
+    s.command(mut p, .Play(.Focus), pane.rect(p.snap(middle - width / 2.0), y, width, 32.0), 0xF5B0, start, true)
+    if p.reading && brief { p.identify(.Play(.Focus), s.identifier(.Play(.Focus)), name) }
+}
+
+fn State.duration(mut s: State, mut p: pane.Pane<Spot>, x: f32, y: f32) needs { pane.Ink } {
+    let t = s.theme
+    let at = pane.rect(x, y, 160.0, 88.0)
+    s.duration_input(mut p, at)
+    let typing = s.focus.typing
+    let font = pane.Font { face: 5, size: 40.0 }
+    let width = std.num.min(100.0f32, std.f32.ceil(p.width(s.focus.edit.text, font)) + 2.0)
+    s.focus.edit.fit(mut p, width, font)
+    s.focus.edit.draw(mut p, pane.rect(x + 57.0 - width / 2.0, y + 10.0, width, 52.0), font, t.text(), typing, t.accents[3])
+    p.text(s.words.get("FocusTextboxDescription", "mins", "Min."), fluent.CAPTION, t.pick(0x99000000, 0x99FFFFFF), pane.rect(x, y + 63.0, 112.0, 16.0), .Middle)
+    let _ = p.stop(.Duration)
+    let line = t.pick(0x0F000000, 0x12FFFFFF)
+    p.fill(pane.rect(x + 111.0, y + 1.0, 1.0, 86.0), line)
+    p.fill(pane.rect(x + 112.0, y + 43.0, 47.0, 1.0), line)
+    for up in [true, false] {
+        let button = pane.rect(x + 112.0, y + if up { 0.0 } else { 44.0 }, 48.0, 44.0)
+        let down = s.spin_button(mut p, button, up)
+        t.subtle_button(mut p, button.within(1.0), down)
+        p.text(if up { "\u{E70E}" } else { "\u{E70D}" }, fluent.glyphs(20.0), t.text_secondary(), pane.rect(button.x, button.y + 11.0, button.w, 20.0), .Middle)
+    }
+}
+
+fn State.finish_minutes(mut s: State, keep: bool = false, delta: i32 = 0) needs { win.Sys } {
+    if !s.focus.typing && delta == 0 { return }
+    s.focus.typing = keep
+    let minutes = s.focus.commit(s.c.plan.minutes, win.locale(0xE), delta)
+    if minutes != s.c.plan.minutes {
+        s.c.plan.minutes = minutes
+        s.change()
+    }
+}
+
+fn State.spin(mut s: State, up: bool, page: bool = false) needs { win.Sys } {
+    let step = if page { 30i32 } else { minute_step(s.c.plan.minutes) }
+    s.finish_minutes(s.focus.typing, if up { step } else { -step })
+}
+
+fn State.edit_minutes(mut s: State) {
+    s.focus.typing = true
+    s.focus.edit.select_all()
+}
+
+fn State.focus_menu(mut s: State, p: pane.Pane<Spot>, id: Spot) needs { win.Sys } {
+    let items: Vec<fluent.Item<Spot>> = []
+    if id == .TaskMenu {
+        let label = if s.c.collapse_tasks { s.words.get("ExpandTaskTileText", "Expand task list", "Aufgabenliste erweitern") }
+            else { s.words.get("CollapseTaskTileText", "Collapse task list", "Aufgabenliste reduzieren") }
+        items.push(fluent.Item { text: label, choice: .Some(.FoldTasks) })
+    } else if id == .MusicMenu {
+        let hide = s.words.get("FocusSessionHideSpotifyTile", "Hide Spotify", "Spotify ausblenden")
+        items.push(fluent.Item { text: hide, choice: .Some(.ShowMusic) })
+    } else if s.c.session.is_some() {
+        let label = s.words.get("ShowTimeRemaining", "Show time remaining", "Verbleibende Zeit anzeigen")
+        items.push(fluent.Item { text: label, choice: .Some(.Remaining), mark: if s.c.remaining { .Tick } else { .Off } })
+    } else {
+        let reset = s.words.get("FocusSessionResetDurations", "Use default focus session length", "Standardlänge der Fokussitzung verwenden")
+        items.push(fluent.Item { text: reset, choice: .Some(.DefaultTime), usable: s.c.plan.minutes != Plan {}.minutes })
+    }
+    if id == .MusicMenu || id == .SessionMenu && s.c.session.is_none() {
+        let settings = s.words.get("FocusSessionViewSettings", "View settings", "Einstellungen anzeigen")
+        items.push(fluent.Item { text: settings, choice: .Some(if id == .MusicMenu { .MusicSettings } else { .Settings }) })
+    }
+    s.menu(p, id, move items)
+}
+
+fn State.breaks_label(mut s: State) -> str needs { win.Sys } {
+    let count = s.c.plan.breaks()
+    if count == 0 { s.words.get("FocusZeroBreakText", "You’ll have no breaks", "Es wird keine Pausen geben.") }
+                else if count == 1 { s.words.get("FocusSingleBreakText", "You’ll have 1 break.", "Sie werden 1 Pause haben.") }
+                else { s.words.get("FocusBreakText", "You’ll have {0} breaks", "Sie werden {0} Pausen haben.").replace("{0}", "$count") }
+}

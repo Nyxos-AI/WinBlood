@@ -1,0 +1,211 @@
+/// What the Clock from the Store kept in its application settings.
+namespace clock
+
+const FAMILY: str = "Microsoft.WindowsAlarms_8wekyb3d8bbwe"
+priv const FOCUS: str = "LocalState\\FocusSessionSettings"
+priv const DOTNET: i64 = 50491123200000
+
+/// The value names are random. The creation times preserve the order of the cards.
+priv fn entries(kept: win.AppSettings, group: str) -> Vec<win.Composite> needs { win.Sys } {
+    let list: Vec<win.Composite> = []
+    for name in kept.names(group) {
+        if kept.composite(name, group) is .Some(item) { list.push(move item) }
+    }
+    [list[i].clone() for i in win.sorted(list.len(), { a, b => (list[a].number("__Created") ?? 0).cmp(list[b].number("__Created") ?? 0) })]
+}
+
+priv fn chime(name: str, fallback: u32) -> u32 {
+    for i in 1u32..11u32 { if name == "Alarm$i/SoundName" { return i } }
+    fallback
+}
+
+priv fn ticks(value: Option<u64>) -> i64 { (value ?? 0).to_i64() / 10000 }
+
+priv fn Clock.keep_timers(mut c: Clock, kept: win.AppSettings) needs { win.Sys } {
+    let list = entries(kept, "LocalState\\Timers")
+    if !list.is_empty() || kept.is_on("DoNotCreateDefaultTimerForFirstRun", false) { c.timers.clear() }
+    for item in list {
+        let duration = (item.number("Duration") ?? { continue }).to_i64() / 10000
+        if duration < 0 || duration / 1000 > MAX_SECONDS { continue }
+        let since = ticks(item.number("StartTime"))
+        let left = ticks(item.number("RemainingTime"))
+        // A zero remainder denotes an untouched interval, including a timer just started.
+        let elapsed = if left > 0 && left <= duration { duration - left } else { 0i64 }
+        let id = c.id()
+        c.timers.push(Timer { id, name: item.text("Name") ?? "", duration, run: Run { since, elapsed } })
+    }
+}
+
+priv fn Clock.keep_alarms(mut c: Clock, kept: win.AppSettings, utc: i64, z: Zone) needs { win.Sys, Times } {
+    let list = entries(kept, "LocalState\\Alarms")
+    if !list.is_empty() || kept.is_on("DoNotCreateDefaultAlarmForFirstRun", false) { c.alarms.clear() }
+    for item in list {
+        let hour = item.number("Hour") ?? { continue }
+        let minute = item.number("Minute") ?? { continue }
+        if hour >= 24 || minute >= 60 { continue }
+        // Windows stores Sunday in bit zero. Here the week starts on Monday.
+        let mask = (item.number("DaysOfWeek") ?? 0).to_u32() & 127
+        let days = mask >> 1 | (mask & 1) << 6
+        let alarm = Alarm {
+            id: c.id(), name: item.text("Name") ?? "", days, minute: (hour * 60 + minute).to_i32()
+            chime: chime(item.text("ChimeId") ?? "", 1), snooze: (item.number("SnoozeInterval") ?? 10).to_i32()
+        }
+        if item.number("IsEnabled") == .Some(1) {
+            // A one-time alarm may have expired between setup and the first refresh.
+            let armed = ticks(item.number("__Updated"))
+            alarm.arm(if armed > 0 { armed } else { utc }, z)
+        }
+        c.alarms.push(move alarm)
+    }
+}
+
+priv fn Clock.keep_watch(mut c: Clock, kept: win.AppSettings) needs { win.Sys } {
+    let watch = kept.composite("Stopwatch", "LocalState\\Stopwatch") ?? { return }
+    // A wall-clock start is converted to uptime in Stopwatch.recover.
+    c.watch = Stopwatch { run: Run { since: ticks(watch.number("StartTime")), elapsed: ticks(watch.number("ElapsedTime")) } }
+    let laps = watch.bytes("Laps")
+    for i in 0..laps.len / 8 {
+        c.watch.splits.push(std.bytes.load_u64_le(laps, i * 8).to_i64() / 10000)
+    }
+}
+
+priv fn duration(kept: win.AppSettings, key: str, otherwise: i32, path: str = FOCUS) -> i32 needs { win.Sys } {
+    let minutes = (kept.number(key, path) ?? { return otherwise }) / 600000000
+    if minutes < 1440 { minutes.to_i32() } else { otherwise }
+}
+
+// The session keeps the plan it started with, independently of later preference changes.
+priv fn running_session(kept: win.AppSettings) -> Option<Session> needs { win.Sys } {
+    let path = "$FOCUS\\Session"
+    let start = ticks(kept.number("StartTime", path)) - DOTNET
+    if start <= 0 { return .None }
+    let plan = Plan {
+        minutes: duration(kept, "Duration", 0, path), work: duration(kept, "PeriodLength", 0, path)
+        rest: duration(kept, "BreakLength", 5, path), skip: kept.number("SkipBreaks", path) == .Some(1)
+    }
+    if !plan.valid(1) { return .None }
+    let run = Run { since: start }
+    if kept.composite("FocusSessionDataSnapshot", FOCUS) is .Some(snapshot) {
+        let stamp = snapshot.bytes("FlagTime")
+        if stamp.len == 8 { run.since = std.bytes.load_u64_le(stamp, 0).to_i64() / 10000 }
+        if snapshot.number("CurrentSessionRemainingDuration") is .Some(left) {
+            let total = plan.duration().to_u64() * 10000
+            if left <= total { run.elapsed = ((total - left) / 10000).to_i64() }
+        }
+    }
+    if kept.number("IsFocusSessionPaused", FOCUS) == .Some(1) { run.since = 0 }
+    let work = ticks(kept.number("TimeContributedCurrentSession", FOCUS))
+    .Some(Session { plan, run, credited: plan.after_work(work) })
+}
+
+// The stored contribution excludes breaks. Our checkpoint is on the full timeline.
+priv fn Plan.after_work(p: Plan, work: i64) -> i64 {
+    let left = std.num.max(0i64, work)
+    for part in p.periods() {
+        if part.rest { continue }
+        let length = part.end - part.start
+        if left <= length { return part.start + left }
+        left -= length
+    }
+    p.duration()
+}
+
+priv fn Clock.keep_focus(mut c: Clock, kept: win.AppSettings) needs { win.Sys } {
+    c.first = kept.number("IsFirstRunExperienceDismissed", FOCUS) != .Some(1)
+    c.collapse_tasks = !kept.is_on("IsShowTaskTile", true)
+    c.spotify = kept.is_on("EnableSpotify", true)
+    c.remaining = kept.number("IsTimeRemainingShow", FOCUS) != .Some(0)
+    c.session = running_session(kept)
+    let plan = Plan {
+        minutes: duration(kept, "FocusTimeLength", 25), work: duration(kept, "FocusSessionLength", 0)
+        rest: duration(kept, "ShortBreakLength", 5)
+    }
+    if plan.valid() { c.plan = plan }
+    c.focus_sound = Sound {
+        number: chime(kept.text("EndFocusSessionChimeID", FOCUS) ?? "", 4)
+        muted: kept.number("PlayAlarmWhenFocusTimeEnds", FOCUS) == .Some(0)
+    }
+    c.break_sound = Sound {
+        number: chime(kept.text("EndShortBreakChimeID", FOCUS) ?? "", 7)
+        muted: kept.number("PlayAlarmWhenShortBreakEnds", FOCUS) == .Some(0)
+    }
+}
+
+priv fn Clock.keep_goal(mut c: Clock, kept: win.AppSettings, utc: i64, z: Zone) needs { win.Sys, Times } {
+    c.goal = Goal {
+        minutes: duration(kept, "DailySessionGoal", 60), reset: duration(kept, "ResetTime", 0)
+        weekends: kept.number("IncludeWeekendsInWeeklyStreaks", FOCUS) == .Some(1)
+    }
+    let today = c.goal.date(utc, z)
+    // The rollover uses .NET ticks, while each completed session records Unix seconds.
+    let last = ticks(kept.number("LastRolloverDate", FOCUS)) - DOTNET
+    let day = if last > 0 { c.goal.date(last, z) } else { today }
+    let complete = kept.number("TimeCompletedToday", FOCUS)
+    let total = ticks(complete)
+    if total > 0 && day > today - 90 && day <= today { c.goal.add(day, total) }
+    let announced = duration(kept, "MaxDailySessionGoal", 0)
+    if announced > 0 && total >= announced.to_i64() * MINUTE { c.goal.announced = Milestone { date: day, minutes: announced } }
+    let path = "LocalState\\FocusSessionRecord\\JustFocusContainer"
+    for name in kept.names(path) {
+        let item = kept.composite(name, path) ?? { continue }
+        let end = item.number("ModifiedDateTime") ?? { continue }
+        if end > ((utc - UNIX + DAY) / 1000).to_u64() { continue }
+        let date = c.goal.date(end.to_i64() * 1000 + UNIX, z)
+        if date <= today - 90 || date > today || date == day && complete.is_some() { continue }
+        let seconds = std.f64.from_bits(item.number("TotalSeconds") ?? { continue })
+        if seconds > 0.0 && seconds <= 14400.0 { c.goal.add(date, std.f64.round(seconds * 1000.0).to_i64()) }
+    }
+}
+
+fn Clock.take_over(mut c: Clock, original: Option<suite.Former>, utc: i64, z: Zone) -> bool needs { win.Sys, Times } {
+    let f = original ?? { return false }
+    if f.kept == c.former { return false }
+    let kept = f.settings() ?? { return false }
+    defer kept.close()
+    c.page = match kept.text("LastUsedTab") ?? "" {
+        "TIMER" => .Timers
+        "ALARM" => .Alarms
+        "STOPWATCH" => .Stopwatch
+        "CLOCK" => .World
+        _ => .Focus
+    }
+    c.theme = match kept.number("RequestedTheme") { .Some(0) => 1, .Some(1) => 2, _ => 0 }
+    let w = kept.double("AlwaysOnTopWidth") ?? 0.0
+    let h = kept.double("AlwaysOnTopHeight") ?? 0.0
+    if w >= 150.0 && w <= 500.0 && h >= 150.0 && h <= 500.0 {
+        c.small_w = std.f64.round(w).to_i32()
+        c.small_h = std.f64.round(h).to_i32() + 1
+    }
+    c.keep_timers(kept)
+    c.keep_alarms(kept, utc, z)
+    c.keep_watch(kept)
+    c.keep_focus(kept)
+    c.keep_goal(kept, utc, z)
+    let cities = entries(kept, "LocalState\\Clocks")
+    if !cities.is_empty() || kept.is_on("FirstRunCompleted", false) {
+        c.places.clear()
+        for city in cities {
+            if city.text("LocationId") is .Some(id) { c.places.push(move id) }
+        }
+    }
+    c.former = f.kept
+    true
+}
+
+test "an imported focus session resumes its work count after a break" {
+    provide { Times } {
+        let start = wall([2026, 12, 0, 27, 8, 0, 0, 0])
+        let plan = Plan { minutes: 75, work: 20 }
+        let goal = Goal {}
+        goal.add(day(start), 25 * MINUTE)
+        let session = Session { plan, run: Run { elapsed: 30 * MINUTE }, credited: plan.after_work(25 * MINUTE) }
+        assert !session.advance(mut goal, start, Zone {})
+        session.run.toggle(start)
+        assert !session.advance(mut goal, start + MINUTE, Zone {})
+        assert goal.time(day(start)) == 26 * MINUTE
+        assert session.advance(mut goal, start + 45 * MINUTE, Zone {})
+        assert goal.time(day(start)) == 60 * MINUTE
+        assert plan.after_work(20 * MINUTE) == 20 * MINUTE
+        assert plan.after_work(21 * MINUTE) == 26 * MINUTE
+    }
+}

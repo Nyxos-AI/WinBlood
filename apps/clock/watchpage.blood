@@ -1,0 +1,213 @@
+namespace clock
+
+struct Laps {
+    extremes: Option<(u64, u64)> = .None
+    separator: str
+}
+
+fn State.copy_times(mut s: State, hwnd: u64, which: CopyTime) needs { Times, win.Sys } {
+    let laps = s.words.get("LapsHeaderText/Text", "Laps", "Rundenzeiten")
+    let times = s.words.get("SplitsHeaderText/Text", "Time", "Uhrzeit")
+    win.copy(hwnd, s.c.watch.report(which, uptime(), s.laps.separator, laps, times))
+}
+
+fn State.lap_menu(mut s: State, p: pane.Pane<Spot>, i: u64, keyed: bool) needs { win.Sys } {
+    let (x, y) = p.mouse()
+    if keyed && p.place(.Split(i)) is .Some(b) { x = b.x + 24.0; y = b.y + b.h }
+    let items: Vec<fluent.Item<Spot>> = []
+    for (which, key, en, de) in [(CopyTime.Both, "All", "Copy all", "Alle kopieren"),
+            (CopyTime.Intervals, "Laps", "Copy laps", "Runden kopieren"),
+            (CopyTime.Splits, "Splits", "Copy splits", "Zwischenzeiten kopieren")] {
+        items.push(fluent.Item { text: s.words.get("ContextMenuCopy$key/Text", en, de), choice: .Some(.CopyTimes(which)) })
+    }
+    s.menus.show(move items, fluent.Anchor { x, below: y, above: y }, 184.0, 32.0, keyed)
+}
+
+fn State.lap_key(mut s: State, mut p: pane.Pane<Spot>, i: u64, code: u32, keys: win.Keys) -> bool needs { win.Sys } {
+    if keys.menu(code) { s.lap_menu(p, i, true); return true }
+    if code != 38 && code != 40 { return false }
+    let n = s.c.watch.splits.len()
+    if i >= n { return false }
+    let next = if code == 40 { std.num.max(i, 1u64) - 1 } else { std.num.min(i + 1, n - 1) }
+    p.focus = .Some(.Split(next))
+    s.follow = true
+    true
+}
+
+fn State.stopwatch(mut s: State, mut p: pane.Pane<Spot>, at: pane.Rect) needs { pane.Ink, Times } {
+    let run = s.c.watch.run
+    if run.running() { p.moves = true }
+    let elapsed = if run.running() { run.at(uptime()) } else { run.elapsed }
+    let compact = s.small.is_some()
+    let wide = s.expanded.is_some()
+    let x = p.snap(at.x + at.w / 2.0)
+    let hours = pair(elapsed / 3600000)
+    let extra = (hours.len() - 2).to_f32() * 54.0
+    let width = 464.0 + extra
+    let small = compact && (at.w < 280.0 || at.h < 251.0)
+    let large = compact && at.w > 360.0 && at.h >= 421.0
+    let space = at.w - if small { 32.0 } else if large { 64.0 } else { 48.0 }
+    let k = if wide { std.num.min(1.507f32, std.num.min(space / width, (at.h - 108.0) / 210.0)) }
+            else if small { std.num.min(space / width, (at.h - 60.0) / 346.0) }
+            else if compact { std.num.min(space, if large { 428.0 } else { 312.0 }) / width }
+            else { std.num.min(1.0f32, space / width) }
+    let table = !small && !wide && !s.c.watch.splits.is_empty()
+    let top = if small { (at.h - 342.0 * k) / 2.0 + 14.0 }
+              else if compact && table { if large { 70.0f32 } else { 62.0f32 } }
+              else if large { at.h / 2.0 + 15.0 - 96.0 * k }
+              else if compact { at.h / 2.0 + 18.0 - 104.0 * k }
+              else if wide { (p.h - 142.0 * k - std.num.min(68.0f32, 68.0 * k)) / 2.0 + 24.0 }
+              else { at.y + 12.0 + at.h / 6.0 }
+    let y = if compact || wide { p.snap(top) } else { std.f32.ceil(top * p.scale - 0.5) / p.scale }
+    let right = x + width * k / 2.0
+    if !compact {
+        if wide { s.expand_button(mut p, .Watch, right - 40.0, y - 40.0) }
+        else {
+            let tools = y - if at.x == 0.0 { 40.0 } else { 28.0 }
+            let edge = right + if at.x == 0.0 { 4.0 } else { 0.0 }
+            s.expand_button(mut p, .Watch, edge - 72.0, tools)
+            s.pin(mut p, .Watch, edge - 32.0, tools)
+        }
+    }
+    let below = if small { 224.0f32 } else if large { 140.0f32 } else if wide || compact { 142.0f32 } else { 154.0f32 }
+    let foot = if wide { std.num.min(68.0f32 / k, 68.0) } else if small { 120.0f32 } else if large { 60.0f32 } else if compact { 68.0f32 } else { 64.0f32 }
+    if !compact { s.dial = s.grown(mut p, .Watch, Face { x, y, k }) }
+    let Face { x, y, k } = if compact { Face { x, y, k } } else { s.dial }
+    let right = x + width * k / 2.0
+    let ink = if run.running() { s.theme.text() } else { s.theme.text_secondary() }
+    let size = pane.Font { face: DIGITS, size: 100.0 * k }
+    let fraction = pane.Font { face: DIGITS, size: 72.0 * k }
+    let label = pane.Font { face: 0, size: if small { 46.0 * k } else { 20.0 * k } }
+    let unit_y = y + 87.0 * k
+    let base = right - 464.0 * k
+    if p.reading {
+        let value = s.spoken_time(elapsed / 1000, elapsed / 10 % 100)
+        let label = Page.Stopwatch.label(mut s.words)
+        let state = if run.running() { s.words.get("Running", "Running", "Wird ausgeführt") }
+                    else if elapsed == 0 { s.words.get("NotStarted", "Not started", "Nicht gestartet") }
+                    else { s.words.get("Paused", "Paused", "Angehalten") }
+        let left = x - width * k / 2.0
+        let area = pane.rect(left, y, width * k, k * if small { 346.0 } else { 218.0 })
+        p.element(area, win.Control { role: .Group, class_name: "NamedContainerAutomationPeer", name: "$label, $state, $value" })
+        text_node(mut p, pane.rect(left, y + 4.0 * k, (width - 4.0) * k, 71.0 * k), "StopwatchTimerText", value)
+    }
+    for i in 0..3u64 {
+        let left = base + 130.0 * k * i.to_f32()
+        let number = match i { 0u64 => pair(elapsed / 3600000), 1u64 => pair(elapsed / MINUTE % 60), _ => pair(elapsed / 1000 % 60) }
+        let title = match i {
+            0u64 => s.words.get("StopwatchHoursLabel/Text", "hr", "Std")
+            1u64 => s.words.get("StopwatchMinutesLabel/Text", "min", "Min.")
+            _ => s.words.get("StopwatchSecondsLabel/Text", "sec", "Sek.")
+        }
+        let shift = if i == 0 { extra * k } else { 0.0f32 }
+        if p.reading {
+            let key = ["StopwatchHoursLabel", "StopwatchMinutesLabel", "StopwatchSecondsLabel"][i]
+            let w = std.f32.ceil(p.width(title, label))
+            let center = left + (50.0 + 2.0 * i.to_f32()) * k - shift / 2.0
+            text_node(mut p, pane.rect(std.f32.round(center - w / 2.0), unit_y, w, label.size * 1.35), key, title)
+        }
+        p.text(number, size, ink, pane.rect(left - 12.5 * k - shift, y - 34.0 * k, 124.0 * k + shift, size.size * 1.4), .Middle, true)
+        if i < 2 {
+            p.text("∶", size, ink, pane.rect(left + (94.75 - i.to_f32()) * k, y - 33.0 * k, 40.0 * k, size.size * 1.4), .Middle, true)
+        }
+        p.text(title, label, ink, pane.rect(left - 11.6 * k - shift + 1.65 * k * i.to_f32(), unit_y,
+            124.0 * k + shift, label.size * 1.4), .Middle, true)
+    }
+    p.text(s.laps.separator, size, ink, pane.rect(right - 110.0 * k, y - 34.0 * k, 40.0 * k, size.size * 1.4), .Middle, true)
+    p.text(pair(elapsed / 10 % 100), fraction, ink, pane.rect(right - 86.4 * k, y - 4.0 * k, 92.0 * k, fraction.size * 1.4), .Middle, true)
+    let two = wide || small && at.w < 250.0
+    let size = foot * k
+    let row = y + below * k
+    let distance = if wide { size * 43.0 / 68.0 } else if two { size * 0.625 } else { size * 1.375 }
+    let left = x - size / 2.0
+    s.toggle_button(mut p, .Watch, pane.rect(left - distance, row, size, size), run)
+    if !two {
+        let text = s.tooltip("LapButton", "Laps / Splits", "Runden- und Zwischenzeiten")
+        s.round_button(mut p, .Lap, 0xEB4B, pane.rect(left, row, size, size), text, run.running())
+    }
+    s.reset_button(mut p, .Watch, pane.rect(left + distance, row, size, size), run != Run {})
+    let laps = std.f32.round(row + size) + 30.0
+    if table { s.split_table(mut p, at, x, laps) }
+    else if p.reading && !compact && !wide { scroll_node(mut p, pane.rect(at.x, laps, at.w, at.y + at.h - laps), "") }
+}
+
+fn State.split_table(mut s: State, mut p: pane.Pane<Spot>, at: pane.Rect, x: f32, top: f32) needs { pane.Ink } {
+    let t = s.theme
+    let w = std.num.min(if s.small.is_some() { 436.0f32 } else { 664.0f32 }, at.w - 48.0)
+    let left = x - w / 2.0
+    let lap = std.f32.round(w * 0.3)
+    let time = std.f32.round(w * 0.4)
+    let last = w - lap - time
+    let laps = s.words.get("LapsHeaderText/Text", "Laps", "Rundenzeiten")
+    let times = s.words.get("SplitsHeaderText/Text", "Time", "Uhrzeit")
+    let total = s.words.get("TotalHeaderText/Text", "Total", "Gesamt")
+    let high = 19.0f32
+    for (name, start, width) in [(laps, left, lap), (times.clone(), left + lap, time), (total.clone(), left + lap + time, last)] {
+        let lines = p.lines(name, fluent.BODY_STRONG, width, 2)
+        high = std.num.max(high, 19.0 * lines.len().to_f32())
+        for i in 0..lines.len() {
+            p.text(lines[i], fluent.BODY_STRONG, t.text(), pane.rect(start, top + i.to_f32() * 19.0, width, 19.0), .Left, true)
+        }
+    }
+    if p.reading {
+        let name = s.automation("LapsHeaderText", "Laps and splits table", "Tabelle mit Runden- und Zwischenzeiten")
+        text_node(mut p, pane.rect(left, top, lap, high), "LapsHeaderText", name)
+        text_node(mut p, pane.rect(left + lap, top, time, high), "SplitsHeaderText", times)
+        text_node(mut p, pane.rect(left + lap + time, top, last, high), "TotalHeaderText", total)
+    }
+    let y = top + high + 26.0
+    p.fill(pane.rect(left, y - 10.0, w, 2.0), t.divider())
+    let view = pane.rect(at.x, y, at.w, std.num.max(0.0f32, at.y + at.h - y))
+    let n = s.c.watch.splits.len()
+    let stop = match p.focus { .Some(.Split(i)) if i < n => i, _ => n - 1 }
+    let _ = p.stop(.Split(stop))
+    let row_left = std.f32.floor(at.x + (at.w - w) / 2.0)
+    let height = n.to_f32() * 43.0 - 8.0
+    if s.follow && p.focus == .Some(.Split(stop)) {
+        s.scroll.show((n - 1 - stop).to_f32() * 43.0, 35.0, view.h, height)
+    }
+    let offset = s.offset(mut p, view, height)
+    let start = if p.reading { 0u64 } else { (offset / 43.0).to_u64() }
+    let end = if p.reading { n } else { std.num.min(n, start + (view.h / 43.0).to_u64() + 2) }
+    p.viewer(view, win.Control { role: .Pane, class_name: "ScrollViewer" }, { mut p =>
+        for j in start..end {
+            let i = n - j - 1
+            let id = Spot.Split(i)
+            let row = pane.rect(row_left, y + j.to_f32() * 43.0 - offset, w, 35.0)
+            let lit = p.spot(row, id)
+            t.subtle(mut p, row, lit)
+            let ink = t.text_of(lit)
+            let line = row.y + 8.0
+            let number = "${i + 1}"
+            p.text(number, fluent.BODY, ink, pane.rect(row_left, line, 31.0, 19.0))
+            let name = ""
+            let width = lap - 36.0
+            if s.laps.extremes is .Some((fast, slow)) && (i == fast || i == slow) {
+                name = if i == fast { s.words.get("FastestLapEntry", "Fastest", "Schnellste") }
+                       else { s.words.get("SlowestLapEntry", "Slowest", "Am langsamsten") }
+                if p.width(name, fluent.BODY) > width && name.contains(" ") {
+                    width = std.num.min(width, std.f32.ceil(p.width("${name.split(" ")[0]}…", fluent.BODY)))
+                }
+                p.text(name, fluent.BODY, ink, pane.rect(row_left + 33.0, line, width, 19.0))
+            }
+            let span = s.c.watch.interval(i)
+            let sum = s.c.watch.splits[i]
+            digits(mut p, watch_time(span, s.laps.separator), fluent.BODY, MATH, row_left + lap + 4.4, line, ink)
+            digits(mut p, watch_time(sum, s.laps.separator), fluent.BODY, MATH, row_left + lap + time + 4.4, line, ink)
+            if p.reading {
+                let part = s.words.get("Lap", "Lap", "Runde")
+                let split = s.words.get("Split", "Split", "Zwischenzeit")
+                let elapsed = s.spoken_time(span / 1000, span / 10 % 100)
+                let total_time = s.spoken_time(sum / 1000, sum / 10 % 100)
+                let title = "$part $number, $name, $elapsed, $split $number, $total_time"
+                p.describe(id, win.Control { role: .DataItem, toggle: true, invoke: false, name: title })
+                let size = std.f32.ceil(p.width(number, fluent.BODY))
+                text_node(mut p, pane.rect(row_left, line, size, 19.0), "", number)
+                let label = std.num.min(width, std.f32.ceil(p.width(name, fluent.BODY)))
+                text_node(mut p, pane.rect(row_left + 32.0, line, label, 19.0), "FastestSlowestBlock", name)
+            }
+            if p.marks(id) { t.focus(mut p, row) }
+        }
+    })
+    s.bar(mut p, view, offset)
+}

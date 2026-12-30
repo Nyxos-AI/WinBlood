@@ -1,0 +1,761 @@
+namespace clock
+
+const ICON: u32 = 1
+const MAP: u32 = 3
+const EARTH: u32 = 4
+const WELCOME: u32 = 6
+const REFRESH: u64 = 7
+const DISMISS_TIMER: u64 = 1u64 << 62
+
+bundle Drawing = { pane.Ink, Times, std.sys.Clock }
+bundle App = { Drawing, winrt.Scheduling, media.Media }
+
+@derive(Copy, Eq)
+enum Spot {
+    Browse, Dismiss, Nav(Page), Account, Settings, Welcome, Close, Back, Notifications, Power,
+    Play(Activity), Reset(Activity), Compact(Activity), Goals, Duration, ClearDuration, Spin(bool), Skip,
+    FocusPanel, Summary, Tasks, TaskMenu, FoldTasks, SessionMenu, Remaining, DefaultTime,
+    Music, MusicMenu, ShowMusic, MusicSettings, OpenSpotify,
+    Form, Save, Cancel, FormBar(fluent.BarPart), List(Pick), Choice(fluent.ChoicePart),
+    Weekends, PickValue, Pick(fluent.PickPart), Hour(u64, i32), HourStrip(u64), HourStep(u64, i32),
+    Lap, Split(u64), CopyTimes(CopyTime), Add, Card(u64), Edit, Compare, Remove(u64), Enable(u64), Expand(Activity),
+    Name, ClearName, Time, Number(u64), Step(u64, bool), Day(i32), Repeat, Listen(u32),
+    NameKey(u32), Search, Suggest(u64), SuggestBar(fluent.BarPart), Pin(u64),
+    Section(Section), SignIn, Sound(bool), Theme(u32), Erase, License, Website, Feedback,
+    Scroll(fluent.BarPart), Menu(u64, fluent.MenuPart)
+}
+
+struct State {
+    /// The icon of the window, and how many pixels wide it is in the title.
+    icon_side: i32 = 0
+    dir: str
+    c: Clock
+    words: suite.Labels
+    spotify_installed: Option<bool> = .None
+    title: str
+    theme: fluent.Theme
+    zone: Zone
+    utc: i64
+    next: i64 = 0
+    day: i32
+    settings: bool = false
+    prefs: Preferences = Preferences {}
+    initial_theme: u32
+    drawer: bool = false
+    turn: Option<Turn> = .None
+    mark: Mark = Mark {}
+    /// Where a face was before it got the whole window, or gave that back.
+    origin: Option<Face> = .None
+    /// The stopwatch, by the top of its numerals.
+    dial: Face = Face {}
+    small: Option<Activity> = .None
+    expanded: Option<Activity> = .None
+    editing: bool = false
+    chimes: Chimes = Chimes {}
+    was_zoomed: bool = false
+    laps: Laps
+    world: World = World {}
+    compare: Option<Comparison> = .None
+    picker: Option<fluent.Picker> = .None
+    /// Size and theme of the land, and the minute whose night lies on it.
+    earth: Option<(i32, i32, bool)> = .None
+    map: Option<i64> = .None
+    focus: FocusCard
+    slim: bool = false
+    system: Option<SystemFocus> = .None
+    form: Form = Form {}
+    list: List
+    twelve: bool
+    menus: fluent.Menus<Spot>
+    scroll: fluent.Scroll = fluent.Scroll {}
+    follow: bool = false
+    grid: Option<Cards> = .None
+    finished: Vec<u64> = []
+    view: f32 = 0.0
+    all: f32 = 0.0
+    dirty: bool = false
+    schedule: bool = false
+    blocked: bool = false
+    over: bool = false
+}
+
+fn folder() -> str needs { std.sys.Env } { suite.app_folder("Clock") }
+
+fn activation(args: [str]) -> u64 {
+    if args.len == 0 { return 0 }
+    let link = args[0].lower()
+    if link == "--refresh" { return REFRESH }
+    // Windows selects a page by URI host and opens Timers for unrecognized links.
+    if link.starts_with("ms-clock:") {
+        if !link.starts_with("ms-clock://") { return 2 }
+        let host = link[11..]
+        let end = host.len()
+        for separator in ["/", "?", "#", ":"] {
+            end = std.num.min(end, host.find(separator) ?? end)
+        }
+        return match host[0..end] {
+            "createfocustimer" => focus_link(args[0])
+            "alarms" => 3
+            "worldclock" => 5
+            _ => 2
+        }
+    }
+    if link.starts_with("winblood-clock:") { link = link[15..].clone() }
+    while link.starts_with("/") { link = link[1..].clone() }
+    if link.starts_with("dismiss/") {
+        let id = std.num.parse_u64(link[8..]) ?? { return 0 }
+        return if id > 0 && id < DISMISS_TIMER { DISMISS_TIMER | id } else { 0 }
+    }
+    if link.starts_with("stop/") {
+        let start = std.num.parse_u64(link[5..]) ?? { return 0 }
+        return if start > FOCUS_CHANGED && start < DISMISS_TIMER { start } else { 0 }
+    }
+    match link {
+        "focus" | "focussessions" => 1
+        "timer" | "timers" => 2
+        "alarm" | "alarms" => 3
+        "stopwatch" => 4
+        "worldclock" | "world" => 5
+        "settings" => 6
+        _ => 0
+    }
+}
+
+fn State.change(mut s: State, alerts: bool = false) {
+    s.dirty = true
+    if alerts { s.schedule = true; s.next = 0 }
+}
+
+fn State.save(mut s: State) needs { win.Sys, win.Ordinals, Times } {
+    if !s.dirty { return }
+    // A later reboot needs the start in today's wall clock, including any clock correction.
+    if s.c.watch.run.running() { s.c.watch.wall = now() - uptime() + s.c.watch.run.since }
+    if s.c.save(s.dir) { s.dirty = false }
+}
+
+fn State.sync(mut s: State) needs { Times, winrt.Scheduling } {
+    if !s.schedule { return }
+    s.schedule = false
+    let before = s.c.goal.announced
+    let list = s.c.deliveries(mut s.words, s.utc, s.zone)
+    if s.c.goal.announced != before { s.change() }
+    // Asking Windows costs as much as the first picture.
+    if list.is_empty() && !s.c.scheduled && s.c.session.is_none() { s.blocked = false; return }
+    let done = winrt.Toast.schedule(ID, "clock", list, s.utc * 10000)
+    s.blocked = !done || list.is_empty() && s.c.session.is_some() && winrt.Toast.disabled(ID)
+    let scheduled = !done || !list.is_empty()
+    if scheduled != s.c.scheduled { s.c.scheduled = scheduled; s.change() }
+}
+
+/// Stopwatch frames need the current time, but the other clocks only change at a deadline.
+fn State.advance(mut s: State, frame: bool = false) needs { Times } {
+    let before = s.utc
+    s.utc = now()
+    if frame && s.utc >= before && s.utc < s.next { return }
+    let today = s.c.goal.date(s.utc, s.zone)
+    if s.day != today {
+        s.day = today
+        s.c.goal.trim(today)
+        s.change(s.c.pending())
+    }
+    s.next = s.utc + MINUTE - s.utc % MINUTE
+    for timer in s.c.timers {
+        let due = timer.due() ?? { continue }
+        if due > s.utc { s.next = std.num.min(s.next, due) }
+        // Start stays lit until the next press or until the timer page is rebuilt.
+        else if s.c.page == .Timers && (s.grid.is_some() || s.expanded.is_some() || s.small.is_some()) {
+            s.finished.push(timer.id)
+        }
+    }
+    if s.c.advance(s.utc, s.zone) { s.change() }
+    if s.c.session is .Some(session) && session.run.due(session.plan.duration()) is .Some(end) {
+        s.next = std.num.min(s.next, end)
+    }
+}
+
+/// Sets out for another page, or goes there at once.
+fn State.select(mut s: State, mut p: pane.Pane<Spot>, id: Spot, now: bool = false) needs { Times } {
+    if id == .Settings { s.prefs = Preferences {} }
+    p.focus = .Some(if s.drawer { .Browse } else { id })
+    s.drawer = false
+    s.turn = if now || id == s.place() { .None } else { .Some(Turn { to: id }) }
+    if now { s.arrive(mut p, id) }
+    p.stale = true
+}
+
+/// The item of the page in the navigation.
+fn State.place(s: State) -> Spot { if s.settings { .Settings } else { .Nav(s.c.page) } }
+
+fn State.arrive(mut s: State, mut p: pane.Pane<Spot>, id: Spot) needs { Times } {
+    match id {
+        .Compare => {
+            s.compare = .Some(Comparison.open(s.zone, s.utc))
+            s.scroll = fluent.Scroll {}
+            p.focus = .Some(.PickValue)
+            return
+        }
+        .Back => {
+            s.arrive(mut p, .Nav(s.c.page))
+            p.focus = .Some(if p.w >= RAIL_MIN { .Nav(.Focus) } else { .Browse })
+            return
+        }
+        .Welcome => {
+            s.c.first = false
+            let _ = p.take(WELCOME)
+            s.arrive(mut p, .Nav(.Focus))
+            p.focus = .Some(.Nav(.Focus))
+            return
+        }
+        _ => {}
+    }
+    if id != .Nav(.World) && !s.world.places.is_empty() {
+        s.world = World {}
+        s.earth = .None
+        for picture in [EARTH, MAP] { let _ = p.take(picture) }
+    }
+    s.finished.clear()
+    s.slim = false
+    s.compare = .None
+    s.picker = .None
+    s.settings = id == .Settings
+    s.list.opened.clear()
+    s.editing = false
+    s.expanded = .None
+    s.scroll = fluent.Scroll {}
+    if id is .Nav(page) {
+        s.c.page = page
+        s.change()
+    }
+}
+
+fn State.activate(mut s: State, mut p: pane.Pane<Spot>, mut w: win.Window, code: u64, cold: bool = false) needs { App } {
+    if code == REFRESH {
+        if s.c.watch.run.running() { s.change() }
+        s.zone = Zone.current()
+        s.world = World {}
+        s.advance()
+        s.schedule = true
+        p.stale = true
+        return
+    }
+    if code & CREATE_FOCUS != 0 {
+        s.select(mut p, .Nav(.Focus), true)
+        let system = s.follow_system(w.hwnd)
+        if linked_session(code, s.c.plan, s.utc, system) is .Some(session) {
+            s.c.first = false
+            s.c.plan = Plan { minutes: std.num.max(10i32, session.plan.minutes), ..session.plan }
+            s.focus = FocusCard.new(s.c.plan.minutes)
+            s.c.session = .Some(session)
+            s.change(true)
+            if cold && code & COMPACT_FOCUS != 0 { s.compact(mut w, mut p, .Focus) }
+        }
+        return
+    }
+    if code > REFRESH && s.c.session is .Some(session) && session.run.since.to_u64() == code {
+        s.c.session = .None
+        s.change(true)
+    }
+    if code == 6 { s.select(mut p, .Settings, true) }
+    else if code > 0 { s.select(mut p, .Nav(if code > REFRESH { .Focus } else { PAGES[code - 1] }), true) }
+}
+
+/// Loads the icon of the title for the scale of the display.
+priv fn State.load_icon(mut s: State, mut p: pane.Pane<Spot>, w: win.Window) needs { Drawing } {
+    let side = win.px(20.0, w.scale())
+    if s.icon_side == side { return }
+    s.icon_side = side
+    if win.Resources.current().icon_at(1, side) is .Some(icon) { p.keep(ICON, move icon) }
+}
+
+fn State.show(mut s: State, mut p: pane.Pane<Spot>, w: win.Window) needs { Drawing } {
+    s.load_icon(mut p, w)
+    let k = w.scale()
+    let narrow = w.size().0 < win.px(PANE_MIN, k)
+    if s.small.is_some() {
+        let width = w.size().0
+        w.layout(win.px(36.0, k), [win.Rect { right: win.px(40.0, k), bottom: win.px(36.0, k), ..win.NO_RECT },
+            win.Rect { left: width - win.px(46.0, k), right: width, bottom: win.px(32.0, k), ..win.NO_RECT }])
+    } else if narrow || s.compare.is_some() {
+        w.layout(win.px(37.0, k), [win.Rect { right: win.px(48.0, k), bottom: win.px(37.0, k), ..win.NO_RECT }])
+    } else { w.layout(win.px(33.0, k), []) }
+    s.advance(true)
+    s.grid = .None
+    s.view = 0.0
+    let before = (p.w, p.h)
+    p.frame(w, s.theme.dark, { mut p =>
+        if (p.w, p.h) != before && p.focus is .Some(id) && p.marks(id) { s.follow = true }
+        let (rise, part) = s.entrance(mut p)
+        if s.small is .Some(view) { s.small_face(mut p, view) }
+        else if s.compare is .Some(c) {
+            s.caption(mut p, true)
+            p.shift(0.0, rise, { mut p => p.faded(part, { mut p => s.compare_page(mut p, c) }) })
+        }
+        else if s.expanded is .Some(item) {
+            s.caption(mut p, false)
+            let at = pane.rect(0.0, 37.0, p.w, p.h - 37.0)
+            if item == .Watch { s.stopwatch(mut p, at) } else { s.timers(mut p, at) }
+        }
+        else {
+            let at = s.navigation(mut p)
+            p.shift(0.0, rise, { mut p => p.faded(part, { mut p =>
+                if s.settings { s.options(mut p, at) }
+                else {
+                    at = s.notice(mut p, at)
+                    match s.c.page {
+                        .Focus => if s.c.first { s.welcome(mut p, at) } else { s.dashboard(mut p, at) }
+                        .Timers => s.timers(mut p, at)
+                        .Alarms => s.alarms(mut p, at)
+                        .Stopwatch => s.stopwatch(mut p, at)
+                        .World => s.world_clock(mut p, at)
+                    }
+                }
+            }) })
+            s.overlay(mut p)
+            s.form_view(mut p)
+            if s.list.menu.is_open() {
+                let owner = p.owner(.List(s.list.field))
+                p.part()
+                if s.list.field.sound() { s.chime_list(mut p, owner) }
+                else {
+                    let bounds = s.list.field.bounds(s.list.menu.box)
+                    s.list.menu.draw(mut p, s.theme, owner, { part => .Choice(part) }, .Some(bounds), true)
+                }
+            }
+        }
+        if s.picker is .Some(pick) && p.place(.PickValue) is .Some(at) {
+            pick.draw(mut p, s.theme, at, s.twelve, { part => .Pick(part) })
+        }
+        if s.c.pending() || !s.settings && s.c.page == .Focus && !s.c.first {
+            p.later(std.num.max(1i64, s.next - s.utc).to_u32())
+        }
+        let face = fluent.glyphs(16.0)
+        s.menus.draw(mut p, s.theme, { depth, part => .Menu(depth, part) }, { mut p, item, at, ink =>
+            let font = if item.choice is .Some(.NameKey(_)) { fluent.glyphs(16.0) } else { face }
+            p.text(win.narrow([item.icon.to_u16()]), font, ink, at, .Middle)
+        })
+        if s.small.is_none() { s.theme.store_buttons().draw(mut p) }
+    })
+    s.follow = false
+}
+
+fn State.use(mut s: State, mut p: pane.Pane<Spot>, mut w: win.Window, id: Spot) needs { App } {
+    match id {
+        .Browse | .Dismiss => {
+            s.drawer = id == .Browse && !s.drawer
+            p.focus = .Some(if s.drawer { .Nav(.Focus) } else { .Browse })
+        }
+        .Nav(_) | .Settings | .Compare | .Back | .Welcome => s.select(mut p, id)
+        .Edit => {
+            s.editing = !s.editing
+            if s.editing && s.grid.is_some() {
+                s.scroll.jump(0.0, s.view, s.all)
+                p.focus = .Some(.Remove(0))
+            } else if s.editing && s.c.page == .World { s.edit_cities(mut p) }
+        }
+        .Enable(i) => s.enable(i)
+        .Expand(item) => {
+            s.origin = s.face(p, item)
+            s.expanded = if s.expanded.is_some() { .None } else { .Some(item) }
+            p.focus = .Some(if item == .Watch && s.expanded.is_some() { .Expand(item) } else { .Play(item) })
+        }
+        .Add if s.c.page == .World => s.location(mut p)
+        .Add => s.edit_item(mut p, .None)
+        .Pin(i) => s.world.reveal = .Some(i)
+        .Card(i) if s.c.page == .World => s.world.selected = .Some(i)
+        .Card(i) => if !s.editing { s.edit_item(mut p, .Some(i)) }
+        .Remove(i) if s.c.page == .World => s.remove_city(mut p, i)
+        .Remove(i) => s.remove(mut p, i)
+        .NameKey(key) => {
+            let _ = s.form.name.press(key, win.Keys { ctrl: true, ..win.NO_KEYS }, w.hwnd)
+            p.focus = .Some(.Name)
+        }
+        .Suggest(i) => { s.form.preview(.Some(i)); s.form.search.submit(); p.focus = .Some(.Name) }
+        .Search => { s.search_city(); s.form.search.submit(); p.focus = .Some(.Name) }
+        .Number(i) => s.form.time.focus(i)
+        .Step(i, up) => s.step_time(mut p, i, if up { 1 } else { -1 })
+        .ClearName => { s.form.name.set(""); p.focus = .Some(.Name) }
+        .Repeat => s.form.repeat = !s.form.repeat
+        .Day(day) => {
+            s.form.days = s.form.days ^ (1u32 << day.to_u32())
+            s.form.repeat = s.form.days != 0
+        }
+        .Listen(n) => s.chimes.preview(w.hwnd, n)
+        .Play(.Timer(i)) => {
+            if i < s.c.timers.len() && s.can_start(i) {
+                let previous = s.c.timers[i].id
+                s.finished.retain({ id => id != previous })
+                s.c.toggle_timer(i, s.utc)
+                s.change(true)
+            }
+        }
+        .Reset(.Timer(i)) => {
+            if i < s.c.timers.len() { s.c.reset_timer(i, s.utc); s.change(true) }
+        }
+        .Play(.Watch) => { s.c.watch.toggle(); s.change() }
+        .Reset(.Watch) => {
+            s.c.watch = Stopwatch {}
+            s.laps.extremes = .None
+            p.focus = .Some(.Play(.Watch))
+            s.change()
+        }
+        .Lap => {
+            s.c.watch.lap(uptime())
+            s.laps.extremes = s.c.watch.extremes()
+            s.scroll = fluent.Scroll {}
+            s.change()
+        }
+        .CopyTimes(which) => s.copy_times(w.hwnd, which)
+        .Play(.Focus) => {
+            if s.c.session.take() is .Some(session) {
+                session.run.toggle(s.utc)
+                s.c.session = .Some(session)
+            } else { s.c.session = .Some(Session.start(s.c.plan, s.utc)) }
+            p.focus = .Some(id)
+            s.change(true)
+        }
+        .Reset(.Focus) => { s.c.session = .None; s.change(true); p.focus = .Some(.Play(.Focus)) }
+        .Compact(activity) => s.compact(mut w, mut p, activity)
+        .Goals => s.edit_goal(mut p)
+        .Weekends => s.form.weekends = !s.form.weekends
+        .PickValue => s.picker = .Some(s.current_pick())
+        .Save | .Cancel => s.close_form(mut p, id == .Save)
+        .List(field) => if s.list.menu.is_open() { s.choose(mut p, .None) } else { s.choices(p, field) }
+        .Duration => { p.focus = .Some(.Duration); s.edit_minutes() }
+        .ClearDuration => { s.focus.edit.set(""); p.focus = .Some(.Duration) }
+        .Skip => { s.c.plan.skip = !s.c.plan.skip; s.change() }
+        .SessionMenu | .TaskMenu | .MusicMenu => s.focus_menu(p, id)
+        .DefaultTime => { s.c.plan = Plan {}; s.focus = FocusCard.new(s.c.plan.minutes); s.change() }
+        .FoldTasks => { s.c.collapse_tasks = !s.c.collapse_tasks; s.change() }
+        .ShowMusic => {
+            s.c.spotify = !s.c.spotify
+            if !s.settings { p.focus = .Some(.Summary) }
+            s.change()
+        }
+        .MusicSettings => {
+            s.select(mut p, .Settings)
+            s.prefs.reveal = .Some(.Spotify)
+        }
+        .OpenSpotify => {
+            if s.has_spotify() { win.launch("spotify:home") }
+            else if win.Package.find("Microsoft.WindowsStore_8wekyb3d8bbwe").is_some() {
+                win.launch("ms-windows-store://pdp/?ProductId=9NCBCSZSJRSB")
+            } else { win.launch("https://apps.microsoft.com/detail/9ncbcszsjrsb") }
+        }
+        .Remaining => { s.c.remaining = !s.c.remaining; s.change() }
+        .Tasks | .Account | .SignIn => win.launch("https://to-do.office.com/tasks/")
+        .Notifications => win.launch("ms-settings:notifications")
+        .Power => win.launch("ms-settings:powersleep")
+        .Section(section) => s.prefs.toggle(section)
+        .Sound(focus) => {
+            if focus { s.c.focus_sound.muted = !s.c.focus_sound.muted }
+            else { s.c.break_sound.muted = !s.c.break_sound.muted }
+            s.change(s.c.session.is_some())
+        }
+        .Theme(mode) => s.apply_theme(mode)
+        .Erase => {
+            s.c.goal.days.clear()
+            s.prefs.cleared = true
+            s.change(s.c.session.is_some())
+        }
+        .License => win.launch(suite.LICENSE)
+        .Website => win.launch(suite.SITE)
+        .Feedback => win.launch(suite.FEEDBACK)
+        .Close => s.over = true
+        _ => {}
+    }
+}
+
+fn State.key(mut s: State, mut p: pane.Pane<Spot>, mut w: win.Window, code: u32, keys: win.Keys) -> bool needs { App } {
+    if s.menus.is_open() {
+        if s.menus.key(code) is .Some(id) { s.use(mut p, mut w, id) }
+        return true
+    }
+    if s.picker is .Some(current) {
+        let pick = current
+        let result = pick.key(code, keys, s.twelve)
+        s.picked(mut p, pick, result)
+        return true
+    }
+    if s.compare.is_some() { return s.compare_key(mut p, code, keys) }
+    if s.choice_key(mut p, code, keys, w.hwnd) || s.form_key(mut p, code, keys, w.hwnd) { return true }
+    if s.form.kind != .Closed { return false }
+    if code == 27 && s.expanded.is_some() { s.expanded = .None; return true }
+    if code == 27 && s.editing {
+        s.editing = false
+        if p.focus is .Some(.Remove(i)) { p.focus = .Some(.Card(i)) }
+        return true
+    }
+    if s.card_key(mut p, code, keys.shift) { return true }
+    if s.c.page == .World && !s.settings && !s.drawer && s.world_key(mut p, code, keys.shift) { return true }
+    if p.focus is .Some(.Split(i)) && s.lap_key(mut p, i, code, keys) { return true }
+    if p.focus is .Some(.Card(i)) {
+        if keys.menu(code) { s.context(p, i, true); return true }
+        if code == 46 { s.use(mut p, mut w, .Remove(i)); return true }
+    }
+    if p.focus == .Some(.Duration) {
+        if code == 38 || code == 40 { s.spin(code == 38); return true }
+        if code == 33 || code == 34 { s.spin(code == 33, true); return true }
+        if code == 13 { s.finish_minutes(true); return true }
+        if code == 27 {
+            s.focus.edit.set(if s.focus.value.is_some() { "${s.c.plan.minutes}" } else { "" })
+            s.focus.edit.caret = 0
+            s.focus.edit.anchor = 0
+            return true
+        }
+        if code == 9 { s.finish_minutes() }
+        else {
+            if !s.focus.typing { s.edit_minutes() }
+            if s.focus.edit.press(code, keys, w.hwnd) { return true }
+            return code == 32
+        }
+    }
+    if s.drawer && code == 27 { s.use(mut p, mut w, .Dismiss); return true }
+    if code == 9 {
+        p.step(keys.shift)
+        s.follow = true
+        if p.focus == .Some(.Duration) { s.edit_minutes() }
+        return true
+    }
+    if navigate(mut p, code) { return true }
+    if p.focus is .Some(.Theme(mode)) && (code == 38 || code == 40) {
+        let i = (mode + 2) % 3
+        let next = fluent.dot_step(code, i.to_u64(), 3, true) ?? { return false }
+        let choice = (next.to_u32() + 1) % 3
+        if mode != choice {
+            s.apply_theme(choice)
+            p.focus = .Some(.Theme(choice))
+            s.follow = true
+        }
+        return true
+    }
+    let id = p.focus ?? { return false }
+    if s.drawer || s.view <= 0.0 || s.all <= s.view || id is .Browse | .Nav(_) | .Account | .Settings | .Edit | .Add | .Compare { return false }
+    if !s.settings && s.c.page == .Stopwatch && !(id is .Split(_)) { return false }
+    s.scroll.key(code, s.view, s.all, win.now(), true)
+}
+
+fn State.pump(mut s: State, mut p: pane.Pane<Spot>, mut w: win.Window) needs { App } {
+    if p.stale && !w.has_next() && !w.minimized() { s.show(mut p, w) }
+    if s.system.is_some() && s.c.session.is_none() { s.detach() }
+    if s.schedule {
+        let was = s.blocked
+        s.sync()
+        s.save()
+        if was != s.blocked { p.stale = true; return }
+    }
+    if s.dirty && p.held.is_none() && !w.has_next() { s.save() }
+    w.wake_in(if w.minimized() { 0u32 } else { p.blink(w) })
+    let e = w.next()
+    let action = p.on(e)
+    match e {
+        .Close | .End => { s.over = true; return }
+        .Signal(FOCUS_CHANGED) => {
+            s.advance()
+            s.restore_session(w.hwnd)
+            p.stale = true
+        }
+        .Signal(code) if code & DISMISS_TIMER != 0 => {
+            if s.c.dismiss_timer(code ^ DISMISS_TIMER, now()) { s.change(); p.stale = true }
+        }
+        .Signal(code) => if code != media.FRAME {
+            if code != REFRESH {
+                if s.small is .Some(item) { s.compact(mut w, mut p, item) }
+                s.chimes.stop()
+                s.menus.close()
+                s.list.menu.close()
+                s.form = Form {}
+                s.finish_minutes()
+            }
+            s.advance()
+            s.activate(mut p, mut w, code)
+        }
+        .Wake => {
+            if s.chimes.player is .Some(player) {
+                let pos = player.position()
+                if pos.ended || pos.error != 0 { s.chimes.stop(); p.stale = true }
+            }
+        }
+        .Look => {
+            if s.initial_theme == 0 { s.theme = fluent.Theme.load(.All); w.dress(s.theme.dark) }
+            s.zone = Zone.current()
+            s.world = World {}
+            s.twelve = win.locale(0x23) == "0"
+            if s.c.pending() { s.schedule = true }
+            s.next = 0
+            p.stale = true
+        }
+        .Changed => {
+            if s.form.kind != .Closed {
+                s.chimes.stop()
+                s.menus.close()
+                s.list.menu.close()
+                s.picker = .None
+                s.close_form(mut p, false)
+            }
+            if w.minimized() { return }
+            if !p.active && w.focused() {
+                s.spotify_installed = .None
+                if s.c.session.is_some() || s.c.pending() { s.blocked = winrt.Toast.disabled(ID) }
+            }
+            if s.small.is_some() {
+                let (width, height) = w.size()
+                let scale = w.scale()
+                s.c.small_w = std.f32.round(width.to_f32() / scale).to_i32()
+                s.c.small_h = std.f32.round(height.to_f32() / scale).to_i32()
+                return
+            }
+            s.c.zoomed = w.zoomed()
+            if !s.c.zoomed { s.c.bounds = w.place().edges() }
+        }
+        .Char(ch) if p.focus == .Some(.Name) && ch >= 32 => { let _ = s.form.name.type(ch); p.stale = true }
+        .Access { key, action } if action is .Focus | .Replace => {
+            match p.access_id(key) {
+                .Some(.Time) => {
+                    if action == .Replace {
+                        if s.form.time.timer { let _ = s.form.time.read_duration(w.replacement()) }
+                        else { let _ = s.form.time.read_alarm(w.replacement()) }
+                    }
+                    s.form.time.focus(0)
+                    p.focus = .Some(.Number(0))
+                }
+                .Some(.Number(i)) => {
+                    s.form.time.focus(i)
+                    if action == .Replace { s.form.time.replace(w.replacement(), day(s.zone.local(s.utc))) }
+                }
+                _ => {}
+            }
+        }
+        .Char(ch) if p.focus is .Some(.Number(_)) && ch >= 48 && ch <= 57 => {
+            s.form.time.digit(ch.to_i32() - 48)
+            p.stale = true
+        }
+        .Char(ch) if s.focus.typing && ch >= 32 => {
+            let _ = s.focus.edit.type(ch)
+            p.stale = true
+        }
+        .Key { code, keys } => {
+            p.stale = true
+            if s.key(mut p, mut w, code, keys) { return }
+        }
+        _ => {}
+    }
+    if action is .Some(t) { s.touched(mut p, mut w, t, e) }
+}
+
+/// What the pointer did to a part, or the key that stands for a click on it.
+fn State.touched(mut s: State, mut p: pane.Pane<Spot>, mut w: win.Window, t: pane.Touch<Spot>, e: win.Event) needs { App } {
+    p.stale = true
+    let time = win.now()
+    // Clicking Add borrows focus for its flyout. Tab can still focus the button itself.
+    let spin = s.small == .Some(.Focus) && s.focus.typing && t.id is .Spin(_) | .ClearDuration
+    let city = s.c.page == .World && s.compare.is_none() && t.id is .Pin(_) | .Card(_)
+    if t.kind == .Press && !(t.id is .SuggestBar(_) | .Suggest(_) | .Choice(_) | .Listen(_) | .HourStep(_, _)) {
+        if t.id != .Add && t.id != .ClearName && !spin && !city { p.focus = .Some(t.id) }
+        if t.id != .Name { s.form.search.open = false }
+    }
+    if s.focus.typing && p.focus != .Some(.Duration) { s.finish_minutes() }
+    let wheel = if t.kind is .Wheel { dy, .. } { dy } else { 0.0f32 }
+    match t.id {
+        .Menu(depth, part) => if s.menus.touch(depth, part, t.kind, time) is .Some(choice) { s.use(mut p, mut w, choice) }
+        .Choice(.Back) if s.list.field.sound() && t.kind is .Wheel { .. } => s.chimes.scroll.touch(.Thumb, t.kind, s.chimes.view, CHIME_HEIGHT, time)
+        .Choice(part) => {
+            let picked = s.list.menu.touch(part, t.kind, time)
+            if picked.is_some() || part == .Around && (t.kind is .Press | .Click | .Right) { s.choose(mut p, picked) }
+        }
+        .Name if t.kind == .Menu => s.menus.show_field(mut p, .Name, s.form.name, { key => .NameKey(key) })
+        .Name => fluent.touch_text(mut s.form.name, mut p, t, win.Keys.now().shift)
+        .Number(i) if wheel != 0.0 => s.step_time(mut p, i, -wheel.to_i32())
+        .Card(i) if t.kind == .Menu => s.context(p, i, false)
+        .Split(i) if t.kind == .Menu => s.lap_menu(p, i, false)
+        .SuggestBar(part) => s.form.search.scroll.touch(part, t.kind, s.form.search.view(), s.form.search.all(), time)
+        .FormBar(part) => s.form.scroll.touch(part, t.kind, s.form.view, s.form.all, time)
+        .Pick(part) => if s.picker is .Some(current) {
+            let pick = current
+            let result = pick.touch(part, t.kind, s.twelve)
+            s.picked(mut p, pick, result)
+        }
+        .Hour(city, column) => s.touch_hour(mut p, city, .Some(column), t.kind)
+        .HourStrip(city) => s.touch_hour(mut p, city, .None, t.kind)
+        .HourStep(city, step) if t.kind == .Click => s.move_hour(mut p, city, step)
+        .Scroll(part) => s.scroll.touch(part, t.kind, s.view, s.all, time)
+        .Duration if wheel != 0.0 => s.spin(wheel < 0.0)
+        .Spin(up) => if t.kind is .Press | .Twice || t.kind == .Click && e is .Key { .. } { s.spin(up) }
+        _ => if t.kind == .Click && !(city && t.id is .Card(_) && e is .Up { .. }) {
+            s.advance()
+            s.use(mut p, mut w, t.id)
+        }
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.Unsafe } { provide { win.Sys, win.Ordinals, winrt.Runtime, winrt.Schedule, pane.Gdi, pane.Write, media.Api, Times, std.sys.Host } {
+        let code = activation(std.os.args())
+        let others = win.siblings(ID)
+        if !others.is_empty() {
+            if code != 0 { win.signal(others[0], code) }
+            if code != REFRESH && code & DISMISS_TIMER == 0 { win.show_window(others[0]) }
+            return 0
+        }
+        if code == REFRESH && !suite.chosen("clock") {
+            // The original reminds the user again.
+            let hr = winrt.Runtime.start(0)
+            defer { if hr >= 0 { winrt.Runtime.stop() } }
+            return if winrt.Toast.schedule(ID, "clock", [], now() * 10000) { 0 } else { 1 }
+        }
+        let dir = folder()
+        let stored = Clock.load(dir)
+        if code & DISMISS_TIMER != 0 {
+            if stored is .Some(c) && c.dismiss_timer(code ^ DISMISS_TIMER, now()) && !c.save(dir) { return 1 }
+            return 0
+        }
+        let original = suite.Former.find(FAMILY, dir)
+        if code == REFRESH && stored.is_none() && original.is_none() { return 0 }
+        let words = suite.Labels.open(FAMILY, dir)
+        let title = words.get("AppName/Text", "Clock", "Uhr")
+        let c = stored ?? Clock.new(mut words)
+        let (zone, utc) = (Zone.current(), now())
+        let imported = c.take_over(original, utc, zone)
+        // Only a link and a session need it before the first picture.
+        let hr = if code != 0 || c.session.is_some() { winrt.Runtime.start(0) } else { -1 }
+        defer { if hr >= 0 { winrt.Runtime.stop() } }
+        if c.watch.run.running() { c.watch.recover(utc, uptime(), boot_id()) }
+        let day = c.goal.date(utc, zone)
+        let refresh = imported || c.session.is_some() || c.pending()
+        c.goal.trim(day)
+        let theme = fluent.Theme.load(.All)
+        if c.theme != 0 { theme.dark = c.theme == 2 }
+        let laps = Laps { separator: win.locale(0xE), extremes: c.watch.extremes() }
+        let focus = FocusCard.new(c.plan.minutes)
+        let s = State { initial_theme: c.theme, c, laps, focus, theme, title, words, dir, zone, utc, day, dirty: imported, schedule: refresh, menus: fluent.Menus.new<Spot>(),
+                        list: List { menu: fluent.Choices.uwp() }, twelve: win.locale(0x23) == "0" }
+        s.advance()
+        if code == REFRESH {
+            if s.c.watch.run.running() { s.change() }
+            s.restore_session(0)
+            s.detach()
+            s.sync()
+            s.save()
+            return if s.blocked { 1 } else { 0 }
+        }
+        let faces = fluent.faces()
+        for weight in [400i32, 600, 700] { faces.push(pane.Face { family: "Segoe UI", weight }) }
+        faces.push(pane.Face { family: "Cambria Math" })
+        let p: pane.Pane<Spot> = pane.Pane.new(move faces)
+        p.focus = .Some(.Nav(s.c.page))
+        let w = win.Window.open(win.Start { class: ID, title: s.title.clone(), uwp: true, w: 1200.0, h: 933.0, place: win.Rect.of(s.c.bounds), zoomed: s.c.zoomed, dark: s.theme.dark })
+        w.keep_above(320.0, 501.0)
+        s.restore_session(w.hwnd)
+        s.activate(mut p, mut w, code, true)
+        w.reveal({ => s.show(mut p, w) })
+        if hr < 0 { hr = winrt.Runtime.start(0) }
+        s.words.resources.save()
+        while !s.over { s.pump(mut p, mut w) }
+        s.detach()
+        s.chimes.stop()
+        s.change()
+        s.save()
+        s.words.resources.save()
+        w.close()
+    } }
+    0
+}

@@ -1,0 +1,146 @@
+namespace clock
+
+const MINUTE: i64 = 60000
+const DAY: i64 = 86400000
+const MAX_SECONDS: i64 = 2147483647
+
+/// Milliseconds. Store the start of the current run instead of counting ticks.
+@derive(Copy, Eq, win.Json)
+struct Run {
+    since: i64 = 0
+    elapsed: i64 = 0
+}
+
+fn Run.running(r: Run) -> bool { r.since != 0 }
+
+fn Run.at(r: Run, now: i64) -> i64 {
+    r.elapsed + if r.running() { std.num.max(0i64, now - r.since) } else { 0i64 }
+}
+
+/// The wall time at which this much time will have elapsed.
+fn Run.due(r: Run, duration: i64) -> Option<i64> {
+    if r.running() { .Some(r.since + duration - r.elapsed) } else { .None }
+}
+
+fn Run.toggle(mut r: Run, now: i64) {
+    if r.running() {
+        r.elapsed = r.at(now)
+        r.since = 0
+    } else { r.since = now }
+}
+
+@derive(win.Json)
+struct Timer {
+    id: u64
+    name: str
+    duration: i64
+    run: Run = Run {}
+}
+
+fn Timer.remaining(t: Timer, now: i64) -> i64 { std.num.max(0i64, t.duration - t.run.at(now)) }
+
+fn Timer.toggle(mut t: Timer, now: i64) {
+    if t.remaining(now) == 0 { t.run = Run { elapsed: t.duration }; return }
+    t.run.toggle(now)
+}
+
+fn Timer.due(t: Timer) -> Option<i64> { t.run.due(t.duration) }
+
+@derive(Copy, Eq, win.Json)
+struct Boot { low: u64 = 0, high: u64 = 0 }
+
+@derive(win.Json)
+struct Stopwatch {
+    run: Run = Run {}
+    splits: Vec<i64> = []
+    wall: i64 = 0
+    boot: Boot = Boot {}
+}
+
+/// Interrupt time includes sleep and is independent of changes to the wall clock.
+fn uptime() -> i64 needs { Times } {
+    let ticks = 0i64
+    Times.interrupt_time(mut ticks)
+    ticks / 10000
+}
+
+fn boot_id() -> Boot needs { Times } {
+    // SystemBootEnvironmentInformation starts with a GUID unique to this boot.
+    let info: [u64; 4] = [0; 4]
+    if Times.system_info(90, mut info, 32, 0) < 0 { return Boot {} }
+    Boot { low: info[0], high: info[1] }
+}
+
+fn Stopwatch.toggle(mut w: Stopwatch) needs { Times } {
+    w.run.toggle(uptime())
+    w.boot = if w.run.running() { boot_id() } else { Boot {} }
+    w.wall = 0
+}
+
+/// Use the wall clock only across boots or when the saved start has no uptime.
+fn Stopwatch.recover(mut w: Stopwatch, utc: i64, tick: i64, boot: Boot) {
+    if !w.run.running() { return }
+    let same = w.boot == boot && (boot != Boot {}) && tick >= w.run.since
+    let start = if w.wall == 0 { w.run.since } else { w.wall }
+    let elapsed = if same { w.run.at(tick) } else { w.run.elapsed + std.num.max(0i64, utc - start) }
+    if !w.splits.is_empty() { elapsed = std.num.max(elapsed, w.splits[w.splits.len() - 1]) }
+    w.run = Run { since: tick, elapsed }
+    w.wall = utc
+    w.boot = boot
+}
+
+fn Stopwatch.lap(mut w: Stopwatch, now: i64) {
+    if w.run.running() { w.splits.push(w.run.at(now)) }
+}
+
+fn Stopwatch.interval(w: Stopwatch, i: u64) -> i64 {
+    w.splits[i] - if i == 0 { 0i64 } else { w.splits[i - 1] }
+}
+
+fn Stopwatch.extremes(w: Stopwatch) -> Option<(u64, u64)> {
+    if w.splits.len() < 2 { return .None }
+    let (fast, slow) = (0u64, 0u64)
+    for i in 1..w.splits.len() {
+        let span = w.interval(i)
+        if span < w.interval(fast) { fast = i }
+        if span > w.interval(slow) { slow = i }
+    }
+    if fast == slow { .None } else { .Some((fast, slow)) }
+}
+
+fn pair(n: i64) -> str { if n < 10 { "0$n" } else { "$n" } }
+
+fn hms(seconds: i64) -> str {
+    "${pair(seconds / 3600)}:${pair(seconds / 60 % 60)}:${pair(seconds % 60)}"
+}
+
+fn watch_time(ms: i64, point: str) -> str {
+    "${hms(ms / 1000).replace(":", "∶")}$point${pair(ms / 10 % 100)}"
+}
+
+@derive(Copy, Eq)
+enum CopyTime { Both, Intervals, Splits }
+
+/// Clock includes the unfinished lap first in the clipboard text. Its start
+/// is the first recorded split, even when later splits exist.
+fn Stopwatch.report(w: Stopwatch, which: CopyTime, now: i64, point: str, lap: str, total: str) -> str {
+    let n = w.splits.len()
+    if n == 0 { return "" }
+    let text = ""
+    for split in [false, true] {
+        if split && which == .Intervals || !split && which == .Splits { continue }
+        if text != "" { text.push("\r\n") }
+        text.push(if split { total } else { lap })
+        text.push("\r\n")
+        let current = w.run.at(now)
+        let first = if split { current } else { std.num.max(0i64, current - w.splits[0]) }
+        text.push(watch_time(first, point))
+        text.push("\r\n")
+        for j in 0..n {
+            let i = n - j - 1
+            text.push(watch_time(if split { w.splits[i] } else { w.interval(i) }, point))
+            text.push("\r\n")
+        }
+    }
+    text
+}

@@ -1,0 +1,147 @@
+namespace clock
+
+const FORMAT: i32 = -2146233033
+const OVERFLOW: i32 = -2146233066
+
+/// ValuePattern accepts a TimeSpan. Changing a displayed column rebuilds the
+/// interval from whole seconds. A write to unchanged columns keeps its fraction.
+fn TimeEdit.read_duration(mut e: TimeEdit, value: str) -> i32 {
+    let text = value.trim()
+    let parts: [i64; 4] = [0; 4]
+    let n = 0u64
+    let days = false
+    let fraction = 0i32
+    let i = 0u64
+    while i < text.len() {
+        let start = i
+        let v = 0i64
+        while i < text.len() {
+            let b = text.byte(i)
+            if b < 48 || b > 57 { break }
+            v = v * 10 + b.to_i64() - 48
+            if v > MAX_SECONDS { return OVERFLOW }
+            i += 1
+        }
+        if i == start || n == 4 { return FORMAT }
+        parts[n] = v
+        n += 1
+        if i == text.len() { break }
+        let sep = text.byte(i)
+        i += 1
+        if i == text.len() { return FORMAT }
+        if sep == 46 && n == 1 { days = true }
+        else if (sep == 46 || sep == 44) && n >= 3 {
+            if days && (sep == 44 || n != 4) { return FORMAT }
+            if text.len() - i > 7 { return OVERFLOW }
+            for j in i..i + 7 {
+                fraction *= 10
+                if j >= text.len() { continue }
+                if text.byte(j) < 48 || text.byte(j) > 57 { return FORMAT }
+                fraction += text.byte(j).to_i32() - 48
+            }
+            break
+        } else if sep != 58 { return FORMAT }
+    }
+    if n == 0 || days && n < 3 { return FORMAT }
+    // A three-part value which is not h:m:s can be d:h:m.
+    let with_days = days || n == 1 || n == 4 || n == 3 && (parts[0] > 23 || parts[1] > 59 || parts[2] > 59)
+    let (d, h, m, s) = if with_days { (parts[0], parts[1], parts[2], parts[3]) } else { (0i64, parts[0], parts[1], parts[2]) }
+    let seconds = ((d * 24 + h) * 60 + m) * 60 + s
+    if h > 23 || m > 59 || s > 59 || seconds > MAX_SECONDS { return OVERFLOW }
+    let same = seconds == e.ms() / 1000
+    e = TimeEdit.duration(seconds * 1000)
+    if same { e.fraction = fraction }
+    0
+}
+
+/// Alarm ValuePattern uses a local date and time. A written offset applies to
+/// the supplied date, even though the picker keeps just the local minute.
+fn TimeEdit.read_alarm(mut e: TimeEdit, input: str) -> i32 needs { Times } {
+    let text = input.trim().clone()
+    let offset: Option<i64> = .None
+    if text.ends_with("Z") || text.ends_with("z") {
+        offset = .Some(0)
+        text = text[0..text.len() - 1].clone()
+    } else if (try text.find(":")) is .Ok(colon) {
+        for i in colon + 1..text.len() {
+            if text.byte(i) != 43 && text.byte(i) != 45 { continue }
+            let zone = text[i + 1..].clone()
+            if zone.len() == 5 && zone.byte(2) == 58 { zone = "${zone[0..2]}${zone[3..]}" }
+            if zone.len() != 4 { return FORMAT }
+            let n = std.num.parse_u32(zone) ?? { return FORMAT }
+            if n > 1400 || n % 100 > 59 { return FORMAT }
+            let minutes = (n / 100 * 60 + n % 100).to_i64()
+            offset = .Some(if text.byte(i) == 45 { -minutes } else { minutes })
+            text = text[0..i].clone()
+            break
+        }
+    }
+    if text.len() > 10 && (text.byte(10) == 84 || text.byte(10) == 116) {
+        text = "${text[0..10]} ${text[11..]}"
+    }
+    // Automation may supply fractional seconds. The alarm stores a minute.
+    let colons = 0u32
+    for i in 0..text.len() {
+        let c = text.byte(i)
+        if c == 58 { colons += 1 }
+        else if colons == 2 && (c == 46 || c == 44) {
+            let end = i + 1
+            while end < text.len() && text.byte(end) >= 48 && text.byte(end) <= 57 { end += 1 }
+            if end == i + 1 || end - i > 8 { return FORMAT }
+            text = "${text[0..i]}${text[end..]}"
+            break
+        }
+    }
+    let v = 0.0f64
+    let time: [u16; 8] = [0; 8]
+    if Times.parse_date(win.wide(text), 0x400, 0, mut v) < 0 || Times.date_time(v, mut time) == 0 { return FORMAT }
+    let z = Zone.current()
+    let today = day(z.local(now()))
+    let date = if time[0] == 1899 { today } else { day(wall(time)) }
+    let stamp = midnight(date) + wall(time) % DAY
+    let utc = if offset is .Some(bias) { stamp - bias * MINUTE } else { z.utc(stamp) }
+    let local = if offset.is_some() { z.local(utc) } else { stamp }
+    let minute = (local / MINUTE % 1440).to_i32()
+    let same = minute == e.minutes()
+    e = TimeEdit.alarm(minute, e.twelve)
+    if same {
+        e.days = day(local) - today
+        e.offset = ((local - utc) / MINUTE).to_i32()
+        e.s = time[6].to_i32()
+    }
+    0
+}
+
+fn column_value(value: str) -> i32 fails { std.Overflow, std.Malformed } {
+    let n = value.trim()
+    if n.starts_with("+") && n.len() > 1 && n.byte(1) >= 48 && n.byte(1) <= 57 {
+        return std.num.parse_i32(n[1..])?
+    }
+    std.num.parse_i32(n)?
+}
+
+@c_fn("clock_column")
+pub fn validate_column(at: u64) -> i32 {
+    provide { std.Unsafe } { provide { win.Sys } {
+        try { let _ = column_value(win.text_at(at))?; 0i32 } catch {
+            std.Overflow { .. } => OVERFLOW
+            std.Malformed { .. } => FORMAT
+        }
+    } }
+}
+
+@c_fn("clock_duration")
+pub fn validate_duration(at: u64) -> i32 {
+    provide { std.Unsafe } { provide { win.Sys } {
+        let e = TimeEdit.duration(0)
+        e.read_duration(win.text_at(at))
+    } }
+}
+
+@c_fn("clock_alarm")
+pub fn validate_alarm(at: u64) -> i32 {
+    provide { std.Unsafe } { provide { win.Sys, Times } {
+        let e = TimeEdit.alarm(0, false)
+        e.read_alarm(win.text_at(at))
+    } }
+}
