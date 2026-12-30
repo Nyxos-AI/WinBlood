@@ -1,0 +1,552 @@
+namespace mediaplayer
+
+fn State.file(s: State, id: u64) -> str {
+    match s.view.page {
+        .Home | .Folders | .Folder => {
+            let (tile, item) = s.behind(if s.view.page == .Home { .Recent } else { .Folder }, id)
+            match tile {
+                .Recent => s.settings.recent[id].clone()
+                .Folder => ""
+                .Playlist => if s.library.lists[item].paths.is_empty() { "" } else { s.library.lists[item].paths[0].clone() }
+                _ => s.library.tracks[item].path.clone()
+            }
+        }
+        .Queue => s.queue.path(id)
+        .Disc => if s.drive_id() is .Some(i) { s.drives[i].disc.tracks[id].path() } else { "" }
+        .Playlist => {
+            let i = s.playlist_id() ?? { return "" }
+            s.library.lists[i].paths[id].clone()
+        }
+        _ => s.library.tracks[id].path.clone()
+    }
+}
+
+/// What is known of a file outside the library.
+fn State.noted(s: State, path: str) -> media.Tags { s.known.get_cloned(path) ?? media.Tags {} }
+
+fn State.track(s: State, path: str) -> Track {
+    if s.library.ids.get(path) is .Some(i) { return s.library.tracks[i].clone() }
+    if s.cd(path) is .Some((i, j)) {
+        let d = s.drives[i]
+        return Track { path: path.clone(), added: 0, changed: 0, bytes: d.disc.tracks[j].count.to_u64() * media.SECTOR.to_u64(), video: false, tags: d.tags[j].clone() }
+    }
+    Track { tags: if s.queue.current() == path { s.tags.clone() } else { s.noted(path) }, ..bare(path) }
+}
+
+priv fn bare(path: str) -> Track { Track { path: path.clone(), added: 0, changed: 0, bytes: 0, video: kind(path) == .Video, tags: media.Tags {} } }
+
+fn State.detail(s: State, tile: Tile, id: u64) -> Option<View> {
+    if tile == .Playlist { return .Some(s.library.lists[id].view()) }
+    if tile == .Folder { return if id < LOOSE { .Some(View { page: .Folder, name: s.shelves[id].path.clone() }) } else { .None } }
+    if tile == .Song || tile == .Recent || tile == .Video { return .None }
+    let t = s.library.tracks[id]
+    .Some(match tile {
+        .Artist => View { page: .Artist, name: t.artist_name(s.view.name.trim().lower()) }
+        _ => View { page: .Album, name: t.tags.album.clone(), artist: t.owner() }
+    })
+}
+
+fn State.files(s: State, tile: Tile, id: u64) -> Vec<str> needs { win.Sys } {
+    let (what, item) = s.behind(tile, id)
+    match what {
+        .Playlist => s.library.lists[item].paths.clone()
+        .Artist | .Album => s.library.expand(what, [item], s.view.name.trim().lower())
+        .Folder => s.library.videos_below(s.shelves[item].path)
+        _ => [s.file(id)]
+    }
+}
+
+fn State.ordered(s: State, chosen: Option<(u64, u64)>, marked: bool) -> (Vec<str>, u64) needs { win.Sys } {
+    let paths: Vec<str> = []
+    let cards: Vec<u64> = []
+    let tile = Tile.Song
+    let current: u64 = 0
+    for i in 0..s.sections.len() {
+        let group = s.sections[i]
+        if marked && group.tile != s.mark_tile { continue }
+        if s.view.page == .Results && chosen is .Some(k) && i != k.0 { continue }
+        for id in group.rows {
+            if marked && !s.marked.contains(id) { continue }
+            if chosen == .Some((i, id)) { current = paths.len() }
+            if group.tile == .Artist || group.tile == .Album {
+                cards.push(id)
+                tile = group.tile
+            } else { paths.append_move(s.files(group.tile, id)) }
+        }
+    }
+    if !cards.is_empty() { paths = s.library.expand(tile, cards, s.view.name.trim().lower()) }
+    (paths, current)
+}
+
+fn State.play_all(mut s: State, chosen: Option<(u64, u64)>, shuffle: bool, w: win.Window) needs { All } {
+    let (paths, current) = s.ordered(chosen, false)
+    s.play_paths(move paths, current, shuffle, w)
+}
+
+fn State.order_name(mut s: State, by: By) -> str needs { win.Sys } {
+    match by {
+        .Alphabet => s.words.get("LibraryPageSortAlphabetically", "A - Z", "A - Z")
+        .Artist => s.words.get("LibraryPageSortByArtistOption", "Artist", "Interpret")
+        .Album => s.words.get("LibraryPageSortByAlbum", "Album", "Album")
+        .Year => s.words.get("LibraryPageSortByReleaseYear", "Release year", "Erscheinungsjahr")
+        .Added => s.words.get("LibraryPageSortByDateAdded", "Date added", "Hinzugefügt am")
+        .Changed => s.words.get("LibraryPageSortByModificationDate", "Date modified", "Geändert am")
+    }
+}
+
+fn State.genre_name(mut s: State, genre: Option<str>) -> str needs { win.Sys } {
+    if genre is .Some(name) { if name != "" { name.clone() } else { s.words.get("UnknownGenreName", "Unknown genre", "Unbekanntes Genre") } }
+    else { s.words.get("AllGenresFilter", "All genres", "Alle Genres") }
+}
+
+priv fn day(ticks: u64) -> str needs { win.Sys } {
+    let time = win.calendar(ticks)
+    win.date(time[0], time[1], time[3])
+}
+
+const ATTACHED: str = "[using:Microsoft.Media.Player.Controls.Uwp.Attached]AutomationPropertiesEx/AutomationNameFormat"
+
+/// What a screen reader calls a row or tile.
+priv fn State.item_name(mut s: State, tile: Tile, title: str, album: str, extra: str) -> str needs { win.Sys } {
+    let (key, pattern) = match tile {
+        .Song => ("TrackAutomationName", "{0}, {1}, {2}")
+        .Album => ("AlbumAutomationName", "{0}, {2}")
+        .Playlist => ("PlaylistAutomationName", "{0}, {2}")
+        _ => return title.clone()
+    }
+    let name = s.words.get(key, pattern, pattern)
+    if tile != .Song { name = name.replace("{1}", "{2}") }
+    name.replace("{0}", title).replace("{1}", album).replace("{2}", extra)
+}
+
+/// And the controls of one.
+priv fn State.name_part(mut s: State, mut p: pane.Pane<Spot>, id: Spot, item: str) needs { win.Sys } {
+    let (key, en, de) = match id {
+        .RowPlay(_, _) => ("PlayButton", "Play {0}", "{0} wiedergeben")
+        .RowMore(_, _) => ("MoreButton", "More options for {0}", "Weitere Optionen für {0}")
+        .ArtistLink(_, _) => ("InformationButton", "Artist: {0}", "Künstler: {0}")
+        .AlbumLink(_, _) => ("SecondaryInformationButton", "Album: {0}", "Album: {0}")
+        _ => ("SelectionCheckBox", "Select {0}", "{0} auswählen")
+    }
+    let resource = match id { .ArtistLink(_, _) => "ArtistLinkAccessibleLabel", .AlbumLink(_, _) => "AlbumLinkAccessibleLabel", _ => "$key/$ATTACHED" }
+    let name = s.words.get(resource, en, de).replace("{0}", item)
+    if id is .CheckRow(_, _) { p.describe(id, win.Control { role: .CheckBox, automation_id: "MultiSelectCheckbox", name }) } else { p.identify(id, key, name) }
+}
+
+fn State.filter_texts(mut s: State, id: Spot) -> (str, str) needs { win.Sys } {
+    if id == .Sort { (s.words.get("SortControl/Label", "Sort by:", "Sortieren nach:"), s.order_name(s.view.by)) }
+    else { (s.words.get("GenreFilterControl/Label", "Genre:", "Genre:"), s.genre_name(s.view.genre)) }
+}
+
+/// Shows how the page is sorted and filtered at the right end of its bar, and in a menu what has no room beside something `wide`.
+priv fn State.filters(mut s: State, mut p: pane.Pane<Spot>, wide: f32, end: f32, y: f32) needs { All } {
+    let ids = s.view.page.filters()
+    if ids.is_empty() { return }
+    let widths: Vec<f32> = []
+    for id in ids {
+        let (label, choice) = s.filter_texts(id)
+        widths.push(std.f32.ceil(p.width(label, fluent.BODY)) + std.f32.ceil(p.width(choice, fluent.BODY)) + 52.0)
+    }
+    let used = s.left() + wide
+    let shown = 0u64
+    while shown < ids.len() && used + 16.0 + widths[shown] + 60.0 <= end {
+        used += 16.0 + widths[shown]
+        shown += 1
+    }
+    s.shown[0] = shown
+    let x = end - (used - s.left() - wide - 16.0)
+    if shown < ids.len() {
+        s.button(mut p, pane.rect(end - 40.0, y - 1.0, 40.0, 36.0), .DetailMore, "\u{E712}", "")
+        x -= 58.0
+    }
+    let c = s.theme
+    for i in 0..shown {
+        let row = pane.rect(x, y, widths[i], 35.0)
+        let lit = p.spot(row, ids[i])
+        let (label, choice) = s.filter_texts(ids[i])
+        if p.reading {
+            let (id, name) = if ids[i] == .Sort { ("sortControl", s.words.get("SortControl/AutomationNameFormat", "{0} sort option selected", "Sortieroption {0} ausgewählt")) }
+                else { ("genreControl", s.words.get("GenreFilterControl/AutomationNameFormat", "{0} filter selected", "Filter für {0} ausgewählt")) }
+            p.identify(ids[i], id, name.replace("{0}", choice))
+        }
+        c.subtle_button(mut p, row, lit)
+        let width = std.f32.ceil(p.width(label, fluent.BODY))
+        p.text(label, fluent.BODY, c.text_of(lit), pane.rect(x + 12.0, y + 8.0, width + 1.0, 20.0))
+        p.text(choice, fluent.BODY, c.accent(), pane.rect(x + width + 16.0, y + 8.0, widths[i] - width - 51.0, 20.0))
+        glyph(mut p, "\u{E70D}", 12.0, c.text_of(lit), pane.rect(x + widths[i] - 36.0, y, 36.0, 35.0))
+        c.stop(mut p, row, ids[i])
+        x += widths[i] + 16.0
+    }
+}
+
+fn State.commands(mut s: State, mut p: pane.Pane<Spot>) needs { All } {
+    if s.marked.len() > 0 { s.selection_bar(mut p, if s.view.page == .Folder { 142.0 } else { 108.0 }); return }
+    let x = s.left()
+    let page = s.view.page
+    let c = s.theme
+    if page == .Home {
+        heading(mut p, s.words.get("RecentMediaTitle/Text", "Recent media", "Zuletzt wiedergegeben"), fluent.SUBTITLE, c.text(), x, 119.0, s.room())
+        return
+    }
+    if page == .Queue {
+        s.bar(mut p, pane.rect(x, 113.0, s.room(), 36.0), false)
+        return
+    }
+    if page == .Lists {
+        let text = s.words.get("NewPlaylistCommand/Text", "New playlist", "Neue Wiedergabeliste")
+        let width = std.f32.ceil(p.width(text, fluent.BODY)) + 44.0
+        if p.reading { p.element(pane.rect(x, 107.0, s.room(), 48.0), win.Control { role: .AppBar, automation_id: "pageHeaderControls" }) }
+        s.button(mut p, pane.rect(x, 115.0, width, 32.0), .NewList, "\u{E710}", text, true)
+        s.filters(mut p, width, x + s.room() - 6.0, 114.0)
+        return
+    }
+    let music = page.main() == .Songs
+    let label = if music { s.words.get("ShuffleReplacePlayQueueAndPlayCommand", "Shuffle and play", "Zufällig wiedergeben") } else { s.words.get("ReplacePlayQueueAndPlayAllCommand", "Play all", "Alle wiedergeben") }
+    let width = std.f32.ceil(p.width(label, fluent.BODY)) + 44.0
+    let y = if page == .Folder { 148.0f32 } else { 114.0f32 }
+    if p.reading { p.element(pane.rect(x, y - 7.0, s.room() + 6.0, 48.0), win.Control { role: .AppBar, name: label.clone() }) }
+    s.button(mut p, pane.rect(x, y + 1.0, width, 32.0), if music { .ShuffleAll } else { .PlayAll }, if music { "\u{E8B1}" } else { "\u{E768}" }, label, true)
+    s.filters(mut p, width, x + s.room(), y)
+}
+
+fn State.artist(mut s: State, name: str) -> str needs { win.Sys } {
+    if name != "" { name.clone() } else { s.words.get("UnknownArtist", "Unknown artist", "Unbekannter Interpret") }
+}
+
+fn State.album(mut s: State, name: str) -> str needs { win.Sys } {
+    if name != "" { name.clone() } else { s.words.get("UnknownAlbumTitle", "Unknown album", "Unbekanntes Album") }
+}
+
+/// One column of a list: the least it needs, its share of the room to spare and, unless it always stays, the turn in which it leaves when room is short.
+struct Column { least: f32, share: f32 = 0.0, turn: u64 = 0 }
+
+/// How wide the columns are in `room`. One that left has no width.
+fn spread(columns: [Column], room: f32) -> Vec<f32> {
+    let widths = [c.least for c in columns]
+    let spare = room
+    for w in widths { spare -= w }
+    for turn in 1..columns.len {
+        if spare >= 0.0 { break }
+        for i in 0..columns.len {
+            if columns[i].turn == turn { spare += widths[i]; widths[i] = 0.0 }
+        }
+    }
+    let shares = 0.0f32
+    for i in 0..columns.len { if widths[i] > 0.0 { shares += columns[i].share } }
+    for i in 0..columns.len { if widths[i] > 0.0 { widths[i] += std.num.max(spare, 0.0) * columns[i].share / shares } }
+    widths
+}
+
+test "columns share the room to spare and leave in turn" {
+    let columns = [Column { least: 200.0, share: 2.0 }, Column { least: 100.0, share: 1.0, turn: 2 }, Column { least: 50.0, turn: 1 }]
+    assert(spread(columns, 380.0) == [220.0, 110.0, 50.0])
+    assert(spread(columns, 330.0) == [220.0, 110.0, 0.0])
+    assert(spread(columns, 290.0) == [290.0, 0.0, 0.0])
+}
+
+/// The artist or album of a song in a column that starts at `x`, underlaid when it leads there.
+priv fn State.song_link(mut s: State, mut p: pane.Pane<Spot>, x: f32, y: f32, width: f32, id: Spot, text: str, ink: u32, active: bool, here: bool) needs { All } {
+    let color = if !active || ink != s.theme.text() { ink } else { s.theme.pick(0xFF000000, 0xFFFFFFFF) }
+    let room = std.num.min(width - 18.0, std.f32.ceil(p.width(text, fluent.CAPTION)))
+    if active {
+        let box = pane.rect(x + 5.0, y - 6.0, room + 24.0, 29.0)
+        let lit = p.spot(box, id)
+        if p.reading { p.describe(id, win.Control { role: .Link }); s.name_part(mut p, id, text) }
+        s.theme.subtle_button(mut p, box, lit)
+        if lit.over { color = s.theme.accent() }
+        if here { s.theme.stop(mut p, box, id) }
+    }
+    p.text(text, fluent.CAPTION, color, pane.rect(x + 17.0, y, room, 16.0))
+}
+
+/// Whether the pointer is on a row or tile, or the keyboard on one of its own controls.
+priv fn busy(p: pane.Pane<Spot>, group: u64, id: u64, here: bool) -> bool {
+    for part in [Spot.RowPlay(group, id), .RowMore(group, id), .CheckRow(group, id), .ArtistLink(group, id), .AlbumLink(group, id)] {
+        if p.hot == .Some(part) || p.marks(part) { return true }
+    }
+    here && p.marks(.Row(group, id))
+}
+
+/// `here` is where the Tab key enters the list and goes on to what the row offers.
+priv fn State.song(mut s: State, mut p: pane.Pane<Spot>, at: pane.Rect, group: u64, id: u64, even: bool, here: bool) needs { All } {
+    let (c, x, y, w) = (s.theme, at.x, at.y, at.w)
+    let file = s.file(id)
+    let queue = s.view.page == .Queue || s.view.page == .Playlist
+    if queue && !s.library.ids.contains(file) && !s.known.contains(file) && !stream(file) && s.cd(file).is_none() {
+        let _ = s.known.insert(file.clone(), media.Tags {})
+        s.pending.push(.Describe(file.clone()))
+    }
+    let track = s.track(file)
+    let failed = s.view.page == .Queue && s.failed.contains(file)
+    let current = !failed && if s.view.page == .Queue { id == s.queue.at } else { s.queue.current() == file }
+    let row = Spot.Row(group, id)
+    let lit = p.spot(at, row)
+    let selecting = s.marked.len() > 0
+    let hot = !selecting && (lit.over || busy(p, group, id, here))
+    if here { let _ = p.stop(row) }
+    let selected = s.picked(.Song, id)
+    let name = if !p.reading { "" } else if s.view.page == .Queue {
+        let pattern = if current { s.words.get("MediaItemNarratorFormatStringCurrentItem", "Playing. {0}, {1}; {2}", "Wird wiedergegeben. {0}, {1}; {2}") }
+            else { s.words.get("MediaItemNarratorFormatString", "{0}, {1}; {2}", "{0}, {1}; {2}") }
+        pattern.replace("{0}", track.title()).replace("{1}", if track.video { "" } else { s.artist(track.artist()) }).replace("{2}", s.time_words(track.tags.duration, true))
+    } else { s.item_name(.Song, track.title(), s.album(track.tags.album), s.artist(track.artist())) }
+    if even { p.ring(at, 8.0, c.card_line()) }
+    let fill = if lit.down { c.pressed() } else if lit.over || hot { c.hover() } else if selected { c.pick(0xFFFFFFFF, 0x15FFFFFF) } else if even { c.card_fill() } else { 0u32 }
+    if fill != 0 { p.inside(at, 8.0, fill) }
+    if s.moving == .Some(id) && s.selection is .Some((_, from)) && from != id {
+        p.round(pane.rect(x, y + if from < id { 49.0 } else { -3.0 }, w, 2.0), 1.0, c.accent())
+    }
+    let ink = if current { c.accent_text() } else { c.text() }
+    let disc = s.view.page == .Disc
+    let numbered = s.view.page == .Album || s.view.page == .Artist
+    if selecting { c.tick(mut p, x + 16.0, y + 14.0, lit, selected) }
+    else if hot {
+        let box = pane.rect(x + 17.0, y + 8.0, 20.0, 32.0)
+        let hit = p.spot(box, .CheckRow(group, id))
+        c.tick(mut p, box.x, y + 14.0, hit, false)
+        if p.reading { s.name_part(mut p, .CheckRow(group, id), name) }
+        if here { c.stop(mut p, box, .CheckRow(group, id)) }
+    }
+    else if current { glyph(mut p, if track.video { "\u{E714}" } else { "\u{E767}" }, 16.0, ink, pane.rect(x + 12.0, y, 34.0, 48.0)) }
+    if p.reading {
+        let single = !selecting && s.view.page == .Queue && s.selection == .Some((group, id))
+        p.describe(row, win.Control { role: .ListItem, name: name.clone(), selected: selected || single })
+    }
+    if failed {
+        let sign = pane.rect(x + 72.0, y + 16.0, 16.0, 16.0)
+        glyph(mut p, "\u{EA39}", 16.0, ink, sign)
+        if p.reading { p.element(sign, win.Control { role: .Group, automation_id: "PlayQueueErrorIcon", name: s.words.get("PlayQueueErrorIcon/AutomationProperties/Name", "Error", "Fehler") }) }
+    }
+    if hot {
+        let at = pane.rect(x + 41.0, y + 10.0, 28.0, 29.0)
+        let play = Spot.RowPlay(group, id)
+        let hit = p.spot(at, play)
+        if p.reading { s.name_part(mut p, play, name) }
+        c.subtle(mut p, at, hit)
+        glyph(mut p, "\u{E768}", 16.0, c.accent(), at)
+        if here { c.stop(mut p, at, play) }
+    }
+    else if queue { glyph(mut p, if track.video { "\u{E8B2}" } else { "\u{EC4F}" }, 16.0, ink, pane.rect(x + 38.0, y, 32.0, 48.0)) }
+    else if numbered && track.tags.track != 0 { p.text("${track.tags.track}.", fluent.CAPTION, ink, pane.rect(x + 36.0, y + 16.0, 28.0, 16.0), .Right) }
+    if disc && !hot { p.text("${track.tags.track}", fluent.CAPTION, ink, pane.rect(x + 36.0, y + 16.0, 29.0, 16.0), .Middle) }
+    let widths = spread([
+        Column { least: 220.0, share: 2.0 }
+        Column { least: 120.0, share: 2.0, turn: 4 }
+        Column { least: if numbered || disc { 0.0 } else { 120.0 }, share: 1.0, turn: 3 }
+        Column { least: 43.0, turn: 1 }
+        Column { least: 120.0, share: 1.0, turn: 2 }
+        Column { least: 61.0 }
+        Column { least: if disc { 128.0 } else { 0.0 }, share: 1.0 }
+    ], w - 62.0)
+    let (left, base) = (x + 45.0, y + 16.0)
+    let indent = if failed { 51.0f32 } else { 27.0f32 }
+    p.text(track.title(), fluent.CAPTION, ink, pane.rect(left + indent, base, widths[0] - indent, 16.0))
+    left += widths[0]
+    let active = !selecting && !disc && !track.video && s.library.ids.contains(file)
+    if widths[1] > 0.0 && !track.video { s.song_link(mut p, left, base, widths[1], .ArtistLink(group, id), s.artist(track.artist()), ink, active && !numbered, here) }
+    left += widths[1]
+    if widths[2] > 0.0 && !track.video { s.song_link(mut p, left, base, widths[2], .AlbumLink(group, id), s.album(track.tags.album), ink, active, here) }
+    left += widths[2]
+    if widths[3] > 0.0 && track.tags.year != 0 { p.text("${track.tags.year}", fluent.CAPTION, ink, pane.rect(left + 16.0, base, 27.0, 16.0), .Middle) }
+    left += widths[3]
+    if widths[4] > 0.0 {
+        let genre = if track.tags.genre != "" || s.view.page == .Queue { track.tags.genre.clone() } else { s.genre_name(.Some("")) }
+        p.text(genre, fluent.CAPTION, ink, pane.rect(left + 16.0, base, widths[4] - 16.0, 16.0))
+    }
+    left += widths[4]
+    if track.tags.duration > 0 { p.text(duration(track.tags.duration), fluent.CAPTION, ink, pane.rect(left + 16.0, base, 45.0, 16.0), .Right) }
+    if disc { p.text(s.rip_status(id), fluent.CAPTION, ink, pane.rect(left + 77.0, base, widths[6] - 16.0, 16.0)) }
+    let ring = at.within(3.0)
+    if p.marks(row) { c.focus(mut p, if queue { pane.Rect { x: ring.x - 4.0, w: ring.w + 8.0, ..ring } } else { ring }, -3.0) }
+}
+
+priv fn State.card(mut s: State, mut p: pane.Pane<Spot>, at: pane.Rect, tile: Tile, group: u64, id: u64, here: bool) needs { All } {
+    let c = s.theme
+    let (what, item) = s.behind(tile, id)
+    let file = if what == .Playlist {
+        let paths = s.library.lists[item].paths
+        if paths.is_empty() { "" } else { paths[0].clone() }
+    } else { s.file(id) }
+    // What was played lately and isn't in the library has nothing but its name.
+    let t = if what == .Recent && !s.library.ids.contains(file) && s.cd(file).is_none() { bare(file) } else { s.track(file) }
+    let sleeve = tile == .Album && s.sections[group].tile == .Song
+    let row = if sleeve { Spot.AlbumCard(id) } else { Spot.Row(group, id) }
+    let lit = p.spot(at, row)
+    let hot = lit.over || busy(p, group, id, here)
+    let picked = s.picked(tile, id)
+    if here { let _ = p.stop(row) }
+    if hot || picked { p.ring(at, 8.0, c.card_line()) }
+    if hot { p.inside(at, 8.0, if lit.down { c.pressed() } else { c.hover() }) }
+    let art = pane.rect(at.x + 5.0, at.y + 5.0, at.w - 10.0, if at.w > 200.0 { 126.0 } else { 160.0 })
+    let listed = what is .Song | .Recent && !t.video && s.library.ids.contains(file)
+    let dated = s.view.by == .Changed
+    let (title, extra, icon) = match what {
+        .Album => (s.album(t.tags.album), if s.view.page == .Artist { number(t.tags.year) } else { s.artist(t.owner()) }, "\u{E93C}")
+        .Artist => (s.artist(t.artist_name(s.view.name.trim().lower())), "", "\u{E77B}")
+        .Playlist => (s.library.lists[item].name.clone(), s.count_items(s.library.lists[item].paths.len()), "\u{E8F1}")
+        .Folder => (win.file_name(s.shelves[item].path), if dated { day(s.shelves[item].changed) } else { s.count_in_folder(s.shelves[item].count) }, "\u{F2CE}")
+        _ if t.video => (t.title(), if dated { day(t.changed) } else { s.time_words(t.tags.duration) }, "\u{E8B2}")
+        _ => (t.title(), if listed { s.artist(t.artist()) } else { t.artist() }, "\u{EC4F}")
+    }
+    if what == .Artist { file = artist_picture(t.artist_name(s.view.name.trim().lower()), s.settings.web_images) }
+    let name = if p.reading { s.item_name(if listed { .Song } else { what }, title, s.album(t.tags.album), extra) } else { "" }
+    if p.reading { p.describe(row, win.Control { role: .ListItem, name: name.clone(), selected: s.picked(tile, id) }) }
+    s.picture(mut p, file, icon, art, if what == .Artist { art.w / 2.0 } else { 4.0 })
+    let y = art.y + art.h + 4.0
+    let lines = p.lines(title, fluent.BODY_STRONG, art.w - 8.0, 2)
+    for i in 0..lines.len() {
+        let line = whole_words(mut p, lines[i], fluent.BODY_STRONG, art.w - 8.0)
+        p.text(line, fluent.BODY_STRONG, c.text(), pane.rect(art.x + 4.0, y + if i + 1 < lines.len() { 1.0 } else { 0.0 }, art.w - 8.0, 20.0), if what == .Artist { .Middle } else { .Left })
+        y += 19.0
+    }
+    p.text(extra, fluent.CAPTION, c.text_secondary(), pane.rect(art.x + 4.0, y, art.w - 8.0, 16.0))
+    if sleeve { c.stop(mut p, at, row); return }
+    if hot || s.marked.len() > 0 {
+        let box = pane.rect(art.x + 16.0, art.y + 8.0, 20.0, 32.0)
+        let check = Spot.CheckRow(group, id)
+        let hit = p.spot(box, check)
+        if p.reading { s.name_part(mut p, check, name) }
+        let mark = pane.rect(box.x, box.y + 6.0, 20.0, 20.0)
+        if picked { c.tick(mut p, mark.x, mark.y, hit, true) } else { c.over_picture(mut p, mark, 4.0, hit) }
+        if here { c.stop(mut p, box, check) }
+    }
+    if hot && s.marked.len() == 0 {
+        let y = art.y + art.h - 40.0
+        for (part, x, icon) in [(Spot.RowPlay(group, id), art.x + 10.0, "\u{E768}"), (.RowMore(group, id), art.x + art.w - 42.0, "\u{E712}")] {
+            let button = pane.rect(x, y, 32.0, 32.0)
+            let hit = p.spot(button, part)
+            if p.reading { s.name_part(mut p, part, name) }
+            c.over_picture(mut p, button, 16.0, hit)
+            glyph(mut p, icon, 12.0, c.text(), button)
+            if here { c.stop(mut p, button, part, 16.0) }
+        }
+    }
+    if p.marks(row) { c.focus(mut p, at.within(3.0), -3.0) }
+}
+
+/// Cuts a text that is too long after a word.
+priv fn whole_words(mut p: pane.Pane<Spot>, text: str, font: pane.Font, width: f32) -> str needs { pane.Ink } {
+    if p.width(text, font) <= width { return text.clone() }
+    let end = text.rfind(" ") ?? 0
+    while end > 0 {
+        let line = "${text[0..end]}…"
+        if p.width(line, font) <= width { return line }
+        end = text[0..end].rfind(" ") ?? 0
+    }
+    text.clone()
+}
+
+/// What a control on a picture stands on.
+priv fn fluent.Theme.over_picture(c: fluent.Theme, mut p: pane.Pane<Spot>, at: pane.Rect, radius: f32, lit: pane.Lit) {
+    p.ring(at, radius, if lit.down { c.pick(0x37000000, 0x28FFFFFF) } else { c.pick(0x72000000, 0x8BFFFFFF) })
+    p.inside(at, radius, if lit.down { c.pick(0xC9FFFFFF, 0xB32C2C2C) } else if lit.over { c.pick(0xC9F9F9F9, 0xB3282828) } else { c.pick(0xC9EEEEEE, 0xB31C1C1C) })
+}
+
+
+fn State.collection(mut s: State, mut p: pane.Pane<Spot>) needs { All } {
+    let page = s.view.page
+    let detail = page is .Artist | .Album | .Playlist
+    if page == .Disc { s.disc_header(mut p) }
+    else if page == .Folder { s.folder_header(mut p) }
+    else if !detail && page != .Results { s.commands(mut p) }
+    let top = if detail { 36.0f32 } else if page == .Folder { 206.0f32 }
+        else if page == .Disc && (s.room() < 660.0 || s.height < 630.0) { 238.0f32 }
+        else if page == .Disc { 350.0f32 } else if page == .Results && s.marked.len() == 0 { 106.0f32 } else { 172.0f32 }
+    if page is .Disc | .Results && s.marked.len() > 0 {
+        if page == .Disc && top < 300.0 { top += 54.0 }
+        s.selection_bar(mut p, if page == .Disc { top - 54.0 } else { 107.0 })
+    }
+    let (x, room, c) = (s.left(), s.room(), s.theme)
+    let at = pane.rect(s.rail() + 1.0, top, p.w - s.rail() - 1.0, s.page_bottom() - top)
+    s.visible = at.h
+    if s.letters { s.overview(mut p, at); return }
+    if p.reading {
+        let automation_id = match page {
+            .Songs => "trackList", .Albums => "albumsList", .Artists => "artistsList", .Queue => "contentList"
+            .Videos => "AllVideosGrid", .Lists => "playlistsList", .Results => if s.view.result == .Some(.Song) { "TrackResultsList" } else { "ResultsList" }
+            .Album | .Playlist => "tracksList"
+            _ => "gridView"
+        }
+        p.element(at, win.Control { role: .List, automation_id })
+    }
+    let offset = s.scroll.place(win.now())
+    if offset != s.scroll.to { p.moves = true }
+    let y = top - std.f32.round(offset)
+    p.wheel(at, .PageArea)
+    p.within(at, { mut p =>
+        if detail {
+            if y + s.lead_height() + 70.0 >= top { s.detail_header(mut p, y) }
+            y += s.lead_height()
+            if s.sections.is_empty() { y += 70.0 }
+        }
+        let before = 0u64
+        let entry = s.entry(p.focus)
+        for i in 0..s.sections.len() {
+            let grid = s.grid(i)
+            if i > 0 { before += s.sections[i - 1].rows.len() }
+            if y + grid.height < top || y >= top + at.h { y += grid.height; continue }
+            let tile = s.sections[i].tile
+            let n = s.sections[i].rows.len()
+            let grouped = s.sections[i].grouped
+            if page == .Folders && y + grid.head >= top {
+                s.root_heading(mut p, i, pane.rect(x - 4.0, y + 1.0, room + 8.0, 44.0), entry == .Some(.Group(i)))
+            } else if grid.head > 0.0 && s.view.result.is_none() && y + grid.head >= top {
+                let text = if page == .Results {
+                    if tile == .Playlist { s.label(.Lists) } else { s.tab(match tile { .Video => .Videos, .Album => .Albums, .Artist => .Artists, _ => .Songs }) }
+                } else { s.group_name(i) }
+                let indent = if grouped && tile == .Song { 8.0f32 } else { 0.0f32 }
+                if s.sections[i].more {
+                    let id = Spot.MoreResults(tile)
+                    let label = s.words.get("SeeAllSearchResults/Content", "See all", "Alle anzeigen")
+                    let size = std.f32.ceil(p.width(label, fluent.BODY)) + 24.0
+                    let link = pane.rect(x + room - size, y, size, 32.0)
+                    let lit = p.spot(link, id)
+                    c.subtle_button(mut p, link, lit)
+                    p.text(label, fluent.BODY, if lit.over { c.accent_text() } else { c.accent() }, pane.Rect { y: y + 7.0, h: 20.0, ..link }, .Middle)
+                    c.stop(mut p, link, id)
+                }
+                if s.headed(i) {
+                    let button = pane.rect(x - 4.0, y + 1.0, room + 8.0, grid.head - 4.0)
+                    let _ = p.spot(button, .Group(i))
+                    if p.reading {
+                        let (key, one, more, de) = match tile {
+                            .Album => ("Album", "album", "albums", if n == 1 { "Album" } else { "Alben" })
+                            .Artist => ("Artist", "artist", "artists", "Künstler")
+                            _ => ("Track", "song", "songs", if n == 1 { "Song" } else { "Songs" })
+                        }
+                        let pattern = s.words.get("${key}LibraryGroupHeaderNarratorMessage", if n == 1 { "{1}, # $one" } else { "{1}, # $more" }, "{1}, # $de")
+                        p.describe(.Group(i), win.Control { role: .Group, name: win.counted(pattern, n).replace("{1}", if text == "…" { s.words.get("OtherGroupHeader", "Others", "Sonstige") } else { text }) })
+                    }
+                    if entry == .Some(.Group(i)) { c.stop(mut p, button.within(3.0), .Group(i), -3.0) }
+                }
+                p.text(text, if grouped { DIALOG_TITLE } else { fluent.SUBTITLE }, if grouped { c.accent() } else { c.text() }, pane.rect(x + indent, y + if grouped { 9.0 } else { 1.0 }, room - 16.0, 28.0))
+            }
+            y += grid.head
+            let songs = tile == .Song
+            let (width, pitch, across) = (grid.width, grid.pitch, grid.across)
+            let list = songs && page == .Artist
+            if list && y + 224.0 >= top {
+                s.card(mut p, pane.rect(x - 4.0, y + 1.0, 170.0, 220.0), .Album, i, s.sections[i].rows[0], false)
+            }
+            let first = std.num.max(0.0, (top - y) / pitch).to_u64() * across
+            let end = std.num.min(n, first + (std.num.max(0.0, at.h / pitch).to_u64() + 2) * across)
+            if first < end && y < top + at.h {
+                for j in first..end {
+                    let id = s.sections[i].rows[j]
+                    let row = y + (j / across).to_f32() * pitch + 1.0
+                    let (item, here) = (Spot.Row(i, id), entry == .Some(.Row(i, id)))
+                    let place = if songs { pane.rect(x + room - width, row, width, 48.0) } else { pane.rect(x - 4.0 + (j % across).to_f32() * width, row, width, pitch - 4.0) }
+                    let down = p.hot == .Some(item) && p.held == p.hot
+                    // It gets a little smaller while it is held.
+                    let part = p.turned(item, down, 0.0, 0.0, c.lasts(if down { 230.0 } else { 100.0 }))
+                    p.sized(place, 1.0 - 0.05 * part, { mut p =>
+                        if songs { s.song(mut p, place, i, id, (before + j) % 2 == 0, here) } else { s.card(mut p, place, tile, i, id, here) }
+                    })
+                }
+            }
+            y += grid.height - grid.head
+        }
+    })
+    s.content = y + std.f32.round(offset) - top + 16.0
+    c.scroll_bar(mut p, at, s.content, offset, { part => .Bar(part) })
+}

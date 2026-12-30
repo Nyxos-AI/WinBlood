@@ -1,0 +1,769 @@
+namespace mediaplayer
+
+priv fn State.choose(mut s: State, id: Spot, mut p: pane.Pane<Spot>, w: win.Window) needs { All } {
+    let folders = id == .OpenFolder || id == .AddFolder || id is .Folder(_)
+    let title = match id {
+        .OpenFolder => s.words.get("OpenFolderMenuText", "Open folder", "Ordner öffnen")
+        .AddFolder | .Folder(_) => s.words.get("AddFolderCommonLabel", "Add folder", "Ordner hinzufügen")
+        .Subtitle => s.words.get("AddExternalSubtitleItemText", "Choose subtitle file", "Untertiteldatei auswählen")
+        _ => s.open_label()
+    }
+    let kinds: Vec<(str, str)> = []
+    if id == .Subtitle { kinds.push((title.clone(), "*.srt;*.vtt")) }
+    else if !folders {
+        kinds.push((s.words.get("", "Media files", "Mediendateien"), "$AUDIO;$VIDEO;$LISTS"))
+        kinds.push((s.tab(.Songs), AUDIO))
+        kinds.push((s.tab(.Videos), VIDEO))
+        kinds.push((s.label(.Lists), LISTS))
+        kinds.push((s.words.get("", "All files", "Alle Dateien"), "*.*"))
+    }
+    let dialog = win.FileDialog { title, folders, kinds }
+    p.come_to_rest({ mut p => s.show(mut p, w) })
+    let picked = dialog.show(w.hwnd) ?? { return }
+    if picked.paths.is_empty() { return }
+    if id == .AddFolder || id is .Folder(_) {
+        let video = if id is .Folder(v) { v } else { s.view.page.main() == .Videos }
+        let path = picked.paths[0]
+        for f in s.settings.folders { if f.video == video && f.path.lower() == path.lower() { return } }
+        s.settings.folders.push(Folder { path: path.clone(), video })
+        s.settings.customized = true
+        s.refresh = true
+    } else { s.open(picked.paths, w, s.adds || s.view.page == .Queue, folders) }
+}
+
+priv fn State.accept(mut s: State, w: win.Window) needs { All } {
+    let text = s.field.text.trim()
+    if text == "" { return }
+    if s.prompt == .Some(.OpenUrl) {
+        if !stream(text) {
+            s.error = s.words.get("MediaItemFailedUnsupportedScheme", "Unsupported URL", "Nicht unterstützte URL").replace("{0}", text)
+            return
+        }
+        let url = text.clone()
+        s.open([url], w, s.adds || s.view.page == .Queue)
+    } else if s.prompt is .Some(.NewList | .MakeList | .RenameList | .DeleteList) {
+        if !s.change_list(text) { return }
+    }
+    s.prompt = .None
+    s.target.clear()
+}
+
+priv fn State.remove(mut s: State, w: win.Window) needs { All } {
+    if s.marked.len() != 0 { s.remove_picked(w); return }
+    let (_, id) = s.selection ?? { return }
+    match s.view.page {
+        .Home => { let _ = s.settings.recent.remove(id) ?? { return } }
+        .Queue => {
+            if id >= s.queue.paths.len() { return }
+            let playing = id == s.queue.at
+            s.queue.remove(id)
+            if s.queue.paths.is_empty() { s.clear() }
+            else if playing { s.start(w) }
+        }
+        .Playlist => {
+            let i = s.playlist_id() ?? { return }
+            let paths = s.library.lists[i].paths.clone()
+            let _ = paths.remove(id) ?? { return }
+            if !s.update_list(i, move paths) { return }
+        }
+        _ => return
+    }
+    s.selection = .None
+    s.list()
+}
+
+/// The slider stops refreshing when the controls hide. Pending seeks already have a newer target.
+fn State.elapsed(s: State) -> u64 needs { media.Media } {
+    if !s.position.paused && !s.position.seeking && s.drag.is_none() && s.player is .Some(e) { return e.position().elapsed }
+    s.position.elapsed
+}
+
+fn State.seek(mut s: State, time: u64) needs { All } {
+    if s.position.duration == 0 { return }
+    let to = std.num.min(s.position.duration, time)
+    if s.player is .Some(e) { e.seek(to); s.position.seeking = true }
+    s.position.elapsed = to
+    s.jumped = true
+}
+
+fn State.preview_drag(mut s: State, to: u64) needs { All } {
+    if s.position.video && !s.position.seeking && to != s.position.elapsed { s.seek(to) }
+}
+
+fn State.finish_drag(mut s: State) needs { All } {
+    let to = s.drag.take() ?? { return }
+    if to != s.position.elapsed { s.seek(to) }
+    if !s.position.paused && s.player is .Some(e) { let _ = e.play() }
+}
+
+fn State.level(mut s: State, volume: u32, mute: bool) needs { All } {
+    s.settings.volume = std.num.min(100u32, volume)
+    s.settings.muted = mute
+    if s.player is .Some(e) { e.volume(s.settings.volume, mute) }
+}
+
+/// Whether it stays where it is on every page.
+priv fn Spot.lasting(id: Spot) -> bool {
+    id is .Now | .Shuffle | .Previous | .Play | .Next | .Repeat | .Languages | .Volume | .Full | .Mini | .More
+}
+
+/// Does what a control or a shortcut stands for. The keyboard stays where it is, unless that takes it or takes what it is on.
+fn State.act(mut s: State, id: Spot, mut p: pane.Pane<Spot>, w: win.Window, keyed: bool = false) needs { All } {
+    let (focus, playing, pages, under) = (p.focus, s.now_playing, s.history.len(), s.under)
+    s.perform(id, mut p, w, keyed)
+    if !playing && s.now_playing && p.focus.is_none() { p.focus = .Some(.Play) }
+    if under.is_some() && s.under.is_none() && id is .Full | .Mini | .Back { p.focus = under }
+    if p.focus.is_none() && s.history.len() > pages && s.view.page is .Album | .Artist | .Playlist | .Folder { s.enter(mut p) }
+    let left = id == .Back && playing && !s.now_playing
+    if p.focus.is_none() && !left && focus is .Some(now) && p.place(now).is_some() {
+        let same = s.now_playing == playing && s.history.len() == pages
+        if now.lasting() || same && now is .Row(_, _) | .Group(_) | .Nav(_) | .List(_) | .Tab(_) | .PlayAll | .ShuffleAll | .Seek | .Rewind | .Forward { p.focus = focus }
+    }
+    if left && p.focus.is_none() {
+        if s.history.is_empty() { s.enter(mut p) } else { p.focus = .Some(.Back) }
+    }
+    // The overview only takes the keyboard from the list it replaces.
+    if s.letters && id is .Group(_) && focus is .Some(now) && !(now is .Row(_, _) | .Group(_)) && p.place(now).is_some() { p.focus = focus }
+    if p.focus.is_none() && id is .PlayAll | .ShuffleAll && p.place(id).is_some() { p.focus = .Some(id) }
+    if p.focus != focus { s.given = p.focus }
+}
+
+priv fn State.perform(mut s: State, id: Spot, mut p: pane.Pane<Spot>, w: win.Window, keyed: bool) needs { All } {
+    p.focus = if id.option() { .Some(id) } else { .None }
+
+    if id is .Row(i, row) | .RowPlay(i, row) | .RowMore(i, row) | .ArtistLink(i, row) | .AlbumLink(i, row) | .CheckRow(i, row) {
+        if i >= s.sections.len() || !s.sections[i].rows.contains(row) { return }
+    }
+    if s.marked.len() > 0 && s.target.is_empty() && id is .PlayTarget | .PlayNext | .ShowAlbum | .ShowArtist | .Properties | .EditAlbum | .EditSong {
+        s.target = s.selected()
+    }
+    match id {
+        .Back => {
+            let left = s.view.clone()
+            if s.full.is_some() { s.window(w) } else if s.mini.is_none() { s.back() }
+            if s.view != left { s.enter_from(left, mut p) }
+        }
+        .Expand => s.toggle_nav(mut p)
+        .Dismiss => {
+            if s.expanded { s.toggle_nav(mut p) }
+            s.volume = false
+            s.enhancer = false
+        }
+        .Nav(page) | .Tab(page) => {
+            let here = !s.now_playing && s.view.page == page
+            s.window(w)
+            s.go(View { page })
+            if !here { s.enter(mut p) } else if id is .Tab(_) { p.focus = .Some(id) }
+        }
+        .ArtistList(list) => {
+            s.settings.artist_list = list
+            s.unmark()
+            s.selection = .None
+            s.scroll = fluent.Scroll {}
+            s.list()
+        }
+        .FindSongs => s.go(View { page: .Results, name: s.view.name.clone() })
+        .AlbumCard(i) => if i < s.library.tracks.len() && s.detail(.Album, i) is .Some(view) { s.go(view) }
+        .ArtistLink(_, row) | .AlbumLink(_, row) => {
+            let file = s.file(row)
+            s.visit(file, id is .ArtistLink(_, _))
+        }
+        .CheckRow(i, row) => {
+            s.mark(i, row, win.Keys.now().shift, true)
+            s.selection = .Some((i, row))
+            p.focus = .Some(.Row(i, row))
+        }
+        .Crumb(i) => s.open_crumb(i)
+        .Group(i) if s.view.page == .Folders => { s.fold_root(i); p.focus = .Some(id) }
+        .Group(i) => if i < s.sections.len() {
+            s.letters = true
+            s.show_group(i)
+            p.focus = .Some(s.overview_spot(i))
+        }
+        .Letter(i) => s.jump(i, mut p)
+        .MoreResults(tile) => s.go(View { page: .Results, name: s.view.name.clone(), result: .Some(tile) })
+        .Drive(i) => if i < s.drives.len() { s.go(View { page: .Disc, file: s.drives[i].name.clone() }) }
+        .Rip => s.begin_rip(false)
+        .Eject => if s.drive_id() is .Some(i) && !s.ripping {
+            if s.cd(s.queue.current()) is .Some((d, _)) && i == d { s.clear() }
+            if !s.drives[i].disc.eject() { s.error = s.words.get("", "Couldn't eject the CD.", "Die CD konnte nicht ausgeworfen werden.") }
+        }
+        .RipOptions => {
+            s.rip_options = s.settings.rip
+            s.prompt = .Some(id)
+            p.focus = .Some(.RipFormat)
+        }
+        .List(i) => if i < s.library.lists.len() { s.go(s.library.lists[i].view()) }
+        .FoldLists => { s.settings.folded = !s.settings.folded; p.focus = .Some(.Nav(.Lists)); s.reveal_nav = true }
+        .Find => {
+            if s.rail() < 320.0 && !s.expanded { s.expanded = true; p.focus = .Some(.Search) }
+            else if s.query.text.trim() != "" {
+                s.go(View { page: .Results, name: s.query.text.trim() })
+                s.query.set("")
+                s.hints = Suggestions {}
+            }
+            else { p.focus = .Some(.Search) }
+        }
+        .Erase => { s.query.set(""); p.focus = .Some(.Search) }
+        .Open | .OpenFolder | .AddFolder | .Folder(_) | .Subtitle => {
+            s.choose(id, mut p, w)
+            s.adds = false
+        }
+        .OpenMenu | .MoreTabs | .MoreCrumbs | .More | .Languages | .Sort | .Genre | .AddTo | .RowMore(_, _) | .SelectionMore | .DetailMore => s.menu(id, mut p, keyed)
+        .Select => if s.selection is .Some((group, row)) && group < s.sections.len() {
+            s.mark(group, row, false, false)
+            p.focus = .Some(.Row(group, row))
+        }
+        .SelectAll => s.select_all(true)
+        .ClearSelection => { s.unmark(); s.selection = .None }
+        .OpenUrl | .NewList | .MakeList => {
+            if id != .MakeList { s.target.clear() }
+            s.prompt = .Some(id)
+            s.adds = false
+            s.field.set(if id == .OpenUrl { "" } else { s.words.get("NewPlaylistDefaultName", "Untitled playlist", "Unbenannte Wiedergabeliste") })
+            s.field.select_all()
+            p.focus = .Some(.Field)
+        }
+        .RenameList | .DeleteList => s.ask_list(id, mut p)
+        .OpenMusic => s.go(View { page: .Songs })
+        .HideNotice => s.notice = ""
+        .HideIndex => s.index_notice_at = 0
+        .Equalizer => {
+            s.prompt = .Some(id)
+            s.dialog_scroll = fluent.DialogScroll {}
+            s.bands = fluent.Scroll {}
+            p.focus = .Some(.Cancel)
+        }
+        .Cast => s.cast(w)
+        .Rotate => { s.turns = (s.turns + 1) % 4; s.video = win.NO_RECT }
+        .Zoom => s.fill = !s.fill
+        .Enhance => { s.enhancer = true; p.focus = .Some(.Effects) }
+        .Effects => { s.settings.picture.on = !s.settings.picture.on; s.adjust(); p.focus = .Some(id) }
+        .Advanced => { s.settings.picture.advanced = !s.settings.picture.advanced; p.focus = .Some(id) }
+        .Reset => { s.settings.picture.reset(); s.adjust(); p.focus = .Some(id) }
+        .Enable => { s.settings.eq.on = !s.settings.eq.on; s.equalize(); p.focus = .Some(id) }
+        .Preset | .RipFormat | .RipRate => s.show_choices(id, mut p)
+        .Nearby => { s.settings.eq.together = !s.settings.eq.together; p.focus = .Some(id) }
+        .ClearField => { s.field.set(""); p.focus = .Some(.Field) }
+        .Lookup | .LookUpTitle | .ReturnToEditor | .Release(_) => s.lookup(id, mut p)
+        .EditSong | .EditAlbum => {
+            if id == .EditAlbum && s.view.page == .Album && !s.sections.is_empty() {
+                s.target = [s.file(i) for i in s.sections[0].rows]
+            }
+            s.edit(id == .EditAlbum, mut p)
+        }
+        .ChangeCover => s.pick_cover(mut p, w)
+        .ClearTag(i) => if i < s.info.fields.len() { s.info.fields[i].set(""); p.focus = .Some(.Tag(i)) }
+        .Accept => if s.prompt == .Some(.CodecHelp) {
+            s.act(.Cancel, mut p, w)
+            s.get_codec()
+        } else if s.prompt == .Some(.Online) {
+            s.web_images(mut p, true)
+            s.prompt = .None
+            p.focus = .Some(.Online)
+        } else if s.prompt == .Some(.RipOptions) {
+            s.settings.rip = s.rip_options
+            s.act(.Cancel, mut p, w)
+        } else if s.prompt is .Some(.EditSong | .EditAlbum) {
+            if !s.info.valid() { return }
+            if s.view.page == .Disc { s.begin_rip(true) } else { s.edits = .Some(s.info.edits()) }
+            s.act(.Cancel, mut p, w)
+        } else { s.accept(w) }
+        .Cancel => {
+            if s.error != "" { s.error = "" } else {
+                if s.prompt is .Some(.Online | .Credits) { p.focus = s.prompt }
+                if s.prompt == .Some(.CodecHelp) { p.focus = .Some(if s.until > System.ticks() { .CodecHelp } else { .Play }) }
+                if s.info.picture != "" { let _ = p.take(NEW_COVER) }
+                s.prompt = .None
+                s.target.clear()
+                s.info = Info {}
+            }
+        }
+        .Clear => s.clear()
+        .Row(i, row) => {
+            if s.detail(s.sections[i].tile, row) is .Some(view) { s.go(view) }
+            else if s.view.page == .Queue { s.queue.at = row; s.watch(w) }
+            else {
+                s.play_row(i, row, w)
+                // What was played last comes first.
+                if s.view.page == .Home { s.selection = .Some((0, 0)); p.focus = .Some(.Row(0, 0)) }
+            }
+        }
+        .RowPlay(i, row) if s.view.page is .Home | .Queue || s.sections[i].tile is .Song | .Video => s.act(.Row(i, row), mut p, w)
+        .RowPlay(i, row) => s.play_row(i, row, w)
+        .PlayAll | .ShuffleAll => s.play_page(id == .ShuffleAll, w)
+        .Order(by) => { s.view.by = by; s.rearranged() }
+        .Filter(index) => {
+            let genres = s.library.genres()
+            s.view.genre = if index > 0 && index <= genres.len() { .Some(genres[index - 1].clone()) } else { .None }
+            s.rearranged()
+        }
+        .Play => s.toggle(w)
+        .PlayTarget => {
+            if s.view.page == .Queue && s.marked.len() <= 1 && s.selection is .Some((_, row)) && row < s.queue.paths.len() {
+                s.unmark()
+                s.queue.at = row
+                s.watch(w)
+            } else { s.play_target(w) }
+        }
+        .Now => if !s.queue.paths.is_empty() {
+            let watched = s.now_playing
+            s.window(w)
+            s.now_playing = !watched
+            if s.now_playing { p.focus = .Some(.Play) }
+            s.last_move = win.now()
+        }
+        .Previous | .Next => s.advance(id == .Previous, false, w)
+        .Forward | .Rewind => {
+            let at = s.elapsed()
+            s.seek(if id == .Forward { at + 30000 } else { at.saturating_sub(10000) })
+            s.last_move = win.now()
+        }
+        .Repeat => s.queue.repeat = match s.queue.repeat { .Off => .All, .All => .One, .One => .Off }
+        .Shuffle => {
+            s.unmark()
+            if s.queue.order.is_empty() { s.queue.shuffle(System.ticks(), true) } else { s.queue.unshuffle() }
+            s.list()
+        }
+        .Speed(rate) => {
+            s.settings.speed = rate.to_f64() / 100.0
+            if s.player is .Some(e) { e.speed(s.settings.speed) }
+        }
+        .Volume => s.volume = !s.volume
+        .Mute => s.level(s.settings.volume, !s.settings.muted)
+        .Full | .Mini => {
+            let under: Option<Spot> = if s.now_playing { s.under } else { .Some(p.focus ?? .Open) }
+            s.resize(id == .Mini, w)
+            if s.mini.is_some() || s.full.is_some() {
+                s.under = under
+                p.focus = .Some(.Play)
+            }
+            if keyed { p.lead() }
+        }
+        .Close => win.close(w.hwnd)
+        .Minimize => { let _ = win.Sys.show(w.hwnd, 6) }
+        .Maximize => { let _ = win.Sys.show(w.hwnd, if w.zoomed() { 9 } else { 3 }) }
+        .NoSubtitle => s.subtitle_track(.None)
+        .CaptionFile(i) => if i < s.captions.files.len() {
+            let path = s.captions.files[i].clone()
+            s.subtitle_file(path)
+        }
+        .Embedded(id) => s.subtitle_track(.Some(id))
+        .Audio(id) => if s.player is .Some(e) {
+            let hr = e.select_audio(id)
+            if hr < 0 { s.error = win.error_text(hr.to_u32()) }
+        }
+        .Style(style) => s.settings.subtitles = style
+        .CaptionSettings => win.launch("ms-settings:easeofaccess-closedcaptioning")
+        .Properties => {
+            let path = s.subject()
+            if path != "" {
+                s.properties(path)
+                p.focus = .Some(if stream(path) { .Cancel } else { .Reveal })
+            }
+        }
+        .Clipchamp => {
+            let installed = win.Package.find("Clipchamp.Clipchamp_yxz26nhyzhsrt").is_some()
+            win.launch(if installed { "com.clipchamp.app:/activations/mediaplayeruwp/open?file=${win.query_value(s.subject())}" } else { "ms-windows-store://pdp/?ProductId=9P1J8S7CCWWT&mode=mini" })
+        }
+        .Reveal => {
+            let path = if s.info.path != "" { s.info.path.clone() } else { s.subject() }
+            if path != "" && !stream(path) { suite.reveal(path) }
+        }
+        .Remove => s.remove(w)
+        .MoveUp | .MoveDown => s.shift(id == .MoveUp, mut p)
+        .ShowArtist | .ShowAlbum => if !s.target.is_empty() {
+            let file = s.target[0].clone()
+            s.visit(file, id == .ShowArtist)
+        }
+        .PlayNext | .Enqueue => {
+            let next = id == .PlayNext && !s.queue.paths.is_empty()
+            if next && s.view.page == .Queue && s.marked.len() > 0 {
+                s.queue.move_next(s.marked)
+                s.unmark()
+                s.selection = .None
+                return
+            }
+            if next && s.view.page == .Queue && s.selection is .Some((group, row)) {
+                if row != s.queue.at {
+                    s.reorder(group, row, if row < s.queue.at { s.queue.at } else { s.queue.at + 1 }, mut p)
+                }
+                return
+            }
+            s.enqueue(s.target, next)
+            s.unmark()
+        }
+        .AddList(i) => if i < s.library.lists.len() {
+            let paths = s.library.lists[i].paths.clone()
+            for file in s.target { paths.push(file.clone()) }
+            if s.update_list(i, move paths) {
+                s.added_to(s.library.lists[i].name.clone())
+                s.unmark()
+            }
+        }
+        .Choose(look) => { s.settings.look = look; s.theme = s.settings.colors() }
+        .Accent(system) => { s.settings.system_accent = system; s.theme = s.settings.colors() }
+        .Fold(i) => s.panels[i] = !s.panels[i]
+        .RemoveFolder(i) => {
+            let folder = s.settings.folders.remove(i) ?? { return }
+            p.focus = .Some(.Folder(folder.video))
+            s.settings.customized = true
+            s.refresh = true
+        }
+        .Refresh => s.refresh = true
+        .Indexing => win.launch("ms-settings:search")
+        .License => win.launch(suite.LICENSE)
+        .Website => win.launch(suite.SITE)
+        .Credits => {
+            s.prompt = .Some(id)
+            s.dialog_scroll = fluent.DialogScroll { fixed_title: true, automation_id: "" }
+            p.focus = .Some(.Notices)
+        }
+        .Help => win.launch(suite.SITE)
+        .CodecHelp => {
+            if s.extension is .Some(pack) && s.mini.is_none() && win.Package.find(pack.family).is_none() {
+                s.prompt = .Some(.CodecHelp)
+                p.focus = .Some(.Cancel)
+                return
+            }
+            let locale = s.words.get("", "en-us", "de-de")
+            win.launch("https://support.microsoft.com/$locale/windows/apps/windowsmediaplayer/codecs-faq")
+        }
+        .Feedback => win.launch(suite.FEEDBACK)
+        .Remember => { s.settings.history = !s.settings.history; if !s.settings.history { s.settings.recent.clear() } }
+        .Online => if s.settings.web_images { s.web_images(mut p, false) }
+            else { s.prompt = .Some(id); p.focus = .Some(.Cancel) }
+        _ => {}
+    }
+}
+
+/// Shows the artist or the album of a file.
+priv fn State.visit(mut s: State, path: str, artist: bool) needs { All } {
+    let t = s.track(path)
+    s.go(if artist { View { page: .Artist, name: t.artist() } } else { View { page: .Album, name: t.tags.album.clone(), artist: t.owner() } })
+}
+
+/// The file a menu was opened for, or what plays.
+priv fn State.subject(s: State) -> str { if s.target.len() == 1 { s.target[0].clone() } else { s.queue.current() } }
+
+fn State.touch(mut s: State, t: pane.Touch<Spot>, mut p: pane.Pane<Spot>, w: win.Window) needs { All } {
+    let click = t.kind == .Click
+    let now = win.now()
+    if t.kind == .Press { s.struck = t.id == .Picture }
+    if t.kind == .Press && !(t.id is .Sort | .Genre | .Menu(_, _) | .Suggestion(_) | .SuggestionBar(_) | .InfoBar(_) | .BandBar(_) | .Choices(_)) { p.focus = .None }
+    match t.id {
+        .Search => fluent.touch_text(mut s.query, mut p, t, win.Keys.now().shift)
+        .Suggestion(i) => if click && i < s.hints.rows.len() {
+            s.query.set(s.hints.rows[i].name)
+            s.act(.Find, mut p, w)
+        }
+        .Field => fluent.touch_text(mut s.field, mut p, t, win.Keys.now().shift)
+        .Tag(i) => if i < s.info.fields.len() { fluent.touch_text(mut s.info.fields[i], mut p, t, win.Keys.now().shift) }
+        .Menu(depth, part) => {
+            if s.menus.touch(depth, part, t.kind, now) is .Some(choice) { s.act(choice, mut p, w) }
+            s.leave_menu(p)
+        }
+        .Gain(i) => s.gain(i, t, mut p)
+        .Color(i) | .ColorThumb(i) => s.color_touch(i, t, mut p)
+        .Choices(part) => {
+            if part == .Around && (t.kind == .Press || click) { s.dismiss_choices(mut p) }
+            else if s.picker.touch(part, t.kind, now) is .Some(i) { s.choose_row(s.picking, i, mut p) }
+        }
+        .NavBar(part) => {
+            let r = s.sidebar()
+            s.nav_scroll.touch(part, t.kind, r.area.h, r.height(), now)
+        }
+        .Nav(_) | .List(_) | .Drive(_) => if click { s.activate_nav(t.id, mut p, w) }
+        .Bar(part) => s.scroll.touch(part, t.kind, s.visible, s.content, now)
+        .GroupBar(part) => s.groups.touch(part, t.kind, s.visible, s.groups_height(), now)
+        .SuggestionBar(part) => s.hints.scroll.touch(part, t.kind, s.hints.visible, s.hints.rows.len().to_f32() * 40.0, now)
+        .Notices => if t.kind == .Press { p.focus = .Some(.Notices) }
+        .BandBar(part) => s.bands.touch(part, t.kind, band_width(p.w), BANDS, now, .Bottom)
+        .InfoBar(part) => if s.prompt is .Some(.Credits | .Equalizer | .Properties | .EditSong | .EditAlbum) { s.dialog_scroll.touch(part, t.kind, now) }
+            else { s.info.scroll.touch(part, t.kind, s.info.visible, s.info.content, now) }
+        .PageArea => if t.kind is .Wheel { .. } { s.scroll.touch(.Thumb, t.kind, s.visible, s.content, now) }
+        .Row(i, row) => {
+            if i >= s.sections.len() || !s.sections[i].rows.contains(row) { return }
+            let keys = win.Keys.now()
+            if (s.marked.len() > 0 || keys.ctrl || keys.shift) && t.kind != .Menu {
+                if click {
+                    if keys.shift && s.anchor.is_none() && s.selection is .Some((group, id)) && group < s.sections.len() {
+                        s.mark_tile = s.sections[group].tile
+                        s.anchor = .Some(id)
+                    }
+                    s.mark(i, row, keys.shift, keys.ctrl)
+                    s.selection = .Some((i, row))
+                    p.focus = .Some(t.id)
+                }
+                return
+            }
+            if t.kind is .Drag { dy, .. } && (s.view.page == .Queue || s.view.page == .Playlist) {
+                let last = s.sections[i].rows.len() - 1
+                s.moving = .Some(std.num.clamp(row.to_f32() + std.f32.round(dy / 52.0), 0.0, last.to_f32()).to_u64())
+            }
+            if t.kind == .Drop || click {
+                if s.moving is .Some(to) { s.reorder(i, row, to, mut p) }
+                s.moving = .None
+            }
+            if t.kind == .Menu {
+                if !s.picked(s.sections[i].tile, row) { s.unmark() }
+                p.focus = .Some(t.id)
+                s.menu(.RowMore(i, row), mut p)
+            }
+            else if t.kind == .Twice || click && s.sections[i].tile != .Song { s.act(t.id, mut p, w) }
+            else if t.kind == .Press { s.selection = .Some((i, row)); p.focus = .Some(t.id) }
+        }
+        .RowPlay(i, row) | .RowMore(i, row) | .ArtistLink(i, row) | .AlbumLink(i, row) | .CheckRow(i, row) if t.kind == .Menu =>
+            s.touch(pane.Touch { id: .Row(i, row), ..t }, mut p, w)
+        .Seek | .SeekThumb => {
+            if t.kind is .Press | .Twice | .Drag { .. } {
+                if s.position.duration == 0 { return }
+                let part = s.position.elapsed.to_f32() / s.position.duration.to_f32()
+                let fraction = s.slider.touch(t, .SeekThumb, s.width - 2.0 * s.edge() - 154.0, part)
+                p.focus = .Some(.Seek)
+                if s.drag.is_none() && !s.position.paused && s.player is .Some(e) { e.pause() }
+                let to = (fraction * s.position.duration.to_f32() + 0.5).to_u64()
+                s.drag = .Some(to)
+                s.preview_drag(to)
+            } else if click || t.kind == .Drop { s.finish_drag() }
+        }
+        .Level | .LevelThumb => if t.kind is .Press | .Twice | .Drag { .. } {
+            let part = s.slider.touch(t, .LevelThumb, 180.0, s.settings.volume.to_f32() / 100.0)
+            s.level((part * 100.0 + 0.5).to_u32(), false)
+            p.focus = .Some(.Level)
+        }
+        .Title => if t.kind == .Press { w.drag() } else if t.kind == .Twice && s.mini.is_none() { s.act(.Maximize, mut p, w) }
+        .Picture => {
+            if t.kind == .Menu && !s.queue.paths.is_empty() { s.menu(.Picture, mut p) }
+            // A finger that slides over the film doesn't pause it.
+            if t.kind is .Drag { dx, dy } && std.f32.abs(dx) + std.f32.abs(dy) > 4.0 { s.struck = false }
+            if !s.struck || s.mini.is_some() { return }
+            if t.kind == .Twice {
+                s.struck = false
+                s.resize(false, w)
+            }
+            if click || t.kind == .Twice { s.toggle(w) }
+        }
+        _ => if click {
+            s.act(t.id, mut p, w)
+            if p.focus.is_none() && (t.id.lasting() || t.id is .Rewind | .Forward) { p.focus = .Some(t.id) }
+        }
+    }
+}
+
+fn State.key(mut s: State, code: u32, keys: win.Keys, mut p: pane.Pane<Spot>, w: win.Window) needs { All } {
+    if s.picker.is_open() {
+        match s.picker.key(code, keys) {
+            .Stay => if s.picker.current() is .Some(i) { p.focus = .Some(.Choices(.Row(i))) }
+            .Take(i) => s.choose_row(s.picking, i, mut p)
+            .Cancel => {
+                s.dismiss_choices(mut p)
+                if code == 9 { p.step(keys.shift); s.show_band(p) }
+            }
+        }
+        return
+    }
+    if p.focus is .Some(id) && id.combo() && fluent.Choices.toggle(code, keys) {
+        s.show_choices(id, mut p)
+        return
+    }
+    if s.menus.is_open() {
+        if s.menus.key(code) is .Some(what) { s.act(what, mut p, w) }
+        s.leave_menu(p)
+        return
+    }
+    if p.focus == .Some(.Search) && s.search_key(code) { return }
+    if s.letters && !keys.ctrl && !keys.alt && p.focus != .Some(.Search) && s.letter_key(code, mut p) { return }
+    if code == 121 && !keys.shift { s.alt(); return }
+    if s.access != .Off || keys.alt {
+        if s.access_key(code, mut p, w) { s.skip_char = true; return }
+    }
+    if code == 9 {
+        p.step(keys.shift)
+        s.show_band(p)
+        if s.view.page == .Settings && p.focus is .Some(id) && id.option() { s.reveal_option = true }
+        if p.focus is .Some(.Nav(_) | .List(_) | .Drive(_)) { s.reveal_nav = true }
+        if s.prompt is .Some(.EditSong | .EditAlbum) { s.tag_focus(p.focus) }
+        return
+    }
+    if code == 27 {
+        if s.error != "" || s.prompt.is_some() { s.act(.Cancel, mut p, w) }
+        else if s.volume || s.expanded || s.enhancer { s.act(.Dismiss, mut p, w) }
+        else if s.now_playing {
+            // While a film plays, the first press only puts the controls away.
+            if s.pictured() && s.mini.is_none() && !s.position.paused && (p.focus.is_some() || s.visible_controls()) { p.focus = .None; s.last_move = 0 }
+            else { s.act(.Back, mut p, w) }
+        } else if s.view.page == .Queue { s.selection = .None }
+        return
+    }
+    if s.error != "" { if code == 13 { s.act(.Cancel, mut p, w) }; return }
+    if s.enhancer {
+        if p.focus is .Some(.Color(i)) { s.color_key(i, code) }
+        else if (code == 13 || code == 32) && p.focus is .Some(id) { s.act(id, mut p, w) }
+        return
+    }
+    if s.prompt == .Some(.Credits) {
+        if code == 13 || code == 32 && p.focus == .Some(.Cancel) { s.act(.Cancel, mut p, w) }
+        else if p.focus == .Some(.Notices) { let _ = s.dialog_scroll.key(code, win.now()) }
+        return
+    }
+    if s.prompt == .Some(.Properties) {
+        match code {
+            13 | 32 => s.act(if p.focus == .Some(.Reveal) { .Reveal } else { .Cancel }, mut p, w)
+            _ => if p.focus != .Some(.Cancel) { let _ = s.dialog_scroll.key(code, win.now()) }
+        }
+        return
+    }
+    if s.prompt is .Some(.RipOptions | .Equalizer) {
+        let id = p.focus ?? if s.prompt == .Some(.RipOptions) { Spot.Accept } else { .Cancel }
+        if code == 13 || code == 32 { s.act(id, mut p, w) }
+        else if id.combo() && s.closed_choice(id, code, mut p) { return }
+        else if id is .Gain(i) { s.eq_key(i, code, mut p) }
+        else if s.prompt == .Some(.Equalizer) && id != .Cancel { let _ = s.dialog_scroll.key(code, win.now()) }
+        return
+    }
+    if s.prompt == .Some(.Lookup) {
+        if (code == 13 || code == 32) && p.focus is .Some(choice) { s.act(choice, mut p, w) }
+        return
+    }
+    if s.prompt is .Some(.EditSong | .EditAlbum) {
+        if p.focus is .Some(.Tag(i)) && code != 13 { s.tag_key(i, code, keys, w) }
+        else if code == 13 || code == 32 {
+            let id = p.focus ?? .Accept
+            s.act(if id is .Reveal | .Cancel | .ChangeCover | .Lookup { id } else { .Accept }, mut p, w)
+        } else if p.focus != .Some(.Cancel) { let _ = s.dialog_scroll.key(code, win.now()) }
+        return
+    }
+    if s.prompt.is_some() {
+        if code == 13 || code == 32 && p.focus != .Some(.Field) { s.act(if p.focus == .Some(.Cancel) { .Cancel } else { .Accept }, mut p, w) }
+        else if p.focus == .Some(.Field) { let _ = s.field.press(code, keys, w.hwnd) }
+        return
+    }
+    if code == 69 && keys.ctrl && keys.shift { s.act(.Equalizer, mut p, w); return }
+    if !keys.ctrl && !keys.alt && s.nav_key(code, mut p) { return }
+    if !keys.ctrl && !keys.alt && code >= 33 && code <= 40 && p.focus is .Some(id) && id.option() {
+        s.option_key(mut p, id, code)
+        return
+    }
+    if code == 65 && keys.ctrl && p.focus != .Some(.Search) { s.select_all(false); return }
+    // In the queue Delete clears the implicit selection. Marked rows need the Remove command.
+    let deleting = code == 46 && p.focus != .Some(.Search)
+    if deleting && s.view.page == .Queue { s.selection = .None; return }
+    if deleting && s.marked.len() != 0 {
+        s.act(if s.view.page == .Lists { .DeleteList } else { .Remove }, mut p, w)
+        return
+    }
+    if p.focus is .Some(.Tab(_) | .MoreTabs | .Crumb(_) | .MoreCrumbs) && (code == 37 || code == 39) {
+        let stops: Vec<Spot> = []
+        if s.view.page == .Folder {
+            if s.folded > 0 { stops.push(.MoreCrumbs) }
+            for i in s.folded..s.crumbs().len() { stops.push(.Crumb(i)) }
+        } else {
+            for tab in s.view.page.tabs() { if !s.tucked.contains(tab) { stops.push(.Tab(tab)) } }
+            if !s.tucked.is_empty() { stops.push(.MoreTabs) }
+        }
+        for i in 0..stops.len() {
+            if p.focus == .Some(stops[i]) { p.focus = .Some(stops[if code == 37 { i.saturating_sub(1) } else { std.num.min(i + 1, stops.len() - 1) }]); break }
+        }
+        return
+    }
+    if p.focus is .Some(.Group(group)) && !keys.ctrl && !keys.alt && code >= 33 && code <= 40 {
+        if group < s.sections.len() { s.move_focus(group, .None, code, keys.shift, mut p) }
+        return
+    }
+    if p.focus is .Some(.Row(group, row)) {
+        if group >= s.sections.len() || !s.sections[group].rows.contains(row) { p.focus = .None; return }
+        let moves = keys.alt && keys.shift
+        if !keys.ctrl && !keys.alt && code >= 33 && code <= 40 || !moves && (code == 38 || code == 40) {
+            s.move_focus(group, .Some(row), code, keys.shift, mut p)
+            if keys.ctrl && s.view.page == .Queue { s.selection = .None }
+            return
+        }
+        if moves && (code == 38 || code == 40) {
+            s.selection = .Some((group, row))
+            s.act(if code == 38 { .MoveUp } else { .MoveDown }, mut p, w)
+            return
+        }
+        if code == 32 && (keys.ctrl || s.marked.len() > 0) { s.mark(group, row, keys.shift, keys.ctrl); return }
+        if code == 13 && s.marked.len() > 0 { s.act(.PlayTarget, mut p, w); return }
+        if code == 113 && s.view.page == .Lists { s.selection = .Some((group, row)); s.act(.RenameList, mut p, w); return }
+        if deleting {
+            s.selection = .Some((group, row))
+            s.act(if s.view.page == .Lists { .DeleteList } else { .Remove }, mut p, w)
+            return
+        }
+        if code == 93 || code == 121 && keys.shift { s.act(.RowMore(group, row), mut p, w, true); return }
+    }
+    if p.focus == .Some(.Search) {
+        if code == 13 { s.act(.Find, mut p, w); return }
+        if s.query.press(code, keys, w.hwnd) { return }
+        if !keys.ctrl && !keys.alt { return }
+    }
+    if !keys.alt && (code == 13 || code == 32) && p.focus is .Some(what) && what != .Seek && what != .Level {
+        if code == 32 && what is .Rewind | .Forward { s.act(.Play, mut p, w) }
+        else if what is .Nav(_) | .List(_) | .Drive(_) { s.activate_nav(what, mut p, w) }
+        else { s.act(what, mut p, w, true) }
+        return
+    }
+    if keys.ctrl || keys.alt {
+        if keys.ctrl && !keys.alt {
+            if page_key(code, keys.shift) is .Some(id) {
+                if id == .Search { s.focus_search(mut p) } else { s.act(id, mut p, w) }
+                return
+            }
+            if keys.shift && code == 'X' && s.view.page == .Queue { s.act(.Clear, mut p, w); return }
+            if keys.shift && (code == 'I' || code == 'D' || code == 'U') {
+                s.adds = true
+                s.act(match code { 'I' => .Open, 'D' => .OpenFolder, _ => .OpenUrl }, mut p, w)
+                s.adds = code == 'U'
+                return
+            }
+            let film = s.loaded && s.position.video
+            if film && keys.shift && (code == 'R' || code == 'Z' || code == 'V') {
+                s.act(match code { 'R' => .Rotate, 'Z' => .Zoom, _ => .Enhance }, mut p, w)
+                return
+            }
+            if code == 'L' && film && s.now_playing { s.act(.Languages, mut p, w, true); return }
+            if code == 107 || code == 187 { s.level(s.settings.volume + 2, false); return }
+            if code == 109 || code == 189 { s.level(s.settings.volume.saturating_sub(2), false); return }
+        }
+        let action: Spot = match code {
+            13 if keys.alt => .Full
+            48 | 96 if keys.ctrl => .Mute
+            37 if keys.alt => .Back
+            37 => .Rewind
+            39 if keys.ctrl => .Forward
+            188 if keys.ctrl => .Nav(.Settings)
+            66 => .Previous
+            70 => .Next
+            72 => .Shuffle
+            73 => .Properties
+            75 => .Cast
+            77 => .Mini
+            78 => .Now
+            79 => if keys.shift { .OpenFolder } else { .Open }
+            80 => .Play
+            84 => .Repeat
+            85 => .OpenUrl
+            _ => return
+        }
+        s.act(action, mut p, w, true)
+        return
+    }
+    match code {
+        166 => s.act(.Back, mut p, w)
+        172 => s.act(.Nav(.Home), mut p, w)
+        32 => s.act(.Play, mut p, w)
+        122 => s.act(.Full, mut p, w, true)
+        36 if p.focus == .Some(.Seek) => s.seek(0)
+        35 if p.focus == .Some(.Seek) => s.seek(s.position.duration)
+        37 if p.focus == .Some(.Level) => s.level(s.settings.volume.saturating_sub(1), false)
+        39 if p.focus == .Some(.Level) => s.level(s.settings.volume + 1, false)
+        37 if p.focus == .Some(.Seek) => s.seek(s.elapsed().saturating_sub(1000))
+        39 if p.focus == .Some(.Seek) => s.seek(s.elapsed() + 1000)
+        38 => s.level(s.settings.volume + 2, false)
+        40 => s.level(s.settings.volume.saturating_sub(2), false)
+        46 if s.selection.is_some() => s.remove(w)
+        _ => {}
+    }
+}

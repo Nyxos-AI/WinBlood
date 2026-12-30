@@ -1,0 +1,48 @@
+namespace mediaplayer
+
+struct CodecPack { file: str, name: str, product: str, family: str, waiting: bool = false }
+
+/// Only offer a known decoder for the stream Windows could not play.
+fn codec_pack(file: str, video: str) -> Option<CodecPack> {
+    let (name, product, package) = match video {
+        "HEVC" | "H265" => ("HEVC", "9NMZLZ57R3T7", "HEVCVideoExtension")
+        "AV01" => ("AV1", "9MVZQVXJBQ9V", "AV1VideoExtension")
+        "VP90" => ("VP9", "9N4D0MSMP0PT", "VP9VideoExtensions")
+        "MPEG-2" => ("MPEG-2", "9N95Q1ZZPMH4", "MPEG2VideoExtension")
+        _ => return .None
+    }
+    .Some(CodecPack { file: file.clone(), name, product, family: "Microsoft.${package}_8wekyb3d8bbwe" })
+}
+
+fn State.confirm_codec(mut s: State, mut p: pane.Pane<Spot>) needs { All } {
+    let pack = s.extension ?? { return }
+    let title = s.words.get("CodecAcquisitionUserContentTitle", "You need a new codec to play this item", "Sie brauchen einen neuen Codec, um dieses Element wiederzugeben.")
+    let text = s.words.get("CodecAcquisitionUserContentNotice", "To play '{0}', get the '{1}' codec pack from the Microsoft Store.", "Für die Wiedergabe von „{0}“ benötigen Sie das Codec-Paket „{1}“ aus dem Microsoft Store.").replace("{1}", pack.name).replace("{0}", win.stem(pack.file))
+    let get = s.words.get("CodecAcquisitionUserContentAllow", "Get", "Abrufen")
+    let cancel = s.words.get("CodecAcquisitionUserContentCancel", "Not now", "Nicht jetzt")
+    let ask: fluent.Ask<Spot> = fluent.Ask { title, text, heading: DIALOG_TITLE, buttons: [(get, .Accept), (cancel, .Cancel)], first: .Plain }
+    s.theme.dialog_box(mut p, ask, { smoke => .Dialog(smoke) }, { _, _ => })
+}
+
+fn State.get_codec(mut s: State) needs { win.Sys, System } {
+    let pack = s.extension.take() ?? { return }
+    s.notice = ""
+    if win.association("ms-windows-store", 21, 0x1400) == "" || !win.try_launch("ms-windows-store://pdp/?ProductId=${pack.product}") {
+        s.error = s.words.get("CodecAcquisitionStoreDeepLinkFailureNotice", "Couldn't open the Microsoft Store. Try again later.", "Der Microsoft Store konnte nicht geöffnet werden. Versuchen Sie es später erneut.")
+        return
+    }
+    pack.waiting = true
+    s.extension = .Some(move pack)
+    s.tell(s.words.get("CodecAcquisitionAcquireCodecFromStoreAppNotice", "Your item will play after you install the codec from the Microsoft Store.", "Die Wiedergabe beginnt, sobald Sie den Codec aus dem Microsoft Store installiert haben."), 10000)
+}
+
+/// Returning from the Store may mean the user declined. Keep the playing track and its position.
+fn State.check_codec(mut s: State, w: win.Window) needs { All } {
+    let pack = s.extension ?? { return }
+    if !pack.waiting { return }
+    if s.queue.current() != pack.file { s.extension = .None; return }
+    if win.Package.find(pack.family).is_none() { return }
+    s.extension = .None
+    s.tell(s.words.get("CodecAcquisitionCompleteNotice", "The codec was installed.", "Der Codec wurde installiert."), 5000)
+    s.start(w, s.position.elapsed, s.loaded && s.position.paused)
+}

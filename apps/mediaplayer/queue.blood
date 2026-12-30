@@ -1,0 +1,164 @@
+namespace mediaplayer
+
+@derive(Copy, Eq, win.Json)
+enum Repeat { Off, All, One }
+
+@derive(win.Json)
+struct Queue {
+    paths: Vec<str> = []
+    /// Shuffled rows point into the unshuffled queue. Two copies of a song can have different neighbours.
+    order: Vec<u64> = []
+    at: u64 = 0
+    repeat: Repeat = .Off
+    elapsed: u64 = 0
+}
+
+/// Each position in the saved shuffle must refer to a different source row.
+fn Queue.prepare(mut q: Queue) {
+    let n = q.paths.len()
+    if q.at >= n { q.at = 0; q.elapsed = 0 }
+    if q.order.is_empty() { return }
+    if q.order.len() != n { q.order.clear(); return }
+    let seen = Vec.filled(n, false)
+    for row in q.order {
+        if row >= n || seen[row] { q.order.clear(); return }
+        seen[row] = true
+    }
+}
+
+fn Queue.index(q: Queue, row: u64) -> u64 { if q.order.is_empty() { row } else { q.order[row] } }
+fn Queue.path(q: Queue, row: u64) -> str { q.paths[q.index(row)].clone() }
+fn Queue.current(q: Queue) -> str { if q.paths.is_empty() { "" } else { q.path(q.at) } }
+
+/// Shuffling while playing puts the current song first. Starting a new mix picks the first song too.
+fn Queue.shuffle(mut q: Queue, seed: u64, keep: bool) {
+    q.order.clear()
+    if keep && !q.paths.is_empty() { q.order.push(q.at) }
+    let first = q.order.len()
+    let random = seed % 2147483646 + 1
+    for i in 0..q.paths.len() {
+        if keep && i == q.at { continue }
+        let last = q.order.len()
+        q.order.push(i)
+        random = (random * 48271) % 2147483647
+        let j = first + random % (last - first + 1)
+        q.order[last] = q.order[j]
+        q.order[j] = i
+    }
+    q.at = 0
+}
+
+fn Queue.unshuffle(mut q: Queue) {
+    q.at = q.index(q.at)
+    q.order.clear()
+}
+
+fn Queue.add(mut q: Queue, path: str, next: bool) {
+    let n = q.paths.len()
+    let row = if next && n > 0 { q.at + 1 } else { n }
+    if !q.order.is_empty() {
+        let _ = q.order.insert(row, n) ?? { return }
+        q.paths.push(path.clone())
+    } else { let _ = q.paths.insert(row, path.clone()) ?? { return } }
+}
+
+/// Moving an item in the shuffled view leaves the original track order intact.
+fn Queue.reorder(mut q: Queue, from: u64, to: u64) {
+    if from >= q.paths.len() || to >= q.paths.len() || from == to { return }
+    if q.order.is_empty() { reorder(mut q.paths, from, to) }
+    else { reorder(mut q.order, from, to) }
+    if q.at == from { q.at = to }
+    else if from < q.at && to >= q.at { q.at -= 1 }
+    else if from > q.at && to <= q.at { q.at += 1 }
+}
+
+fn reorder<A: std.Storable>(mut rows: Vec<A>, from: u64, to: u64) {
+    if to >= rows.len() || from == to { return }
+    let value = rows.remove(from) ?? { return }
+    let _ = rows.insert(to, move value) ?? {}
+}
+
+fn Queue.remove(mut q: Queue, row: u64) {
+    let index = q.index(row)
+    let _ = q.paths.remove(index) ?? { return }
+    if !q.order.is_empty() {
+        let _ = q.order.remove(row) ?? { return }
+        for i in 0..q.order.len() { if q.order[i] > index { q.order[i] -= 1 } }
+    }
+    if q.at > 0 && (q.at > row || q.at == q.paths.len()) { q.at -= 1 }
+}
+
+/// The previous button always goes back. Repeat one only applies when a track finishes.
+fn Queue.step(mut q: Queue, back: bool, ended: bool) -> bool {
+    let n = q.paths.len()
+    if n == 0 { return false }
+    if ended && q.repeat == .One { return true }
+    if back && q.at > 0 { q.at -= 1 }
+    else if !back && q.at + 1 < n { q.at += 1 }
+    else if q.repeat == .All { q.at = if back { n - 1 } else { 0 } }
+    else { return false }
+    true
+}
+
+/// A multi-selection names visible rows. Filtering by path would remove unselected repeats too.
+fn Queue.remove_rows(mut q: Queue, selected: Set<u64>) -> bool {
+    let n = q.paths.len()
+    let positions = [0u64 for i in 0..n]
+    let before = 0u64
+    for row in selected.items_view() {
+        if row >= n { continue }
+        positions[q.index(row)] = std.u64.MAX
+        if row < q.at { before += 1 }
+    }
+    let playing = selected.contains(q.at)
+    let paths = Vec.with_capacity<str>(n)
+    for i in 0..n {
+        if positions[i] == std.u64.MAX { continue }
+        positions[i] = paths.len()
+        paths.push(q.paths[i].clone())
+    }
+    if !q.order.is_empty() {
+        let order: Vec<u64> = []
+        for id in q.order { if positions[id] != std.u64.MAX { order.push(positions[id]) } }
+        q.order = move order
+    }
+    q.at = std.num.min(q.at - before, paths.len().saturating_sub(1))
+    q.paths = move paths
+    playing
+}
+
+fn Queue.move_next(mut q: Queue, selected: Set<u64>) {
+    if q.paths.is_empty() { return }
+    let rows = Vec.with_capacity<u64>(q.paths.len())
+    for i in 0..q.at { if !selected.contains(i) { rows.push(q.index(i)) } }
+    let at = rows.len()
+    rows.push(q.index(q.at))
+    let n = q.paths.len()
+    for i in 0..n { if i != q.at && selected.contains(i) { rows.push(q.index(i)) } }
+    for i in q.at + 1..n { if !selected.contains(i) { rows.push(q.index(i)) } }
+    if !q.order.is_empty() { q.order = move rows }
+    else { q.paths = [q.paths[i].clone() for i in rows] }
+    q.at = at
+}
+
+fn Queue.add_many(mut q: Queue, paths: [str], next: bool) {
+    if paths.len == 0 { return }
+    if paths.len == 1 { q.add(paths[0], next); return }
+    let n = q.paths.len()
+    let pos = if next && n > 0 { q.at + 1 } else { n }
+    if q.order.is_empty() && pos < n {
+        let out = Vec.with_capacity<str>(n + paths.len)
+        for i in 0..pos { out.push(q.paths[i].clone()) }
+        for path in paths { out.push(path.clone()) }
+        for i in pos..n { out.push(q.paths[i].clone()) }
+        q.paths = move out
+    } else {
+        for path in paths { q.paths.push(path.clone()) }
+        if q.order.is_empty() { return }
+        let order = Vec.with_capacity<u64>(n + paths.len)
+        for i in 0..pos { order.push(q.order[i]) }
+        for i in n..n + paths.len { order.push(i) }
+        for i in pos..n { order.push(q.order[i]) }
+        q.order = move order
+    }
+}

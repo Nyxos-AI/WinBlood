@@ -1,0 +1,190 @@
+namespace mediaplayer
+
+/// What is known about an album or artist, and how much its heading grows when it needs more lines.
+struct Details { songs: u64 = 0, duration: u64 = 0, genre: str = "", year: u32 = 0, grown: f32 = 0.0 }
+
+fn Library.details(l: Library, v: View) -> Details {
+    let d = Details {}
+    for track in l.tracks {
+        if track.video || track.owner() != (if v.page == .Album { v.artist } else { v.name }) { continue }
+        if v.page == .Album && track.tags.album != v.name { continue }
+        d.songs += 1
+        d.duration += track.tags.duration
+        if d.genre == "" { d.genre = track.tags.genre.clone() }
+        if d.year == 0 { d.year = track.tags.year }
+    }
+    d
+}
+
+fn State.time_words(mut s: State, ms: u64, spoken: bool = false) -> str needs { win.Sys } {
+    let text = ""
+    for (n, key, en, de) in [
+        (ms / 3600000, "PluralizedHourString", if ms < 7200000 { "# hour" } else { "# hours" }, "# Std.")
+        (ms / 60000 % 60, if spoken { "PluralizedMinuteString" } else { "PluralizedMinString" }, if ms / 60000 % 60 == 1 { "# min" } else { "# mins" }, "# Min.")
+        (ms / 1000 % 60, if spoken { "PluralizedSecondString" } else { "PluralizedSecString" }, if ms / 1000 % 60 == 1 { "# sec" } else { "# secs" }, "# Sek.")
+    ] {
+        if n == 0 && !(spoken && key == "PluralizedMinuteString") { continue }
+        if text != "" { text.push(" ") }
+        text.push(win.counted(s.words.get(key, en, de), n))
+    }
+    text
+}
+
+/// What a page's bar offers for everything on it.
+fn State.actions(mut s: State) -> Vec<fluent.Item<Spot>> needs { win.Sys } {
+    let play = item(.PlayAll, s.words.get("ReplacePlayQueueAndPlayAllCommand", "Play all", "Alle wiedergeben"), 0xE768)
+    let add = item(.AddTo, s.words.get("AddToButton/Label", "Add to", "Hinzufügen zu"), 0xE710)
+    let shuffle = item(.ShuffleAll, s.words.get("ShuffleReplacePlayQueueAndPlayCommand", "Shuffle and play", "Zufällig wiedergeben"), 0xE8B1)
+    let edit = item(.EditAlbum, s.words.get("EditInfoCommand", "Edit info", "Details bearbeiten"), 0xE70F)
+    edit.usable = s.view.name != ""
+    let actions = match s.view.page {
+        .Queue => [item(.Clear, s.words.get("PlayQueueCommandClear/Label", "Clear", "Leeren"), 0xE74D), add]
+        .Playlist => [play, add, item(.RenameList, s.words.get("RenameCommand", "Rename", "Umbenennen"), 0xE8AC), item(.DeleteList, s.words.get("DeleteCommand", "Delete", "Löschen"), 0xE74D)]
+        .Album => [play, shuffle, add, edit]
+        _ => [play, shuffle, add]
+    }
+    for i in 0..actions.len() {
+        let kept = actions[i].choice is .Some(.RenameList | .DeleteList)
+        if s.marked.len() > 0 || s.sections.is_empty() && !kept { actions[i].usable = false }
+    }
+    actions
+}
+
+/// Shows commands in a row, as many as there is room for, and the rest in a menu. Those for a selection end on the right.
+fn State.bar(mut s: State, mut p: pane.Pane<Spot>, at: pane.Rect, marked: bool) needs { All } {
+    let actions = if marked { s.marked_actions() } else { s.actions() }
+    let bare = !marked && s.view.page == .Queue && s.narrow()
+    let widths = [if bare { 68.0f32 } else { std.f32.ceil(p.width(a.text, fluent.CAPTION)) + 48.0 } for a in actions]
+    let shown = 0u64
+    let end = at.x
+    while shown < widths.len() {
+        let next = end + widths[shown] + 16.0
+        if next + (if shown + 1 == widths.len() { 6.0 } else { 48.0 }) > at.x + at.w { break }
+        end = next
+        shown += 1
+    }
+    let all = shown == widths.len()
+    let rest = if all { 6.0f32 } else { 48.0f32 }
+    if p.reading && !marked {
+        let (automation_id, access) = if s.view.page == .Queue { ("pageHeaderLeftControls", "Alt, C, J") } else { ("commandBar", "") }
+        p.element(pane.rect(at.x, at.y - 6.0, end - at.x + rest, 48.0), win.Control { role: .AppBar, automation_id, access })
+    }
+    let x = if marked { at.x + at.x + at.w - end - rest } else { at.x }
+    for i in 0..shown {
+        let id = actions[i].choice ?? { continue }
+        s.button(mut p, pane.rect(x, at.y, widths[i], 36.0), id, win.narrow([actions[i].icon.to_u16()]), actions[i].text, id is .PlayAll | .PlayTarget, actions[i].usable, bare)
+        x += widths[i] + 16.0
+    }
+    if !all { s.button(mut p, pane.rect(x + 2.0, at.y, 40.0, 36.0), if marked { .SelectionMore } else { .DetailMore }, "\u{E712}", "") }
+    s.shown[if marked { 1u64 } else { 0u64 }] = shown
+}
+
+fn State.lead_height(s: State) -> f32 {
+    if !(s.view.page is .Album | .Artist | .Playlist) { return 0.0 }
+    (if s.narrow() { 242.0 } else if s.width < 850.0 { 270.0 } else { 314.0 }) + s.details.grown
+}
+
+/// The line below an artist's name, and how much of it comes before the duration.
+priv fn State.artist_line(mut s: State) -> (str, u64) needs { win.Sys } {
+    let albums = if s.sections.is_empty() { 0u64 } else if s.settings.artist_list { s.sections.len() } else { s.sections[0].rows.len() }
+    let line = win.counted(s.words.get("ArtistAlbumsCount", if albums == 1 { "# album" } else { "# albums" }, if albums == 1 { "# Album" } else { "# Alben" }), albums)
+    if s.details.songs > 0 { line.push(" • "); line.push(s.count_songs()) }
+    let n = line.len()
+    if s.details.duration > 0 {
+        line.push(" • ")
+        n = line.len()
+        line.push(s.time_words(s.details.duration))
+    }
+    (line, n)
+}
+
+priv fn State.count_songs(mut s: State) -> str needs { win.Sys } {
+    let n = s.details.songs
+    win.counted(s.words.get("AlbumTracksCount", if n == 1 { "# song" } else { "# songs" }, "# Titel"), n)
+}
+
+fn State.detail_header(mut s: State, mut p: pane.Pane<Spot>, top: f32) needs { All } {
+    let (x, w, c, page) = (s.left(), s.room(), s.theme, s.view.page)
+    let compact = s.width < 850.0
+    let small = s.narrow()
+    let side = if small { 136.0f32 } else if compact { 162.0f32 } else { 208.0f32 }
+    let left = x + side + 32.0
+    let width = x + w - left - 16.0
+    let (font, high) = if small { (fluent.BODY, 19.0f32) } else { (pane.Font { face: 0, size: 20.0 }, 27.0f32) }
+    let (sub, plain) = match page {
+        .Artist => s.artist_line()
+        .Album => (s.artist(s.view.artist), std.u64.MAX)
+        _ => ("", 0u64)
+    }
+    let lines: Vec<str> = if page == .Artist { p.wrap(sub, font, width) } else { [sub.clone()] }
+    s.details.grown = (lines.len() - 1).to_f32() * high
+    let card = pane.rect(x, top + 17.0, w, s.lead_height() - 74.0)
+    p.round(card, 8.0, c.card_fill())
+    p.ring(card, 8.0, c.pick(0x08000000, 0x08FFFFFF))
+    let (icon, title) = match page {
+        .Artist => ("\u{E77B}", s.artist(s.view.name))
+        .Album => ("\u{E93C}", s.album(s.view.name))
+        _ => ("\u{E8F1}", s.view.name.clone())
+    }
+    let file = if page == .Artist { artist_picture(s.view.name, s.settings.web_images) } else if s.sections.is_empty() { "" } else { s.file(s.sections[0].rows[0]) }
+    s.picture(mut p, file, icon, pane.rect(x + 16.0, top + if compact && !small && page != .Playlist { 34.0 } else { 33.0 } + std.f32.round(s.details.grown / 2.0), side, side), if page == .Artist { side / 2.0 } else { 8.0 })
+    heading(mut p, title, if compact { HEADING } else { TITLE }, c.text(), left, top + 34.0, width)
+    let y = top + if compact { 79.0 } else { 95.0 }
+    if sub != "" {
+        let from = 0u64
+        for line in lines {
+            let dark = std.num.min(plain.saturating_sub(from), line.len())
+            let at = pane.rect(left, y, width, high)
+            p.text(line[0..dark], font, c.text(), at)
+            if dark < line.len() {
+                let shift = p.width(line[0..dark], font)
+                p.text(line[dark..line.len()], font, c.text_tertiary(), pane.Rect { x: at.x + shift, w: at.w - shift, ..at })
+            }
+            from += line.len() + 1
+            y += high
+        }
+        y += if small { 4.0 } else { 12.0 }
+    }
+    let parts: Vec<str> = []
+    if page == .Playlist { parts.push(s.count_items(if s.sections.is_empty() { 0 } else { s.sections[0].rows.len() })) }
+    else {
+        if page == .Artist { parts.push(s.words.get("ArtistLabelText", "Artist", "Interpret")) } else if s.details.year != 0 { parts.push(number(s.details.year)) }
+        if s.details.genre != "" { parts.push(s.details.genre.clone()) }
+        if page == .Album {
+            parts.push(s.count_songs())
+            if s.details.duration > 0 { parts.push(s.words.get("AlbumDuration", "{0} run time", "{0} Laufzeit").replace("{0}", duration(s.details.duration))) }
+        }
+    }
+    p.text(std.text.join(parts, " • "), fluent.BODY, c.text_secondary(), pane.rect(left, y, width, 19.0))
+    s.bar(mut p, pane.rect(left, y + if small { 31.0 } else { 43.0 }, width, 36.0), false)
+    let end = top + s.lead_height()
+    if s.marked.len() > 0 { s.selection_bar(mut p, end - 54.0); return }
+    if page == .Playlist && s.sections.is_empty() {
+        let message = s.words.get("EmptyPlaylistNotice/Text", "There are no items in this playlist.", "Diese Wiedergabeliste enthält keine Elemente.")
+        let music = s.words.get("EmptyPlaylistOpenMusicLibrary/Content", "Open music library.", "Musikbibliothek öffnen.")
+        p.text(message, fluent.BODY, c.text(), pane.rect(x, end, w, 19.0), .Middle)
+        let at = pane.rect(x + (w - 190.0) / 2.0, end + 27.0, 190.0, 32.0)
+        p.text(music, fluent.BODY, c.link(p.spot(at, .OpenMusic)), at.within(6.0), .Middle)
+        c.stop(mut p, at, .OpenMusic)
+    }
+    if page != .Artist { return }
+    let bar = end - 47.0
+    if s.details.songs == 0 {
+        let text = s.words.get("NoAlbumsForArtistNotice/Text", "There are no albums from this artist.", "Für diesen Interpreten sind keine Alben vorhanden.")
+        let link = s.words.get("FindArtistSongsLabel/Content", "Find songs from this artist.", "Titel dieses Interpreten suchen.")
+        p.text(text, fluent.BODY, c.text(), pane.rect(x, bar + 48.0, w, 19.0), .Middle)
+        let size = std.f32.ceil(p.width(link, fluent.BODY)) + 24.0
+        let box = pane.rect(x + (w - size) / 2.0, bar + 75.0, size, 32.0)
+        let lit = p.spot(box, .FindSongs)
+        c.subtle_button(mut p, box, lit)
+        p.text(link, fluent.BODY, c.link(lit), box.within(6.0), .Middle)
+        c.stop(mut p, box, .FindSongs)
+        return
+    }
+    heading(mut p, s.words.get("InYourLibraryTitle/Text", "In your library", "In Ihrer Bibliothek"), fluent.SUBTITLE, c.text(), x, bar + 6.0, w - 80.0)
+    for list in [true, false] {
+        let at = pane.rect(x + w - if list { 78.0 } else { 38.0 }, bar + 1.0, 36.0, 36.0)
+        s.icon(mut p, .ArtistList(list), at, if list { "\u{EA37}" } else { "\u{F0E2}" }, 16.0)
+        if list == s.settings.artist_list { p.round(pane.rect(at.x + 10.0, at.y + 33.0, 16.0, 3.0), 1.5, c.accent()) }
+    }
+}

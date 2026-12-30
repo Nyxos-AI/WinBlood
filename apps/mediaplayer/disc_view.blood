@@ -1,0 +1,159 @@
+namespace mediaplayer
+
+priv fn State.codec(mut s: State, i: u64) -> str needs { win.Sys } {
+    match CODECS[i] {
+        .Aac => s.words.get("M4AAudioEncodingProfile", "AAC", "AAC")
+        .Mp3 => s.words.get("MP3AudioEncodingProfile", "MP3", "MP3")
+        .Wma => s.words.get("WMAAudioEncodingProfile", "WMA", "WMA")
+        .Flac => s.words.get("FLACAudioEncodingProfile", "FLAC (lossless)", "FLAC (verlustfrei)")
+        _ => s.words.get("ALACAudioEncodingProfile", "ALAC (lossless)", "ALAC (verlustfrei)")
+    }
+}
+
+priv fn State.bitrate(mut s: State, i: u64) -> str needs { win.Sys } {
+    let label = if i == 3 { s.words.get("AudioEncodingProfileRecommendedBitrateKbpsString", "{0} kbps (recommended for music)", "{0} kBit/s (für Musik empfohlen)") }
+        else { s.words.get("AudioEncodingProfileBitrateKbpsString", "{0} kbps", "{0} kBit/s") }
+    label.replace("{0}", "${RATES[i] / 1000}")
+}
+
+fn Spot.combo(id: Spot) -> bool { id is .Preset | .RipFormat | .RipRate }
+
+fn State.closed_choice(mut s: State, id: Spot, code: u32, mut p: pane.Pane<Spot>) -> bool needs { All } {
+    let (current, count) = match id {
+        .RipFormat => (s.rip_options.format, CODECS.len)
+        .RipRate => (s.rip_options.rate, RATES.len)
+        _ => (s.settings.eq.preset, PRESETS.len + 1)
+    }
+    let next = fluent.choice_step(code, current, count) ?? { return false }
+    if next != current { s.choose_row(id, next, mut p) }
+    true
+}
+
+fn State.show_choices(mut s: State, id: Spot, mut p: pane.Pane<Spot>) needs { All } {
+    if s.picker.is_open() { return }
+    let at = p.place(id) ?? { return }
+    let (names, current) = match id {
+        .RipFormat => ([s.codec(i) for i in 0..CODECS.len], s.rip_options.format)
+        .RipRate => ([s.bitrate(i) for i in 0..RATES.len], s.rip_options.rate)
+        _ => ([s.preset_name(i) for i in 0..PRESETS.len + 1], s.settings.eq.preset)
+    }
+    let width: f32 = 0.0
+    for name in names { width = std.num.max(width, std.f32.ceil(p.width(name, fluent.BODY)) + 36.0) }
+    if id == .Preset { at.w = PRESET_WIDTH }
+    s.picker.show(move names, .Some(current), at, std.num.max(at.w, width))
+    s.picking = id
+    p.focus = .Some(.Choices(.Row(current)))
+}
+
+fn State.dismiss_choices(mut s: State, mut p: pane.Pane<Spot>) {
+    s.picker.close()
+    p.focus = .Some(s.picking)
+}
+
+fn State.choose_row(mut s: State, id: Spot, i: u64, mut p: pane.Pane<Spot>) needs { All } {
+    match id {
+        .RipFormat => s.rip_options.format = std.num.min(i, CODECS.len - 1)
+        .RipRate => s.rip_options.rate = std.num.min(i, RATES.len - 1)
+        _ => { s.settings.eq.preset = std.num.min(i, PRESETS.len); s.equalize() }
+    }
+    s.picker.close()
+    p.focus = .Some(id)
+}
+
+fn combo(mut p: pane.Pane<Spot>, c: fluent.Theme, box: pane.Rect, id: Spot, label: str, chosen: str, usable: bool, presented: bool, expanded: bool) needs { pane.Ink } {
+    c.choice(mut p, box, id, if expanded { "" } else { chosen }, usable)
+    if !p.reading { return }
+    let control = win.Control { role: .ComboBox, name: label.clone(), disabled: !usable, invoke: false, value_pattern: false, expanded }
+    if usable { p.describe(id, move control) } else { p.describe_at(box, move control) }
+    fluent.choice_value(mut p, box, chosen, "", presented)
+}
+
+fn State.disc_dialog(mut s: State, mut p: pane.Pane<Spot>) needs { All } {
+    let title = s.words.get("CDRipSettingsControlTitle", "Rip settings", "Kopiereinstellungen")
+    let save = s.words.get("CDRipSettingsControlPrimaryButtonText", "Save", "Speichern")
+    let cancel = s.words.get("CDRipSettingsControlCloseButtonText", "Cancel", "Abbrechen")
+    let format = s.words.get("CDRipSettingsControlFormatSectionTitle/Text", "Format", "Format")
+    let rate = s.words.get("CDRipSettingsControlBitrateSectionTitle/Text", "Bit rate", "Bitrate")
+    let hint = s.words.get("CDRipSettingsControlFormatSectionText/Text", "We'll save music to your device using this format. AAC is a good choice if you're unsure.", "In diesem Format wird die Musik gespeichert. AAC ist eine gute Wahl, wenn Sie unsicher sind.")
+    let quality = s.words.get("CDRipSettingsControlBitrateSectionText/Text", "Higher bitrates provide higher quality audio, but the files will take up more storage space.", "Eine höhere Bitrate verbessert die Klangqualität, benötigt aber mehr Speicherplatz.")
+    let name = s.codec(s.rip_options.format)
+    let variable = s.rip_options.format >= 3
+    let value = if variable { s.words.get("AudioEncodingProfileVariableBitrate", "470 – 940 kbps", "470 – 940 kBit/s") } else { s.bitrate(s.rip_options.rate) }
+    let compact = p.h < 418.0
+    let ask: fluent.Ask<Spot> = fluent.Ask {
+        title, heading: DIALOG_TITLE, buttons: [(save, .Accept), (cancel, .Cancel)]
+        wide: std.num.min(p.w - 84.0, 372.0), body: if compact { 128.0 } else { 230.0 }
+    }
+    let c = s.theme
+    let sections = [(0u64, format, hint, Spot.RipFormat, name), (1, rate, quality, .RipRate, value)]
+    c.dialog_box(mut p, ask, { smoke => .Dialog(smoke) }, { mut p, at =>
+        for (i, label, text, id, chosen) in sections {
+            let y = at.y + i.to_f32() * if compact { 68.0f32 } else { 120.0f32 }
+            p.text(label, fluent.BODY_STRONG, c.text(), pane.rect(at.x, y, at.w, 20.0))
+            if !compact {
+                let top = y + 24.0
+                for line in p.wrap(text, fluent.BODY, at.w) {
+                    p.text(line, fluent.BODY, c.text_secondary(), pane.rect(at.x, top, at.w, 20.0))
+                    top += 20.0
+                }
+            }
+            let box = pane.rect(at.x, y + if compact { 24.0 } else { 74.0 }, at.w, 32.0)
+            combo(mut p, c, box, id, label, chosen, i == 0 || !variable, s.picking != id || s.picker.chosen.is_none(), s.picking == id && s.picker.is_open())
+        }
+    })
+}
+
+fn State.rip_name(mut s: State, all: bool) -> str needs { win.Sys } {
+    if s.ripping { s.words.get("CancelCdTracksRipCommand", "Cancel rip", "Kopieren abbrechen") }
+    else if all { s.words.get("RipAllCdTracksCommand", "Rip CD", "CD kopieren") }
+    else { s.words.get("RipSelectedCdTracksCommand", "Rip", "Kopieren") }
+}
+
+fn State.rip_status(mut s: State, j: u64) -> str needs { win.Sys } {
+    let i = s.drive_id() ?? { return "" }
+    match s.drives[i].status[j] {
+        .None => ""
+        .Copying(n) => s.words.get("TrackRipInProgressStatus", "{0}% ripped", "{0} % kopiert").replace("{0}", "$n")
+        .Complete => s.words.get("TrackRipCompletedStatus", "Rip complete", "Kopieren abgeschlossen")
+        .Failed => s.words.get("TrackRipInErrorStatus", "Unable to rip", "Kopieren nicht möglich")
+        .Cancelled => s.words.get("TrackRipCanceledStatus", "Rip canceled", "Kopieren abgebrochen")
+    }
+}
+
+fn State.disc_header(mut s: State, mut p: pane.Pane<Spot>) needs { All } {
+    let i = s.drive_id() ?? { return }
+    let (x, c) = (s.left(), s.theme)
+    let small = s.room() < 660.0 || s.height < 630.0
+    let size = if small { 104.0f32 } else { 200.0f32 }
+    let art = pane.rect(x, 62.0, size, size)
+    p.round(art, 8.0, c.card_fill())
+    let cover = s.drives[i].cover
+    if cover == "" || !s.art.draw(mut p, cover, art, 8.0) { glyph(mut p, "\u{E958}", size * 0.5, c.text_secondary(), art) }
+    let left = x + size + 24.0
+    let w = s.room() - size - 24.0
+    let tags = s.drives[i].tags
+    let n = tags.len()
+    let title = if tags[0].album == "" { s.label(.Disc) } else { tags[0].album.clone() }
+    let artist = s.artist(tags[0].album_artist.clone())
+    let ms = 0u64
+    for t in tags { ms += t.duration }
+    let count = win.counted(s.words.get("AudioDiscTracksCount", if n == 1 { "# track" } else { "# tracks" }, "# Titel"), n)
+    let total = s.words.get("AudioDiscDuration", "{0} run time", "{0} Laufzeit").replace("{0}", duration(ms))
+    p.text(title, HEADING, c.text(), pane.rect(left, 62.0, w, 42.0))
+    p.text(artist, fluent.SUBTITLE, c.text(), pane.rect(left, 106.0, w, 28.0))
+    p.text("$count   •   $total", fluent.BODY, c.text_secondary(), pane.rect(left, 142.0, w, 20.0))
+    let play = s.words.get("ReplacePlayQueueAndPlayAllCommand", "Play all", "Alle wiedergeben")
+    let rip = s.rip_name(true)
+    let settings = s.words.get("ShowCdRipSettingsCommand", "Rip settings", "Kopiereinstellungen")
+    let edit = s.words.get("EditAndRipAllCdTracksCommand", "Edit info", "Informationen bearbeiten")
+    let pos = if small { x } else { left }
+    let y = if small { 184.0f32 } else { 210.0f32 }
+    for (id, icon, text) in [(Spot.PlayAll, "\u{E768}", play), (.Rip, "\u{E896}", rip), (.RipOptions, "\u{E713}", settings), (.EditAlbum, "\u{E70F}", edit), (.Eject, "\u{F847}", "")] {
+        let width = if text == "" { 36.0f32 } else { 44.0 + std.f32.ceil(p.width(text, fluent.BODY)) }
+        let reserve = match id { .PlayAll => 176.0f32, .Rip => 132.0f32, .RipOptions => 88.0f32, .EditAlbum => 44.0f32, _ => 0.0f32 }
+        let fits = pos + width + reserve <= x + s.room()
+        if !fits { width = 36.0 }
+        s.button(mut p, pane.rect(pos, y, width, 32.0), id, icon, text, id == .PlayAll, !s.ripping || id == .Rip || id == .PlayAll, !fits)
+        pos += width + 8.0
+    }
+}

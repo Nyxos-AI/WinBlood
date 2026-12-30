@@ -1,0 +1,128 @@
+namespace mediaplayer
+
+const LETTERS: [str; 29] = [
+    "&", "#", "A", "B", "C", "D", "E", "F"
+    "G", "H", "I", "J", "K", "L", "M", "N"
+    "O", "P", "Q", "R", "S", "T", "U", "V"
+    "W", "X", "Y", "Z", "…"
+]
+
+fn letter(label: str) -> u64 {
+    if label == "&" { return 0 }
+    if label == "0 - 9" { return 1 }
+    if label.len() == 1 && std.text.is_ascii_upper(label.byte(0)) { return label.byte(0).to_u64() - 63 }
+    28
+}
+
+/// The overview shows letters for a list sorted by name, or else the headings of its groups.
+priv fn State.spells(s: State) -> bool { s.view.by == .Alphabet }
+
+/// What the overview has the keyboard on after a click on the heading of a group.
+fn State.overview_spot(s: State, group: u64) -> Spot { .Letter(if s.spells() { letter(s.sections[0].label) } else { group }) }
+
+fn State.group_name(mut s: State, group: u64) -> str needs { win.Sys } {
+    let label = s.sections[group].label.clone()
+    match s.view.by {
+        .Artist => s.artist(label)
+        .Album => s.album(label)
+        _ => if label != "" { label } else { "…" }
+    }
+}
+
+priv fn State.group_for(s: State, index: u64) -> Option<u64> {
+    if !s.spells() { return if index < s.sections.len() { .Some(index) } else { .None } }
+    for i in 0..s.sections.len() { if letter(s.sections[i].label) == index { return .Some(i) } }
+    .None
+}
+
+fn State.jump(mut s: State, index: u64, mut p: pane.Pane<Spot>) {
+    let i = s.group_for(index) ?? { return }
+    let y = 0.0f32
+    for j in 0..i { y += s.grid(j).height }
+    s.scroll.jump(y, s.visible, s.content)
+    s.letters = false
+    p.focus = .Some(.Row(i, s.sections[i].rows[0]))
+}
+
+fn State.letter_key(mut s: State, code: u32, mut p: pane.Pane<Spot>) -> bool {
+    if code >= 65 && code <= 90 { if s.spells() { s.jump(code.to_u64() - 63, mut p) }; return true }
+    if p.focus is .Some(id) && !(id is .Letter(_)) { return false }
+    let (count, row) = if s.spells() { (LETTERS.len.to_i32(), 8i32) } else { (s.sections.len().to_i32(), 1i32) }
+    let i = if p.focus is .Some(.Letter(n)) { n.to_i32() } else { 0i32 }
+    let step = match code {
+        13 | 32 => { s.jump(i.to_u64(), mut p); return true }
+        37 => -1i32
+        39 => 1i32
+        38 => -row
+        40 => row
+        36 => { i = -1; 1i32 }
+        35 => { i = count; -1i32 }
+        _ => return false
+    }
+    i += step
+    while i >= 0 && i < count {
+        if s.group_for(i.to_u64()).is_some() { p.focus = .Some(.Letter(i.to_u64())); break }
+        i += step
+    }
+    if p.focus is .Some(.Letter(n)) && !s.spells() { s.show_group(n) }
+    true
+}
+
+const GROUP: f32 = 62.0
+
+fn State.groups_height(s: State) -> f32 { s.sections.len().to_f32() * GROUP + 40.0 }
+
+fn State.show_group(mut s: State, group: u64) {
+    s.groups.show(group.to_f32() * GROUP, GROUP, s.visible, s.groups_height())
+}
+
+fn State.overview(mut s: State, mut p: pane.Pane<Spot>, area: pane.Rect) needs { All } {
+    if s.spells() { s.alphabet(mut p, area); return }
+    let (c, all) = (s.theme, s.groups_height())
+    let offset = s.groups.place(win.now())
+    if offset != s.groups.to { p.moves = true }
+    let y = area.y + std.f32.round(std.num.max(0.0, (area.h - all) / 2.0)) - std.f32.round(offset)
+    let entry = if p.focus is .Some(.Letter(i)) { Spot.Letter(i) } else { Spot.Letter(0) }
+    p.wheel(area, .GroupBar(.Thumb))
+    p.within(area, { mut p =>
+        for i in 0..s.sections.len() {
+            let at = pane.rect(area.x + 16.0, y + i.to_f32() * GROUP, area.w - 50.0, GROUP)
+            if at.y + at.h < area.y || at.y > area.y + area.h { continue }
+            let id = Spot.Letter(i)
+            let (lit, name) = (p.spot(at, id), s.group_name(i))
+            if p.reading { p.describe(id, win.Control { role: .ListItem, name: name.clone() }) }
+            // Its frame begins a pixel to the left, where the list cuts it off.
+            if lit.over { p.within(at, { mut p =>
+                p.round(at, 4.0, if lit.down { c.pressed() } else { c.hover() })
+                p.ring(pane.Rect { x: at.x - 1.0, w: at.w + 1.0, ..at }, 4.0, c.pick(0x37000000, 0x28FFFFFF))
+            }) }
+            if id == entry { c.stop(mut p, at, id) }
+            p.text(name, fluent.SUBTITLE, if lit.over { c.text_secondary() } else { c.text() }, pane.Rect { y: at.y + 18.0, w: at.w - 14.0, h: 27.0, ..at }, .Middle)
+        }
+    })
+    c.scroll_bar(mut p, area, all, offset, { part => .GroupBar(part) })
+}
+
+priv fn State.alphabet(s: State, mut p: pane.Pane<Spot>, area: pane.Rect) needs { pane.Ink } {
+    let c = s.theme
+    let x = std.f32.round(area.x + area.w / 2.0) - 192.0
+    let y = std.f32.round(area.y + area.h / 2.0) - 109.0
+    let first = LETTERS.len
+    for i in 0..LETTERS.len { if first == LETTERS.len && s.group_for(i).is_some() { first = i } }
+    let entry = if p.focus is .Some(.Letter(i)) { i } else { first }
+    p.within(area, { mut p =>
+        for i in 0..LETTERS.len {
+            let at = pane.rect(x + (i % 8).to_f32() * 44.0, y + (i / 8).to_f32() * 44.0, 44.0, 44.0)
+            let id = Spot.Letter(i)
+            let ink = c.pick(0x4D000000, 0x4DFFFFFF)
+            if s.group_for(i).is_some() {
+                let lit = p.spot(at, id)
+                if p.reading { p.describe(id, win.Control { role: .ListItem, name: LETTERS[i].clone() }) }
+                c.subtle(mut p, at, lit)
+                if i == entry { c.stop(mut p, at, id) }
+                ink = c.text_of(lit)
+            }
+            p.text(LETTERS[i], fluent.SUBTITLE, ink, pane.Rect { y: at.y + 10.0, h: 27.0, ..at }, .Middle)
+        }
+    })
+}

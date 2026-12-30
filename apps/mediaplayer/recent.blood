@@ -1,0 +1,123 @@
+namespace mediaplayer
+
+/// What playing an item leaves among the recent ones: the path of a file or a playlist, that of a folder with a backslash at its end, or behind tabs an album's artist and name, or an artist.
+priv fn State.entries(s: State, tile: Tile, id: u64) -> Vec<str> needs { win.Sys } {
+    match tile {
+        .Folder if id < LOOSE => ["${s.shelves[id].path}\\"]
+        .Recent => [s.settings.recent[id].clone()]
+        .Playlist => [s.library.lists[id].file.clone()]
+        .Album => ["\t${s.library.tracks[id].owner()}\t${s.library.tracks[id].tags.album}"]
+        .Artist => ["\t${s.library.tracks[id].artist_name(s.view.name.trim().lower())}"]
+        _ => s.files(tile, id)
+    }
+}
+
+fn State.remember(mut s: State, entries: [str]) {
+    if !s.settings.history { return }
+    let recent: Vec<str> = []
+    for entry in entries {
+        if recent.len() >= 100 { break }
+        if s.cd(entry).is_none() && !recent.contains(entry) { recent.push(entry.clone()) }
+    }
+    for entry in s.settings.recent {
+        if recent.len() >= 100 { break }
+        if !recent.contains(entry) { recent.push(entry.clone()) }
+    }
+    s.settings.recent = move recent
+}
+
+/// Plays one item, or everything on the page from there on.
+fn State.play_row(mut s: State, group: u64, id: u64, w: win.Window) needs { All } {
+    let tile = s.sections[group].tile
+    let entries = s.entries(tile, id)
+    if tile is .Song | .Video {
+        s.remember(entries)
+        s.play_all(.Some((group, id)), false, w)
+        return
+    }
+    let paths = s.files(tile, id)
+    s.remember(entries)
+    s.play_paths(move paths, 0, false, w)
+}
+
+fn State.play_page(mut s: State, shuffle: bool, w: win.Window) needs { All } {
+    let entries: Vec<str> = match s.view.page {
+        .Playlist => [s.view.file.clone()]
+        .Album => ["\t${s.view.artist}\t${s.view.name}"]
+        .Artist => ["\t${s.view.name}"]
+        _ => {
+            let shown: Vec<str> = []
+            for group in s.sections { for id in group.rows { if shown.len() < 100 { shown.append_move(s.entries(group.tile, id)) } } }
+            shown
+        }
+    }
+    s.remember(entries)
+    s.play_all(.None, shuffle, w)
+}
+
+/// Plays what a menu or the bar of a selection is about.
+fn State.play_target(mut s: State, w: win.Window) needs { All } {
+    let entries: Vec<str> = []
+    for i in 0..s.sections.len() {
+        let group = s.sections[i]
+        for id in group.rows {
+            if if s.marked.len() > 0 { s.picked(group.tile, id) } else { s.selection == .Some((i, id)) } { entries.append_move(s.entries(group.tile, id)) }
+        }
+    }
+    s.remember(entries)
+    s.play_paths(s.target.clone(), 0, false, w)
+}
+
+/// What each recent item stands for: an album or an artist by one of its songs, a playlist, a folder, or itself. What the library no longer has stands for nothing.
+fn Library.recent(l: Library, entries: [str], mut shelves: Vec<Shelf>) -> Vec<Option<(Tile, u64)>> needs { win.Sys } {
+    let out: Vec<Option<(Tile, u64)>> = []
+    let groups: Vec<u64> = []
+    for i in 0..entries.len {
+        let found: Option<(Tile, u64)> = .None
+        if entries[i].starts_with("\t") { groups.push(i) }
+        else if entries[i].ends_with("\\") {
+            let inside: Vec<Shelf> = []
+            let count = l.shelve(entries[i], .Alphabet, mut inside).len()
+            if count > 0 {
+                found = .Some((.Folder, shelves.len()))
+                shelves.push(Shelf { path: entries[i][0..entries[i].len() - 1].clone(), count })
+            }
+        }
+        else if kind(entries[i]) == .Playlist {
+            for k in 0..l.lists.len() { if l.lists[k].file == entries[i] { found = .Some((.Playlist, k)); break } }
+        } else { found = .Some((.Recent, i)) }
+        out.push(found)
+    }
+    for i in groups {
+        let entry = entries[i][1..entries[i].len()]
+        let tab = try entry.find("\t")
+        for k in 0..l.tracks.len() {
+            let t = l.tracks[k]
+            if t.video { continue }
+            if tab is .Ok(n) { if t.owner() == entry[0..n] && t.tags.album == entry[n + 1..entry.len()] { out[i] = .Some((.Album, k)); break } }
+            else if t.owner() == entry { out[i] = .Some((.Artist, k)); break }
+        }
+    }
+    out
+}
+
+/// The tile and the item behind one that may be a recent one, or a video among folders.
+fn State.behind(s: State, tile: Tile, id: u64) -> (Tile, u64) {
+    match tile {
+        .Recent => s.recent[id] ?? (tile, id)
+        .Folder if id >= LOOSE => (.Video, id - LOOSE)
+        _ => (tile, id)
+    }
+}
+
+test "recent albums, artists and playlists lead to what the library has" {
+    provide { std.Unsafe } { provide { win.Sys } {
+    let l = Library.new()
+    l.tracks.push(Track { path: "C:\\a.mp3", added: 0, changed: 0, bytes: 0, video: false, tags: media.Tags { album: "Coast", album_artist: "Harbour" } })
+    l.lists.push(Playlist { name: "One", file: "C:\\One.m3u8", paths: [] })
+    let shelves: Vec<Shelf> = []
+    let found = l.recent(["C:\\b.mp3", "\tHarbour\tCoast", "\tHarbour", "\tHarbour\tNorth", "C:\\One.m3u8", "C:\\Gone.m3u8"], mut shelves)
+    assert found[0] == .Some((.Recent, 0)) && found[1] == .Some((.Album, 0)) && found[2] == .Some((.Artist, 0))
+    assert found[3].is_none() && found[4] == .Some((.Playlist, 0)) && found[5].is_none()
+    } }
+}

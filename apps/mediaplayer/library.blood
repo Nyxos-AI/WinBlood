@@ -1,0 +1,266 @@
+namespace mediaplayer
+
+@derive(win.Json)
+struct Folder { path: str, video: bool }
+
+@derive(win.Json)
+struct Track {
+    path: str
+    added: u64
+    changed: u64
+    bytes: u64
+    video: bool
+    tags: media.Tags
+    /// The album's artist as [[Library.own]] finds it, where no tag names one.
+    @std.Json(omit_empty)
+    owner: str = ""
+}
+
+fn Track.stamp(t: Track) -> win.FileStamp { win.FileStamp { created: t.added, modified: t.changed, size: t.bytes } }
+
+struct Playlist { name: str, paths: Vec<str>, file: str, stamp: Option<win.FileStamp> = .None }
+
+fn Playlist.changed(list: Playlist) -> u64 { if list.stamp is .Some(s) { s.modified } else { 0 } }
+
+struct Library {
+    tracks: Vec<Track> = []
+    ids: win.Names
+    lists: Vec<Playlist> = []
+    order: Option<Alphabet> = .None
+}
+
+fn Library.new() -> Library { Library { ids: win.Names.new() } }
+
+/// Folder notifications also arrive for unrelated files and for changes the player just saved.
+fn Library.same_files(l: Library, other: Library) -> bool {
+    if l.tracks.len() != other.tracks.len() || l.lists.len() != other.lists.len() { return false }
+    for i in 0..l.tracks.len() {
+        let a = l.tracks[i]
+        let b = other.tracks[i]
+        if a.path != b.path || a.stamp() != b.stamp() || a.video != b.video { return false }
+    }
+    for i in 0..l.lists.len() {
+        let a = l.lists[i]
+        let b = other.lists[i]
+        if a.file != b.file || a.stamp != b.stamp { return false }
+    }
+    true
+}
+
+fn Library.add(mut l: Library, move t: Track) {
+    l.order = .None
+    l.ids.insert(t.path.clone(), l.tracks.len())
+    l.tracks.push(move t)
+}
+
+priv fn Library.add_list(mut l: Library, path: str, stamp: win.FileStamp) needs { win.Sys } {
+    for list in l.lists { if list.file == path { return } }
+    let text = media.read_text(path)
+    if text == "" || text.contains("#EXT-X-") { return }
+    let paths = playlist(path, text)
+    if !paths.is_empty() || text.starts_with("#EXTM3U") || text.contains("<seq") {
+        l.lists.push(Playlist { name: win.stem(path), paths, file: path.clone(), stamp: .Some(stamp) })
+    }
+}
+
+fn Track.title(t: Track) -> str { if t.tags.title == "" { win.stem(t.path) } else { t.tags.title.clone() } }
+fn Track.owner(t: Track) -> str { if t.tags.album_artist == "" { t.owner.clone() } else { t.tags.album_artist.clone() } }
+fn Track.artist(t: Track) -> str { if t.tags.artist == "" { t.tags.album_artist.clone() } else { t.tags.artist.clone() } }
+
+/// Whoever more than half of an album's songs are by, and at least two, is its artist, unless a tag names another.
+fn Library.own(mut l: Library) {
+    let (ids, albums) = (win.Names.new(), Vec.new<Vec<u64>>())
+    for i in 0..l.tracks.len() {
+        l.tracks[i].owner = ""
+        let tags = l.tracks[i].tags
+        if tags.album == "" || tags.album_artist != "" { continue }
+        let album = tags.album.lower()
+        let at = ids.get(album) ?? { ids.insert(album, albums.len()); albums.push([]); albums.len() - 1 }
+        albums[at].push(i)
+    }
+    for rows in albums {
+        // Whoever has more than half is left over once each song has cancelled one of somebody else.
+        let (leader, lead) = (0u64, 0u64)
+        for i in rows {
+            if lead == 0 { leader = i }
+            if l.tracks[i].leads(l.tracks[leader]) { lead += 1 } else { lead -= 1 }
+        }
+        let by = [i for i in rows if l.tracks[i].leads(l.tracks[leader])]
+        if by.len() < 2 || 2 * by.len() <= rows.len() { continue }
+        let owner = l.tracks[by[0]].leading()
+        for i in rows { l.tracks[i].owner = owner.clone() }
+    }
+}
+
+/// The first of a song's artists.
+priv fn Track.leading(t: Track) -> str { t.tags.artist[0..t.tags.artist.find(";") ?? t.tags.artist.len()].trim().clone() }
+priv fn Track.leads(a: Track, b: Track) -> bool { a.leading().lower() == b.leading().lower() }
+
+test "an album belongs to whom more than half of its songs are by" {
+    for (artists, owner) in [
+        ("Ada|Ada", "Ada"), ("Bert|Ada|ada", "Ada"), ("Ada; Bert|Ada; Bert", "Ada"), ("Ada||Ada", "Ada")
+        ("Ada", ""), ("Ada|Ada|Bert|Bert", ""), ("Ada|Ada|Bert|Cleo|Dora", ""), ("|", "")
+    ] {
+        let l = Library.new()
+        for artist in artists.split("|") { l.add(Track { path: "${l.tracks.len()}", added: 0, changed: 0, bytes: 0, video: false, tags: media.Tags { album: "Quay", artist: artist.clone() } }) }
+        l.own()
+        assert l.tracks[0].owner() == owner
+    }
+}
+
+fn local() -> str needs { std.sys.Env } { suite.app_folder("MediaPlayer") }
+
+const MUSIC_FOLDER: [u64; 2] = [0x48D36D194BD8D571, 0x430E0820224297BE]
+
+fn defaults() -> Vec<Folder> needs { win.Sys, win.Ordinals } {
+    let out: Vec<Folder> = []
+    for video in [false, true] {
+        let library: [u64; 2] = if video { [0x4AF45643491E922F, 0x74818D137A4EEBA7] } else { [0x4FFEC86A2112AB0A, 0x2E01476EE90D68A3] }
+        let folders = win.library_folders(library)
+        if folders.is_empty() {
+            let id: [u64; 2] = if video { [0x455B99B518989B1D, 0xFCDDE4747CAB1C84] } else { MUSIC_FOLDER }
+            let path = win.known_folder(id)
+            if path != "" { folders.push(move path) }
+        }
+        for path in folders { out.push(Folder { path: path.clone(), video }) }
+    }
+    out
+}
+
+/// A playlist or recent item can name a link or cloud file outside the scanned folders.
+fn previewable(path: str) -> bool needs { win.Sys } {
+    win.Entry.at(path) is .Some(entry) && entry.attributes & 0x410 == 0 && !win.in_cloud(entry.attributes)
+}
+
+/// Each file appears once, including when a library folder contains another one.
+fn walk(root: str, filter: Kind, mut library: Library, cancelled: () -> bool) needs { Disk } {
+    let todo: Vec<str> = [root.clone()]
+    while !todo.is_empty() {
+        let folder = todo.pop() ?? { break }
+        let base = if folder.ends_with("\\") { folder.clone() } else { "$folder\\" }
+        let directory = win.Directory.open(base) ?? { continue }
+        defer directory.close()
+        while directory.next() is .Some(entry) {
+            if cancelled() { return }
+            // A link may point to an online-only file without showing its cloud attributes.
+            if entry.attributes & 0x406 != 0 { continue }
+            if entry.attributes & 16 != 0 {
+                todo.push("$base${entry.name}")
+                continue
+            }
+            let k = kind(entry.name)
+            if k == .Other || k != .Playlist && filter != .Other && k != filter { continue }
+            let path = "$base${entry.name}"
+            if k == .Playlist {
+                if !win.in_cloud(entry.attributes) { library.add_list(path, entry.stamp()) }
+            } else if !library.ids.contains(path) {
+                library.add(Track { path, added: entry.created, changed: entry.modified, bytes: entry.size, video: k == .Video, tags: media.Tags {} })
+            }
+        }
+    }
+}
+
+struct Scan { folder: str, folders: Vec<Folder>, first: bool, refresh: bool, generation: u64, hwnd: u64 }
+
+enum Work { Open(Open), Describe(str), Codecs(str, Option<u64>), Picture(Picture), Import(str), Scan(Scan), Save(Edits), Drives, Rip(Rip), Lookup(Query), Art(Artwork) }
+
+enum Index {
+    Opened(Open)
+    Described(str, media.Tags)
+    Codecs(str, Option<u64>, str, str)
+    Picture(Picture, Option<win.Image>)
+    Imported(Vec<str>)
+    Drives(Vec<media.Disc>)
+    Ripping(media.DiscTrack, Progress)
+    Ripped(Progress)
+    Files(Vec<Folder>, Library, bool)
+    Tags(Vec<(u64, media.Tags)>)
+    Saved(Vec<Track>, str)
+    Albums(u64, Answer)
+    Art(Picture, Option<win.Image>)
+    Done(Alphabet)
+}
+
+const LIBRARY_CHANGED: u64 = 0x5400
+
+@c_fn("player_changed")
+pub fn changed(hwnd: u64, _: u8) { provide { win.Sys } { win.signal(hwnd, LIBRARY_CHANGED) } }
+
+struct Watch { event: u64, wait: u64 }
+
+fn Watch.close(w: Watch) needs { System } {
+    let _ = System.unregister(w.wait, std.u64.MAX)
+    let _ = System.unwatch(w.event)
+}
+
+/// Shell notifications can miss a copy in a subfolder. Arm once before a walk, so a burst
+/// of changes during it requests just one more walk, even with Windows Search stopped.
+priv fn watch(mut watches: Vec<Watch>, hwnd: u64, path: str) needs { System } {
+    let event = System.watch(win.wide(path), 1, 0x1B)
+    if event == std.u64.MAX { return }
+    let wait = 0u64
+    if System.register(mut wait, event, System.changed(), hwnd, std.u32.MAX, 8) == 0 { let _ = System.unwatch(event); return }
+    watches.push(Watch { event, wait })
+}
+
+/// Publish names first. Shell property handlers run here, never in the window's message loop.
+fn scan(job: Scan, version: std.sync.Atomic<u64>, changes: win.Line<(u64, Index)>, mut watches: Vec<Watch>) needs { Disk } {
+    let folders = if job.first { defaults() } else { job.folders.clone() }
+    for w in watches { w.close() }
+    watches.clear()
+    for f in folders { watch(mut watches, job.hwnd, f.path) }
+    let library = Library.new()
+    walk("${job.folder}\\Playlists", .Playlist, mut library, { => version.load(.Relaxed) != job.generation })
+    let lists = playlist_folder()
+    if lists != "" && !folders.any({ f => "${lists.lower()}\\".starts_with("${f.path.lower()}\\") }) {
+        watch(mut watches, job.hwnd, lists)
+        walk(lists, .Playlist, mut library, { => version.load(.Relaxed) != job.generation })
+    }
+    for f in folders {
+        walk(f.path, if f.video { .Video } else { .Audio }, mut library, { => version.load(.Relaxed) != job.generation })
+        if version.load(.Relaxed) != job.generation { return }
+    }
+    let path = "${job.folder}\\library.json"
+    let cached: Vec<Track> = if job.refresh { [] } else { win.from_json<Vec<Track>>(win.file_text(path, std.u32.MAX) ?? "") ?? [] }
+    let ids = win.Names.new()
+    for i in 0..cached.len() { ids.insert(cached[i].path.clone(), i) }
+    let pending: Vec<u64> = []
+    for i in 0..library.tracks.len() {
+        let t = library.tracks[i]
+        if ids.get(t.path) is .Some(j) {
+            if t.stamp() == cached[j].stamp() {
+                library.tracks[i].tags = cached[j].tags.clone()
+                continue
+            }
+        }
+        pending.push(i)
+    }
+    library.own()
+    // Keep rows still as tags arrive, then publish the final title order in one step.
+    library.order = .Some(library.alphabet(pending.is_empty()))
+    if pending.is_empty() {
+        if cached.len() != library.tracks.len() { let _ = win.write_text(path, win.to_json(library.tracks)) }
+        changes.tell(job.hwnd, (job.generation, Index.Files(folders, move library, false)))
+        return
+    }
+    changes.tell(job.hwnd, (job.generation, Index.Files(folders, library.clone(), true)))
+    let batch: Vec<(u64, media.Tags)> = []
+    let sent = System.ticks()
+    for i in pending {
+        if version.load(.Relaxed) != job.generation { return }
+        let tags = media.tags(library.tracks[i].path)
+        library.tracks[i].tags = tags.clone()
+        batch.push((i, move tags))
+        let now = System.ticks()
+        if now - sent > 250 {
+            changes.tell(job.hwnd, (job.generation, Index.Tags(move batch)))
+            batch = []
+            sent = now
+        }
+    }
+    library.own()
+    let order = library.alphabet()
+    if !batch.is_empty() { let _ = changes.try_send((job.generation, Index.Tags(move batch))) }
+    changes.tell(job.hwnd, (job.generation, Index.Done(move order)))
+    let _ = win.write_text(path, win.to_json(library.tracks))
+}

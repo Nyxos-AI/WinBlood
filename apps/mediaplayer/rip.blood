@@ -1,0 +1,82 @@
+namespace mediaplayer
+
+const CODECS: [record.Format; 5] = [.Aac, .Mp3, .Wma, .Flac, .Alac]
+const RATES: [u32; 6] = [96000, 128000, 160000, 192000, 256000, 320000]
+
+@derive(Copy, win.Json)
+struct RipSettings { format: u64 = 0, rate: u64 = 3 }
+
+fn RipSettings.audio(settings: RipSettings) -> record.Audio {
+    record.Audio { rate: 44100, format: CODECS[settings.format], bitrate: RATES[settings.rate] }
+}
+
+struct Cut { track: media.DiscTrack, tags: media.Tags }
+struct Rip { tracks: Vec<Cut>, audio: record.Audio, cover: str }
+
+@derive(Copy, Eq)
+enum Progress { None, Copying(u32), Complete, Failed, Cancelled }
+
+priv fn component(value: str, fallback: str) -> str {
+    let name = value.trim().clone()
+    for c in ["\\", "/", ":", "*", "?", "\"", "<", ">", "|"] { name = name.replace(c, "_") }
+    if win.valid_name(name, 249) { name } else { fallback.clone() }
+}
+
+priv fn Cut.destination(c: Cut, root: str, audio: record.Audio) -> Option<str> needs { win.Sys } {
+    let album = component(c.tags.album, "Audio CD")
+    let artist = component(c.tags.album_artist, "")
+    let folder = if artist == "" { "$root\\$album" } else { "$root\\$artist\\$album" }
+    if !win.make_folder(folder) { return .None }
+    let number = c.track.number
+    let prefix = if number < 10 { "0$number" } else { "$number" }
+    let name = component(c.tags.title, "Track $number")
+    let ext = audio.format.extension()
+    win.unused_path(folder, "$prefix $name.$ext")
+}
+
+priv fn Cut.encode(c: Cut, root: str, audio: record.Audio, picture: str, active: std.sync.Atomic<u64>, progress: (u32) -> ()) -> Progress needs { Disk, record.Api } {
+    let reader = c.track.open() ?? { return .Failed }
+    defer reader.close()
+    let path = c.destination(root, audio) ?? { return .Failed }
+    let writer = record.Writer.open(path, .None, true, audio) ?? { return .Failed }
+    let bytes: [u8; 56448] = [0; 56448]
+    let samples: [i16; 28224] = [0; 28224]
+    let sector = 0u32
+    let shown = 0u32
+    while sector < c.track.count {
+        if active.load(.Relaxed) == 0 { writer.discard(); return .Cancelled }
+        let n = reader.read(sector, mut bytes)
+        let size = n.to_u64() * media.SECTOR.to_u64() / 2
+        for i in 0..size { samples[i] = (bytes[2 * i].to_u16() | bytes[2 * i + 1].to_u16() << 8).to_i16() }
+        if n == 0 || !writer.sound(samples[0..size], sector.to_u64() * 588) { writer.discard(); return .Failed }
+        sector += n
+        let percent = 100 * sector / c.track.count
+        if percent != shown { progress(percent); shown = percent }
+    }
+    if active.load(.Relaxed) == 0 { writer.discard(); return .Cancelled }
+    let actual = writer.finish() ?? { return .Failed }
+    let _ = media.update_tags(actual, media.Tags {}, c.tags, picture)
+    .Complete
+}
+
+fn rip(job: Rip, active: std.sync.Atomic<u64>, changes: win.Line<(u64, Index)>, hwnd: u64) needs { Disk, record.Api } {
+    let root = win.known_folder(MUSIC_FOLDER)
+    let result = Progress.Complete
+    for part in job.tracks {
+        if active.load(.Relaxed) == 0 { result = .Cancelled; break }
+        let status = if root == "" { Progress.Failed } else {
+            part.encode(root, job.audio, job.cover, active, { percent =>
+                changes.tell(hwnd, (0u64, Index.Ripping(part.track, .Copying(percent))))
+            })
+        }
+        changes.tell(hwnd, (0u64, Index.Ripping(part.track, status)))
+        if status != .Complete { result = status }
+    }
+    changes.tell(hwnd, (0u64, Index.Ripped(result)))
+}
+
+test "Album fields stay within one component of the destination folder" {
+    assert component("a:b/c\\d", "") == "a_b_c_d"
+    for name in ["..", " NUL ", ".", "cOn.txt", " "] { assert component(name, "Audio CD") == "Audio CD" }
+    assert component("  Bär's Nacht  ", "") == "Bär's Nacht"
+}

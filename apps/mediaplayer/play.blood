@@ -1,0 +1,359 @@
+namespace mediaplayer
+
+fn State.problem(mut s: State, text: str) {
+    s.error = text.clone()
+    s.drag = .None
+    s.loaded = false
+    s.position = media.Position {}
+    s.now_playing = false
+}
+
+/// Says something above the playback bar for a while.
+fn State.tell(mut s: State, move text: str, ms: u64, fault: u32 = 0) needs { System } {
+    s.notice = move text
+    s.fault = fault
+    s.missing = .None
+    s.until = System.ticks() + ms
+}
+
+@derive(Copy, Eq)
+enum Missing { Audio, Video, Both }
+
+fn State.codec_message(mut s: State, path: str, part: Missing, video: str, audio: str) -> str needs { win.Sys } {
+    let codec = if part == .Audio || video == "" { audio } else { video }
+    let word = match part {
+        .Audio => if audio == "" { s.words.get("AudioAvailableButNotPlayableErrorMessage", "Can't play the audio for {0}. You can still watch the video.", "Der Ton für {0} kann nicht wiedergegeben werden. Sie können das Video trotzdem ansehen.") }
+            else { s.words.get("AudioAvailableButNotPlayableWithCodecInformationErrorMessage", "The {1} audio in {0} isn't supported. You can still watch the video.", "Der Ton von {0} im Format {1} wird nicht unterstützt. Sie können das Video trotzdem ansehen.") }
+        .Video => if video == "" { s.words.get("VideoAvailableButNotPlayableErrorMessage", "Can't play the video for {0}. You can still listen to the audio.", "Das Video für {0} kann nicht wiedergegeben werden. Sie können den Ton trotzdem anhören.") }
+            else { s.words.get("VideoAvailableButNotPlayableWithCodecInformationErrorMessage", "The {1} video in {0} isn't supported. You can still listen to the audio.", "Das Video von {0} im Format {1} wird nicht unterstützt. Sie können den Ton trotzdem anhören.") }
+        .Both => if video != "" && audio != "" {
+            s.words.get("MediaItemFailedCodecNotFoundWithVideoAndAudioCodecInformationErrorMessage", "Can't open {0}. The {1} and {2} formats aren't supported.", "{0} kann nicht geöffnet werden. Die Formate {1} und {2} werden nicht unterstützt.")
+        } else if codec != "" {
+            s.words.get("MediaItemFailedCodecNotFoundWithSingleCodecInformationErrorMessage", "Can't open {0}. The {1} format isn't supported.", "{0} kann nicht geöffnet werden. Das Format {1} wird nicht unterstützt.")
+        } else { s.words.get("MediaItemFailedCodecNotFoundErrorMessage", "Can't open {0}. This file format isn't supported.", "{0} kann nicht geöffnet werden. Dieses Dateiformat wird nicht unterstützt.") }
+    }
+    word.replace("{1}", codec).replace("{2}", audio).replace("{0}", if stream(path) { path } else { win.stem(path) })
+}
+
+fn State.codec_error(mut s: State, path: str, part: Missing, audio: str = "") needs { win.Sys, System } {
+    if s.prompt != .Some(.CodecHelp) { s.extension = .None }
+    s.tell(s.codec_message(path, part, "", audio), 10000, if part == .Both { 0xC00D5212 } else { 0 })
+    s.missing = .Some(part)
+    if audio == "" && !stream(path) { s.pending.push(.Codecs(path.clone(), .Some(s.until))) }
+}
+
+/// Why a file can't be played.
+priv fn State.failure(mut s: State, path: str, code: u32) -> str needs { win.Sys } {
+    let (key, en, de) = match code {
+        0x80070002 | 0x80070003 => ("FileNotFoundErrorMessage", "{0} is missing.", "{0} wurde nicht gefunden.")
+        0x80070005 => ("AccessDeniedErrorMessage", "You may not open {0}.", "Kein Zugriff auf {0}.")
+        0xC00D36B4 => ("InvalidMediaTypeErrorMessage", "The format of {0} is unknown.", "Das Format von {0} ist unbekannt.")
+        0xC00D36C3 => ("UnsupportedScheme", "The address {0} can't be played.", "Die Adresse {0} kann nicht wiedergegeben werden.")
+        0xC00D36C4 => ("UnsupportedByteStreamErrorMessage", "{0} isn't a media file or is damaged.", "{0} ist keine Mediendatei oder beschädigt.")
+        0xC00D36FA | 0xC00D4E84 => ("NoPlaybackDeviceErrorMessage", "No speakers or headphones are connected.", "Es sind keine Lautsprecher oder Kopfhörer angeschlossen.")
+        0xC00D4E85 => ("AudioPlaybackDeviceInUseErrorMessage", "Another app is using the speakers.", "Eine andere App verwendet die Lautsprecher.")
+        0xC00D4E87 => ("AudioServiceNotRunningErrorMessage", "The audio service isn't running.", "Der Audiodienst wird nicht ausgeführt.")
+        0xC00D4278 => ("NetworkTimeoutErrorMessage", "{0} didn't answer.", "{0} hat nicht geantwortet.")
+        0xC00D3700 | 0xC00D7186 => ("UnsupportedContentProtectionSystem", "{0} is protected.", "{0} ist geschützt.")
+        _ => ("DefaultErrorMessage", "{0} couldn't be opened.", "{0} konnte nicht geöffnet werden.")
+    }
+    s.words.get("MediaItemFailed$key", en, de).replace("{0}", if stream(path) { path } else { win.file_name(path) })
+}
+
+/// Marks a file that can't be played in the queue and goes on.
+priv fn State.fail(mut s: State, error: i32, w: win.Window) needs { All } {
+    let path = s.queue.current()
+    let code = error.to_u32()
+    if !s.failed.contains(path) { s.failed.push(path.clone()) }
+    if code == 0xC00D5212 { s.codec_error(path, .Both) }
+    else { s.tell(s.failure(path, code), 10000, code) }
+    s.loaded = false
+    s.drag = .None
+    s.position = film(path)
+    s.pass(w)
+}
+
+/// Goes on with the next one behind a file that can't be played, unless nothing can be.
+fn State.pass(mut s: State, w: win.Window) needs { All } {
+    let silent = s.fault is 0xC00D36FA | 0xC00D4E84 | 0xC00D4E85 | 0xC00D4E87
+    if s.loaded || silent || !s.failed.contains(s.queue.current()) || s.queue.paths.all({ path => s.failed.contains(path) }) { return }
+    if s.queue.step(false, false) { s.start(w) }
+}
+
+/// What is known of a file before it opens.
+fn film(path: str) -> media.Position { media.Position { video: kind(path) == .Video } }
+
+fn State.describe(mut s: State, path: str) {
+    let cd = s.cd(path)
+    s.tags = if cd is .Some((i, j)) { s.drives[i].tags[j].clone() }
+        else if s.library.ids.get(path) is .Some(i) { s.library.tracks[i].tags.clone() }
+        else { s.noted(path) }
+    if cd.is_none() && !stream(path) && s.tags.duration == 0 { s.pending.push(.Describe(path.clone())) }
+}
+
+fn State.enqueue(mut s: State, paths: [str], next: bool = false) needs { win.Sys } {
+    if paths.len == 0 { return }
+    if s.queue.paths.is_empty() { s.describe(paths[0]) }
+    s.queue.add_many(paths, next)
+    s.list()
+}
+
+fn State.start(mut s: State, w: win.Window, elapsed: u64 = 0, paused: bool = false) needs { All } {
+    let path = s.queue.current()
+    if path == "" { return }
+    if s.prompt != .Some(.CodecHelp) { s.extension = .None }
+    s.resume = if elapsed == 0 && !paused { .None } else { .Some((elapsed, paused)) }
+    if s.player.is_none() {
+        s.player = media.Engine.new(w.hwnd, video: true, equalizer: true, partial: true)
+        s.equalize()
+        if s.controls.is_none() { s.controls = media.Controls.new(w.hwnd) }
+    }
+    let engine = s.player ?? {
+        let text = s.words.get("AppBlockedMediaFeaturePackMissing/Message", "Media Foundation is unavailable.", "Media Foundation ist nicht verfügbar.")
+        s.problem(text)
+        return
+    }
+    s.drag = .None
+    s.position = film(path)
+    s.captions = Captions {}
+    s.error = ""
+    s.frame_ready = false
+    s.video = win.NO_RECT
+    s.turns = 0
+    s.fill = false
+    s.enhancer = false
+    engine.place(win.NO_RECT)
+    if path.len() > 2 && path.byte(1) == 58 && path.lower().ends_with(".cda") { let _ = s.find_disc(path.byte(0)) }
+    let cd = s.cd(path)
+    let hr = if cd is .Some((i, j)) { engine.open_track(s.drives[i].disc.tracks[j]) } else { engine.open(path) }
+    if hr < 0 { s.fail(hr, w); return }
+    s.describe(path)
+    engine.volume(s.settings.volume, s.settings.muted)
+    engine.speed(s.settings.speed)
+    if s.resume.is_none() {
+        let result = engine.play()
+        if result < 0 { s.fail(result, w); return }
+    }
+    s.loaded = true
+    s.announce = true
+    s.last_move = win.now()
+    if s.settings.history && cd.is_none() && !stream(path) { win.recent(path) }
+    if s.view.page == .Home || s.view.page == .Queue { s.list() }
+}
+
+fn State.cast(mut s: State, w: win.Window) needs { All } {
+    if !s.loaded && s.casting.is_none() { return }
+    if s.casting is .Some(c) {
+        if c.video != s.position.video && s.player is .Some(e) && e.remote.is_none() {
+            c.close()
+            s.casting = .None
+        }
+    }
+    if s.casting.is_none() { s.casting = media.Cast.new(w.hwnd, s.position.video) }
+    let c = s.casting ?? {
+        s.error = s.words.get("", "Casting is unavailable.", "Die Wiedergabe auf einem Gerät ist nicht verfügbar.")
+        return
+    }
+    let hr = c.show(s.width, s.height)
+    if hr < 0 { s.error = win.error_text(hr.to_u32()) }
+}
+
+fn State.route(mut s: State, id: u64, w: win.Window) needs { All } {
+    let c = s.casting ?? { return }
+    let e = s.player ?? { return }
+    let out = c.route(mut e, id)
+    s.casting = .Some(c)
+    match out {
+        .Same => return
+        .Ended => { if s.loaded { s.advance(false, true, w) }; return }
+        .Failed => { s.error = s.words.get("", "Couldn't connect to the device.", "Verbindung zum Gerät nicht möglich."); return }
+        .Changed => {}
+    }
+    if s.loaded {
+        s.frame_ready = false
+        s.video = win.NO_RECT
+        e.place(win.NO_RECT)
+        let hr = e.open(s.queue.current())
+        if hr < 0 { s.fail(hr, w); return }
+        else {
+            s.resume = .Some((s.position.elapsed, s.position.paused))
+            s.drag = .None
+            s.position = media.Position {}
+            e.volume(s.settings.volume, s.settings.muted)
+            e.speed(s.settings.speed)
+        }
+    }
+    s.player = .Some(move e)
+}
+
+fn State.play_paths(mut s: State, move paths: Vec<str>, current: u64, shuffle: bool, w: win.Window) needs { All } {
+    if paths.is_empty() || current >= paths.len() { return }
+    s.order += 1
+    s.unmark()
+    s.failed.clear()
+    s.queue = Queue { paths, at: current, repeat: s.queue.repeat }
+    if shuffle { s.queue.shuffle(System.ticks(), false) }
+    s.watch(w)
+}
+
+/// Starts what the user chose, a film in the playing view. What follows by itself leaves the page as it is.
+fn State.watch(mut s: State, w: win.Window) needs { All } {
+    s.now_playing = s.now_playing || kind(s.queue.current()) == .Video
+    s.start(w)
+}
+
+fn State.advance(mut s: State, back: bool, ended: bool, w: win.Window) needs { All } {
+    if back && s.elapsed() >= 3000 {
+        s.seek(0)
+    } else if s.queue.step(back, ended) {
+        s.start(w)
+    } else if ended {
+        s.position.paused = true
+        if s.position.duration > 0 && s.player is .Some(e) && e.remote.is_none() {
+            e.pause()
+            s.seek(0)
+        } else { s.loaded = false }
+    }
+}
+
+fn State.toggle(mut s: State, w: win.Window) needs { All } {
+    if !s.loaded {
+        s.start(w, if s.position.ended { 0 } else { s.position.elapsed })
+        return
+    }
+    if s.drag.is_none() && s.player is .Some(e) {
+        if s.position.paused { if e.play() < 0 { return } }
+        else { e.pause() }
+    }
+    // During a seek the decoder can still report the previous frame and position.
+    s.position.paused = !s.position.paused
+    s.last_move = win.now()
+}
+
+fn State.tick(mut s: State, mut p: pane.Pane<Spot>, w: win.Window) needs { All } {
+    if !s.loaded { return }
+    if s.player is .Some(e) {
+        let position = e.position()
+        if position.error != 0 {
+            s.fail(position.error, w)
+        } else if s.drag is .Some(to) {
+            // During a drag the decoder is paused, but the button keeps its previous state.
+            s.position.seeking = position.seeking
+            s.preview_drag(to)
+        } else if !position.seeking || !s.position.ready {
+            if position.ready && !s.position.ready {
+                let path = s.queue.current()
+                s.failed.retain({ file => file != path })
+            }
+            if s.resume is .Some((ms, paused)) {
+                if position.ready {
+                    if ms > 0 && ms < position.duration { e.seek(ms) }
+                    if !paused { let _ = e.play() }
+                    s.resume = .None
+                    s.jumped = true
+                }
+            }
+            if !s.position.ready && position.ready && position.video {
+                if !s.position.video { s.now_playing = true }
+                if s.settings.picture.on { s.adjust() }
+            }
+            position.video = position.video || !position.ready && s.position.video
+            // A paused seek can land on the last frame without finishing playback.
+            let finished = position.ended && !s.position.paused
+            s.position = move position
+            if finished { s.advance(false, true, w) }
+        }
+        p.stale = true
+    }
+}
+
+fn State.release_player(mut s: State) needs { All } {
+    if s.casting.take() is .Some(c) { c.close() }
+    if s.controls.take() is .Some(c) { c.close() }
+    if s.player.take() is .Some(e) { e.close() }
+}
+
+fn State.clear(mut s: State) needs { All } {
+    s.order += 1
+    s.unmark()
+    s.release_player()
+    s.failed.clear()
+    s.queue = Queue { repeat: s.queue.repeat }
+    s.drag = .None
+    s.position = media.Position {}
+    s.loaded = false
+    s.now_playing = false
+    s.list()
+}
+
+/// Leaves full screen and the mini player.
+fn State.window(mut s: State, w: win.Window) needs { All } {
+    if s.under.take().is_some() { s.now_playing = false }
+    if s.full is .Some(frame) {
+        w.uncover(frame)
+        s.full = .None
+        s.last_move = win.now()
+    }
+    if s.mini is .Some(mini) {
+        let small = mini
+        let r = small.place()
+        w.stay_on_top(false)
+        w.can_grow(true)
+        w.keep_above(500.0, MIN_HEIGHT)
+        small.grow()
+        let _ = win.Sys.place_window(w.hwnd, 0, r.left, r.top, 0, 0, 0x15)
+        if s.settings.zoomed { let _ = win.Sys.show(w.hwnd, 3) }
+        s.mini = .None
+    }
+}
+
+/// Enters or leaves the mini player or full screen.
+fn State.resize(mut s: State, mini: bool, w: win.Window) needs { All } {
+    let same = if mini { s.mini.is_some() } else { s.full.is_some() }
+    s.window(w)
+    if same || s.queue.paths.is_empty() { return }
+    s.now_playing = true
+    s.last_move = win.now()
+    if !mini { s.full = .Some(w.cover()); return }
+    let (screen, k) = (w.screen(), w.scale())
+    // Windows starts with a quarter of the screen, then keeps the size.
+    let (wide, high) = if s.settings.small.len() == 2 { (s.settings.small[0].to_f32(), s.settings.small[1].to_f32()) }
+        else { ((screen.all.right - screen.all.left).to_f32() / k / 4.0, (screen.all.bottom - screen.all.top).to_f32() / k / 4.0 + 1.0) }
+    wide = std.num.clamp(wide, 150.0, 500.0)
+    let small = w.clone()
+    // The limits of the full window would hold while it shrinks.
+    w.keep_above(150.0, 151.0)
+    small.shrink(wide, std.num.clamp(high, 151.0, 501.0))
+    w.can_grow(false)
+    w.keep_above(150.0, 151.0, [500.0, 501.0])
+    w.put(screen.free.right - win.px(wide + 30.0, k) - 2, screen.free.top + win.px(30.0, k))
+    w.stay_on_top(true)
+    s.mini = .Some(small)
+}
+
+/// Whether the mini player is too small for bars, so that its controls cover it.
+fn State.covered(s: State, width: f32, height: f32) -> bool { s.mini.is_some() && (width < 326.0 || height < 292.0) }
+
+fn State.place_video(mut s: State, w: win.Window, width: i32, height: i32) needs { All } {
+    let engine = s.player ?? { return }
+    let r = win.NO_RECT
+    // The video size can arrive before the first frame. Placing the surface twice can present buffered frames early.
+    if s.now_playing && s.position.video && s.position.ready && s.frame_ready && engine.remote.is_none() {
+        let (x, y) = engine.aspect()
+        if s.turns % 2 == 1 { std.mem.swap(mut x, mut y) }
+        let (wide, high) = if x == 0 || y == 0 { (width, height) } else {
+            let (sx, sy) = (width.to_f64() / x.to_f64(), height.to_f64() / y.to_f64())
+            let scale = if s.fill { std.num.max(sx, sy) } else { std.num.min(sx, sy) }
+            ((x.to_f64() * scale + 0.5).to_i32(), (y.to_f64() * scale + 0.5).to_i32())
+        }
+        // The top line of a window is its frame.
+        let frame = if s.full.is_some() { 0 } else { 1 }
+        let (left, top) = ((width - wide) / 2, frame + (height - frame - high) / 2)
+        r = win.Rect { left, top, right: left + wide, bottom: top + high }
+    }
+    if r != s.video {
+        let _ = win.Sys.set_style(w.hwnd, -16, win.Sys.style(w.hwnd, -16) | 0x02000000)
+        engine.place(r, s.turns)
+        s.video = r
+    }
+}

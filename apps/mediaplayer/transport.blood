@@ -1,0 +1,287 @@
+namespace mediaplayer
+
+/// The ring of the play button at rest. The two after it are for the pointer over it and a press.
+const RING: u32 = 10
+const COVER: u32 = 7
+
+/// The picture of a file in a frame, or an icon in its place.
+fn State.picture(mut s: State, mut p: pane.Pane<Spot>, file: str, icon: str, at: pane.Rect, radius: f32) needs { pane.Ink } {
+    let c = s.theme
+    p.ring(at, radius, c.pick(0x29000000, 0x18FFFFFF))
+    if s.art.draw(mut p, file, at.within(1.0), if radius * 2.0 < at.w { radius - 0.5 } else { at.w / 2.0 - 1.0 }) { return }
+    p.inside(at, radius, c.pick(0xFFEEEEEE, 0xFF1C1C1C))
+    let off = if at.w == at.h && at.h >= 100.0 && icon != "\u{E77B}" { 1.0f32 } else { 0.0 }
+    glyph(mut p, icon, at.h / 3.0, c.text_secondary(), pane.Rect { x: at.x + off, y: at.y + off, ..at })
+}
+
+
+fn two(n: u64) -> str { if n < 10 { "0$n" } else { "$n" } }
+fn duration(ms: u64, hours: bool = false) -> str {
+    let n = ms / 1000
+    let tail = "${two(n / 60 % 60)}:${two(n % 60)}"
+    if hours || n >= 3600 { "${two(n / 3600)}:$tail" } else { tail }
+}
+
+/// Where a ring's colours start and end, and how far its gradient is tilted, at rest, under the pointer and pressed.
+const GLOWS: [([f32; 7], f32); 3] = [
+    ([0.29, 0.41, 0.52, 0.64, 0.76, 0.87, 1.0], 0.15), ([0.19, 0.3, 0.42, 0.53, 0.65, 0.77, 0.89], 0.135), ([0.4, 0.53, 0.66, 0.79, 0.92, 1.0, 1.0], 0.17)
+]
+const GLOW: [u32; 7] = [0xED7525, 0xE15963, 0xCF427E, 0xB5318B, 0x962C8D, 0x712E85, 0x483174]
+
+priv fn glow(state: u64, x: f32, y: f32) -> u32 {
+    let (stops, tilt) = GLOWS[state]
+    let slope = 1.0 - 2.0 * tilt
+    let part = (x + (y - tilt) * slope) / (1.0 + slope * slope)
+    if part <= stops[0] { return GLOW[0] }
+    for i in 1..7u64 { if part < stops[i] {
+        return pane.mix(GLOW[i - 1], GLOW[i], (255.0 * (part - stops[i - 1]) / (stops[i] - stops[i - 1]) + 0.5).to_u32())
+    } }
+    GLOW[if state == 2 { 5u64 } else { 6 }]
+}
+
+priv fn ring(size: i32, thick: f32, state: u64) -> win.Image {
+    let image = win.Image { w: size, h: size, pixels: [] }
+    let radius = size.to_f32() / 2.0
+    for j in 0..size { for i in 0..size {
+        let (x, y) = (i.to_f32() + 0.5 - radius, j.to_f32() + 0.5 - radius)
+        let d = radius - std.f32.sqrt(x * x + y * y)
+        let a = std.num.clamp(std.num.min(d, thick - d) + 0.5, 0.0, 1.0)
+        let color = glow(state, (x + radius) / size.to_f32(), (y + radius) / size.to_f32())
+        image.pixels.push(pane.mix(0, color, (255.0 * a + 0.5).to_u32()))
+    } }
+    image
+}
+
+priv fn State.control(mut s: State, mut p: pane.Pane<Spot>, id: Spot, x: f32, y: f32, icon: str, enabled: bool, on: bool = false) needs { pane.Ink } {
+    let c = s.theme
+    let play = id == .Play
+    let large = play && !s.narrow()
+    let side = if large { 50.0f32 } else { 36.0f32 }
+    let at = pane.rect(x - side / 2.0, y - side / 2.0, side, side)
+    let lit = if enabled { p.spot(at, id) } else { pane.Lit { over: false, down: false } }
+    if play {
+        let thick = if large { 4.0f32 } else { 2.0f32 }
+        p.round(at, side / 2.0, if enabled { c.turning(mut p, lit, { lit => c.control_fill(lit) }) } else { c.pick(0x4DF9F9F9, 0x0BFFFFFF) })
+        if enabled && !s.settings.system_accent {
+            let pixels = win.px(side, p.scale)
+            let state: u64 = if lit.down { 2 } else if lit.over { 1 } else { 0 }
+            let image = RING + state.to_u32()
+            if !(p.kept(image) is .Some(i) && i.w == pixels) { p.keep(image, ring(pixels, thick * p.scale, state)) }
+            p.image(image, at)
+        } else { p.ring(at, side / 2.0, if enabled { c.accent() } else { c.pick(0x10000000, 0x14FFFFFF) }, thick) }
+    } else { c.subtle_button(mut p, at, lit) }
+    let ink = if !enabled { c.text_disabled() } else if on { c.accent_text() } else { c.text_of(lit) }
+    glyph(mut p, icon, if large { 22.0 } else { 16.0 }, ink, at)
+    if enabled { c.stop(mut p, at, id, if play { side / 2.0 } else { 4.0 }) }
+    else if p.reading { s.unavailable(mut p, id, at) }
+}
+
+fn State.track_title(s: State) -> str {
+    if s.tags.title != "" { return s.tags.title.clone() }
+    let path = s.queue.current()
+    if stream(path) { path } else { win.stem(path) }
+}
+
+/// Whether the view of what plays is a film's picture, not the cover it gets if it can't be played.
+fn State.pictured(s: State) -> bool { s.position.video && !s.failed.contains(s.queue.current()) }
+
+/// Whether the queue has a current item. One that failed can be tried again where it would play.
+fn State.playable(s: State) -> bool { s.loaded || !s.queue.paths.is_empty() && (s.now_playing || !s.failed.contains(s.queue.current())) }
+
+priv fn State.information(mut s: State, mut p: pane.Pane<Spot>, start: f32, y: f32, room: f32) needs { pane.Ink } {
+    if !s.playable() || room < 70.0 { return }
+    let c = s.theme
+    let cover = !s.now_playing && room > 145.0
+    // A film keeps the shape of its picture.
+    let film = if s.position.video && p.kept(COVER) is .Some(pic) { std.f32.round(72.0 * pic.w.to_f32() / pic.h.to_f32()) } else { 0.0f32 }
+    let x = start + if !cover { 16.0f32 } else if film > 0.0 { film + 16.0 } else { 96.0 }
+    let end = if cover { 0.0f32 } else { 8.0f32 }
+    let title = s.track_title()
+    let extra = if s.tags.artist == "" { s.tags.album.clone() } else if s.tags.album == "" { s.tags.artist.clone() } else { "${s.tags.artist} • ${s.tags.album}" }
+    let width = std.num.min(room - x - end, std.num.max(if cover { 100.0 } else { 136.0 }, std.num.max(p.width(title, fluent.SUBTITLE), p.width(extra, fluent.BODY))))
+    let at = pane.rect(start + 4.0, y - 42.0, width + x - start + end, 80.0)
+    let lit = p.spot(at, .Now)
+    c.subtle_button(mut p, at, lit)
+    c.stop(mut p, at, .Now)
+    if cover {
+        if film > 0.0 { let _ = s.art.draw(mut p, s.queue.current(), pane.rect(8.0, y - 38.0, film, 72.0), 4.0) }
+        else { s.sleeve(mut p, pane.rect(8.0, y - 38.0, 72.0, 72.0), 2.0) }
+    }
+    let name = pane.rect(x, y - if extra == "" { 15.0 } else { 27.0 }, width, 28.0)
+    let metadata = pane.rect(x, y + 4.0, width, 20.0)
+    if p.reading {
+        p.element(name, win.Control { role: .Text, name: title.clone(), automation_id: "mediaItemTitle" })
+        if extra != "" { p.element(metadata, win.Control { role: .Text, name: extra.clone(), automation_id: "mediaItemMetadata" }) }
+    }
+    heading(mut p, title, fluent.SUBTITLE, c.text(), x, name.y, width)
+    heading(mut p, extra, fluent.BODY, c.text_secondary(), x, metadata.y, width)
+}
+
+fn State.transport(mut s: State, mut p: pane.Pane<Spot>) needs { pane.Ink } {
+    let c = s.theme
+    let edge = s.edge()
+    let (w, y) = (p.w - edge, p.h - s.bar_height())
+    let narrow = s.narrow()
+    let running = s.loaded && !s.position.paused
+    if running && s.drag.is_none() { s.clock(mut p) }
+    // What opens at once doesn't show that.
+    let opens = if s.loaded && !s.position.ready { p.age(.Seek) - 200.0 } else { -std.f32.INFINITY }
+    let waits = opens >= 0.0
+    if opens < 0.0 && opens >= -200.0 { p.later((-opens).to_u32() + 1) }
+    let any = s.playable() && !waits
+
+    let elapsed = s.drag ?? s.position.elapsed
+    let total = s.position.duration
+    let progress = if total > 0 { elapsed.to_f32() / total.to_f32() } else { 0.0f32 }
+    p.fill(pane.rect(0.0, y, p.w, 1.0), c.pick(0x0F000000, 0x1A000000))
+    p.fill(pane.rect(0.0, y + 1.0, p.w, s.bar_height() - 1.0), if s.now_playing { bar_fill(c) } else { c.pick(0x80FFFFFF, 0x403C3C3C) })
+    let time = pane.rect(edge + 16.0, y + 9.0, 45.0, 16.0)
+    if p.reading {
+        p.element(pane.rect(0.0, y, p.w, s.bar_height()), win.Control { role: .Group, automation_id: "ControlPanelGrid" })
+        let name = s.words.get("AccessibleElapsedDuration", "Time elapsed {0}", "Verstrichene Zeit {0}").replace("{0}", s.time_words(elapsed, true))
+        p.element(time, win.Control { role: .Text, automation_id: "TimeElapsedElement", name })
+    }
+    p.text(duration(elapsed, true), fluent.CAPTION, c.text(), time)
+    let label = if s.drag.is_some() || p.marks(.Seek) { duration(elapsed, true) } else { "" }
+    let seek = pane.rect(edge + 77.0, y + 1.0, w - edge - 154.0, 32.0)
+    if waits { c.busy_bar(mut p, pane.Rect { y: y + 16.0, h: 3.0, ..seek }, opens.to_u64()) }
+    else { c.slider(mut p, seek, progress, .Seek, .SeekThumb, label, usable: total > 0) }
+    if p.reading {
+        let name = s.words.get("", "Seek", "Suchleiste")
+        let range = win.Range { value: elapsed.to_f64() / 1000.0, max: std.num.max(1.0, total.to_f64() / 1000.0), inset: 9.0, small: 1.0, large: 10.0 }
+        let control = win.Control { role: .Slider, automation_id: "ProgressSlider", name, access: Spot.Seek.access(), disabled: total == 0, range }
+        if total > 0 { p.describe(.Seek, move control) } else { p.describe_at(seek, move control) }
+    }
+    if total > 0 {
+        let at = pane.rect(w - 76.0, y + 9.0, 60.0, 16.0)
+        let left = total.saturating_sub(elapsed)
+        if p.reading {
+            let name = s.words.get("AccessibleRemainingDuration", "Time remaining {0}", "Verbleibende Zeit {0}").replace("{0}", s.time_words(left, true))
+            p.element(at, win.Control { role: .Text, automation_id: "TimeRemainingElement", name })
+        }
+        // Both change at the same moment.
+        p.text(duration((total / 1000).saturating_sub(elapsed / 1000) * 1000, true), fluent.CAPTION, c.text(), at, .Right)
+    }
+    let mini = s.mini.is_some()
+    let languages = s.now_playing || s.position.video
+    let center = if narrow { w - if mini { 110.0 } else if languages { 242.0 } else { 198.0 } } else { std.f32.round(p.w / 2.0) }
+    let cy = y + 75.0
+    let skip = s.now_playing && w >= 850.0
+    let distance = if narrow { 44.0f32 } else if skip { 95.0f32 } else { 51.0f32 }
+    s.information(mut p, edge, cy, center - distance - if narrow { 24.0 } else { 72.0 })
+    if !narrow { s.control(mut p, .Shuffle, center - distance - 44.0, cy, if s.queue.order.is_empty() { "\u{E8B1}" } else { "\u{E8B1}" }, any, !s.queue.order.is_empty()) }
+    s.control(mut p, .Previous, center - distance, cy, "\u{E892}", any)
+    if skip { s.control(mut p, .Rewind, center - 51.0, cy, "\u{ED3C}", total > 0) }
+    s.control(mut p, .Play, center, cy, if running { "\u{E769}" } else { "\u{E768}" }, any)
+    if skip { s.control(mut p, .Forward, center + 51.0, cy, "\u{ED3D}", total > 0) }
+    s.control(mut p, .Next, center + distance, cy, "\u{E893}", any && (s.queue.at + 1 < s.queue.paths.len() || s.queue.repeat == .All))
+    if !narrow { s.control(mut p, .Repeat, center + distance + 44.0, cy, match s.queue.repeat { .Off => "\u{F5E7}", .All => "\u{E8EE}", .One => "\u{E8ED}" }, true, s.queue.repeat != .Off) }
+    if mini { return s.control(mut p, .Mini, w - 22.0, cy, "\u{EE47}", true) }
+    let wide = w >= 850.0
+    if languages { s.control(mut p, .Languages, w - if wide { 198.0 } else { 154.0 }, cy, "\u{ED1E}", s.position.video) }
+    s.control(mut p, .Volume, w - if wide { 154.0 } else { 110.0 }, cy, s.speaker(), true)
+    if wide { s.control(mut p, .Full, w - 110.0, cy, if s.full.is_some() { "\u{E73F}" } else { "\u{E740}" }, any) }
+    s.control(mut p, .Mini, w - 66.0, cy, "\u{EE49}", any)
+    s.control(mut p, .More, w - 22.0, cy, "\u{E712}", true)
+}
+
+fn State.speaker(s: State) -> str {
+    if s.settings.muted || s.settings.volume == 0 { "\u{E74F}" } else if s.settings.volume < 34 { "\u{E993}" } else if s.settings.volume < 67 { "\u{E994}" } else { "\u{E995}" }
+}
+
+/// Draw the next pixel of the slider and each whole second of the time labels.
+priv fn State.clock(s: State, mut p: pane.Pane<Spot>) {
+    let ms = s.position.duration.to_f64() / std.num.max(1.0, ((p.w - 172.0) * p.scale).to_f64())
+    let change = std.num.min(ms, (1000 - s.position.elapsed % 1000).to_f64()) / s.settings.speed
+    p.later(std.num.clamp(change, 64.0, 1000.0).to_u32())
+}
+
+/// What lies between the controls and the picture behind them.
+priv fn bar_fill(c: fluent.Theme) -> u32 { c.pick(0xCCFFFFFF, 0xB41C1C1C) }
+
+priv fn State.playing_title(mut s: State, mut p: pane.Pane<Spot>) needs { pane.Ink } {
+    let w = p.w
+    let bar = pane.rect(0.0, 0.0, w, 33.0)
+    if !s.covered(p.w, p.h) { p.fill(bar, bar_fill(s.theme)) }
+    // Windows can't move the window by what floats over it.
+    let _ = p.spot(bar, .Title, false)
+    s.title_bar(mut p)
+}
+
+/// The buttons of the title bar in front of a video, which is a window of its own, or the one of the small window.
+priv fn State.caption(s: State, mut p: pane.Pane<Spot>) needs { pane.Ink } {
+    let mini = s.mini.is_some()
+    let wide = if mini { 46.0f32 } else { 138.0f32 }
+    let (look, y) = (s.theme.store_buttons(), if p.zoomed { 0.0f32 } else { 1.0f32 })
+    let panel = pane.rect(p.w - wide, 0.0, wide, y + 32.0)
+    p.float(panel, { mut p =>
+        p.fill(panel, 0x01000000)
+        for i in (if mini { 2u8 } else { 0 })..3u8 {
+            let at = pane.rect(p.w - 46.0 * (3 - i).to_f32(), y, 46.0, 32.0)
+            let lit = p.spot(at, [Spot.Minimize, .Maximize, .Close][i.to_u64()], false)
+            if p.reading { p.name_button(i, at, s.title) }
+            look.one(mut p, i, at, lit)
+        }
+    })
+}
+
+fn State.visual(mut s: State, mut p: pane.Pane<Spot>) needs { All } {
+    let (w, h) = (p.w, p.h)
+    let video = s.pictured()
+    let c = s.theme
+    let all = pane.rect(0.0, 0.0, w, h)
+    if video { p.fill(all, 0xFF000000) }
+    else if p.kept(COVER).is_some() { p.fill(all, c.pick(0xFFF8F8F8, 0xFF222222)) }
+    // The title above it moves the window.
+    let picture = if s.full.is_some() { all } else { pane.rect(0.0, 33.0, w, h - 33.0) }
+    let _ = p.spot(picture, .Picture, false)
+    if !video { s.cover(mut p) }
+    let age = win.now().saturating_sub(s.last_move)
+    let visible = s.visible_controls() || p.focus is .Some(id) && p.marks(id)
+    if age < 3000 { p.later((3000 - age).to_u32()) }
+    let covered = s.covered(w, h)
+    if visible {
+        if covered {
+            p.float(all, { mut p =>
+                p.fill(all, bar_fill(c))
+                let _ = p.spot(picture, .Picture, false)
+                s.playing_title(mut p)
+                let (x, y) = (w / 2.0, (h - 1.0) / 2.0)
+                s.control(mut p, .Previous, x - 44.0, y, "\u{E892}", true)
+                s.control(mut p, .Play, x, y, if s.position.paused { "\u{E768}" } else { "\u{E769}" }, true)
+                s.control(mut p, .Next, x + 44.0, y, "\u{E893}", s.queue.at + 1 < s.queue.paths.len())
+                s.control(mut p, .Mini, w - 22.0, h - 33.0, "\u{EE47}", true)
+            })
+        } else {
+            // The Tab key starts below.
+            if video { p.float(pane.rect(0.0, h - s.bar_height(), w, s.bar_height()), { mut p => s.transport(mut p) }) }
+            else { s.transport(mut p) }
+            if s.full.is_some() {}
+            else if video && s.video.top < win.px(33.0, p.scale) {
+                p.float(pane.rect(0.0, 0.0, w, 33.0), { mut p => s.playing_title(mut p) })
+            } else { s.playing_title(mut p) }
+        }
+    }
+    if s.full.is_none() && (video || s.mini.is_some()) { s.caption(mut p) }
+    if covered && s.position.duration > 0 {
+        if s.loaded && !s.position.paused { s.clock(mut p) }
+        p.float(pane.rect(0.0, h - 3.0, w, 3.0), { mut p =>
+            p.fill(pane.rect(0.0, h - 2.0, w, 1.0), c.strong())
+            p.round(pane.rect(0.0, h - 3.0, w * s.position.elapsed.to_f32() / s.position.duration.to_f32(), 3.0), 1.5, c.accent())
+        })
+    }
+    if video { s.subtitles(mut p, visible) }
+}
+
+fn State.visible_controls(s: State) -> bool {
+    win.now().saturating_sub(s.last_move) < 3000 || s.position.paused ||
+        s.volume || s.enhancer || s.menus.is_open() || s.drag.is_some() || s.prompt.is_some() || s.access != .Off
+}
+
+fn thumb(mut p: pane.Pane<Spot>, c: fluent.Theme, x: f32, y: f32, lit: pane.Lit, on: bool) {
+    let at = pane.rect(x - 11.0, y - 11.0, 22.0, 22.0)
+    p.ring(at, 10.5, c.pick(0x0F000000, 0x12FFFFFF))
+    p.inside(at, 10.5, c.pick(0xFFFFFFFF, 0xFF454545))
+    let r = if !on { 7.0f32 } else if lit.down { 4.0f32 } else if lit.over { 7.0f32 } else { 5.2f32 }
+    p.round(at.within(11.0 - r), r, if on { c.accent() } else { c.pick(0xFFC8C8C8, 0xFF616161) })
+}

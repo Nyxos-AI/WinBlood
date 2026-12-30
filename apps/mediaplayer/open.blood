@@ -1,0 +1,158 @@
+namespace mediaplayer
+
+struct Open {
+    paths: Vec<str> = []
+    captions: str = ""
+    append: bool = false
+    play: bool = false
+    order: u64 = 0
+    empty: Option<Kind> = .None
+}
+
+struct ShellFiles {
+    verb: Verb = .Play
+    latest: u64 = 0
+    due: u64 = 0
+    order: u64 = 0
+    /// Each with the time it was sent, in that order.
+    files: Vec<(u64, str)> = []
+    /// How many of them play or join what plays.
+    taken: u64 = 0
+}
+
+/// A selection can still be arriving after the player has started its first song.
+/// Only consecutive launches of the same verb within half a second belong together (FILETIME).
+fn ShellFiles.accepts(q: ShellFiles, verb: Verb, issued: u64, order: u64) -> bool {
+    q.latest != 0 && q.verb == verb && q.order == order && std.num.max(issued, q.latest) - std.num.min(issued, q.latest) <= 5_000_000
+}
+
+fn ShellFiles.add(mut q: ShellFiles, issued: u64, path: str) {
+    let at = q.files.len()
+    while at > 0 && q.files[at - 1].0 > issued { at -= 1 }
+    let _ = q.files.insert(at, (issued, path.clone())) ?? {}
+    // The first of a selection plays, even if another one was here before it.
+    if at < q.taken { q.taken = 0 }
+}
+
+fn ShellFiles.waits(q: ShellFiles) -> bool { q.files.len() > q.taken }
+
+fn ShellFiles.take(mut q: ShellFiles) -> Vec<str> {
+    let args: Vec<str> = [if q.verb == .Play && q.taken == 0 { "/play" } else { "/enqueue" }]
+    for pair in q.files[q.taken..] { args.push(pair.1.clone()) }
+    if q.verb == .Play { q.taken = q.files.len() } else { q.files.clear() }
+    move args
+}
+
+fn State.arrive(mut s: State, args: Vec<str>, w: win.Window) needs { All } {
+    let issued = if args.len() == 3 && args[2].starts_with("/issued:") { std.num.parse_u64(args[2][8..args[2].len()]) ?? 0 } else { 0 }
+    if issued != 0 && verb(args[0].lower()) is .Some(action) {
+        let more = s.shell.accepts(action, issued, s.order)
+        if !more {
+            s.deliver(w)
+            s.fresh = s.fresh && s.shell.latest == 0
+            s.shell = ShellFiles { verb: action, order: s.order }
+        }
+        s.shell.latest = std.num.max(s.shell.latest, issued)
+        s.shell.add(issued, args[1])
+        s.shell.due = System.ticks() + 50
+        if !more && action == .Play { s.deliver(w) }
+        return
+    }
+    s.deliver(w)
+    s.shell = ShellFiles {}
+    s.open(args, w)
+}
+
+fn State.deliver(mut s: State, w: win.Window) needs { All } {
+    if !s.shell.waits() { return }
+    let args = s.shell.take()
+    if s.shell.order == s.order {
+        s.open(args, w)
+        s.shell.order = s.order
+    }
+}
+
+/// A request from Explorer must not wait behind the library scan, even if it is for a whole folder.
+/// Puts what is in folders and playlists in their place.
+fn Open.resolve(mut job: Open, active: std.sync.Atomic<u64>) needs { Disk } {
+    let paths: Vec<str> = []
+    for path in job.paths {
+        if active.load(.Relaxed) == 0 { break }
+        if stream(path) || path.lower().starts_with("file://") { paths.push(path.clone()); continue }
+        let attr = win.Sys.attributes(win.wide(path))
+        if attr != std.u32.MAX && attr & 16 != 0 {
+            let library = Library.new()
+            walk(path, .Other, mut library, { => active.load(.Relaxed) == 0 })
+            for t in library.tracks { paths.push(t.path.clone()) }
+        } else if kind(path) == .Playlist {
+            for file in playlist(path, media.read_text(path)) { paths.push(file.clone()) }
+        } else { paths.push(path.clone()) }
+    }
+    if paths.is_empty() && !job.paths.is_empty() { job.empty = .Some(kind(job.paths[0])) }
+    job.paths = move paths
+}
+
+fn State.open(mut s: State, args: Vec<str>, w: win.Window, enqueue: bool = false, folder: bool = false) needs { All } {
+    let request = Open { append: enqueue }
+    let disc = false
+    let expand = folder
+    for arg in args {
+        let lower = arg.lower()
+        if cd_action(lower) { disc = true; continue }
+        if arg == "" { continue }
+        if verb(lower) is .Some(action) {
+            request.append = action == .Enqueue
+            request.play = action == .Play
+            // A single worker keeps individual tracks behind earlier playlists and folders.
+            expand = request.append
+            continue
+        }
+        if activation(lower) is .Some(action) {
+            if action == .Show { continue }
+            if action == .Cast && s.loaded && !s.position.video { s.cast(w); continue }
+            s.window(w)
+            s.go(View { page: if action == .Videos { .Videos } else { .Songs } })
+            continue
+        }
+        if stream(arg) || lower.starts_with("file://") { request.paths.push(arg.clone()); continue }
+        let path = win.full_path(arg)
+        if disc && path.len() >= 2 && path.byte(1) == 58 && s.find_disc(path.byte(0)) is .Some(i) {
+            s.go(View { page: .Disc, file: s.drives[i].name.clone() })
+            for track in s.drives[i].disc.tracks { request.paths.push(track.path()) }
+            disc = false
+            continue
+        }
+        if lower.ends_with(".srt") || lower.ends_with(".vtt") { request.captions = move path; continue }
+        if kind(path) is .Playlist | .Other { expand = true }
+        request.paths.push(move path)
+    }
+    if !request.paths.is_empty() && !request.append { s.order += 1 }
+    request.order = s.order
+    if expand { s.pending.push(.Open(move request)) } else { s.receive(move request, w) }
+}
+
+fn State.receive(mut s: State, move request: Open, w: win.Window) needs { All } {
+    if request.order != s.order { return }
+    if request.empty is .Some(source) {
+        let text = if source == .Playlist {
+            s.words.get("NoMediaItemsInPlaylistNotificationMessage", "There are no media items in the selected playlist.", "Die ausgewählte Wiedergabeliste enthält keine Medienelemente.")
+        } else {
+            s.words.get("NoMediaItemsInFolderNotificationMessage", "There are no media items in the selected folder.", "Der ausgewählte Ordner enthält keine Medienelemente.")
+        }
+        s.tell(move text, 4000)
+    } else if request.append {
+        s.enqueue(request.paths)
+        let selection = !s.shell.files.is_empty() && s.shell.verb == .Play && s.shell.order == s.order
+        s.remember(if selection { s.queue.paths.clone() } else { move request.paths })
+        s.list()
+        // The first of a selection may have failed before the rest of it came.
+        if selection { s.pass(w) }
+    }
+    else if !request.paths.is_empty() {
+        if request.play { s.now_playing = true }
+        s.remember(request.paths)
+        s.play_paths(move request.paths, 0, false, w)
+        s.order = request.order
+    }
+    if request.captions != "" { s.subtitle_file(request.captions) }
+}

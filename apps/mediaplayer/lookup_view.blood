@@ -1,0 +1,99 @@
+namespace mediaplayer
+
+@derive(Copy, Eq)
+enum Step { Ask, Working, Choose, Network }
+
+fn State.lookup(mut s: State, id: Spot, mut p: pane.Pane<Spot>) {
+    if !s.info.album { return }
+    match id {
+        .Lookup => {
+            s.prompt = .Some(id)
+            s.info.step = .Ask
+            p.focus = .Some(.LookUpTitle)
+        }
+        .ReturnToEditor => {
+            s.prompt = .Some(.EditAlbum)
+            s.info.choices.clear()
+            p.focus = .Some(.Lookup)
+        }
+        .LookUpTitle | .Release(_) => {
+            if s.info.step == .Working || s.info.fields.len() < 2 { return }
+            s.ticket += 1
+            let q = Query { token: s.ticket }
+            if id is .Release(i) {
+                if i >= s.info.choices.len() { return }
+                q.release = s.info.choices[i].id.clone()
+            } else {
+                q.title = s.info.fields[0].text.clone()
+                q.artist = s.info.fields[1].text.clone()
+            }
+            s.info.step = .Working
+            s.query_album = .Some(q)
+            p.focus = .Some(.ReturnToEditor)
+        }
+        _ => {}
+    }
+}
+
+fn State.found(mut s: State, token: u64, move answer: Answer, mut p: pane.Pane<Spot>) {
+    if token != s.ticket || s.prompt != .Some(.Lookup) || s.info.step != .Working { return }
+    match move answer {
+        .Error => s.info.step = .Network
+        .Choices(choices) => {
+            s.info.choices = move choices
+            s.info.step = .Choose
+            if !s.info.choices.is_empty() { p.focus = .Some(.Release(0)) }
+        }
+        .Album(item) => {
+            s.info.fill(item, s.view.page == .Disc)
+            s.lookup(.ReturnToEditor, mut p)
+            p.focus = .Some(.Tag(0))
+        }
+    }
+}
+
+fn State.search_album(mut s: State, mut p: pane.Pane<Spot>) needs { All } {
+    let c = s.theme
+    let title = s.words.get("UpdateAlbumInfoOnlineTitle", "Update album info online", "Albuminformationen online aktualisieren")
+    let back = s.words.get("EditAlbumInfoGoBackCommand/Text", "Go back", "Zurück")
+    let cancel = s.words.get("EditMediaInfoCancelButtonText", "Cancel", "Abbrechen")
+    let step = s.info.step
+    let size = std.num.min(p.w - 84.0, 580.0)
+    let count = if step == .Choose { s.info.choices.len() } else { 0u64 }
+    let text = match step {
+        .Ask => s.words.get("", "Search MusicBrainz using the album title and album artist entered here?", "Albumtitel und Albuminterpret für die Suche an MusicBrainz senden?")
+        .Working => s.words.get("", "Searching MusicBrainz…", "MusicBrainz wird durchsucht…")
+        .Network => s.words.get("EditAlbumInfoNetworkError/Text", "Couldn't reach the service. Check your connection and try again.", "Die Verbindung ist fehlgeschlagen. Prüfen Sie Ihre Internetverbindung.")
+        .Choose if count == 0 => s.words.get("EditAlbumInfoNoAlbumsFound/Text", "No matching album found.", "Kein passendes Album gefunden.")
+        .Choose => s.words.get("EditAlbumInfoSelectOnlineAlbum/Text", "Choose an album to fill in matching songs.", "Wählen Sie ein Album aus, um passende Titel zu ergänzen.")
+    }
+    let buttons: Vec<(str, Spot)> = if step == .Ask {
+        [(s.words.get("", "Search", "Suchen"), .LookUpTitle), (back, .ReturnToEditor)]
+    } else { [(back, .ReturnToEditor), (cancel, .Cancel)] }
+    let rows = count.to_f32() * 52.0
+    let offset = s.info.offset(mut p, rows)
+    let ask = fluent.Ask {
+        title, text, buttons, heading: DIALOG_TITLE
+        wide: size, body: s.info.visible
+        first: if step == .Ask { .Enter } else { .Plain }
+    }
+    c.dialog_box(mut p, ask, { smoke => .Dialog(smoke) }, { mut p, at =>
+        p.wheel(at, .InfoBar(.Thumb))
+        p.within(at, { mut p =>
+            for i in 0..count {
+                let item = s.info.choices[i]
+                let box = pane.rect(at.x, at.y + i.to_f32() * 52.0 - std.f32.round(offset), at.w, 48.0)
+                let id = Spot.Release(i)
+                let lit = p.spot(box, id)
+                c.subtle(mut p, box, lit)
+                p.text(item.title, fluent.BODY_STRONG, c.text_of(lit), pane.rect(box.x + 12.0, box.y + 5.0, box.w - 36.0, 20.0))
+                let line = item.artist.clone()
+                if item.date != "" { line.push(" • ${item.date}") }
+                if item.country != "" { line.push(" • ${item.country}") }
+                p.text(line, fluent.CAPTION, c.text_secondary(), pane.rect(box.x + 12.0, box.y + 26.0, box.w - 36.0, 16.0))
+                c.stop(mut p, box, id)
+            }
+        })
+        c.scroll_bar(mut p, at, rows, offset, { part => .InfoBar(part) })
+    })
+}

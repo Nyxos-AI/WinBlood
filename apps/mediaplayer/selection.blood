@@ -1,0 +1,252 @@
+namespace mediaplayer
+
+fn State.picked(s: State, tile: Tile, row: u64) -> bool { s.mark_tile == tile && s.marked.contains(row) }
+
+fn State.unmark(mut s: State) {
+    if s.marked.len() != 0 { s.marked = Set.new<u64>() }
+    s.anchor = .None
+}
+
+fn State.mark(mut s: State, group: u64, row: u64, extend: bool, keep: bool) {
+    let tile = s.sections[group].tile
+    if tile != s.mark_tile { s.unmark(); s.mark_tile = tile }
+    if extend && s.anchor is .Some(a) {
+        if !keep { s.marked = Set.new<u64>() }
+        let selecting = false
+        for g in s.sections {
+            if g.tile != tile { continue }
+            for i in g.rows {
+                if selecting || i == row || i == a { let _ = s.marked.insert(i) }
+                if i == row || i == a {
+                    if selecting || row == a { return }
+                    selecting = true
+                }
+            }
+        }
+    } else {
+        if !s.marked.insert(row) { let _ = s.marked.remove(row) }
+        s.anchor = .Some(row)
+    }
+}
+
+fn State.select_all(mut s: State, toggle: bool) {
+    if s.sections.is_empty() || s.now_playing { return }
+    if s.marked.len() == 0 {
+        let i = if s.selection is .Some((group, _)) && group < s.sections.len() { group } else { 0u64 }
+        s.mark_tile = s.sections[i].tile
+    }
+    let old = s.marked.len()
+    for group in s.sections {
+        if group.tile == s.mark_tile { for id in group.rows { let _ = s.marked.insert(id) } }
+    }
+    if toggle && old == s.marked.len() { s.unmark() }
+}
+
+fn State.selected(s: State) -> Vec<str> needs { win.Sys } {
+    s.ordered(.None, true).0
+}
+
+fn State.remove_picked(mut s: State, w: win.Window) needs { All } {
+    match s.view.page {
+        .Queue => {
+            let removed = s.queue.remove_rows(s.marked)
+            if s.queue.paths.is_empty() { s.clear() }
+            else if removed { s.start(w) }
+        }
+        .Playlist => {
+            let i = s.playlist_id() ?? { return }
+            let paths = s.library.lists[i].paths
+            let rest = [paths[k].clone() for k in 0..paths.len() if !s.marked.contains(k)]
+            if !s.update_list(i, move rest) { return }
+        }
+        .Home => s.settings.recent = [s.settings.recent[i].clone() for i in 0..s.settings.recent.len() if !s.marked.contains(i)]
+        _ => return
+    }
+    s.unmark()
+    s.selection = .None
+    s.list()
+}
+
+priv fn State.selected_label(mut s: State) -> str needs { win.Sys } {
+    let n = s.marked.len()
+    let (key, en, de) = match s.mark_tile {
+        .Album => ("Albums", "album", "Alben")
+        .Artist => ("Artists", "artist", "Interpreten")
+        .Playlist => ("Playlists", "playlist", "Wiedergabelisten")
+        .Song if s.view.page != .Queue && s.view.page != .Playlist => ("Songs", "song", "Titel")
+        .Video => ("Videos", "video", "Videos")
+        _ => ("Items", "item", "Elemente")
+    }
+    let one = match key { "Albums" => "Album", "Artists" => "Interpret", "Playlists" => "Wiedergabeliste", "Songs" => "Titel", "Videos" => "Video", _ => "Element" }
+    let pattern = s.words.get("NbOfSelected$key", if n == 1 { "# $en selected" } else { "# ${en}s selected" }, if n == 1 { "# $one ausgewählt" } else { "# $de ausgewählt" })
+    win.counted(pattern, n)
+}
+
+fn State.selection_bar(mut s: State, mut p: pane.Pane<Spot>, y: f32) needs { All } {
+    let c = s.theme
+    let at = pane.rect(s.left() + 1.0, y, s.room() - 2.0, 48.0)
+    p.shadow(at.within(-2.0), 9.0, 10.67, 7.0, 0.14)
+    p.ring(at.within(-1.0), 8.0, c.card_line())
+    p.round(at, 7.0, c.card_fill())
+    let label = s.selected_label()
+    let clear = s.words.get("ClearSelectionCommand", "Clear", "Auswahl aufheben")
+    let clear_width = std.f32.ceil(p.width(clear, fluent.BODY))
+    let all = 0u64
+    for group in s.sections { if group.tile == s.mark_tile { all += group.rows.len() } }
+    if p.reading {
+        let automation_id = if s.marked.len() == 1 { "CommandBarForSingleSelection" } else { "CommandBarForMultipleSelection" }
+        p.element(pane.rect(at.x + 16.0, y, at.w - 27.0, 48.0), win.Control { role: .AppBar, automation_id, name: "$label  •  $clear" })
+    }
+    let box = pane.rect(at.x + 16.0, at.y + 8.0, 24.0, 32.0)
+    let lit = p.spot(box, .SelectAll)
+    c.tick(mut p, box.x, box.y + 6.0, lit, all == s.marked.len())
+    c.stop(mut p, box, .SelectAll)
+    let start = box.x + 28.0
+    let end = start + std.f32.ceil(p.width(label, fluent.BODY))
+    p.text(label, fluent.BODY, c.text(), pane.rect(start, y + 13.0, end - start + 1.0, 20.0))
+    p.text("•", fluent.BODY, c.text(), pane.rect(end, y + 13.0, 21.0, 20.0), .Middle)
+    let button = pane.rect(end + 21.0, y + 13.0, clear_width + 1.0, 20.0)
+    let hit = p.spot(button, .ClearSelection)
+    p.text(clear, fluent.BODY, if hit.over { c.accent_text() } else { c.accent() }, button)
+    c.stop(mut p, button, .ClearSelection)
+    let from = button.x + clear_width
+    s.bar(mut p, pane.rect(from, y + 6.0, at.x + at.w - 11.0 - from, 36.0), true)
+}
+
+/// What the bar offers for what is selected.
+fn State.marked_actions(mut s: State) -> Vec<fluent.Item<Spot>> needs { win.Sys } {
+    let (page, tile) = (s.view.page, s.mark_tile)
+    let one = s.marked.len() == 1
+    let lined = page is .Queue | .Playlist
+    let actions: Vec<fluent.Item<Spot>> = []
+    if one || page != .Queue { actions.push(item(.PlayTarget, s.words.get("PlayCommand", "Play", "Wiedergeben"), 0xE768)) }
+    actions.push(item(.PlayNext, s.words.get("AddToPlayQueueNextCommand", "Play next", "Als Nächstes wiedergeben"), 0xE893))
+    if one && tile == .Video { actions.push(fluent.Item { apart: false, ..s.clipchamp() }) }
+    actions.push(item(.AddTo, s.words.get("AddToButton/Label", "Add to", "Hinzufügen zu"), 0xE710))
+    if page == .Disc { actions.push(item(.Rip, s.rip_name(false), 0xE896)); return actions }
+    if lined || page == .Home { actions.push(item(.Remove, s.words.get("RemoveItemCommand", "Remove", "Entfernen"), 0xE711)) }
+    if one && lined { s.push_moves(mut actions, s.marked.items_view()[0]) }
+    if one && page != .Home {
+        if tile is .Song | .Album { actions.push(item(.ShowAlbum, s.words.get("ShowAlbumCommand", "Show album", "Album anzeigen"), 0xE93C)) }
+        if tile is .Song | .Album | .Artist { actions.push(item(.ShowArtist, s.words.get("ShowArtistCommand", "Show artist", "Interpret anzeigen"), 0xE77B)) }
+        if tile == .Album { actions.push(item(.EditAlbum, s.words.get("EditInfoCommand", "Edit info", "Informationen bearbeiten"), 0xE70F)) }
+        if tile is .Song | .Video { actions.push(item(.Properties, s.words.get("MTCViewFileInfo/Text", "Properties", "Eigenschaften"), 0xE946)) }
+        if tile == .Playlist { actions.push(item(.RenameList, s.words.get("RenameCommand", "Rename", "Umbenennen"), 0xE8AC)) }
+    }
+    if tile == .Playlist && page != .Home { actions.push(item(.DeleteList, s.words.get("DeleteCommand", "Delete", "Löschen"), 0xE74D)) }
+    actions
+}
+
+/// Lets a row of a list change places.
+fn State.push_moves(mut s: State, mut items: Vec<fluent.Item<Spot>>, row: u64) needs { win.Sys } {
+    let up = s.words.get("MoveItemUpCommand", "Move up", "Nach oben")
+    let down = s.words.get("MoveItemDownCommand", "Move down", "Nach unten")
+    items.push(fluent.Item { usable: row > 0, ..item(.MoveUp, up, 0xE74A) })
+    items.push(fluent.Item { usable: row + 1 < s.sections[0].rows.len(), ..item(.MoveDown, down, 0xE74B) })
+}
+
+struct Grid { across: u64, pitch: f32, width: f32, head: f32, height: f32 }
+
+fn State.grid(s: State, i: u64) -> Grid {
+    let group = s.sections[i]
+    let songs = group.tile == .Song
+    let wide = group.tile == .Video || group.tile == .Folder
+    let list = songs && s.view.page == .Artist
+    let width = if list { s.room() - 170.0 } else if songs { s.room() } else if wide { 234.0f32 } else { 170.0f32 }
+    let pitch = if songs { 52.0f32 } else if wide { 194.0f32 } else { 228.0f32 }
+    let across = if songs { 1u64 } else { std.num.max(1u64, ((s.room() + 8.0) / width).to_u64()) }
+    let results = s.view.page == .Results && s.view.result.is_none()
+    let head = if group.grouped || group.more { 48.0f32 } else if results { 43.0f32 }
+        else if s.view.page == .Results && s.marked.len() == 0 { 66.0f32 } else { 0.0f32 }
+    let gap = if results { 24.0f32 } else { 0.0f32 }
+    let height = head + ((group.rows.len() + across - 1) / across).to_f32() * pitch + gap
+    if list { height = std.num.max(220.0, height + 12.0) }
+    Grid { across, width, pitch, head, height }
+}
+
+/// Whether the heading of a group can be chosen, which shows the overview.
+fn State.headed(s: State, group: u64) -> bool { group < s.sections.len() && s.sections[group].grouped }
+
+/// The heading or row where the Tab key enters the page's list.
+fn State.entry(s: State, focus: Option<Spot>) -> Option<Spot> {
+    match focus {
+        .Some(.Group(i)) if i < s.sections.len() => return focus
+        .Some(.Row(i, row) | .RowPlay(i, row) | .RowMore(i, row) | .ArtistLink(i, row) | .AlbumLink(i, row) | .CheckRow(i, row))
+            if i < s.sections.len() && s.sections[i].rows.contains(row) => return .Some(.Row(i, row))
+        _ => {}
+    }
+    if s.selection is .Some((i, row)) && i < s.sections.len() { return .Some(.Row(i, row)) }
+    // The play queue opens with focus on the playing row and no selection.
+    if s.view.page == .Queue && s.queue.at < s.queue.paths.len() { return .Some(.Row(0, s.queue.at)) }
+    if s.headed(0) { return .Some(.Group(0)) }
+    if s.sections.is_empty() || s.sections[0].rows.is_empty() { return .None }
+    .Some(.Row(0, s.sections[0].rows[0]))
+}
+
+/// Moves from a row, or from the heading of the group without one.
+fn State.move_focus(mut s: State, group: u64, row: Option<u64>, key: u32, extend: bool, mut p: pane.Pane<Spot>) {
+    let g = group
+    let i = 0u64
+    if row is .Some(id) { while i < s.sections[group].rows.len() && s.sections[group].rows[i] != id { i += 1 } }
+    let grid = s.grid(g)
+    let last = s.sections[g].rows.len().saturating_sub(1)
+    let step = if key == 37 || key == 39 { 1u64 } else if key == 33 || key == 34 {
+        grid.across * std.num.max(1u64, (s.visible / grid.pitch).to_u64())
+    } else { grid.across }
+    let shut = s.sections[g].rows.is_empty()
+    if key == 38 && row.is_some() && i < step && s.headed(g) || key == 40 && i / step == last / step && s.headed(g + 1) && (row.is_some() || shut)
+        || key == 38 && row.is_none() && g > 0 && s.sections[g - 1].rows.is_empty() {
+        if key == 40 { g += 1 } else if row.is_none() { g -= 1 }
+        p.focus = .Some(.Group(g))
+        let y = s.lead_height()
+        for j in 0..g { y += s.grid(j).height }
+        s.scroll.jump(std.num.min(y, std.num.max(s.scroll.to, y + s.grid(g).head - s.visible)), s.visible, s.content)
+        return
+    }
+    if row.is_none() && key == 38 {
+        if g == 0 { return }
+        g -= 1
+        i = s.sections[g].rows.len() - 1
+    } else if row.is_none() && key == 40 { i = 0 }
+    else if grid.across == 1 && (key == 37 || key == 39) { return }
+    else if key == 36 { g = 0; i = 0 }
+    else if key == 35 { g = s.sections.len() - 1; i = s.sections[g].rows.len().saturating_sub(1) }
+    else if key == 33 || key == 37 || key == 38 {
+        while i < step && g > 0 { g -= 1; i += s.sections[g].rows.len() }
+        i = i.saturating_sub(step)
+    } else {
+        i += step
+        while i >= s.sections[g].rows.len() && g + 1 < s.sections.len() {
+            i -= s.sections[g].rows.len()
+            g += 1
+        }
+        i = std.num.min(i, s.sections[g].rows.len().saturating_sub(1))
+    }
+    if s.sections[g].rows.is_empty() { return }
+    let id = s.sections[g].rows[i]
+    if extend && s.sections[group].tile == s.sections[g].tile {
+        if s.anchor.is_none() || s.mark_tile != s.sections[g].tile { s.anchor = .Some(row ?? id); s.mark_tile = s.sections[g].tile }
+        s.mark(g, id, true, false)
+    } else { s.anchor = .None }
+    s.selection = .Some((g, id))
+    p.focus = .Some(.Row(g, id))
+    s.show_row(g, i, 0.0)
+}
+
+/// The keyboard goes back to the row whose menu closed.
+fn State.leave_menu(mut s: State, p: pane.Pane<Spot>) {
+    if s.menus.is_open() { return }
+    if p.focus is .Some(.Row(group, row)) && s.opener == .Some(.RowMore(group, row)) && group < s.sections.len() {
+        for i in 0..s.sections[group].rows.len() { if s.sections[group].rows[i] == row { s.show_row(group, i, 16.0); return } }
+    }
+}
+
+/// Scrolls until the row at `i` of a group is in sight, with `room` below it.
+fn State.show_row(mut s: State, group: u64, i: u64, room: f32) {
+    let grid = s.grid(group)
+    let y = s.lead_height() + grid.head + (i / grid.across).to_f32() * grid.pitch
+    for j in 0..group { y += s.grid(j).height }
+    let top = if i < grid.across { y - grid.head } else { y }
+    let to = std.num.min(top, std.num.max(s.scroll.to, y + grid.pitch + room - s.visible))
+    s.scroll.jump(to, s.visible, s.content)
+}

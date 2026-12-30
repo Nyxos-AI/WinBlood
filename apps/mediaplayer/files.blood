@@ -1,0 +1,101 @@
+namespace mediaplayer
+
+const AUDIO: str = "*.aac;*.ac3;*.adt;*.adts;*.amr;*.ec3;*.flac;*.m4a;*.m4r;*.mk3d;*.mka;*.mp2;*.mp3;*.mpa;*.oga;*.ogg;*.opus;*.wav;*.wma;*.cda"
+const VIDEO: str = "*.3g2;*.3gp;*.3gp2;*.3gpp;*.asf;*.avi;*.divx;*.m1v;*.m2ts;*.m2t;*.m2v;*.m4v;*.mkv;*.mod;*.mov;*.mp2v;*.mp4;*.mp4v;*.mpe;*.mpeg;*.mpg;*.mpg4;*.mpv2;*.mts;*.ogm;*.ogv;*.ogx;*.tod;*.ts;*.tts;*.webm;*.wm;*.wmv;*.xvid"
+const LISTS: str = "*.m3u;*.m3u8;*.wpl;*.zpl"
+
+@derive(Copy, Eq)
+enum Kind { Audio, Video, Playlist, Other }
+
+fn kind(path: str) -> Kind {
+    let i = win.extension_start(path)
+    if i == path.len() || path.len() - i > 5 { return .Other }
+    let pattern = "*${path[i..path.len()].lower()};"
+    if "$AUDIO;".contains(pattern) { .Audio }
+    else if "$VIDEO;".contains(pattern) { .Video }
+    else if "$LISTS;".contains(pattern) { .Playlist }
+    else { .Other }
+}
+
+fn stream(path: str) -> bool {
+    let i = path.find("://") ?? { return false }
+    let scheme = path[0..i].lower()
+    i + 3 < path.len() && (scheme == "http" || scheme == "https" || scheme == "rtsp" || scheme == "mms")
+}
+
+@derive(Copy, Eq)
+enum Activation { Show, Videos, Cast }
+
+/// Music and Media Player links bring the current page forward, including on a restored start.
+fn activation(lower: str) -> Option<Activation> {
+    if lower.starts_with("mswindowsmusic:") || lower.starts_with("ms-media-player:") { .Some(.Show) }
+    else if lower.starts_with("mswindowsvideo:") { .Some(.Videos) }
+    else if lower.starts_with("ms-playto-audio:") { .Some(.Cast) }
+    else { .None }
+}
+
+@derive(Copy, Eq)
+enum Verb { Play, Enqueue }
+
+fn verb(lower: str) -> Option<Verb> {
+    if lower == "/play" || lower == "-play" { .Some(.Play) }
+    else if lower == "/enqueue" || lower == "-enqueue" { .Some(.Enqueue) }
+    else { .None }
+}
+
+priv fn launch_argument(arg: str) -> str needs { win.Sys } {
+    let lower = arg.lower()
+    if cd_action(lower) || verb(lower).is_some() ||
+        activation(lower).is_some() || lower.starts_with("file://") || stream(arg) { return arg.clone() }
+    win.full_path(arg)
+}
+
+/// Explorer starts one process per selected file. They can reach the window in a different order.
+fn launch_args(args: [str]) -> Vec<str> needs { win.Sys, System } {
+    let files = [launch_argument(arg) for arg in args]
+    // It opens a file with nothing but the path.
+    if files.len() == 1 && (files[0].starts_with("\\\\") || files[0].len() > 1 && files[0].byte(1) == 58) { let _ = files.insert(0, "/play") ?? {} }
+    if files.len() == 2 && verb(files[0].lower()).is_some() {
+        let (start, end, kernel, user) = (0u64, 0u64, 0u64, 0u64)
+        if System.times(std.u64.MAX, mut start, mut end, mut kernel, mut user) != 0 { files.push("/issued:$start") }
+    }
+    move files
+}
+
+/// Both Windows Media and Zune playlists use SMIL media elements.
+priv fn smil(text: str) -> Vec<str> {
+    let paths: Vec<str> = []
+    for tag in text.split("<") {
+        let end = tag.find(">") ?? { continue }
+        let element = tag[0..end]
+        if element.len() < 10 || element[0..element.floor_char_boundary(5)].lower() != "media" { continue }
+        let i = element.find("src") ?? { continue }
+        let attr = element[i + 3..end].trim()
+        if !attr.starts_with("=") { continue }
+        let s = attr[1..attr.len()].trim()
+        if !s.starts_with("\"") && !s.starts_with("'") { continue }
+        let j = s.find_from(s[0..1], 1) ?? { continue }
+        paths.push(win.unescape(s[1..j].clone()))
+    }
+    paths
+}
+
+fn playlist_path(folder: str, s: str) -> str {
+    if stream(s) || s.starts_with("file://") { return s.clone() }
+    let name = s.replace("/", "\\")
+    if name.starts_with("\\") || (name.len() >= 2 && name.byte(1) == 58) { name } else { "$folder$name" }
+}
+
+fn playlist(path: str, text: str) -> Vec<str> {
+    // An HLS manifest belongs to the decoder together with its segments.
+    if text.contains("#EXT-X-") { return [path.clone()] }
+    let xml = path.lower().ends_with(".wpl") || path.lower().ends_with(".zpl")
+    let folder = path[0..win.name_start(path)]
+    let items: Vec<str> = []
+    for line in (if xml { smil(text) } else { text.lines() }) {
+        let s = line.trim()
+        if s == "" || s.starts_with("#") { continue }
+        items.push(playlist_path(folder, s))
+    }
+    items
+}

@@ -1,0 +1,142 @@
+namespace mediaplayer
+
+@derive(Copy, Eq, win.Json)
+enum CaptionStyle { Default, Black, Caps, Large, Yellow }
+
+struct Captions {
+    files: Vec<str> = []
+    selected: str = ""
+    embedded: str = ""
+    cues: Vec<media.Cue> = []
+}
+
+priv fn Captions.add(mut c: Captions, file: str) {
+    if !c.files.any({ path => path.lower() == file.lower() }) { c.files.push(file.clone()) }
+}
+
+/// Check for subtitles only when opening the menu. A language may separate the name and extension.
+priv fn Captions.nearby(mut c: Captions, movie: str) needs { win.Sys } {
+    if movie == "" || stream(movie) { return }
+    let folder = movie[0..win.name_start(movie)]
+    let files = win.Directory.open(folder, "${win.stem(movie)}.*") ?? { return }
+    defer files.close()
+    while files.next() is .Some(entry) {
+        let name = entry.name
+        let ext = name[win.extension_start(name)..name.len()].lower()
+        if entry.attributes & 22 == 0 && (ext == ".srt" || ext == ".vtt") { c.add("$folder$name") }
+    }
+}
+
+fn State.subtitle_track(mut s: State, id: Option<u64>) needs { All } {
+    s.captions.cues.clear()
+    s.captions.selected = ""
+    s.captions.embedded = ""
+    if s.player is .Some(e) {
+        let hr = e.select_text(id)
+        if hr < 0 && id.is_some() { s.error = win.error_text(hr.to_u32()) }
+        else if id.is_some() { s.captions.embedded = e.caption() }
+    }
+}
+
+fn State.subtitle_file(mut s: State, path: str) needs { All } {
+    let cues = media.subtitles(media.read_text(path))
+    if cues.is_empty() {
+        let message = s.words.get("ExternalSubtitleResolveFailedMessage", "We can't open {0}. It might not be a valid subtitle file.", "„{0}“ kann nicht geöffnet werden. Möglicherweise ist die Untertiteldatei ungültig.")
+        s.error = message.replace("{0}", path[win.name_start(path)..path.len()])
+        return
+    }
+    s.subtitle_track(.None)
+    s.captions.add(path)
+    s.captions.selected = path.clone()
+    s.captions.cues = move cues
+}
+
+fn option(id: Spot, move text: str, selected: bool, level: u32 = 0) -> fluent.Item<Spot> {
+    fluent.Item { choice: .Some(id), text, high: 43.0, level, toggle: true, mark: if selected { .Bar } else { .None } }
+}
+
+priv fn State.style(mut s: State, style: CaptionStyle) -> str needs { win.Sys } {
+    match style {
+        .Default => s.words.get("", "Default", "Standard")
+        .Black => s.words.get("", "White on black", "Weiß auf Schwarz")
+        .Caps => s.words.get("", "Small caps", "Kapitälchen")
+        .Large => s.words.get("", "Large text", "Großer Text")
+        .Yellow => s.words.get("", "Yellow on blue", "Gelb auf Blau")
+    }
+}
+
+priv fn State.track_name(mut s: State, t: media.Track, n: u64) -> str needs { win.Sys } {
+    if t.title == "" && t.language == "" { return s.words.get("DefaultAudioTrackName", "Track {0}", "Spur {0}").replace("{0}", "$n") }
+    if t.title == "" || t.title == t.language { t.language.clone() }
+    else if t.language == "" { t.title.clone() }
+    else { "${t.title} (${t.language})" }
+}
+
+fn State.languages(mut s: State, mut choices: Vec<fluent.Item<Spot>>) needs { All } {
+    let e = s.player ?? { return }
+    let text = e.text_tracks()
+    let audio = e.audio_tracks()
+    s.captions.nearby(s.queue.current())
+    let off = s.captions.selected == "" && !text.any({ t => t.active })
+    choices.push(fluent.Item { text: s.words.get("SubtitleHeaderText", "Subtitles", "Untertitel"), high: 32.0 })
+    choices.push(option(.NoSubtitle, s.words.get("SubtitleOffButtonText", "Off", "Aus"), off))
+    for i in 0..text.len() {
+        choices.push(option(.Embedded(text[i].id), s.track_name(text[i], i + 1), text[i].active))
+    }
+    for i in 0..s.captions.files.len() {
+        let file = s.captions.files[i]
+        choices.push(option(.CaptionFile(i), win.file_name(file), file == s.captions.selected))
+    }
+    choices.push(item(.Subtitle, s.words.get("AddExternalSubtitleItemText", "Choose subtitle file", "Untertiteldatei auswählen")))
+    choices.push(fluent.Item { text: s.words.get("ConfigureClosedCaptionOptionsGroupLabel", "Subtitles styles", "Untertitelstile") })
+    for style in [CaptionStyle.Default, CaptionStyle.Black, CaptionStyle.Caps, CaptionStyle.Large, CaptionStyle.Yellow] {
+        choices.push(option(.Style(style), s.style(style), s.settings.subtitles == style, 1))
+    }
+    choices.push(fluent.Item { level: 1, ..item(.CaptionSettings, s.words.get("ConfigureClosedCaptionOptionsItemText", "Subtitles settings", "Untertiteleinstellungen")) })
+    choices.push(fluent.Item { text: s.words.get("AudioTrackHeaderText", "Audio", "Audio"), high: 32.0, apart: true })
+    if audio.is_empty() {
+        choices.push(fluent.Item { high: 43.0, usable: false, text: s.words.get("NoAudioTrackAvailableLabel", "No audio available", "Kein Audio verfügbar") })
+    }
+    for i in 0..audio.len() {
+        choices.push(option(.Audio(audio[i].id), s.track_name(audio[i], i + 1), audio[i].active))
+    }
+    let group = ""
+    for choice in mut choices {
+        if choice.choice.is_none() && choice.usable && choice.high > 0.0 { group = choice.text.clone() }
+        else if choice.level == 0 { choice.name = "${group}: ${choice.text}" }
+    }
+}
+
+fn State.subtitles(s: State, mut p: pane.Pane<Spot>, controls: bool) needs { pane.Ink } {
+    let c = s.captions
+    let text = if c.selected == "" { c.embedded.clone() } else {
+        if s.loaded && !s.position.paused {
+            let delay = media.next_change(c.cues, s.position.elapsed)
+            if delay > 0 { p.later(std.num.clamp(delay.to_f64() / s.settings.speed, 1.0, 1000.0).to_u32()) }
+        }
+        media.subtitle(c.cues, s.position.elapsed)
+    }
+    if text == "" { return }
+    let style = s.settings.subtitles
+    let video = (s.video.bottom - s.video.top).to_f32() / p.scale
+    let size = std.num.clamp(video * 0.049, 14.0, 30.0) * if style == .Large { 1.5 } else { 1.0 }
+    let font = pane.Font { face: 0, size: size * 1.03 }
+    let lines = p.wrap(if style == .Caps { text.upper() } else { text }, font, p.w * 0.9)
+    let step = std.f32.round(size * 1.4)
+    let height = lines.len().to_f32() * step + 20.0
+    let back = match style { .Black => 0xFF000000u32, .Yellow => 0xFF0000FFu32, _ => 0xBF000000u32 }
+    let ink = if style == .Yellow { 0xFFFFFF00u32 } else { 0xFFFFFFFFu32 }
+    let bottom = std.num.min(s.video.bottom.to_f32() / p.scale, p.h)
+    let lower = if controls && !s.covered(p.w, p.h) { std.num.min(bottom, p.h - s.bar_height()) } else { bottom }
+    let y = std.num.max(0.0, std.f32.round(lower - height - step - 2.0))
+    p.float(pane.rect(0.0, y, p.w, height), { mut p =>
+        for i in 0..lines.len() {
+            let wide = std.f32.ceil(p.width(lines[i], font)) + 12.0
+            let top = y + i.to_f32() * step
+            let pad = if i == 0 { 0.0f32 } else { 10.0 }
+            let bottom = if i + 1 == lines.len() { 20.0f32 } else { 10.0 }
+            p.fill(pane.rect((p.w - wide) / 2.0, top + pad, wide, step + bottom - pad), back)
+            p.text(lines[i], font, ink, pane.rect(0.0, top + 8.0, p.w, step), .Middle)
+        }
+    })
+}

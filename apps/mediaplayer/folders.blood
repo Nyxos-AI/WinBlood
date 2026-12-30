@@ -1,0 +1,208 @@
+namespace mediaplayer
+
+/// In a list of folders, rows from here on are videos of the library.
+const LOOSE: u64 = 4294967296
+
+/// A folder with videos somewhere below it.
+struct Shelf {
+    path: str
+    /// How many folders and videos are directly in it.
+    count: u64 = 0
+    changed: u64 = 0
+}
+
+priv fn parent(path: str) -> str { path[0..win.name_start(path).saturating_sub(1)].clone() }
+
+/// The way from a folder to a file below it: what is directly in the folder, and what is directly in that, if anything.
+priv fn way(path: str, root: str) -> Option<(str, str)> {
+    let (at, below) = (path.clone(), "")
+    while at.len() > root.len() {
+        let up = parent(at)
+        if up.len() == root.len() && up.lower() == root.lower() { return .Some((at, below)) }
+        below = move at
+        at = move up
+    }
+    .None
+}
+
+/// Lists what is directly in a folder, by name with folders first or by date.
+fn Library.shelve(l: Library, path: str, by: By, mut shelves: Vec<Shelf>) -> Vec<u64> needs { win.Sys } {
+    let root = if path.ends_with("\\") { path[0..path.len() - 1].clone() } else { path.clone() }
+    let from = shelves.len()
+    let known = win.Names.new()
+    let counted = win.Names.new()
+    let loose: Vec<Rank> = []
+    for i in 0..l.tracks.len() {
+        let t = l.tracks[i]
+        if !t.video { continue }
+        let (item, below) = way(t.path, root) ?? { continue }
+        if below == "" { loose.push(t.rank(LOOSE + i, View { page: .Videos, by }, .Video, "")); continue }
+        let key = item.lower()
+        let k = known.get(key) ?? shelves.len()
+        if k == shelves.len() { known.insert(move key, k); shelves.push(Shelf { path: move item }) }
+        let name = below.lower()
+        if !counted.contains(name) { counted.insert(move name); shelves[k].count += 1 }
+        shelves[k].changed = std.num.max(shelves[k].changed, t.changed)
+    }
+    let ranks = [Rank { id: i, key: win.sort_key(win.file_name(shelves[i].path)), date: if by == .Changed { shelves[i].changed } else { 0 } } for i in from..shelves.len()]
+    if by == .Changed { ranks.append_move(move loose); loose = [] }
+    let out = [ranks[i].id for i in order(ranks)]
+    out.append_move([loose[i].id for i in order(loose)])
+    out
+}
+
+/// Every video below a folder, in the order in which its pages show them.
+fn Library.videos_below(l: Library, path: str) -> Vec<str> needs { win.Sys } {
+    let shelves: Vec<Shelf> = []
+    let out: Vec<str> = []
+    for row in l.shelve(path, .Alphabet, mut shelves) {
+        if row >= LOOSE { out.push(l.tracks[row - LOOSE].path.clone()) } else { out.append_move(l.videos_below(shelves[row].path)) }
+    }
+    out
+}
+
+/// The library's own folders with their contents, or what is in one folder.
+fn State.folders(mut s: State) -> Vec<Section> needs { win.Sys } {
+    if s.view.page == .Folder {
+        let rows = s.library.shelve(s.view.name, s.view.by, mut s.shelves)
+        return if rows.is_empty() { [] } else { [Section { tile: .Folder, rows }] }
+    }
+    let out: Vec<Section> = []
+    for f in s.settings.folders {
+        if !f.video { continue }
+        let rows = s.library.shelve(f.path, s.view.by, mut s.shelves)
+        if rows.is_empty() { continue }
+        let n = rows.len()
+        out.push(Section { tile: .Folder, label: f.path.clone(), grouped: true, count: n, rows: if s.shut.contains(f.path) { [] } else { rows } })
+    }
+    out
+}
+
+/// Opens or closes one of the library's folders. A single one is always open.
+fn State.fold_root(mut s: State, i: u64) needs { win.Sys } {
+    if s.sections.len() < 2 { return }
+    let path = s.sections[i].label.clone()
+    if s.shut.contains(path) { s.shut = [p.clone() for p in s.shut if p != path] } else { s.shut.push(path.clone()) }
+    s.unmark()
+    s.selection = .None
+    s.list()
+}
+
+fn State.count_in_folder(mut s: State, n: u64) -> str needs { win.Sys } {
+    win.counted(s.words.get("VideoFolderItemsCount", if n == 1 { "# item" } else { "# items" }, if n == 1 { "# Element" } else { "# Elemente" }), n)
+}
+
+fn State.root_heading(mut s: State, mut p: pane.Pane<Spot>, i: u64, at: pane.Rect, here: bool) needs { All } {
+    let (c, id) = (s.theme, Spot.Group(i))
+    let (path, count, folds) = (s.sections[i].label.clone(), s.sections[i].count, s.sections.len() > 1)
+    let open = !s.sections[i].rows.is_empty()
+    let lit = p.spot(at, id)
+    if p.reading {
+        let pattern = s.words.get("VideoFolderLibraryGroupHeaderNarratorMessage", if count == 1 { "{1}, # item" } else { "{1}, # items" }, if count == 1 { "{1}, # Element" } else { "{1}, # Elemente" })
+        p.describe(id, win.Control { role: if folds { .Button } else { .Group }, name: win.counted(pattern, count).replace("{1}", path), expandable: folds, expanded: open })
+    }
+    p.fill(pane.rect(at.x, at.y + 43.0, at.w, 1.0), c.pick(0x0F000000, 0x12FFFFFF))
+    glyph(mut p, "\u{E8B7}", 20.0, c.text(), pane.rect(at.x, at.y, 20.0, 43.0))
+    let (name, x, end) = (win.file_name(path), at.x + 28.0, at.x + at.w - if folds { 40.0 } else { 0.0 })
+    p.text(name, DIALOG_TITLE, c.text(), pane.rect(x, at.y + 8.0, end - x, 27.0))
+    let from = x + p.width(name, DIALOG_TITLE) + p.width(" ", fluent.BODY)
+    if from < end { p.text(path, fluent.BODY, c.text_secondary(), pane.rect(from, at.y + 15.0, end - from, 19.0)) }
+    if folds {
+        let sign = pane.rect(at.x + at.w - 32.0, at.y + 5.5, 32.0, 32.0)
+        c.subtle_button(mut p, sign, lit)
+        let part = p.turned(id, open, 0.0, 0.0, c.lasts(167.0))
+        c.fold_sign(mut p, sign.x + 16.0, sign.y + 16.5, fluent.settled(part, open))
+    }
+    if here { c.stop(mut p, at.within(3.0), id, -3.0) }
+}
+
+/// The folders above the one that is shown, from the library's own on.
+fn State.crumbs(s: State) -> Vec<str> {
+    let out: Vec<str> = []
+    let at = parent(s.view.name)
+    while at != "" {
+        out.push(at.clone())
+        if s.settings.folders.any({ f => f.video && (f.path.lower() == at.lower() || f.path.lower() == "${at.lower()}\\") }) { break }
+        at = parent(at)
+    }
+    out.reverse()
+    out
+}
+
+/// What the folders above the one on show are called.
+fn State.crumb_names(mut s: State) -> Vec<str> needs { win.Sys } {
+    let names = [win.file_name(path) for path in s.crumbs()]
+    if names.len() != 0 {
+        names[0] = s.words.get("VideoLibraryVideoFoldersDetailsRootFolderLabel", "Video folders ({0})", "Videoordner ({0})").replace("{0}", names[0])
+    }
+    names
+}
+
+/// How many of the first crumbs go behind the "…", so that the others and the last one in any case are seen.
+priv fn folded(widths: Vec<f32>, room: f32) -> u64 {
+    let all = 0.0f32
+    for w in widths { all += w }
+    if all <= room { return 0 }
+    let first = 0u64
+    while first + 1 < widths.len() && all + MORE_CRUMBS > room {
+        all -= widths[first]
+        first += 1
+    }
+    first
+}
+
+const MORE_CRUMBS: f32 = 38.0
+
+test "crumbs without room go behind the first, but never the last one" {
+    assert folded([150.0, 50.0, 180.0], 380.0) == 0
+    assert folded([150.0, 50.0, 180.0], 379.0) == 1
+    assert folded([150.0, 50.0, 180.0], 267.0) == 2
+    assert folded([150.0, 50.0, 180.0], 100.0) == 2
+    assert folded([150.0], 100.0) == 0
+}
+
+fn State.folder_header(mut s: State, mut p: pane.Pane<Spot>) needs { All } {
+    let (x, c) = (s.left() - 1.0, s.theme)
+    let names = s.crumb_names()
+    let widths = [std.f32.ceil(p.width(name, fluent.BODY)) + 18.0 for name in names]
+    s.folded = folded(widths, s.room())
+    let start = if s.folded > 0 { Spot.MoreCrumbs } else { Spot.Crumb(0) }
+    let here = if p.focus is .Some(.Crumb(i)) && i >= s.folded { Spot.Crumb(i) } else { start }
+    for i in s.folded.saturating_sub(1)..names.len() {
+        let more = i < s.folded
+        let id = if more { Spot.MoreCrumbs } else { Spot.Crumb(i) }
+        let at = pane.rect(x, 37.0, if more { MORE_CRUMBS } else { widths[i] }, 26.0)
+        let lit = p.spot(at, id)
+        let ink = if lit.down { c.text_tertiary() } else if lit.over { c.text_secondary() } else { c.text() }
+        if more {
+            p.identify(id, "", s.words.get("", "More", "Mehr"))
+            glyph(mut p, "\u{E712}", 14.0, ink, pane.rect(at.x, 37.0, at.w - 16.0, 26.0))
+        } else { p.text(names[i], fluent.BODY, ink, pane.rect(at.x + 1.0, 40.0, at.w - 17.0, 19.0)) }
+        glyph(mut p, "\u{E974}", 12.0, c.text(), pane.rect(at.x + at.w - 16.0, 37.0, 16.0, 26.0))
+        if id == here { c.stop(mut p, at, id) }
+        x += at.w
+    }
+    heading(mut p, win.file_name(s.view.name), TITLE, c.text(), s.left(), 64.0, s.room())
+    s.commands(mut p)
+}
+
+fn State.open_crumb(mut s: State, i: u64) needs { win.Sys } {
+    let crumbs = s.crumbs()
+    if i == 0 { s.go(View { page: .Folders }) } else if i < crumbs.len() { s.go(View { page: .Folder, name: crumbs[i].clone() }) }
+}
+
+test "folders list their folders before their videos, or both by date, and count what is directly in them" {
+    provide { std.Unsafe } { provide { win.Sys } {
+        let l = Library.new()
+        for path in ["C:\\V\\b.mp4", "C:\\V\\Two\\Deep\\x.mp4", "C:\\v\\two\\Deep\\y.mp4", "C:\\V\\Two\\z.mp4", "C:\\V\\One\\q.mp4", "C:\\Vast\\n.mp4"] {
+            l.tracks.push(Track { path: path.clone(), added: 0, changed: 0, bytes: 0, video: true, tags: media.Tags {} })
+        }
+        let shelves: Vec<Shelf> = []
+        assert l.shelve("C:\\V\\", .Alphabet, mut shelves) == [1u64, 0, LOOSE]
+        assert shelves[0].path == "C:\\V\\Two" && shelves[0].count == 2 && shelves[1].count == 1
+        l.tracks[0].changed = 9
+        l.tracks[4].changed = 12
+        assert l.shelve("C:\\V", .Changed, mut shelves) == [3u64, LOOSE, 2]
+        assert l.videos_below("C:\\V") == ["C:\\V\\One\\q.mp4", "C:\\V\\Two\\Deep\\x.mp4", "C:\\v\\two\\Deep\\y.mp4", "C:\\V\\Two\\z.mp4", "C:\\V\\b.mp4"]
+    } }
+}

@@ -1,0 +1,257 @@
+namespace mediaplayer
+
+/// Bands an octave apart, in tenths of a decibel.
+const PRESETS: [[i32; 9]; 9] = [
+    [0; 9], [0, 0, 0, 0, 0, 10, 40, 48, 70], [70, 48, 40, 10, 0, 0, 0, 0, 0]
+    [70, 44, 30, 2, 0, 5, 30, 29, 40], [60, 50, 60, 26, 20, 25, 60, 55, 70]
+    [80, 54, 50, 27, 30, 23, 40, 36, 50], [60, 41, 40, 17, 20, 17, 40, 41, 60]
+    [30, 45, 80, 28, 0, 13, 60, 61, 80], [80, 48, 30, 1, 0, 7, 40, 48, 70]
+]
+
+@derive(win.Json)
+struct Equalizer {
+    on: bool = false
+    together: bool = true
+    preset: u64 = 0
+    custom: Vec<f64> = []
+}
+
+/// Saved levels are tenths. A slider's numeric value is in dB and may be more precise than its label.
+fn Equalizer.gains(eq: Equalizer) -> [f64; 9] {
+    let gains: [f64; 9] = [0.0; 9]
+    for i in 0..9 {
+        if eq.preset < PRESETS.len { gains[i] = PRESETS[eq.preset][i].to_f64() / 10.0 }
+        else if i < eq.custom.len() { gains[i] = std.num.clamp(eq.custom[i], -120.0, 120.0) / 10.0 }
+    }
+    gains
+}
+
+/// At each step of a drag, nearby bands move part of the remaining distance to the slider.
+fn Equalizer.adjust(mut eq: Equalizer, index: u64, value: f64) {
+    let from = eq.gains()
+    let target = std.num.clamp(value, -12.0, 12.0)
+    if target == from[index] { return }
+    if eq.custom.len() != 9 { eq.custom = Vec.filled(9, 0.0f64) }
+    eq.preset = PRESETS.len
+    for i in 0..9 {
+        if i == index { eq.custom[i] = target * 10.0; continue }
+        eq.custom[i] = from[i] * 10.0
+        if eq.together {
+            let distance = i.to_f64() - index.to_f64()
+            eq.custom[i] += std.f64.round((target - from[i]) * 1.5 / (distance * distance))
+        }
+    }
+}
+
+fn State.equalize(s: State) needs { All } {
+    let e = s.player ?? { return }
+    e.equalizer(if s.settings.eq.on { s.settings.eq.gains() } else { [0.0; 9] })
+}
+
+fn State.preset_name(mut s: State, i: u64) -> str needs { win.Sys } {
+    let (key, en, de) = match i {
+        0 => ("Flat", "Flat", "Flach")
+        1 => ("TrebleBoost", "Treble boost", "Hochton-Boost")
+        2 => ("BassBoost", "Bass boost", "Bass-Boost")
+        3 => ("Headphones", "Headphones", "Kopfhörer")
+        4 => ("Laptop", "Laptop", "Laptop")
+        5 => ("PortableSpeakers", "Portable speakers", "Tragbare Lautsprecher")
+        6 => ("HomeStereo", "Home stereo", "Heim-Stereoanlage")
+        7 => ("TV", "TV", "TV")
+        8 => ("Car", "Car", "Auto")
+        _ => ("Custom", "Custom", "Benutzerdefiniert")
+    }
+    s.words.get("EqualizerPreset$key", en, de)
+}
+
+fn State.set_band(mut s: State, i: u64, value: f64) needs { All } {
+    s.settings.eq.adjust(i, value)
+    s.equalize()
+}
+
+priv fn band_step(dy: f32) -> f64 {
+    std.f64.round(dy.to_f64() * 240.0 / 102.0) * 0.1f32.to_f64()
+}
+
+fn State.gain(mut s: State, i: u64, t: pane.Touch<Spot>, mut p: pane.Pane<Spot>) needs { All } {
+    let value = match t.kind {
+        .Press | .Twice => {
+            s.held_gain = s.settings.eq.gains()[i]
+            p.focus = .Some(.Gain(i))
+            let wanted = band_step(60.0 - t.y)
+            if std.f64.abs(wanted - s.held_gain) <= 2.6 { return }
+            wanted
+        }
+        .Drag { dy, .. } => s.held_gain - band_step(dy)
+        _ => return
+    }
+    s.set_band(i, value)
+    if t.kind is .Press | .Twice { s.held_gain = s.settings.eq.gains()[i] }
+}
+
+fn State.eq_key(mut s: State, i: u64, code: u32, mut p: pane.Pane<Spot>) needs { All } {
+    if code == 37 || code == 39 {
+        let next = if code == 37 { i.saturating_sub(1) } else { std.num.min(i + 1, 8) }
+        p.focus = .Some(.Gain(next))
+        s.show_band(p)
+        return
+    }
+    let now = s.settings.eq.gains()[i]
+    s.set_band(i, match code {
+        38 => now + 1.0
+        40 => now - 1.0
+        36 => 12.0
+        35 => -12.0
+        _ => return
+    })
+}
+
+const BANDS: f32 = 432.0
+
+fn band_width(width: f32) -> f32 { std.num.min(BANDS, width - 88.0) }
+
+fn State.show_band(mut s: State, p: pane.Pane<Spot>) {
+    if s.prompt != .Some(.Equalizer) { return }
+    let (top, bottom) = match p.focus {
+        .Some(.Preset) => (4.0f32, 44.0f32)
+        .Some(.Gain(i)) => {
+            s.bands.show(i.to_f32() * 48.0, 48.0, band_width(p.w), BANDS)
+            (48.0f32, 172.0f32)
+        }
+        .Some(.Nearby) => (216.0f32, 248.0f32)
+        _ => return
+    }
+    let view = s.dialog_scroll.visible
+    let to = std.num.max(std.num.min(s.dialog_scroll.bar.to, top - 20.0), bottom + 20.0 - view)
+    s.dialog_scroll.bar.jump(to, view, s.dialog_scroll.content)
+}
+
+fn decibels(gain: f64, pattern: str, decimal: str) -> str {
+    let level = std.f64.round(gain * 10.0).to_i32()
+    let sign = if level > 0 { "+" } else if level < 0 { "-" } else { "" }
+    let n = std.i32.abs(level)
+    let number = if n % 10 == 0 { "$sign${n / 10}" } else { "$sign${n / 10}$decimal${n % 10}" }
+    pattern.replace("{0}", number)
+}
+
+fn State.equalizer(mut s: State, mut p: pane.Pane<Spot>) needs { All } {
+    let c = s.theme
+    let eq = s.settings.eq
+    let title = s.words.get("EqualizerTitle", "Equalizer", "Equalizer")
+    let close = s.words.get("EqualizerCloseButtonText", "Close", "Schließen")
+    let ask: fluent.Ask<Spot> = fluent.Ask {
+        title, heading: DIALOG_TITLE, buttons: [(close, .Cancel)], first: .Plain
+        body: 248.0, wide: 470.0
+    }
+    let enable = s.words.get("EqualizerEnableDisableToggleSwitch/AutomationProperties/Name", "Turn on equalizer", "Equalizer aktivieren")
+    let on = s.words.get("EqualizerEnableDisableToggleSwitchToolTipOn", "On", "Ein")
+    let off = s.words.get("EqualizerEnableDisableToggleSwitchToolTipOff", "Off", "Aus")
+    let nearby = s.words.get("EqualizerMoveNeighboringSlidersTogetherCheckBox/Content", "Move nearby sliders together", "Nahe beieinander befindliche Schieberegler zusammen verschieben")
+    let label = s.words.get("EqualizerPresetTextBlock/Text", "Preset", "Voreinstellung")
+    let chosen = s.preset_name(eq.preset)
+    let open = s.picker.is_open()
+    let presented = s.picking != .Preset || s.picker.chosen.is_none()
+    let hz = s.words.get("HzString", "{0} Hz", "{0} Hz")
+    let khz = s.words.get("kHzString", "{0} kHz", "{0} kHz")
+    let db = s.words.get("dBString", "{0} dB", "{0} dB").replace("{0:+0.#;-0.#;0}", "{0}")
+    let decimal = win.locale(0xE)
+    let gains = eq.gains()
+    let width = band_width(p.w)
+    s.bands.fit(width, BANDS)
+    let offset = s.bands.place(win.now())
+    if offset != s.bands.to { p.moves = true }
+    c.scroll_box(mut p, ask, { smoke => .Dialog(smoke) }, mut s.dialog_scroll, { part => .InfoBar(part) }, 40.0, { mut p, at =>
+        let edge = at.x + at.w
+        let heading = pane.Rect { w: at.w - 154.0, ..at }
+        if p.reading { p.element(heading, win.Control { role: .Text, name: ask.title.clone() }) }
+        p.text(ask.title, DIALOG_TITLE, c.text(), pane.Rect { h: 28.0, ..heading })
+        c.toggle(mut p, edge - 40.0, 35.0, .Enable, eq.on, on, true, true, off, fluent.BODY_STRONG)
+        if p.reading {
+            p.describe(.Enable, win.Control { role: .Toggle, name: enable.clone(), selected: eq.on, invoke: false })
+        }
+    }, { mut p, at =>
+        let w = std.f32.ceil(p.width(label, fluent.BODY))
+        let preset = pane.rect(at.x, 91.0, w, 20.0)
+        p.label(label, fluent.BODY, c.text(), preset, "presetLabel")
+        let wide = if open { PRESET_WIDTH } else { std.num.max(PRESET_WIDTH, std.f32.ceil(p.width(chosen, fluent.BODY)) + 50.0) }
+        let box = pane.rect(at.x + w + 8.0, 85.0, wide, 32.0)
+        combo(mut p, c, box, .Preset, label, chosen, eq.on, presented, open)
+        for i in 0..5 {
+            let level = decibels(12.0 - 6.0 * i.to_f64(), db, decimal)
+            let w = std.f32.ceil(p.width(level, fluent.CAPTION))
+            let line = pane.rect(at.x + 38.0 - w, 127.0 + 25.0 * i.to_f32(), w, 16.0)
+            p.label(level, fluent.CAPTION, c.text(), line)
+        }
+        let area = pane.rect(at.x + 38.0, 125.0, width, 160.0)
+        p.viewer(area, win.Control { role: .Pane, class_name: "ScrollViewer" }, { mut p =>
+            let frequencies = ["62", "125", "250", "500", "1", "2", "4", "8", "16"]
+            for i in 0..9 {
+                let x = area.x + 24.0 + 48.0 * i.to_f32() - std.f32.round(offset)
+                let unit = if i < 4 { hz } else { khz }
+                let name = unit.replace("{0}", frequencies[i])
+                band(mut p, c, i, x, gains[i], eq.on, name, db, decimal)
+            }
+            if width < BANDS { c.scroll_bar(mut p, area, BANDS, offset, { part => .BandBar(part) }, .Bottom, .Long, true) }
+        })
+        let check = pane.rect(at.x, 293.0, std.f32.ceil(p.width(nearby, fluent.BODY)) + 28.0, 32.0)
+        if p.reading && !eq.on { p.element(check, win.Control { role: .CheckBox, name: nearby.clone(), disabled: true, selected: eq.together }) }
+        let lit = if eq.on { p.spot(check, .Nearby) } else { pane.Lit { over: false, down: false } }
+        c.tick(mut p, at.x, 299.0, lit, eq.together, eq.on)
+        p.text(nearby, fluent.BODY, if eq.on { c.text() } else { c.text_disabled() }, pane.rect(at.x + 28.0, 298.0, at.w - 28.0, 20.0))
+        if p.reading {
+            let control = win.Control { role: .CheckBox, name: nearby.clone(), disabled: !eq.on, invoke: false, selected: eq.together }
+            if eq.on { p.describe(.Nearby, move control) } else { p.describe_at(check, move control) }
+        }
+        if eq.on { c.stop(mut p, check, .Nearby) }
+    })
+    if p.focus is .Some(.Gain(i)) && (p.marks(.Gain(i)) || p.held == p.focus) {
+        gain_tip(mut p, c, i, gains[i], decibels(gains[i], db, decimal))
+    }
+}
+
+const PRESET_WIDTH: f32 = 64.0
+
+priv fn band_y(gain: f64) -> f32 { 185.0 - std.f32.round(gain.to_f32() * (51.0 / 12.0)) }
+
+priv fn band(mut p: pane.Pane<Spot>, c: fluent.Theme, i: u64, x: f32, gain: f64, on: bool, name: str, db: str, decimal: str) needs { pane.Ink } {
+    let id = Spot.Gain(i)
+    let w = if p.marks(id) { 46.0f32 } else { 32.0f32 }
+    let y = band_y(gain)
+    let at = pane.rect(x - w / 2.0, 125.0, w, std.num.max(120.0, y + 11.0 - 125.0))
+    let lit = if on { p.spot(at, id) } else { pane.Lit { over: false, down: false } }
+    if p.reading {
+        let range = win.Range { value: gain, min: -12.0, max: 12.0, small: 1.0, large: 10.0, inset: 9.0, vertical: true }
+        let control = win.Control { role: .Slider, name: name.clone(), value: decibels(gain, db, decimal), range, disabled: !on, invoke: false }
+        if on { p.describe(id, move control) } else { p.element(at, move control) }
+    }
+    let line = if on { c.strong() } else { c.pick(0x51000000, 0x46FFFFFF) }
+    p.round(pane.rect(x - 2.0, 125.0, 4.0, 120.0), 2.0, line)
+    for k in 0..5 {
+        let y = 134.0 + k.to_f32() * 25.0
+        p.fill(pane.rect(x - 10.0, y, 4.0, 1.0), line)
+        p.fill(pane.rect(x + 6.0, y, 4.0, 1.0), line)
+    }
+    thumb(mut p, c, x, y, lit, on)
+    if on { c.stop(mut p, at.within(3.0), id) }
+    let width = std.f32.ceil(p.width(name, fluent.CAPTION))
+    let label = pane.rect(std.f32.ceil(x - width / 2.0), 253.0, width, 16.0)
+    if p.reading { p.element(label, win.Control { role: .Text, name: name.clone() }) }
+    p.text(name, fluent.CAPTION, c.text(), pane.rect(x - 24.0, 253.0, 48.0, 16.0), .Middle)
+}
+
+priv fn gain_tip(mut p: pane.Pane<Spot>, c: fluent.Theme, i: u64, gain: f64, text: str) needs { pane.Ink } {
+    let r = p.place(.Gain(i)) ?? { return }
+    let x = r.x + r.w / 2.0
+    let y = r.y + band_y(gain) - 125.0
+    let near = pane.Near { x, y, across: 21.0, part: 1.0 }
+    let font = pane.Font { face: 0, size: 15.0 }
+    let w = std.f32.ceil(p.width(text, font)) + 18.0
+    c.tip_box(mut p, .Gain(i), near, .Left, w, 38.0, { mut p, at =>
+        let label = pane.rect(at.x + 9.0, at.y + 4.0, at.w - 18.0, 20.0)
+        if p.reading {
+            p.element(at, win.Control { role: .ToolTip, name: text.clone() })
+            p.element(label, win.Control { role: .Text, name: text.clone() })
+        }
+        p.text(text, font, c.text(), label)
+    })
+}

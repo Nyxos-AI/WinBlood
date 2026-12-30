@@ -1,0 +1,276 @@
+namespace mediaplayer
+
+/// The five pages and any inserted CDs and playlists share a scroll viewer. Settings stays below it.
+@derive(Copy)
+struct Rail { area: pane.Rect, drives: u64, lists: u64 }
+
+fn State.sidebar(s: State) -> Rail {
+    let width = if s.expanded { 320.0f32 } else { s.rail() }
+    let top = s.search_y() + 44.0
+    let area = pane.rect(0.0, top, width, std.num.max(0.0, s.height - BAR - 48.0 - top))
+    let rail = Rail { area, drives: s.drives.len(), lists: if width == 320.0 && !s.settings.folded { s.library.lists.len() } else { 0 } }
+    if rail.height() > area.h { rail.area.h = std.num.max(0.0, area.h - 10.0) }
+    rail
+}
+
+fn Rail.count(r: Rail) -> u64 { 5 + r.drives + r.lists }
+fn Rail.top(r: Rail, i: u64) -> f32 { 40.0 * i.to_f32() + if i >= 3 + r.drives { 8.0 } else { 0.0 } }
+fn Rail.height(r: Rail) -> f32 { r.top(r.count()) }
+
+fn Rail.item(r: Rail, i: u64) -> Spot {
+    match i {
+        0 => .Nav(.Home)
+        1 => .Nav(.Songs)
+        2 => .Nav(.Videos)
+        _ if i < 3 + r.drives => .Drive(i - 3)
+        _ if i == 3 + r.drives => .Nav(.Queue)
+        _ if i == 4 + r.drives => .Nav(.Lists)
+        _ if i < r.count() => .List(i - 5 - r.drives)
+        _ => .Nav(.Settings)
+    }
+}
+
+fn Rail.index(r: Rail, id: Spot) -> Option<u64> {
+    .Some(match id {
+        .Nav(.Home) => 0
+        .Nav(.Songs) => 1
+        .Nav(.Videos) => 2
+        .Drive(i) if i < r.drives => i + 3
+        .Nav(.Queue) => 3 + r.drives
+        .Nav(.Lists) => 4 + r.drives
+        .List(i) if i < r.lists => i + 5 + r.drives
+        .Nav(.Settings) => r.count()
+        _ => return .None
+    })
+}
+
+fn Rail.reveal(r: Rail, mut scroll: fluent.Scroll, id: Spot) {
+    let i = r.index(id) ?? { return }
+    if i == r.count() { return }
+    let pad = std.num.clamp((r.area.h - 40.0) / 2.0, 0.0, 18.0)
+    scroll.show(r.top(i) - pad, 40.0 + 2.0 * pad, r.area.h, r.height())
+}
+
+fn State.chosen(s: State) -> Spot {
+    if s.view.page == .Disc && s.drive_id() is .Some(i) { return .Drive(i) }
+    if s.view.page == .Playlist && !s.settings.folded && (s.expanded || s.rail() == 320.0) && s.playlist_id() is .Some(i) { return .List(i) }
+    .Nav(s.view.page.main())
+}
+
+fn State.toggle_nav(mut s: State, mut p: pane.Pane<Spot>) {
+    s.expanded = !s.expanded
+    if !s.expanded { p.focus = .Some(.Expand); return }
+    let current = s.chosen()
+    s.reveal_nav = true
+    p.focus = .Some(if s.rail() == 0.0 || s.sidebar().index(current).is_none() { Spot.Search } else { current })
+}
+
+fn State.fit_nav(mut s: State, mut p: pane.Pane<Spot>) {
+    let width = s.rail()
+    if width == 320.0 { s.expanded = false }
+    if s.now_playing || s.expanded { return }
+    s.reveal_nav = true
+    p.focus = match p.focus {
+        .Some(.Find | .Expand) if width == 320.0 => .Some(.Search)
+        .Some(.Search) if width == 48.0 => .Some(.Find)
+        .Some(.List(_)) if width == 48.0 => .Some(.Nav(.Lists))
+        .Some(.Nav(_) | .Drive(_) | .List(_) | .Search | .Find) if width == 0.0 => .Some(.Expand)
+        _ => p.focus
+    }
+}
+
+/// Gives the keyboard to what the page is about.
+fn State.enter(mut s: State, mut p: pane.Pane<Spot>) {
+    let page = s.view.page
+
+    let first: Option<Spot> = if page is .Settings | .Home { .None } else if page is .Album | .Artist { .Some(.PlayAll) } else { s.entry(.None) }
+    if page != .Queue && first is .Some(.Row(i, row)) { s.selection = .Some((i, row)) }
+    if first is .Some(.Group(i)) { p.settle(.Group(i)); return }
+    p.focus = .Some(first ?? match page {
+        .Settings => .Fold(0)
+        .Home | .Queue => .Open
+        .Playlist => .OpenMusic
+        .Lists => .NewList
+        _ => .AddFolder
+    })
+    s.given = p.focus
+}
+
+/// Gives it, on the way back from a page, to the first heading in sight or else to what led to that page.
+fn State.enter_from(mut s: State, left: View, mut p: pane.Pane<Spot>) {
+    let y = s.lead_height()
+    for i in 0..s.sections.len() {
+        if s.headed(i) && y >= s.scroll.to { p.settle(.Group(i)); return }
+        for id in s.sections[i].rows {
+            if s.headed(i) || s.detail(s.sections[i].tile, id) != .Some(left.clone()) { continue }
+            s.selection = .Some((i, id))
+            p.focus = .Some(.Row(i, id))
+            return
+        }
+        y += s.grid(i).height
+    }
+    s.enter(mut p)
+}
+
+fn State.activate_nav(mut s: State, id: Spot, mut p: pane.Pane<Spot>, w: win.Window) needs { All } {
+    let parent = id == .Nav(.Lists) && s.sidebar().area.w == 320.0 && !s.library.lists.is_empty()
+    let same = id == s.chosen()
+    if parent { s.settings.folded = !s.settings.folded }
+    s.act(id, mut p, w)
+    if id is .List(_) || parent && s.settings.folded { s.enter(mut p) }
+    else if parent || same || id is .Drive(_) { p.focus = .Some(if s.rail() != 0.0 { id } else { .Expand }) }
+}
+
+fn State.nav_key(mut s: State, code: u32, mut p: pane.Pane<Spot>) -> bool {
+    if code < 33 || code > 40 { return false }
+    let id = p.focus ?? { return false }
+    let r = s.sidebar()
+    if r.area.w == 0.0 || s.now_playing { return false }
+    if id is .Search | .Find {
+        if code != 40 { return false }
+        p.focus = .Some(.Nav(.Home))
+    } else if id == .Back {
+        if code != 40 { return false }
+        p.focus = .Some(if r.area.w == 48.0 { Spot.Find } else { .Search })
+    } else {
+        let i = r.index(id) ?? { return false }
+        p.focus = .Some(match code {
+            38 if i == 0 => if r.area.w == 48.0 { Spot.Find } else { .Search }
+            38 => r.item(i - 1)
+            40 => r.item(i + 1)
+            35 if i < r.count() => .Nav(.Lists)
+            36 if i < r.count() => .Nav(.Home)
+            33 | 34 | 35 | 36 | 37 | 39 => return true
+            _ => return false
+        })
+    }
+    s.reveal_nav = true
+    true
+}
+
+priv fn State.nav_row(mut s: State, mut p: pane.Pane<Spot>, id: Spot, at: pane.Rect, selected: bool, children: u64 = 0) needs { pane.Ink } {
+    let c = s.theme
+    let (icon, automation_id) = match id {
+        .Nav(.Home) => ("\u{E80F}", "homeNavigationViewItem")
+        .Nav(.Songs) => ("\u{EC4F}", "musicLibraryNavigationViewItem")
+        .Nav(.Videos) => ("\u{E8B2}", "videoLibraryNavigationViewItem")
+        .Nav(.Queue) => ("\u{E90B}", "openPlayQueueNavigationViewItem")
+        .Nav(.Lists) => ("\u{E8F1}", "playlistsNavigationViewItem")
+        .Nav(.Settings) => ("", "SettingsItem")
+        .Drive(_) => ("\u{E958}", "")
+        _ => ("\u{E8F1}", "")
+    }
+    let text = match id {
+        .Nav(page) => s.label(page)
+        .Drive(i) => "${s.label(.Disc)} (${s.drives[i].name})"
+        .List(i) => s.library.lists[i].name.clone()
+        _ => return
+    }
+    let expandable = id == .Nav(.Lists) && at.w > 40.0 && !s.library.lists.is_empty()
+    let lit = p.spot(at, id, false)
+    let mark = p.marks(id)
+    let ring = pane.rect(0.0, at.y - 2.0, at.w + 8.0, 40.0)
+    if p.reading {
+        let access = if id == .Nav(.Settings) && s.rail() < 320.0 { "" } else { id.access() }
+        let bounds = if mark { ring } else { at }
+        if children > 0 { bounds.h = at.y + at.h + children.to_f32() * 40.0 - bounds.y }
+        p.element(bounds, win.Control {
+            role: .ListItem, class_name: "Microsoft.UI.Xaml.Controls.NavigationViewItem", automation_id, name: text.clone(), access, selected
+            invoke: false, expandable, expanded: children > 0
+        }, .Some(id), !(id is .List(_)))
+    }
+    if selected || lit.over { p.round(at, 4.0, if lit.down { c.pressed() } else { c.hover() }) }
+    if selected { p.round(pane.rect(at.x, at.y + 10.0, 3.0, 16.0), 1.5, c.accent()) }
+    let x = at.x + if id is .List(_) { 31.0 } else { 0.0 }
+    let ink = c.text_of(lit)
+    if id == .Nav(.Settings) { c.cog(mut p, x + 12.0, at.y + 10.0, lit) }
+    else { glyph(mut p, icon, 16.0, ink, pane.rect(x, at.y, 40.0, 36.0)) }
+    if at.w > 40.0 { p.text(text, fluent.BODY, ink, pane.rect(x + 44.0, at.y + 9.0, at.w - 84.0, 20.0)) }
+    else if id is .Drive(_) && p.explains(id) is .Some(seen) { c.tip(mut p, id, seen, .Right, text) }
+    if expandable {
+        let arrow = if s.settings.folded { "\u{E70D}" } else { "\u{E70E}" }
+        s.icon(mut p, .FoldLists, pane.rect(at.w - 36.0, at.y, 40.0, 36.0), arrow, 12.0, true, false)
+    }
+    if mark { p.ring(ring, 5.0, c.pick(0xE4000000, 0xFFFFFFFF), 2.0) }
+}
+
+fn State.navigation(mut s: State, mut p: pane.Pane<Spot>) needs { All } {
+    let r = s.sidebar()
+    let width = r.area.w
+    if width == 0.0 { return }
+    let c = s.theme
+    let search = s.search_y()
+    if s.rail() == 48.0 { s.icon(mut p, .Expand, pane.rect(4.0, 47.0, 40.0, 36.0), "\u{E700}", 16.0) }
+    if s.expanded { p.part() }
+    if p.reading { p.element(pane.rect(0.0, 1.0, width, p.h - BAR - 1.0), win.Control { role: .Window, automation_id: "PaneRoot", class_name: "SplitViewPane" }) }
+    if width > 48.0 {
+        let hint = s.words.get("CommandBarSearchMenu/PlaceholderText", "Search", "Suchen")
+        let box = pane.rect(16.0, search, width - 32.0, 32.0)
+        if p.reading {
+            p.element(box, win.Control { role: .Group, automation_id: "searchBox", class_name: "AutoSuggestBox", access: Spot.Search.access(), focusable: false }, .Some(.Find))
+        }
+        c.text_box(mut p, box, mut s.query, hint, .Search, .Erase, fluent.BoxOptions { rest: 34.0, uwp: true })
+        if p.reading {
+            p.identify(.Search, "TextBox", hint)
+            if s.query.text == "" {
+                let length = std.f32.ceil(p.width(hint, fluent.BODY))
+                p.element(pane.rect(box.x + 11.0, search + 6.0, length, 19.0), win.Control { role: .Text, name: hint.clone() })
+            }
+        }
+        s.icon(mut p, .Find, pane.rect(width - 52.0, search + 2.0, 34.0, 28.0), "\u{E721}", 12.0, true, false)
+    } else {
+        s.icon(mut p, .Find, pane.rect(4.0, 87.0, 40.0, 36.0), "\u{E721}", 16.0)
+    }
+    let selected = s.chosen()
+    let tab = if p.focus is .Some(id) && r.index(id).is_some() && id != .Nav(.Settings) { id } else { selected }
+    let _ = p.stop(match tab {
+        .List(_) => .Nav(.Lists)
+        .Nav(.Settings) | .Nav(.Disc) | .Nav(.Results) => .Nav(.Home)
+        _ => tab
+    })
+    if r.lists != 0 && tab is .Nav(.Lists) | .List(_) { let _ = p.stop(if tab is .List(_) { tab } else { .List(0) }) }
+    if s.reveal_nav {
+        if p.focus != .Some(.Nav(.Settings)) { r.reveal(mut s.nav_scroll, tab) }
+        s.reveal_nav = false
+    }
+    let all = r.height()
+    s.nav_scroll.fit(r.area.h, all)
+    let offset = std.num.min(s.nav_scroll.place(win.now()), std.num.max(0.0, all - r.area.h))
+    if offset != s.nav_scroll.to { p.moves = true }
+    let start = r.area.y - std.f32.round(offset)
+    p.wheel(r.area, .NavBar(.Thumb))
+    p.within(r.area, { mut p =>
+        if p.reading {
+            p.element(r.area, win.Control { role: .Pane, automation_id: "MenuItemsScrollViewer", class_name: "ScrollViewer" })
+            p.element(r.area, win.Control { role: .Group, automation_id: "Root", class_name: "LandmarkTarget" })
+            let top = if p.marks(.Nav(.Home)) { 0.0f32 } else { 2.0f32 }
+            let end = if p.marks(r.item(r.count() - 1)) { all } else { all - 2.0 }
+            p.element(pane.rect(0.0, start + top, width, end - top), win.Control { role: .Group, automation_id: "MenuItemsHost" })
+        }
+        p.fill(pane.rect(0.0, start + r.top(3 + r.drives) - 5.0, width, 1.0), c.pick(0xFFE5E5E5, 0xFF323232))
+        let first = (std.num.max(offset - 8.0, 0.0) / 40.0).to_u64()
+        // The fixed pages stay accessible by name even when only their playlists are in view.
+        let i = if p.reading { 0u64 } else { first }
+        while i < r.count() {
+            if i == 5 + r.drives && i < first { i = first }
+            let y = start + r.top(i)
+            if y >= r.area.y + r.area.h && (!p.reading || i >= 5 + r.drives) { break }
+            let id = r.item(i)
+            s.nav_row(mut p, id, pane.rect(4.0, y + 2.0, width - 8.0, 36.0), id == selected, if id == .Nav(.Lists) { r.lists } else { 0 })
+            i += 1
+        }
+    })
+    if all > r.area.h {
+        p.fill(pane.rect(0.0, r.area.y + r.area.h + 3.0, width, 1.0), c.pick(0xFFE5E5E5, 0xFF323232))
+        c.scroll_bar(mut p, r.area, all, offset, { part => .NavBar(part) }, .Right, .Long, true)
+    }
+    let bottom = p.h - BAR - 42.0
+    let at = pane.rect(4.0, bottom, width - 8.0, 36.0)
+    if p.reading {
+        p.element(pane.rect(0.0, bottom - 2.0, width, 40.0), win.Control { role: .Pane, automation_id: "FooterItemsScrollViewer", class_name: "ScrollViewer" })
+        let group = if p.marks(.Nav(.Settings)) { pane.rect(0.0, bottom - 2.0, width, 40.0) } else { at }
+        p.element(group, win.Control { role: .Group, automation_id: "FooterMenuItemsHost" })
+    }
+    let _ = p.stop(.Nav(.Settings))
+    s.nav_row(mut p, .Nav(.Settings), at, selected == .Nav(.Settings))
+}

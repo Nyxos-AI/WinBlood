@@ -1,0 +1,279 @@
+namespace mediaplayer
+
+struct Change { before: Track, after: media.Tags }
+struct Edits { changes: Vec<Change>, picture: str }
+
+priv fn song(path: str) -> Option<Track> needs { Disk } {
+    let stamp = win.FileStamp.at(path)?
+    .Some(Track { path: path.clone(), added: stamp.created, changed: stamp.modified, bytes: stamp.size, video: false, tags: media.tags(path) })
+}
+
+fn write_tags(edits: Edits) -> Index needs { Disk } {
+    let tracks: Vec<Track> = []
+    let failed = ""
+    for change in edits.changes {
+        let t = change.before
+        if t.stamp().current(t.path, true) && media.update_tags(t.path, t.tags, change.after, edits.picture) && song(t.path) is .Some(track) {
+            tracks.push(move track)
+            continue
+        }
+        if failed == "" { failed = win.stem(t.path) }
+    }
+    .Saved(tracks, failed)
+}
+
+fn State.saved(mut s: State, tracks: [Track], failed: str, mut p: pane.Pane<Spot>) needs { win.Sys } {
+    let shown: Option<u64> = .None
+    for track in tracks {
+        if s.library.ids.get(track.path) is .Some(i) {
+            if s.view.page == .Album && s.library.tracks[i].tags.album == s.view.name && s.library.tracks[i].owner() == s.view.artist { shown = .Some(i) }
+            s.library.tracks[i] = track.clone()
+            s.library.order = .None
+        }
+        s.art.forget(mut p, track.path)
+        if s.queue.current() == track.path {
+            s.art.cover = ""
+            s.tags = track.tags.clone()
+            s.announce = true
+        }
+    }
+    if !tracks.is_empty() { s.library.own() }
+    if shown is .Some(i) {
+        s.view.name = s.library.tracks[i].tags.album.clone()
+        s.view.artist = s.library.tracks[i].owner()
+    }
+    if failed != "" {
+        let error = s.words.get("MediaItemMetadataEditFailedErrorMessage", "We couldn't save the properties of {0}.", "Die Eigenschaften von „{0}“ konnten nicht gespeichert werden.")
+        s.error = error.replace("{0}", failed)
+    }
+}
+
+fn Info.add(mut info: Info, value: str) {
+    let field = pane.Field.new()
+    field.set(value)
+    info.fields.push(move field)
+    info.initial.push(value.clone())
+}
+
+fn State.edit(mut s: State, album: bool, mut p: pane.Pane<Spot>) needs { All } {
+    if album && s.view.page == .Disc && s.drive_id() is .Some(i) {
+        s.target = [t.path() for t in s.drives[i].disc.tracks]
+    }
+    if s.target.is_empty() { return }
+    let info = Info { path: s.target[0].clone(), album }
+    for path in s.target {
+        if stream(path) || kind(path) != .Audio { return }
+        let track = s.track(path)
+        if track.changed == 0 && s.view.page != .Disc { track = song(path) ?? { return } }
+        info.tracks.push(move track)
+    }
+    let t = info.tracks[0].tags.clone()
+    if album {
+        info.add(t.album)
+        info.add(info.tracks[0].owner())
+        info.add(if info.tracks.all({ x => x.tags.genre == t.genre }) { t.genre.clone() } else { "" })
+        info.add(if info.tracks.all({ x => x.tags.year == t.year }) { number(t.year) } else { "" })
+        for i in 0..info.tracks.len() {
+            info.add(number(info.tracks[i].tags.track))
+            info.add(info.tracks[i].title())
+            info.add(info.tracks[i].tags.artist.clone())
+        }
+    } else {
+        info.add(info.tracks[0].title())
+        info.add(t.album)
+        info.add(number(t.track))
+        info.add(number(t.year))
+        info.add(t.artist)
+        info.add(t.album_artist)
+        info.add(t.genre)
+    }
+    info.fields[0].select_all()
+    s.info = move info
+    s.prompt = .Some(if album { .EditAlbum } else { .EditSong })
+    p.focus = .Some(.Tag(0))
+}
+
+priv fn Info.value(info: Info, i: u64, old: str) -> str {
+    if info.fields[i].text == info.initial[i] { old.clone() } else { info.fields[i].text.trim().clone() }
+}
+
+priv fn Info.integer(info: Info, i: u64, old: u32) -> u32 {
+    if info.fields[i].text == info.initial[i] { old } else { (std.num.parse_u64(info.fields[i].text.trim()) ?? 0).to_u32() }
+}
+
+fn Info.numeric(info: Info, i: u64) -> bool {
+    if info.album { i == 3 || (i >= 4 && (i - 4) % 3 == 0) } else { i == 2 || i == 3 }
+}
+
+fn Info.valid(info: Info) -> bool {
+    for i in 0..info.fields.len() {
+        if !info.numeric(i) { continue }
+        let text = info.fields[i].text.trim()
+        if text != "" && (std.num.parse_u64(text) ?? std.u64.MAX) > std.u32.MAX.to_u64() { return false }
+    }
+    true
+}
+
+fn Info.edits(info: Info) -> Edits {
+    let changes: Vec<Change> = []
+    for i in 0..info.tracks.len() {
+        let before = info.tracks[i]
+        let t = before.tags
+        let first = if info.album { 4 + 3 * i } else { 0u64 }
+        let changed = info.picture != ""
+        for j in 0..(if info.album { 7u64 } else { info.fields.len() }) {
+            let k = if info.album && j >= 4 { first + j - 4 } else { j }
+            if info.fields[k].text != info.initial[k] { changed = true; break }
+        }
+        if !changed { continue }
+        let after = media.Tags {
+            title: info.value(if info.album { first + 1 } else { 0 }, t.title)
+            album: info.value(if info.album { 0 } else { 1 }, t.album)
+            track: info.integer(if info.album { first } else { 2 }, t.track)
+            year: info.integer(3, t.year)
+            artist: info.value(if info.album { first + 2 } else { 4 }, t.artist)
+            album_artist: info.value(if info.album { 1 } else { 5 }, t.album_artist)
+            genre: info.value(if info.album { 2 } else { 6 }, t.genre)
+            ..t.clone()
+        }
+        changes.push(Change { before: before.clone(), after })
+    }
+    Edits { changes, picture: info.picture.clone() }
+}
+
+const NEW_COVER: u32 = 9
+
+fn State.pick_cover(mut s: State, mut p: pane.Pane<Spot>, w: win.Window) needs { All } {
+    let title = s.words.get("ChangeAlbumImageButton/AutomationProperties/Name", "Change image", "Bild ändern")
+    let images = s.words.get("", "Images", "Bilder")
+    let dialog = win.FileDialog { title, many: false, kinds: [(images, "*.jpg;*.jpeg;*.png")] }
+    p.come_to_rest({ mut p => s.show(mut p, w) })
+    let result = dialog.show(w.hwnd) ?? { return }
+    if result.paths.is_empty() { return }
+    let path = result.paths[0]
+    let pic = image.read(path, 512) ?? {
+        s.error = s.words.get("OpenAlbumImageFileFailedTip/AutomationProperties/Name", "We can't open this image.", "Das Bild konnte nicht geöffnet werden.")
+        return
+    }
+    s.info.picture = path.clone()
+    p.keep(NEW_COVER, move pic)
+    p.focus = .Some(.ChangeCover)
+}
+
+fn State.tag_key(mut s: State, i: u64, code: u32, keys: win.Keys, w: win.Window) needs { win.Sys } {
+    if i >= s.info.fields.len() { return }
+    if s.info.numeric(i) && (code == 38 || code == 40) {
+        let n = std.num.parse_u64(s.info.fields[i].text) ?? 0
+        let value = if code == 38 { std.num.min(n.saturating_add(1), std.u32.MAX.to_u64()) } else { n.saturating_sub(1) }
+        s.info.fields[i].replace_all("$value")
+        s.info.fields[i].select_all()
+    } else { let _ = s.info.fields[i].press(code, keys, w.hwnd) }
+}
+
+fn State.tag_focus(mut s: State, focus: Option<Spot>) {
+    let d = s.dialog_scroll.clone()
+    if focus is .Some(.Tag(i)) && i < s.info.fields.len() {
+        s.info.fields[i].select_all()
+        let y = if s.info.album { album_y(i, s.narrow()) } else { (if s.narrow() { i } else { i % 4 }).to_f32() * 68.0 }
+        let to = std.num.min(y, std.num.max(d.bar.to, y + 56.0 - d.visible))
+        s.dialog_scroll.bar.jump(to, d.visible, d.content)
+    } else if focus == .Some(.Reveal) { s.dialog_scroll.bar.jump(d.content, d.visible, d.content) }
+}
+
+priv fn State.tag_box(mut s: State, mut p: pane.Pane<Spot>, i: u64, x: f32, y: f32, w: f32, label: str, cut: bool = false) needs { pane.Ink } {
+    let c = s.theme
+    if label != "" { p.text(label, fluent.CAPTION, c.text_secondary(), pane.rect(x, y, w + if cut { 0.0 } else { 4.0 }, 16.0)) }
+    // The original's boxes for a number are wider than their column, which cuts off their right end.
+    p.within(pane.rect(x, y + 24.0, w, 32.0), { mut p =>
+        c.text_box(mut p, pane.rect(x, y + 24.0, w + if cut { 28.0 } else { 0.0 }, 32.0), mut s.info.fields[i], "", .Tag(i), .ClearTag(i))
+    })
+    if p.reading {
+        let automation_id = if s.info.numeric(i) { "InputBox" }
+            else if s.info.album { match i { 0u64 => "AlbumTitle", 1u64 => "AlbumArtist", _ => "" } }
+            else { ["TitleField", "AlbumField", "", "", "ArtistField", "AlbumArtistField", "GenreField"][i].clone() }
+        p.identify(.Tag(i), automation_id, label)
+    }
+}
+
+/// The y of each of an album's boxes with its name above, in one column or beside the cover.
+priv fn album_y(i: u64, single: bool) -> f32 {
+    let (top, tracks, pitch) = if single { (269.0f32, 541.0f32, 132.0f32) } else { (5.0f32, 277.0f32, 44.0f32) }
+    if i < 4 { return top + i.to_f32() * 68.0 }
+    tracks + ((i - 4) / 3).to_f32() * pitch + if single && i % 3 == 0 { 64.0 } else { 0.0 }
+}
+
+priv fn State.edit_album(mut s: State, mut p: pane.Pane<Spot>, at: pane.Rect, labels: [str], single: bool) needs { All } {
+    let c = s.theme
+    let left = if single { at.w } else { at.w - 274.0 }
+    let order = [1u64, 5, 6, 3]
+    let number = if single { labels[2].clone() } else { s.words.get("MediaPropertiesControlMusicTrack/Text", "Track", "Titel") }
+    for i in 0..4 { s.tag_box(mut p, i, at.x, at.y + album_y(i, single), left, labels[order[i]]) }
+    let box = if single { pane.rect(at.x + 26.0, at.y, 256.0, 256.0) } else { pane.rect(at.x + left + 17.0, at.y + 8.0, 256.0, 256.0) }
+    let _ = p.spot(box, .ChangeCover)
+    if s.info.picture != "" { p.image(NEW_COVER, box.within(1.0)) }
+    else if !s.art.draw(mut p, s.info.path, box.within(1.0), 5.0) {
+        p.round(box, 6.0, c.hover())
+        glyph(mut p, "\u{E93C}", 84.0, c.text_secondary(), box)
+    }
+    p.ring(box, 6.0, c.pick(0x29000000, 0x25FFFFFF))
+    let button = pane.rect(box.x + 4.0, box.y + 216.0, 36.0, 36.0)
+    p.round(button, 4.0, c.pick(0xD0FFFFFF, 0xB31C1C1C))
+    glyph(mut p, "\u{E70F}", 20.0, c.text(), button)
+    c.stop(mut p, box, .ChangeCover)
+    let (names, none) = ([number, labels[0].clone(), labels[4].clone()], ["", "", ""])
+    for i in 0..s.info.tracks.len() {
+        let j = 4 + 3 * i
+        let y = at.y + album_y(j, single)
+        let name: [str] = if single || i == 0 { names } else { none }
+        s.tag_box(mut p, j, at.x, y, 36.0, name[0], true)
+        s.tag_box(mut p, j + 1, at.x + 52.0, y, left - 52.0, name[1])
+        s.tag_box(mut p, j + 2, if single { at.x } else { at.x + left + 16.0 }, at.y + album_y(j + 2, single), if single { at.w } else { 256.0 }, name[2])
+    }
+}
+
+fn State.show_edit(mut s: State, mut p: pane.Pane<Spot>) needs { All } {
+    let album = s.info.album
+    let title = if album { s.words.get("EditAlbumInfoTitle", "Edit album info", "Albuminformationen bearbeiten") }
+        else { s.words.get("EditTrackInfoTitle", "Edit song info", "Titelinformationen bearbeiten") }
+    let save = if s.view.page == .Disc { s.words.get("EditAudioDiscInfoSaveButtonText", "Rip", "Kopieren") }
+        else { s.words.get("EditMediaInfoSaveButtonText", "Save", "Speichern") }
+    let cancel = s.words.get("EditMediaInfoCancelButtonText", "Cancel", "Abbrechen")
+    let labels = [
+        s.words.get("EditMediaInfoControlTitle/Header", "Title", "Titel")
+        s.words.get("EditMediaInfoControlMusicAlbum/Header", "Album", "Album")
+        s.words.get("EditMediaInfoControlMusicTrack/Header", "Track", "Titelnummer")
+        s.words.get("EditMediaInfoControlYear/Header", "Year", "Jahr")
+        s.words.get("EditMediaInfoControlArtist/Header", "Contributing artist", "Mitwirkender Interpret")
+        s.words.get("EditMediaInfoControlMusicAlbumArtist/Header", "Album artist", "Albuminterpret")
+        s.words.get("EditMediaInfoControlGenre/Header", "Genre", "Genre")
+    ]
+    let single = s.narrow()
+    let wide = std.num.min(p.w - 2.0 * fluent.DIALOG_PAD, match (album, single) { (true, true) => 308.0, (true, false) => 582.0, (false, true) => 280.0, _ => 576.0 })
+    let lines = p.wrap(s.info.path, fluent.BODY, wide)
+    let rows = if single { 7u64 } else { 4 }
+    let body = if album { album_y(4 + 3 * s.info.tracks.len(), single) + if single { 0.0 } else { 24.0 } } else { 68.0 * rows.to_f32() + 88.0 + 20.0 * lines.len().to_f32() }
+    let ask: fluent.Ask<Spot> = fluent.Ask {
+        title: title.clone(), heading: DIALOG_TITLE, buttons: [(save, .Accept), (cancel, .Cancel)]
+        first: if s.info.valid() { .Enter } else { .Waits }
+        body, wide
+    }
+    let c = s.theme
+    let update = s.words.get("UpdateAlbumInfoOnlineButton/Content", "Update album info online", "Albuminformationen online aktualisieren")
+    let width = std.f32.ceil(p.width(update, fluent.BODY_STRONG)) + 22.0
+    let scroll = s.dialog_scroll.clone()
+    c.scroll_box(mut p, ask, { smoke => .Dialog(smoke) }, mut scroll, { part => .InfoBar(part) }, if album && single { 60.0 } else { 27.0 }, { mut p, at =>
+        dialog_title(mut p, c, title, at)
+        if !album { return }
+        let link = if single { pane.rect(at.x - 11.0, at.y + 27.0, width, 32.0) } else { pane.rect(at.x + at.w - width, at.y, width, 32.0) }
+        let lit = p.spot(link, .Lookup)
+        c.subtle_button(mut p, link, lit)
+        p.text(update, fluent.BODY_STRONG, c.accent(), link.within(6.0), .Middle)
+        c.stop(mut p, link, .Lookup)
+    }, { mut p, at =>
+        if album { s.edit_album(mut p, at, labels, single); return }
+        let w = if single { at.w } else { (at.w - 16.0) / 2.0 }
+        for i in 0..7 { s.tag_box(mut p, i, if i < rows { at.x } else { at.x + w + 16.0 }, at.y + (i % rows).to_f32() * 68.0, w, labels[i]) }
+        s.location(mut p, pane.Rect { y: at.y + 68.0 * rows.to_f32() + 16.0, ..at }, lines, 8.0)
+    })
+    s.dialog_scroll = scroll
+}

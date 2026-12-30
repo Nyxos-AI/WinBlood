@@ -1,0 +1,310 @@
+namespace mediaplayer
+
+priv fn State.look(mut s: State, choice: Look) -> str needs { win.Sys } {
+    match choice {
+        .Light => s.words.get("SettingsModeLight/Content", "Light", "Hell")
+        .Dark => s.words.get("SettingsModeDark/Content", "Dark", "Dunkel")
+        .System => s.words.get("SettingsModeUseSystem/Content", "Use system setting", "Systemeinstellung verwenden")
+    }
+}
+
+priv fn State.heading(mut s: State, id: u64) -> str needs { win.Sys } {
+    match id {
+        0 => s.words.get("SettingsLibrariesTitle/Text", "Libraries", "Bibliotheken")
+        3 => s.words.get("SettingsPersonalizationTitle/Text", "Personalization", "Personalisierung")
+        5 => s.words.get("SettingsMediaInfoTitle/Text", "Media info", "Medieninformationen")
+        6 => s.words.get("SettingsPrivacyTitle/Text", "Privacy", "Datenschutz")
+        7 => s.words.get("SettingsAboutTitle/Text", "About", "Info")
+        _ => ""
+    }
+}
+
+priv fn State.setting(mut s: State, id: u64) -> (str, str) needs { win.Sys } {
+    match id {
+        0 => ("\u{E8B7}", s.words.get("SettingsMusicLibrary/Header", "Music library locations", "Speicherorte der Musikbibliothek"))
+        1 => ("\u{E8B7}", s.words.get("SettingsVideoLibrary/Header", "Video library locations", "Speicherorte der Videobibliothek"))
+        2 => ("\u{E90F}", s.words.get("SettingsRefreshLibraries/Header", "Refresh libraries", "Bibliotheken aktualisieren"))
+        3 => ("\u{E771}", s.words.get("SettingsAppTheme/Header", "App theme", "App-Design"))
+        4 => ("\u{E790}", s.words.get("SettingsAccentColor/Header", "Accent color", "Akzentfarbe"))
+        5 => ("\u{E774}", s.words.get("SettingsWebImageRetrievalEnableDisableDescriptor/Header", "Find missing album and artist art online", "Fehlende Album- und Interpretenbilder online suchen"))
+        6 => ("\u{E80F}", s.words.get("SettingsRememberRecentMedia/Header", "Remember recent media", "Zuletzt wiedergegebene Medien speichern"))
+        _ => ("", suite.product(s.title))
+    }
+}
+
+fn Spot.link(id: Spot) -> bool { id is .Indexing | .License | .Website | .Credits | .Help | .CodecHelp | .Feedback }
+
+fn Spot.option(id: Spot) -> bool {
+    id.link() || id is .Fold(_) | .Folder(_) | .RemoveFolder(_) | .Refresh | .Choose(_) | .Accent(_) | .Online | .Remember
+}
+
+const LOOKS: [Look; 3] = [.Light, .Dark, .System]
+
+fn State.option_key(mut s: State, mut p: pane.Pane<Spot>, id: Spot, code: u32) {
+    if id is .Choose(look) && code >= 37 {
+        let i = match look { .Light => 0u64, .Dark => 1u64, .System => 2u64 }
+        if fluent.dot_step(code, i, 3, true) is .Some(next) { p.focus = .Some(.Choose(LOOKS[next])) }
+        s.reveal_option = true
+    } else if id is .Accent(system) && code >= 37 {
+        if fluent.dot_step(code, if system { 1 } else { 0 }, 2, true) is .Some(next) { p.focus = .Some(.Accent(next == 1)) }
+        s.reveal_option = true
+    } else { let _ = s.scroll.key(code, s.visible, s.content, win.now(), true) }
+}
+
+priv fn State.reveal(mut s: State, mut p: pane.Pane<Spot>, id: Spot, at: pane.Rect) {
+    if !s.reveal_option || p.focus != .Some(id) { return }
+    let top = 127.0f32
+    let amount = if at.y < top { at.y - top } else { std.num.max(0.0, at.y + at.h - top - s.visible + 40.0) }
+    if amount != 0.0 { s.scroll.jump(s.scroll.to + amount, s.visible, s.content); p.moves = true }
+}
+
+priv fn paragraph(mut p: pane.Pane<Spot>, x: f32, y: f32, text: str, lines: [str], font: pane.Font, ink: u32, line: f32) needs { pane.Ink } {
+    if lines.len == 0 { return }
+    let w = 0.0f32
+    for part in lines { w = std.num.max(w, p.width(part, font)) }
+    let h = std.f32.ceil(lines.len.to_f32() * line)
+    if p.reading { p.element(pane.rect(x, y, std.f32.ceil(w), h), win.Control { role: .Text, name: text.clone() }) }
+    for i in 0..lines.len {
+        let top = y + h - std.f32.round((lines.len - i).to_f32() * line)
+        p.text(lines[i], font, ink, pane.rect(x, top, std.f32.ceil(w) + 1.0, std.f32.ceil(line)))
+    }
+}
+
+fn State.link(mut s: State, mut p: pane.Pane<Spot>, id: Spot, text: str, x: f32, y: f32) needs { pane.Ink } {
+    let w = std.f32.ceil(p.width(text, fluent.BODY))
+    let at = pane.rect(x - 12.0, y, w + 24.0, 32.0)
+    s.reveal(mut p, id, at)
+    let lit = p.spot(at, id, false)
+    if p.reading { p.element(at, win.Control { role: .Link, class_name: "Hyperlink", name: text.clone() }, .Some(id)) }
+    s.theme.subtle_button(mut p, at, lit)
+    p.text(text, fluent.BODY, s.theme.link(lit), pane.rect(x, y + 6.0, w + 2.0, 20.0))
+    s.theme.stop(mut p, at, id)
+}
+
+priv fn row(mut p: pane.Pane<Spot>, x: f32, y: f32, room: f32, h: f32, name: str = "") {
+    if p.reading { p.element(pane.rect(x + 1.0, y, room - 2.0, h), win.Control { role: .Group, class_name: "SettingsCard", name: name.clone() }) }
+}
+
+priv fn State.paths(mut s: State, mut p: pane.Pane<Spot>, video: bool, x: f32, y: f32, room: f32) needs { All } {
+    let top = y
+    for i in 0..s.settings.folders.len() {
+        let folder = s.settings.folders[i]
+        if folder.video != video { continue }
+        row(mut p, x, top, room, 50.0)
+        let width = std.num.min(room - 144.0, std.f32.ceil(p.width(folder.path, fluent.BODY)))
+        p.label(folder.path, fluent.BODY, s.theme.text(), pane.rect(x + 59.0, top + 15.0, width, 19.0))
+        let id = Spot.RemoveFolder(i)
+        let at = pane.rect(x + room - 72.0, top + 11.0, 27.0, 27.0)
+        s.reveal(mut p, id, at)
+        s.icon(mut p, id, at, "\u{E711}", 12.0)
+        if p.reading { p.describe(id, win.Control { name: s.description(id).0 }) }
+        top += 50.0
+    }
+    if top == y {
+        let text = s.words.get("SettingsNoFoldersInLibrary/Text", "No folders are included in this library.", "Diese Bibliothek enthält keine Ordner.")
+        row(mut p, x, y, room, 50.0)
+        p.label(text, fluent.BODY, s.theme.text_secondary(), pane.rect(x + 59.0, y + 15.0, room - 104.0, 19.0))
+    }
+}
+
+priv fn State.choices(mut s: State, mut p: pane.Pane<Spot>, theme: bool, x: f32, y: f32, room: f32) needs { All } {
+    let n = if theme { 3u64 } else { 2u64 }
+    row(mut p, x, y, room, 40.0 * n.to_f32() + 7.0)
+    for i in 0..n {
+        let (id, on, text) = if theme { (Spot.Choose(LOOKS[i]), LOOKS[i] == s.settings.look, s.look(LOOKS[i])) }
+            else if i == 0 { (Spot.Accent(false), !s.settings.system_accent, s.words.get("SettingsAccentColorUseApp/Content", "Zest (default color scheme)", "Zest (Standardfarbschema)")) }
+            else { (Spot.Accent(true), s.settings.system_accent, s.words.get("SettingsAccentColorUseSystem/Content", "Use system setting", "Systemeinstellung verwenden")) }
+        let at = pane.rect(x + 59.0, y + 7.0 + i.to_f32() * 40.0, std.num.max(120.0, std.f32.ceil(p.width(text, fluent.BODY)) + 28.0), 32.0)
+        s.reveal(mut p, id, at)
+        s.theme.dot(mut p, at.x, at.y + 6.0, id, on, text, .Some(at), true)
+        if p.reading { p.describe(id, win.Control { role: .Radio, name: text.clone(), selected: on }) }
+    }
+}
+
+priv fn State.switch_row(mut s: State, mut p: pane.Pane<Spot>, header: pane.Rect, icon: str, title: str, online: bool) -> f32 needs { All } {
+    let (x, y, room) = (header.x, header.y, header.w)
+    let id = if online { Spot.Online } else { Spot.Remember }
+    let active = if online { s.settings.web_images } else { s.settings.history }
+    let (yes, no) = if online {
+        (s.words.get("SettingsWebImageRetrievalEnableDisableToggleSwitch/OnContent", "On", "Ein"), s.words.get("SettingsWebImageRetrievalEnableDisableToggleSwitch/OffContent", "Off", "Aus"))
+    } else {
+        (s.words.get("SettingsRememberRecentMediaToggleSwitch/OnContent", "Enabled", "Aktiviert"), s.words.get("SettingsRememberRecentMediaToggleSwitch/OffContent", "Disabled", "Deaktiviert"))
+    }
+    let caption = if online { "" } else { s.words.get("SettingsRememberRecentMedia/Description", "Store a list of recently opened media.", "Eine Liste der zuletzt geöffneten Medien speichern.") }
+    let stacked = room < 476.0
+    let width = std.f32.ceil(std.num.max(p.width(yes, fluent.BODY), p.width(no, fluent.BODY))) + 52.0
+    let available = room - 76.0 - if stacked { 0.0 } else { width + 24.0 }
+    let lines = p.lines(title, fluent.BODY, available, std.u64.MAX)
+    let notes = p.lines(caption, fluent.CAPTION, available, std.u64.MAX)
+    let high = std.f32.ceil(lines.len().to_f32() * fluent.BODY_LINE)
+    let text = high + notes.len().to_f32() * 16.0
+    let h = if stacked { text + if online { 79.0 } else { 78.0 } } else { std.num.max(70.0, text + 34.0) }
+    let top = y + if stacked { if online { 18.0 } else { 17.0 } } else { std.f32.ceil((h - text) / 2.0) }
+    let card = pane.Rect { h, ..header }
+    if p.reading { p.element(card, win.Control { role: .Group, class_name: "SettingsCard", name: title.clone() }) }
+    let c = s.theme
+    c.card(mut p, card)
+    let middle = if online { std.f32.floor(text / 2.0) } else { std.f32.ceil(text / 2.0) }
+    glyph(mut p, icon, 20.0, c.text(), pane.rect(x + 19.0, top + middle - 10.0, 20.0, 20.0))
+    paragraph(mut p, x + 59.0, top, title, lines, fluent.BODY, c.text(), fluent.BODY_LINE)
+    paragraph(mut p, x + 59.0, top + high, caption, notes, fluent.CAPTION, c.text_secondary(), 16.0)
+    let at = if stacked { pane.rect(x + 59.0, top + text + 16.0, width, 20.0) } else { pane.rect(x + room - width - 17.0, y + std.f32.ceil(h / 2.0) - 10.0, width, 20.0) }
+    s.reveal(mut p, id, at)
+    let word = if active { yes } else { no }
+    if p.reading && !online { p.element(at, win.Control { role: .Group, name: title.clone() }) }
+    c.toggle(mut p, at.x + width - 40.0, at.y, id, active, yes, true, true, no)
+    if p.reading {
+        p.describe(id, win.Control { role: .Toggle, class_name: "ToggleSwitch", name: if online { title.clone() } else { word.clone() }, selected: active, invoke: false })
+        p.bounds(id, at, true)
+    }
+    h
+}
+
+priv fn State.value(mut s: State, i: u64) -> str needs { win.Sys } {
+    match i {
+        0 | 1 => s.words.get("AddFolderCommonLabel", "Add folder", "Ordner hinzufügen")
+        2 => s.words.get("SettingsRefreshLibrariesButton/Content", "Refresh", "Aktualisieren")
+        3 => s.look(s.settings.look)
+        4 => if s.settings.system_accent { s.look(.System) } else { s.words.get("SettingsAccentColorUseAppLabel", "Zest", "Zest") }
+        _ => {
+            let version = s.words.version()
+            if version == "" { "" } else { s.words.get("SettingsAboutVersionFormat", "Version {0}", "Version {0}").replace("{0}", version) }
+        }
+    }
+}
+
+priv fn State.panel(mut s: State, mut p: pane.Pane<Spot>, i: u64, x: f32, y: f32, room: f32) -> f32 needs { All } {
+    let (icon, title) = s.setting(i)
+    let header = pane.rect(x, y, room, 70.0)
+    if i == 5 || i == 6 { return s.switch_row(mut p, header, icon, title, i == 5) }
+    let value = s.value(i)
+    let width = std.f32.ceil(p.width(value, fluent.BODY)) + if i <= 1 { 48.0 } else if i == 2 { 24.0 } else { 0.0 }
+    let stacked = room < 522.0
+    let available = room - 104.0 - if stacked { 0.0 } else { width + 24.0 }
+    let copyright = if i == 7 { suite.COPYRIGHT } else { "" }
+    let notes = p.lines(copyright, fluent.CAPTION, available, std.u64.MAX)
+    let text = 19.0 + notes.len().to_f32() * 16.0
+    if stacked { header.h = text + if i <= 2 { 75.0 } else if i == 7 { 65.0 } else { 66.0 } }
+    else { header.h = std.num.max(70.0, text + 34.0) }
+    let id = Spot.Fold(i)
+    let open = s.panels[i]
+    let turn = fluent.settled(p.turned(id, open, 0.0, 0.0, s.theme.lasts(if open { 333.0 } else { 167.0 })), open)
+    let desc = ""
+    let lines: Vec<str> = []
+    let h = if turn == 0.0 { 0.0f32 } else if i <= 1 {
+        let n = 0u64
+        for f in s.settings.folders { if f.video == (i == 1) { n += 1 } }
+        std.num.max(1u64, n).to_f32() * 50.0 + 1.0
+    } else if i == 2 {
+        desc = s.words.get("SettingsRefreshLibrariesDescription/Text", "Re-index the media in your library folders.", "Alle Medien in den Bibliotheksordnern neu indizieren.")
+        lines = p.lines(desc, fluent.BODY, room - 104.0, std.u64.MAX)
+        64.0 + std.f32.ceil(lines.len().to_f32() * fluent.BODY_LINE)
+    } else if i == 3 { 128.0 } else if i == 4 { 88.0 } else if room < 476.0 { 172.0 } else { 164.0 }
+    let extra = std.f32.round(h * turn)
+    s.reveal(mut p, id, header)
+    s.theme.expander(mut p, header, extra, id, title, open, turn)
+    let top = y + if stacked { if i == 7 { 17.0 } else { 18.0 } } else { std.f32.ceil((header.h - text) / 2.0) }
+    let symbol = pane.rect(x + 19.0, y + if stacked && i == 7 { 25.0 } else if stacked { 17.0 } else { std.f32.ceil(header.h / 2.0) - 10.0 }, 20.0, 20.0)
+    if i == 7 {
+        if p.reading { p.element(symbol, win.Control { role: .Image }) }
+        if p.kept(LOGO).is_some() { p.image(LOGO, symbol) } else { glyph(mut p, "\u{E768}", 20.0, s.theme.text(), symbol) }
+    } else if i == 3 { glyph(mut p, icon, 20.0, s.theme.text(), symbol) }
+    else { glyph(mut p, icon, 20.0, s.theme.text(), symbol) }
+    p.label(title, fluent.BODY, s.theme.text(), pane.rect(x + 59.0, top, std.num.min(available, std.f32.ceil(p.width(title, fluent.BODY))), 19.0))
+    paragraph(mut p, x + 59.0, top + 19.0, copyright, notes, fluent.CAPTION, s.theme.text_secondary(), 16.0)
+    let left = if stacked { x + 59.0 } else { x + room - width - 45.0 }
+    let line = if stacked { top + text + 8.0 } else { y + std.f32.floor(header.h / 2.0) - if i <= 2 { 16.0 } else { 11.0 } }
+    if i <= 2 {
+        let button = if i == 2 { Spot.Refresh } else { Spot.Folder(i == 1) }
+        let at = pane.rect(left, line, width, 32.0)
+        s.reveal(mut p, button, at)
+        if p.reading { p.element(at, win.Control { role: .Group, name: if i == 2 { title.clone() } else { value.clone() } }) }
+        if i == 2 { s.theme.button(mut p, at, value, button) }
+        else { s.button(mut p, at, button, "\u{E8F4}", value) }
+        if p.reading {
+            p.describe(button, win.Control { automation_id: if i == 2 { "" } else { "button" }, name: value.clone() })
+            if i != 2 { p.element(pane.rect(left + 36.0, line + 6.0, width - 48.0, 19.0), win.Control { role: .Text, automation_id: "textLabel", name: value.clone() }) }
+        }
+    } else {
+        p.label(value, fluent.BODY, if i == 7 { s.theme.text_secondary() } else { s.theme.text() }, pane.rect(left, line, width, 19.0))
+    }
+    if extra > 0.0 {
+        let edge = y + header.h
+        p.within(pane.rect(x + 1.0, edge, room - 2.0, extra - 1.0), { mut p =>
+            let top = edge + extra - h
+            if i <= 1 { s.paths(mut p, i == 1, x, top, room) }
+            else if i == 2 {
+                row(mut p, x, top, room, h - 1.0)
+                paragraph(mut p, x + 59.0, top + 15.0, desc, lines, fluent.BODY, s.theme.text(), fluent.BODY_LINE)
+                let text = s.words.get("ManageSystemIndexingSettingsLink/Content", "Manage system indexing settings", "Indizierungseinstellungen verwalten")
+                s.link(mut p, .Indexing, text, x + 59.0, top + h - 41.0)
+            } else if i == 7 { s.about(mut p, x, top, room, h) }
+            else { s.choices(mut p, i == 3, x, top, room) }
+        })
+    }
+    header.h + extra
+}
+
+fn State.options(mut s: State, mut p: pane.Pane<Spot>) needs { All } {
+    let (x, room, c) = (s.left(), s.room(), s.theme)
+    let left = x - s.margin()
+    let viewer = pane.rect(left, 107.0, p.w - left, s.page_bottom() - 107.0)
+    s.visible = viewer.h - 16.0
+    let offset = s.scroll.place(win.now())
+    let top = viewer.y - std.f32.round(offset)
+    p.wheel(viewer, .PageArea)
+    p.viewer(viewer, win.Control { role: .Pane, automation_id: "content", class_name: "ScrollViewer" }, { mut p =>
+        p.within(pane.Rect { h: s.visible, ..viewer }, { mut p =>
+            let y = top
+            for i in 0..8 {
+                let heading = s.heading(i)
+                if heading != "" {
+                    p.label(heading, fluent.BODY_STRONG, c.text(), pane.rect(x + 1.0, y + 28.0, room - 1.0, 19.0))
+                    y += 53.0
+                }
+                y += s.panel(mut p, i, x, y, room) + 2.0
+            }
+            let help = s.words.get("SettingsAppHelp/Content", "Help", "Hilfe")
+            let feedback = s.words.get("SettingsAppFeedbackHub/Content", "Feedback", "Feedback")
+            s.link(mut p, .Help, help, x, y + 8.0)
+            s.link(mut p, .Feedback, feedback, x, y + 42.0)
+            s.content = y - top + 90.0
+        })
+        s.reveal_option = false
+        s.scroll.fit(s.visible, s.content)
+        if offset != s.scroll.to { p.moves = true }
+        c.scroll_bar(mut p, viewer, s.content + 16.0, offset, { part => .Bar(part) }, .Right, .Long, true)
+    })
+}
+
+/// The same local session identifier for every visit to About.
+priv fn session_id() -> str needs { System } {
+    let guid = [0u64; 2]
+    let cv = [0u8; 130]
+    if System.guid(mut guid) != 0 || System.correlation(mut cv, 2, guid) != 0 { return "" }
+    std.text.from_utf8_slice(cv[1..25]) ?? ""
+}
+
+priv fn State.about(mut s: State, mut p: pane.Pane<Spot>, x: f32, y: f32, room: f32, h: f32) needs { All } {
+    if s.session == "" { s.session = s.words.get("SettingsAboutSessionIdFormat", "Session ID: {0}", "Sitzungs-ID: {0}").replace("{0}", session_id()) }
+    row(mut p, x, y, room, 50.0, s.session)
+    let w = std.f32.ceil(p.width(s.session, fluent.BODY))
+    p.label(s.session, fluent.BODY, s.theme.text(), pane.rect(x + 59.0, y + 15.0, w, 19.0))
+    row(mut p, x, y + 50.0, room, h - 51.0)
+    let links = s.words.links()
+    let credits = s.credits_title()
+    s.link(mut p, .License, links[0], x + 59.0, y + h - 105.0)
+    s.link(mut p, .Website, links[2], x + 59.0, y + h - 73.0)
+    s.link(mut p, .Credits, credits, x + 59.0, y + h - 41.0)
+}
+
+priv fn State.credits_title(mut s: State) -> str needs { win.Sys } {
+    s.words.get("SettingsThirdPartySoftwareAcknowledgementsLink/Content", "Third-party software acknowledgements", "Hinweise zu Drittanbietersoftware")
+}
+
+fn State.credits(mut s: State, mut p: pane.Pane<Spot>) needs { All } {
+    let title = s.credits_title()
+    let close = s.words.get("SettingsThirdPartySoftwareAcknowledgementsCloseButtonText", "Close", "Schließen")
+    let ask: fluent.Ask<Spot> = fluent.Ask { title, heading: DIALOG_TITLE, text: suite.NOTICES, wide: 650.0, buttons: [(close, .Cancel)] }
+    s.theme.scroll_dialog(mut p, ask, { smoke => .Dialog(smoke) }, mut s.dialog_scroll, { part => .InfoBar(part) }, .Some(.Notices))
+}

@@ -1,0 +1,163 @@
+namespace mediaplayer
+
+@derive(Copy)
+enum Name { Title(u64), Album(u64), Artist(u64), AlbumArtist(u64) }
+
+priv fn Name.label(n: Name, l: Library) -> (str, str) {
+    match n {
+        .Title(i) => (l.tracks[i].title(), if l.tracks[i].video { "\u{E8B2}" } else { "\u{EC4F}" })
+        .Album(i) => (l.tracks[i].tags.album.clone(), "\u{E93C}")
+        .Artist(i) => (l.tracks[i].tags.artist.clone(), "\u{E77B}")
+        .AlbumArtist(i) => (l.tracks[i].owner(), "\u{E77B}")
+    }
+}
+
+priv fn Library.each_name(l: Library, visit: (Name, str, str) -> ()) {
+    for i in 0..l.tracks.len() {
+        let track = l.tracks[i]
+        for name in [Name.Title(i), .Album(i), .Artist(i), .AlbumArtist(i)] {
+            if name is .AlbumArtist(_) && track.tags.artist == track.owner() { continue }
+            let (text, icon) = name.label(l)
+            visit(name, text, icon)
+            if track.video { break }
+        }
+    }
+}
+
+/// Search orders numbers naturally. Keep one reference per album or artist name, but all track occurrences.
+fn Library.names(l: Library) -> Vec<Name> needs { win.Sys } {
+    let seen = win.Names.new()
+    let names: Vec<Name> = []
+    let rows: Vec<Rank> = []
+    l.each_name({ name, text, _ =>
+        let title = name is .Title(_)
+        if title || text != "" && !seen.contains(text) {
+            if !title { seen.insert(text.clone()) }
+            rows.push(Rank { id: names.len(), key: win.sort_key(text, true) })
+            names.push(name)
+        }
+    })
+    [names[i] for i in order(rows)]
+}
+
+struct Suggestion { name: str, icon: str, key: str }
+struct Suggestions {
+    original: str = ""
+    rows: Vec<Suggestion> = []
+    chosen: Option<u64> = .None
+    scroll: fluent.Scroll = fluent.Scroll {}
+    visible: f32 = 0.0
+}
+
+/// Windows matches the start of any word, so “2” includes “Track 2” and “oa” excludes “Coast”.
+fn matches_word(text: str, query: str) -> bool {
+    if text == "" || query == "" { return false }
+    if std.text.is_ascii(text) { prefix(text, query) } else { prefix(text.lower(), query) }
+}
+
+priv fn prefix(name: str, query: str) -> bool {
+    let at = 0u64
+    while at + query.len() <= name.len() {
+        let i = 0u64
+        while i < query.len() && std.text.ascii_lower(name.byte(at + i)) == query.byte(i) { i += 1 }
+        if i == query.len() { return true }
+        while at < name.len() {
+            let c = name.byte(at)
+            at += 1
+            if c < 128 && !std.text.is_ascii_alnum(c) { break }
+        }
+    }
+    false
+}
+
+priv fn suggest(mut rows: Vec<Suggestion>, query: str, text: str, icon: str) needs { win.Sys } {
+    if !matches_word(text, query) { return }
+    let key = win.sort_key(text, true)
+    let i = 0u64
+    while i < rows.len() && rows[i].key < key { i += 1 }
+    if i == 10 || i < rows.len() && rows[i].key == key { return }
+    if rows.len() == 10 { let _ = rows.pop() ?? { return } }
+    let _ = rows.insert(i, Suggestion { name: text.clone(), icon: icon.clone(), key }) ?? {}
+}
+
+fn Library.suggestions(l: Library, input: str) -> Vec<Suggestion> needs { win.Sys } {
+    let query = input.trim().lower()
+    let rows: Vec<Suggestion> = []
+    if query == "" { return rows }
+    if l.order is .Some(order) && !order.names.is_empty() {
+        for n in order.names {
+            let (text, icon) = n.label(l)
+            suggest(mut rows, query, text, icon)
+            if rows.len() == 10 { break }
+        }
+    } else { l.each_name({ _, text, icon => suggest(mut rows, query, text, icon) }) }
+    for list in l.lists { suggest(mut rows, query, list.name, "\u{E8F1}") }
+    rows
+}
+
+/// Arrow keys preview a match. Returning to the unselected row restores exactly what was typed.
+fn State.search_key(mut s: State, key: u32) -> bool {
+    let n = s.hints.rows.len()
+    if n == 0 { return false }
+    let i = s.hints.chosen ?? n
+    let j = match key {
+        40 => if i == n { 0u64 } else { i + 1 }
+        38 => if i == 0 { n } else { i - 1 }
+        27 => n
+        _ => return false
+    }
+    s.hints.chosen = if j == n { .None } else { .Some(j) }
+    s.query.set(if j == n { s.hints.original } else { s.hints.rows[j].name })
+    s.hints.scroll.show(if j == n { 0.0 } else { j.to_f32() * 40.0 }, 40.0, s.hints.visible, n.to_f32() * 40.0)
+    if key == 27 { s.hints.rows.clear() }
+    true
+}
+
+fn State.propose(mut s: State, mut p: pane.Pane<Spot>) needs { All } {
+    if p.focus != .Some(.Search) || s.query.text == "" || s.now_playing {
+        if s.hints.original != "" { s.hints = Suggestions {} }
+        return
+    }
+    let shown = if s.hints.chosen is .Some(i) { s.hints.rows[i].name } else { s.hints.original }
+    if shown != s.query.text {
+        s.hints = Suggestions { original: s.query.text.clone(), rows: s.library.suggestions(s.query.text) }
+    }
+    let n = s.hints.rows.len()
+    if n == 0 { return }
+    let c = s.theme
+    let all = n.to_f32() * 40.0
+    let y = s.search_y() + 32.0
+    let visible = std.num.min(374.0, std.num.min(all, p.h - y - 13.0))
+    s.hints.visible = visible
+    let offset = s.hints.scroll.place(win.now())
+    if offset != s.hints.scroll.to { p.moves = true }
+    let at = pane.rect(16.0, y, 288.0, visible + 5.0)
+    let box = pane.Rect { y: at.y - 9.0, h: at.h + 9.0, ..at }
+    let ms = if c.animated { p.age(.Suggestion(0)) } else { 200.0f32 }
+    if ms < 150.0 { p.moves = true }
+    let h = pane.ease(ms / 150.0, 0.0, 0.0, 0.0, 1.0) * at.h
+    let pos = pane.Rect { y: box.y + h - at.h, ..box }
+    let seen = pane.Rect { h, ..at }
+    let chosen = s.hints.chosen
+    p.float(at, { mut p =>
+        p.within(pane.rect(0.0, at.y, at.w + 32.0, at.h + 24.0), { mut p => p.shadow(pos, 8.0, 10.0, 8.0, if c.dark { 0.23 } else { 0.125 }) })
+        p.within(seen, { mut p =>
+            p.ring(pos, 8.0, c.pick(0x0F000000, 0x33000000))
+            p.glass(pos.within(1.0), 7.5, c.flyout_acrylic())
+            let list = pane.rect(at.x, pos.y + 11.0, at.w, visible)
+            p.wheel(list, .SuggestionBar(.Thumb))
+            p.within(list, { mut p =>
+                for i in 0..n {
+                    let row = pane.rect(at.x + 4.0, list.y + 2.0 + i.to_f32() * 40.0 - std.f32.round(offset), at.w - 8.0, 36.0)
+                    let lit = p.spot(row, .Suggestion(i))
+                    let item = s.hints.rows[i]
+                    if lit.over || chosen == .Some(i) { p.round(row, 4.0, c.hover()) }
+                    if chosen == .Some(i) { p.round(pane.rect(row.x, row.y + 10.0, 3.0, 16.0), 1.5, c.accent()) }
+                    glyph(mut p, item.icon, 16.0, c.text_of(lit), pane.rect(row.x + 12.0, row.y + 1.0, 16.0, row.h))
+                    p.text(item.name, fluent.BODY, c.text_of(lit), pane.rect(row.x + 36.0, row.y + 9.0, row.w - 44.0, 19.0))
+                }
+            })
+            c.scroll_bar(mut p, list, all, offset, { part => .SuggestionBar(part) })
+        })
+    })
+}

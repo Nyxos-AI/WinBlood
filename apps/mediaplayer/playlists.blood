@@ -1,0 +1,248 @@
+namespace mediaplayer
+
+fn playlist_folder() -> str needs { win.Sys } {
+    win.known_folder([0x4F69837FDE92C1C7, 0x234A2031E686BBA3])
+}
+
+fn Playlist.view(list: Playlist) -> View {
+    View { page: .Playlist, name: list.name.clone(), file: list.file.clone() }
+}
+
+/// Move each occurrence with its duration, display name and other attributes.
+fn sequence(file: str, original: str, paths: [str]) -> Option<str> {
+    let out = ""
+    let lower = file.lower()
+    let xml = lower.ends_with(".wpl") || lower.ends_with(".zpl")
+    let tail = ""
+    let old: Vec<(str, str)> = []
+    if xml {
+        let tag = original.find("<seq") ?? { return .None }
+        let start = original.find_from(">", tag) ?? { return .None }
+        let end = original.find_from("</seq>", start) ?? { return .None }
+        if original[end..original.len()].contains("<seq") { return .None }
+        out.push(original[0..start + 1])
+        out.push("\r\n")
+        tail = original[end..original.len()].clone()
+        let cursor = start + 1
+        while cursor < end {
+            let body = original[cursor..end].trim_start()
+            if body == "" { break }
+            if !body.starts_with("<media ") { return .None }
+            let close = body.find("/>") ?? { return .None }
+            let item = body[0..close + 2]
+            let source = playlist(file, item)
+            if source.len() != 1 || item[1..item.len()].contains("<") { return .None }
+            old.push((source[0].clone(), "    $item\r\n"))
+            cursor = end - body.len() + close + 2
+        }
+    } else {
+        if original.contains("#EXT-X-") { return .None }
+        if original == "" { out.push("#EXTM3U\r\n#${file[win.name_start(file)..file.len()]}\r\n") }
+        let folder = file[0..win.name_start(file)]
+        for line in original.lines() {
+            let s = line.trim()
+            if s == "" || s.starts_with("#") {
+                if old.is_empty() && tail == "" && !s.starts_with("#EXTINF:") { out.push("$line\r\n") }
+                else { tail.push("$line\r\n") }
+            } else {
+                old.push((playlist_path(folder, s), "$tail$line\r\n"))
+                tail = ""
+            }
+        }
+    }
+    let ids = win.Names.new()
+    let entries: Vec<Vec<str>> = []
+    old.reverse()
+    for (path, text) in old {
+        let i = ids.get(path) ?? {
+            let index = entries.len()
+            ids.insert(path.clone(), index)
+            entries.push([])
+            index
+        }
+        entries[i].push(text.clone())
+    }
+    for path in paths {
+        if path.contains("\n") || path.contains("\r") { return .None }
+        if ids.get(path) is .Some(i) && !entries[i].is_empty() {
+            out.push(entries[i].pop() ?? { return .None })
+            continue
+        }
+        if xml {
+            let src = path.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace("\"", "&quot;")
+            out.push("    <media src=\"$src\"/>\r\n")
+        } else { out.push("$path\r\n") }
+    }
+    out.push(tail)
+    if out == "" { out = "#EXTM3U\r\n" }
+    .Some(out)
+}
+
+fn Playlist.save(mut list: Playlist, replace: bool) -> bool needs { Disk } {
+    let original = if replace { media.read_text(list.file) } else { "" }
+    if replace && original == "" { return false }
+    let text = sequence(list.file, original, list.paths) ?? { return false }
+    let file = win.Pending.open(list.file) ?? { return false }
+    let wrote = file.write(std.bytes.of_str(text))
+    let current = !replace || win.can_replace(list.file, list.stamp)
+    if !file.finish(wrote && current, replace) { return false }
+    list.stamp = win.FileStamp.at(list.file)
+    true
+}
+
+fn State.update_list(mut s: State, i: u64, move paths: Vec<str>) -> bool needs { All } {
+    let list = Playlist { paths, ..s.library.lists[i].clone() }
+    if !list.save(true) {
+        let message = s.words.get("UpdatePlaylistFailedErrorMessage", "We couldn't update '{0}'.", "„{0}“ konnte nicht geändert werden.")
+        s.error = message.replace("{0}", list.name)
+        return false
+    }
+    s.library.lists[i] = move list
+    if s.view.page == .Playlist || s.view.page == .Lists { s.list() }
+    true
+}
+
+fn State.added_to(mut s: State, name: str) needs { win.Sys, System } {
+    let pattern = s.words.get("UpdatePlaylistAddedItemsNotificationMessage", "{0, plural, one {# item added to playlist ''{1}''.} other {# items added to playlist ''{1}''.}}",
+        "{0, plural, one {# Element zur Wiedergabeliste ''{1}'' hinzugefügt.} other {# Elemente zur Wiedergabeliste ''{1}'' hinzugefügt.}}")
+    s.tell(win.counted(pattern, s.target.len()).replace("{1}", name), 4000)
+}
+
+fn State.reorder(mut s: State, group: u64, from: u64, to: u64, mut p: pane.Pane<Spot>) needs { All } {
+    if group >= s.sections.len() || from == to || to >= s.sections[group].rows.len() || from >= s.sections[group].rows.len() { return }
+    if s.view.page == .Queue { s.queue.reorder(from, to) }
+    else if s.view.page == .Playlist {
+        let i = s.playlist_id() ?? { return }
+        let paths = s.library.lists[i].paths.clone()
+        reorder(mut paths, from, to)
+        if !s.update_list(i, move paths) { return }
+    } else { return }
+    s.selection = .Some((group, to))
+    p.focus = .Some(.Row(group, to))
+    let y = to.to_f32() * 52.0
+    s.scroll.to = std.num.max(0.0, std.num.min(y, std.num.max(s.scroll.to, y + 48.0 - s.visible)))
+}
+
+// Moves the marked rows, or else the selected one, by one place.
+fn State.shift(mut s: State, up: bool, mut p: pane.Pane<Spot>) needs { All } {
+    if s.view.page != .Queue && s.view.page != .Playlist || s.sections.is_empty() { return }
+    let (group, here) = s.selection ?? { return }
+    let picked = s.marked.len() > 0
+    let n = s.sections[group].rows.len()
+    let rows: Vec<u64> = [i for i in 0..n if if picked { s.marked.contains(i) } else { i == here }]
+    if rows.is_empty() || if up { rows[0] == 0 } else { rows[rows.len() - 1] + 1 == n } { return }
+    s.marked.clear()
+    for k in 0..rows.len() {
+        let from = rows[if up { k } else { rows.len() - 1 - k }]
+        let to = if up { from - 1 } else { from + 1 }
+        s.reorder(group, from, to, mut p)
+        if picked { let _ = s.marked.insert(to) }
+    }
+    let row = if !rows.contains(here) { here } else if up { here - 1 } else { here + 1 }
+    s.selection = .Some((group, row))
+    p.focus = .Some(.Row(group, row))
+}
+
+fn State.ask_list(mut s: State, id: Spot, mut p: pane.Pane<Spot>) {
+    if s.mark_tile == .Playlist && s.marked.len() > 0 {
+        s.target = [s.library.lists[i].file.clone() for i in s.marked.items_view() if i < s.library.lists.len()]
+    } else {
+        let i = if s.view.page == .Playlist { s.playlist_id() ?? { return } }
+            else if s.selection is .Some((group, row)) && group < s.sections.len() && s.sections[group].tile == .Playlist { row } else { return }
+        if i >= s.library.lists.len() { return }
+        s.target = [s.library.lists[i].file.clone()]
+    }
+    if s.target.is_empty() { return }
+    s.prompt = .Some(id)
+    s.field.set(win.stem(s.target[0]))
+    s.field.select_all()
+    p.focus = .Some(if id == .RenameList { .Field } else { .Cancel })
+}
+
+priv fn State.delete_lists(mut s: State) needs { All } {
+    let removed: Vec<str> = []
+    for path in s.target {
+        let before: Option<win.FileStamp> = .None
+        for list in s.library.lists { if list.file == path { before = list.stamp } }
+        if !win.can_replace(path, before) || win.Sys.delete_file(win.wide(path)) == 0 {
+            let message = s.words.get("DeletePlaylistFailedErrorMessage", "We couldn't delete '{0}'.", "„{0}“ konnte nicht gelöscht werden.")
+            s.error = message.replace("{0}", win.stem(path))
+            break
+        }
+        removed.push(path.clone())
+    }
+    if !removed.is_empty() {
+        let pattern = s.words.get("PlaylistsDeletedNotificationMessage", "{0, plural, =1 {Playlist ''{1}'' deleted.} other {# playlists deleted.}}",
+            "{0, plural, =1 {Wiedergabeliste ''{1}'' gelöscht.} other {# Wiedergabelisten gelöscht.}}")
+        s.tell(win.counted(pattern, removed.len()).replace("{1}", win.stem(removed[0])), 4000)
+    }
+    s.library.lists.retain({ list => !removed.contains(list.file) })
+    s.history.retain({ v => !removed.contains(v.0.file) })
+    if removed.contains(s.view.file) {
+        let lists = View { page: .Lists }
+        s.settings.arrange(mut lists, s.view)
+        s.view = move lists
+        s.scroll = fluent.Scroll {}
+    }
+    s.unmark()
+    s.selection = .None
+    s.list()
+}
+
+fn State.change_list(mut s: State, name: str) -> bool needs { All } {
+    let rename = s.prompt == .Some(.RenameList)
+    if s.prompt == .Some(.DeleteList) { s.delete_lists(); return true }
+    if !win.valid_name(name, 249) {
+        s.error = s.words.get("RenamePlaylistFileInvalidFileNameErrorMessage", "Choose a valid playlist name.", "Geben Sie einen gültigen Namen ein.")
+        return false
+    }
+    let old = if rename && s.target.len() == 1 { s.target[0].clone() } else { "" }
+    if rename && win.stem(old) == name { return false }
+    let dir = if old != "" { win.folder_of(old) } else {
+        let folder = playlist_folder()
+        if !win.make_folder(folder) {
+            s.error = s.words.get("SavePlaylistFailedErrorMessage", "We couldn't save the playlist.", "Die Wiedergabeliste konnte nicht gespeichert werden.")
+            return false
+        }
+        "$folder\\"
+    }
+    let ext = if old != "" { win.extension(old) } else { ".m3u8" }
+    let file = "$dir$name$ext"
+    if old.lower() != file.lower() && win.Sys.attributes(win.wide(file)) != std.u32.MAX {
+        s.error = s.words.get("PlaylistFileAlreadyExistsErrorMessage", "This name is already in use.", "Dieser Name wird bereits verwendet.")
+        return false
+    }
+    if rename {
+        for i in 0..s.library.lists.len() {
+            let list = s.library.lists[i]
+            if list.file != old { continue }
+            if !win.can_replace(old, list.stamp) { break }
+            if old != file && win.Sys.move_file(win.wide(old), win.wide(file), 8) == 0 { break }
+            s.library.lists[i].name = name.clone()
+            s.library.lists[i].file = file.clone()
+            if s.view.file == old { s.view = s.library.lists[i].view() }
+            for j in 0..s.history.len() { if s.history[j].0.file == old { s.history[j].0 = s.library.lists[i].view() } }
+            s.unmark()
+            s.selection = .None
+            s.list()
+            return true
+        }
+        let message = s.words.get("RenamePlaylistFailedErrorMessage", "We couldn't rename the playlist.", "Die Wiedergabeliste konnte nicht umbenannt werden.")
+        s.error = message.replace("{0}", name)
+        return false
+    }
+    let list = Playlist { name: name.clone(), paths: s.target.clone(), file }
+    if !list.save(false) {
+        let message = s.words.get("CreatePlaylistFailedErrorMessage", "We couldn't create '{0}'.", "„{0}“ konnte nicht erstellt werden.")
+        s.error = message.replace("{0}", name)
+        return false
+    }
+    s.library.lists.push(move list)
+    s.unmark()
+    s.settings.folded = false
+    if s.target.is_empty() {
+        s.tell(s.words.get("NewEmptyPlaylistCreatedNotificationMessage", "Playlist '{0}' created.", "Wiedergabeliste „{0}“ erstellt.").replace("{0}", name), 4000)
+    } else { s.added_to(name) }
+    s.list()
+    true
+}

@@ -1,0 +1,125 @@
+namespace mediaplayer
+
+/// Only a first launch after setup needs SQLite. Windows ships it in System32.
+struct Catalog { db: u64, prepare: u64, step: u64, column: u64, finish: u64 }
+
+priv fn Catalog.query(c: Catalog, sql: str) -> Option<u64> needs { System } {
+    let at = 0u64
+    if System.query(c.prepare, c.db, win.wide(sql), -1, mut at, 0) != 0 { return .None }
+    .Some(at)
+}
+
+priv fn Catalog.text(c: Catalog, row: u64, i: i32) -> str needs { System, win.Sys } {
+    win.text_at(System.column(c.column, row, i))
+}
+
+priv fn Catalog.recent(c: Catalog) -> Vec<str> needs { System, win.Sys } {
+    let paths: Vec<str> = []
+    let sql = "SELECT CASE ItemType WHEN 0 THEN (SELECT Uri FROM Track WHERE Id=ItemId) "
+    sql.push("WHEN 1 THEN (SELECT char(9)||coalesce(a.Name,'')||char(9)||coalesce(b.Title,'') FROM Album b LEFT JOIN Artist a ON a.Id=b.ArtistId WHERE b.Id=ItemId) ")
+    sql.push("WHEN 2 THEN (SELECT char(9)||coalesce(Name,'') FROM Artist WHERE Id=ItemId) ")
+    sql.push("WHEN 3 THEN (SELECT Uri FROM Playlist WHERE Id=ItemId) WHEN 4 THEN (SELECT Uri FROM Video WHERE Id=ItemId) ")
+    sql.push("WHEN 5 THEN (SELECT CASE IsFolder WHEN 1 THEN rtrim(Uri,'\\')||'\\' ELSE Uri END FROM File WHERE Id=ItemId) WHEN 6 THEN (SELECT Uri FROM Url WHERE Id=ItemId) ")
+    sql.push("WHEN 8 THEN (SELECT Source FROM PlaylistEntry WHERE Id=ItemId) END FROM RecentlyPlayed ORDER BY PlayedTime DESC,Id LIMIT 100")
+    let row = c.query(sql) ?? { return paths }
+    defer { let _ = System.result(c.finish, row) }
+    while System.result(c.step, row) == 100 {
+        let path = c.text(row, 0)
+        if path.starts_with("\t") || saved_source(path) { paths.push(move path) }
+    }
+    move paths
+}
+
+fn Settings.import_recent(mut s: Settings, paths: [str]) {
+    s.imported = true
+    if !s.history { return }
+    // Files opened while the catalog was loading are newer than any of its rows.
+    for path in paths {
+        if s.recent.len() >= 100 { break }
+        if !s.recent.any({ file => file == path }) { s.recent.push(path.clone()) }
+    }
+}
+
+/// A playlist still on disk is authoritative. Recover missing lists privately,
+/// so a stale catalog cannot recreate a file in the user's music folder.
+priv fn Catalog.playlists(c: Catalog, home: str) needs { Disk } {
+    let sql = "SELECT p.Id,p.Uri,p.Title,p.ItemsCount,e.Source FROM Playlist p "
+    sql.push("LEFT JOIN PlaylistEntry e ON e.PlaylistId=p.Id WHERE p.IsMarkedForDeletion=0 ORDER BY p.Id,e.Id")
+    let row = c.query(sql) ?? { return }
+    defer { let _ = System.result(c.finish, row) }
+    let code = System.result(c.step, row)
+    while code == 100 {
+        let key = c.text(row, 0)
+        let uri = c.text(row, 1)
+        let title = c.text(row, 2)
+        let count = std.num.parse_u64(c.text(row, 3)) ?? std.u64.MAX
+        let recover = (uri == "" || stored_path(uri) && win.Entry.at(uri).is_none()) && win.valid_name(title, 249)
+        let paths: Vec<str> = []
+        while code == 100 && c.text(row, 0) == key {
+            if recover {
+                let source = c.text(row, 4)
+                if source != "" {
+                    let path = playlist_path(win.folder_of(uri), source)
+                    if saved_source(path) { paths.push(move path) }
+                }
+            }
+            code = System.result(c.step, row)
+        }
+        if code != 100 && code != 101 { return }
+        if !recover || paths.len() != count { continue }
+        let id = std.num.parse_u64(key) ?? { continue }
+        let folder = "$home\\Playlists\\$id"
+        if !win.make_folder(folder) { continue }
+        let list = Playlist { name: title.clone(), file: "$folder\\$title.m3u8", paths }
+        let _ = list.save(false)
+    }
+}
+
+priv fn remove_copy(path: str) needs { win.Sys } {
+    let file = win.Entry.at(path) ?? { return }
+    if file.attributes & 0x410 != 0 { return }
+    let name = win.wide(path)
+    if file.attributes & 1 != 0 { let _ = win.Sys.set_attributes(name, file.attributes & 0xFFFFFFFE) }
+    let _ = win.Sys.delete_file(name)
+}
+
+/// Even opening a WAL database read-only can create a shared-memory index.
+fn read_catalog(source: str, home: str, history: bool) -> Option<Vec<str>> needs { Disk } {
+    let entry = win.Entry.at(source)?
+    if entry.attributes & 0x410 != 0 || win.in_cloud(entry.attributes) || !win.make_folder(home) { return .None }
+    let file = win.staged_copy(source, "$home\\MediaPlayer.db")?
+    defer remove_copy(file)
+    let wal = "$file-wal"
+    let shared = "$file-shm"
+    if win.Entry.at(wal).is_some() || win.Entry.at(shared).is_some() { return .None }
+    if win.Entry.at("$source-wal") is .Some(log) {
+        if log.attributes & 0x410 != 0 || win.in_cloud(log.attributes) || win.Sys.copy_file(win.wide("$source-wal"), win.wide(wal), 1) == 0 { return .None }
+    }
+    defer remove_copy(wal)
+    defer remove_copy(shared)
+    let module = win.Sys.load_library(win.wide("winsqlite3.dll"), 0, 0x800)
+    if module == 0 { return .None }
+    defer { let _ = win.Sys.unload(module) }
+    let open = win.symbol(module, "sqlite3_open_v2")
+    let close = win.symbol(module, "sqlite3_close")
+    let c = Catalog {
+        db: 0, prepare: win.symbol(module, "sqlite3_prepare16_v2"), step: win.symbol(module, "sqlite3_step")
+        column: win.symbol(module, "sqlite3_column_text16"), finish: win.symbol(module, "sqlite3_finalize")
+    }
+    if open == 0 || close == 0 || c.prepare == 0 || c.step == 0 || c.column == 0 || c.finish == 0 { return .None }
+    let rc = System.database(open, std.bytes.of_str("$file\0"), mut c.db, 1, 0)
+    if c.db == 0 { return .None }
+    defer { let _ = System.result(close, c.db) }
+    if rc != 0 { return .None }
+    c.playlists(home)
+    .Some(if history { c.recent() } else { [] })
+}
+
+test "a catalog cannot displace current plays or restore disabled history" {
+    let s = Settings { recent: ["C"] }
+    s.import_recent(["A", "B", "A", "C", "D"])
+    assert s.imported && s.recent.len() == 4 && s.recent[0] == "C" && s.recent[2] == "B" && s.recent[3] == "D"
+    let off = Settings { history: false }
+    off.import_recent(["A"])
+    assert off.imported && off.recent.is_empty()
+}

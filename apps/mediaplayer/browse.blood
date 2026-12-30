@@ -1,0 +1,277 @@
+namespace mediaplayer
+
+@derive(Copy, Eq, win.Json)
+enum Page { Home, Songs, Albums, Artists, Videos, Folders, Queue, Lists, Settings, Results, Album, Artist, Folder, Playlist, Disc }
+
+@derive(Copy, Eq, win.Json)
+enum By { Alphabet, Artist, Album, Year, Added, Changed }
+
+@derive(Eq, win.Json)
+struct View {
+    page: Page = .Home
+    file: str = ""
+    name: str = ""
+    artist: str = ""
+    by: By = .Alphabet
+    /// Only what has this genre, or none.
+    genre: Option<str> = .None
+    result: Option<Tile> = .None
+}
+
+fn Page.main(p: Page) -> Page {
+    match p {
+        .Albums | .Artists | .Album | .Artist => .Songs
+        .Folders | .Folder => .Videos
+        .Playlist => .Lists
+        _ => p
+    }
+}
+
+/// The page whose order this one shares.
+fn Page.sorted_as(p: Page) -> Page { if p is .Folders | .Folder { .Videos } else { p } }
+
+fn Page.tabs(p: Page) -> Vec<Page> {
+    match p.main() {
+        .Songs => [.Songs, .Albums, .Artists]
+        .Videos => [.Videos, .Folders]
+        _ => []
+    }
+}
+
+/// What the page's bar can change about its order and choice.
+fn Page.filters(p: Page) -> Vec<Spot> {
+    match p {
+        .Songs | .Albums => [.Sort, .Genre]
+        .Videos | .Folders | .Folder | .Lists => [.Sort]
+        _ => []
+    }
+}
+
+@derive(Copy, Eq, win.Json)
+enum Tile { Song, Album, Artist, Video, Folder, Playlist, Recent }
+
+/// Rows name a track in the library, or an entry in the page's list when order and repeats matter.
+struct Section {
+    tile: Tile
+    label: str = ""
+    grouped: bool = false
+    more: bool = false
+    rows: Vec<u64> = []
+    /// How many rows a folder of the library has, open or not.
+    count: u64 = 0
+}
+
+struct Alphabet { songs: Vec<Section> = [], videos: Vec<Section> = [], names: Vec<Name> = [] }
+
+fn Library.alphabet(l: Library, complete: bool = true) -> Alphabet needs { win.Sys } {
+    let order = Alphabet {}
+    l.collect(View { page: .Songs }, .Song, mut order.songs)
+    l.collect(View { page: .Videos }, .Video, mut order.videos)
+    if complete { order.names = l.names() }
+    order
+}
+
+priv fn Tile.limit(t: Tile) -> u64 { if t == .Song { 5 } else { 4 } }
+
+fn section(tile: Tile, n: u64) -> Vec<Section> {
+    if n == 0 { [] } else { [Section { tile, rows: [i for i in 0..n] }] }
+}
+
+
+/// Artists in the library own albums. A search also finds contributing artists.
+fn Track.artist_name(t: Track, query: str = "") -> str {
+    if query != "" && !matches_word(t.owner(), query) { t.tags.artist.clone() } else { t.owner() }
+}
+
+priv fn Track.bucket(t: Track, tile: Tile, query: str = "") -> str {
+    match tile {
+        .Album => "${t.tags.album}\n${t.owner()}".lower()
+        .Artist => t.artist_name(query).lower()
+        _ => ""
+    }
+}
+
+priv fn initial(text: str) -> str {
+    if text == "" { return "" }
+    let c = std.text.decode_char(text, 0)
+    if text.byte(0) >= 48 && text.byte(0) <= 57 { return "0 - 9" }
+    if text.byte(0) < 65 { return "&" }
+    text[0..c.len].upper()
+}
+
+struct Rank { id: u64, group: str = "", key: str = "", title: str = "", date: u64 = 0, track: u32 = 0 }
+
+/// The places of rows in their order.
+fn order(rows: [Rank]) -> Vec<u64> {
+    win.sorted(rows.len, { i, j =>
+        let a = rows[i]
+        let b = rows[j]
+        if a.date != b.date { b.date.cmp(a.date) }
+        else if a.key != b.key { if a.key == "" { .Greater } else if b.key == "" { .Less } else { a.key.cmp(b.key) } }
+        else if a.track != b.track { a.track.cmp(b.track) }
+        else { a.title.cmp(b.title) }
+    })
+}
+
+fn Track.rank(t: Track, id: u64, v: View, tile: Tile, query: str) -> Rank needs { win.Sys } {
+    let title = match tile {
+        .Album => t.tags.album.clone()
+        .Artist => t.artist_name(query)
+        _ => t.title()
+    }
+    let sorted = win.sort_key(title, v.page == .Results)
+    if v.page == .Artist && tile == .Song {
+        let album = t.tags.album
+        return Rank { id, title: sorted, group: album.lower(), key: if album == "" { "" } else { win.sort_key(album) }, track: t.tags.track }
+    }
+    let key = match v.by {
+        .Artist => t.owner()
+        .Album => t.tags.album.clone()
+        _ => title.clone()
+    }
+    let date = match v.by {
+        .Added => t.added
+        .Changed => t.changed
+        .Year => t.tags.year.to_u64()
+        _ => 0u64
+    }
+    let group = if v.page.main() != .Songs || v.page == .Album || v.page == .Artist { "" } else { match v.by {
+        .Alphabet => initial(title)
+        .Album | .Artist => key.clone()
+        .Year => if date == 0 { "" } else { "$date" }
+        _ => ""
+    } }
+    let numbered = v.page == .Album || v.by == .Album || v.by == .Artist
+    Rank {
+        id, group, title: sorted.clone(), date
+        key: if v.page == .Album { "" } else { match v.by {
+            // What has no name comes first here, but last in the alphabet.
+            .Artist => "${win.sort_key(key)} ${win.sort_key(t.tags.album)}"
+            .Album => "${win.sort_key(key)} "
+            _ => if key == "" { "" } else { sorted.clone() }
+        } }
+        track: if numbered { t.tags.track } else { 0 }
+    }
+}
+
+priv fn Track.matches(t: Track, v: View, tile: Tile, query: str) -> bool {
+    if t.video != (tile == .Video) { return false }
+    if v.genre is .Some(genre) && t.tags.genre != genre { return false }
+    match v.page {
+        .Album => t.tags.album == v.name && t.owner() == v.artist
+        .Artist => t.owner() == v.name
+        .Results => match tile {
+            .Album => matches_word(t.tags.album, query)
+            .Artist => matches_word(t.owner(), query) || t.tags.artist != t.owner() && matches_word(t.tags.artist, query)
+            .Video => matches_word(t.title(), query)
+            _ => matches_word(t.title(), query) || matches_word(t.artist(), query)
+        }
+        _ => true
+    }
+}
+
+priv fn Library.collect(l: Library, v: View, tile: Tile, mut out: Vec<Section>) needs { win.Sys } {
+    let query = v.name.trim().lower()
+    if v.page == .Results && v.by == .Alphabet && (tile == .Song || tile == .Video) && l.order is .Some(order) && !order.names.is_empty() {
+        let hits = Section { tile }
+        for name in order.names {
+            if name is .Title(i) && l.tracks[i].matches(v, tile, query) {
+                if v.result.is_none() && hits.rows.len() == tile.limit() { hits.more = true; break }
+                hits.rows.push(i)
+            }
+        }
+        if !hits.rows.is_empty() { out.push(move hits) }
+        return
+    }
+    let keys = win.Names.new()
+    let rows: Vec<Rank> = []
+    for i in 0..l.tracks.len() {
+        let t = l.tracks[i]
+        if !t.matches(v, tile, query) { continue }
+        if tile == .Album || tile == .Artist {
+            let bucket = t.bucket(tile, query)
+            if keys.contains(bucket) { continue }
+            keys.insert(move bucket)
+        }
+        rows.push(t.rank(i, v, tile, query))
+    }
+    let groups = (v.page == .Songs || v.page == .Albums || v.page == .Artists) && v.by != .Added && v.by != .Changed
+    for i in order(rows) {
+        let r = rows[i]
+        if out.is_empty() || out[out.len() - 1].tile != tile || out[out.len() - 1].label != r.group {
+            out.push(Section { tile, label: r.group.clone(), grouped: groups })
+        }
+        let last = out.len() - 1
+        out[last].rows.push(r.id)
+    }
+}
+
+/// Group once, even when every album in a large library is selected.
+fn Library.expand(l: Library, tile: Tile, rows: [u64], query: str = "") -> Vec<str> needs { win.Sys } {
+    let groups = win.Names.new()
+    for i in 0..rows.len { groups.insert(l.tracks[rows[i]].bucket(tile, query), i) }
+    let tracks: Vec<Rank> = []
+    for i in 0..l.tracks.len() {
+        let t = l.tracks[i]
+        if t.video { continue }
+        let group = groups.get(t.bucket(tile, query)) ?? { continue }
+        tracks.push(Rank { id: i, date: rows.len - group, track: t.tags.track, title: win.sort_key(t.title()) })
+    }
+    [l.tracks[tracks[i].id].path.clone() for i in order(tracks)]
+}
+
+fn Library.playlists(l: Library, by: By) -> Vec<Section> needs { win.Sys } {
+    let lists = [Rank { id: i, date: if by == .Changed { l.lists[i].changed() } else { 0 }, title: win.sort_key(l.lists[i].name) } for i in 0..l.lists.len()]
+    if lists.is_empty() { return [] }
+    [Section { tile: .Playlist, rows: order(lists) }]
+}
+
+fn Library.browse(l: Library, v: View, artist_list: bool = false) -> Vec<Section> needs { win.Sys } {
+    if v.by == .Alphabet && v.genre.is_none() && l.order is .Some(order) {
+        if v.page == .Songs { return order.songs.clone() }
+        if v.page == .Videos { return order.videos.clone() }
+    }
+    let out: Vec<Section> = []
+    match v.page {
+        .Songs | .Album => l.collect(v, .Song, mut out)
+        .Albums => l.collect(v, .Album, mut out)
+        .Artist => l.collect(v, if artist_list { .Song } else { .Album }, mut out)
+        .Artists => l.collect(v, .Artist, mut out)
+        .Videos => l.collect(v, .Video, mut out)
+        .Results => if v.name.trim() != "" {
+            for tile in [Tile.Artist, Tile.Album, Tile.Song, Tile.Video, Tile.Playlist] {
+                if v.result.is_some() && v.result != .Some(tile) { continue }
+                if tile != .Playlist { l.collect(v, tile, mut out); continue }
+                let query = v.name.trim().lower()
+                let lists = l.playlists(.Alphabet)
+                if !lists.is_empty() {
+                    lists[0].rows.retain({ j => matches_word(l.lists[j].name, query) })
+                    if !lists[0].rows.is_empty() { out.push(lists[0].clone()) }
+                }
+            }
+            if v.result.is_none() {
+                for i in 0..out.len() {
+                    let limit = out[i].tile.limit()
+                    if out[i].rows.len() > limit {
+                        out[i].more = true
+                        out[i].rows = [out[i].rows[j] for j in 0..limit]
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+    out
+}
+
+fn Library.genres(l: Library) -> Vec<str> {
+    let seen = win.Names.new()
+    let rows: Vec<Rank> = []
+    for i in 0..l.tracks.len() {
+        let t = l.tracks[i]
+        if t.video || seen.contains(t.tags.genre) { continue }
+        seen.insert(t.tags.genre.clone())
+        rows.push(Rank { id: i, title: t.tags.genre.clone() })
+    }
+    [l.tracks[rows[i].id].tags.genre.clone() for i in order(rows)]
+}

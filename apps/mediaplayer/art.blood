@@ -1,0 +1,181 @@
+namespace mediaplayer
+
+/// A picture to load, with round corners of a part of its width where it is cut to a ratio, if there is one.
+struct Picture { path: str, id: u32, part: f32 = 32.0, ratio: f32 = 0.0 }
+
+struct Art {
+    /// The pictures of cards, those drawn last at the end, and how many of them the page shows.
+    cards: Vec<Picture> = []
+    visible: u64 = 0
+    wanted: Vec<Picture> = []
+    next: u32 = 100
+    cover: str = ""
+    shared: bool = false
+    remote: Vec<Artwork> = []
+    reading: bool = false
+    downloading: bool = false
+}
+
+fn Art.album(mut a: Art, mut p: pane.Pane<Spot>, path: str) {
+    if path == a.cover { return }
+    a.cover = path.clone()
+    let _ = p.take(COVER)
+    let _ = p.take(BACKDROP)
+    if path != "" && !stream(path) { a.wanted.push(Picture { path: path.clone(), id: COVER }) }
+}
+
+/// Only the visible cards request images.
+fn Art.draw(mut a: Art, mut p: pane.Pane<Spot>, path: str, at: pane.Rect, radius: f32) -> bool {
+    if path == "" || stream(path) { return false }
+    let part = at.w / radius
+    a.visible += 1
+    let i = a.card(path, part) ?? {
+        a.next += 1
+        let picture = Picture { path: path.clone(), id: a.next, part, ratio: at.w / at.h }
+        a.cards.push(picture.clone())
+        if path.starts_with(PORTRAIT) { a.remote.push(Artwork { picture, artist: path[PORTRAIT.len()..path.len()].clone() }) }
+        else { a.wanted.push(move picture) }
+        return false
+    }
+    let id = a.cards[i].id
+    if (try a.cards.remove(i)) is .Ok(card) { a.cards.push(move card) }
+    let picture = p.kept(id) ?? { return false }
+    let scale = std.num.max(at.w / picture.w.to_f32(), at.h / picture.h.to_f32())
+    let (w, h) = (picture.w.to_f32() * scale, picture.h.to_f32() * scale)
+    p.within(at, { mut p => p.image(id, pane.rect(at.x + (at.w - w) / 2.0, at.y + (at.h - h) / 2.0, w, h)) })
+    true
+}
+
+fn Picture.read(job: Picture) -> Option<win.Image> needs { image.Imaging } {
+    if previewable(job.path) { win.picture(job.path, if job.id == COVER { 512 } else { 256 }, true) }
+    else { .None }
+}
+
+priv fn Art.card(a: Art, path: str, part: f32) -> Option<u64> {
+    for i in 0..a.cards.len() { if a.cards[i].part == part && a.cards[i].path == path { return .Some(i) } }
+    .None
+}
+
+/// Gives back the pictures of cards, of one file or all.
+fn Art.forget(mut a: Art, mut p: pane.Pane<Spot>, path: str = "") {
+    let rest: Vec<Picture> = []
+    for card in a.cards { if path == "" || card.path == path { let _ = p.take(card.id) } else { rest.push(card.clone()) } }
+    a.cards = move rest
+}
+
+/// Keeps a few more pictures than the page shows, for scrolling and going back. Asks for one at a time, so that nothing else waits for all of them.
+fn Art.request(mut a: Art, mut p: pane.Pane<Spot>, send: win.Line<Work>) {
+    while a.cards.len() > a.visible + 32 { if (try a.cards.remove(0)) is .Ok(old) { let _ = p.take(old.id) } }
+    if a.remote.len() > 96 { a.remote = [job.clone() for job in a.remote if a.wants(job.picture)] }
+    while !a.reading && (try a.wanted.remove(0)) is .Ok(job) { if a.wants(job) { a.reading = send.try_send(Work.Picture(move job)) } }
+}
+
+priv fn Art.wants(a: Art, picture: Picture) -> bool {
+    (picture.id == COVER && a.cover == picture.path) || (a.card(picture.path, picture.part) is .Some(i) && a.cards[i].id == picture.id)
+}
+
+fn Art.fetch(mut a: Art, jobs: win.Line<Work>) {
+    if a.downloading { return }
+    while true {
+        let job = a.remote.pop() ?? { break }
+        if !a.wants(job.picture) { continue }
+        a.downloading = jobs.try_send(Work.Art(move job))
+        break
+    }
+}
+
+fn Art.keep(a: Art, mut p: pane.Pane<Spot>, picture: Picture, move img: Option<win.Image>) {
+    let id = picture.id
+    if a.wants(picture) {
+        if img is .Some(i) {
+            if id == COVER || id >= 100 { corners(mut i, picture.part, picture.ratio) }
+            p.keep(id, i)
+        }
+    }
+}
+
+const BACKDROP: u32 = 8
+
+priv fn corners(mut pic: win.Image, part: f32, ratio: f32) {
+    let (w, h) = (pic.w.to_f32(), pic.h.to_f32())
+    let wide = if ratio > 0.0 { std.num.min(w, h * ratio) } else { w }
+    let high = if ratio > 0.0 { std.num.min(h, w / ratio) } else { h }
+    let r = std.f32.round(wide / part).to_i32()
+    let (left, top) = (((w - wide) / 2.0).to_i32(), ((h - high) / 2.0).to_i32())
+    for y in 0..r { for x in 0..r {
+        let dx = (r - x).to_f32() - 0.5
+        let dy = (r - y).to_f32() - 0.5
+        let a = std.num.clamp(r.to_f32() + 0.5 - std.f32.sqrt(dx * dx + dy * dy), 0.0, 1.0)
+        if a == 1.0 { continue }
+        for i in [left + x, pic.w - 1 - x - left] { for j in [top + y, pic.h - 1 - y - top] {
+            let at = (j * pic.w + i).to_u64()
+            let v = pic.pixels[at]
+            let faded = 0u32
+            for shift in [0u32, 8, 16, 24] { faded |= ((v >> shift & 255).to_f32() * a).to_u32() << shift }
+            pic.pixels[at] = faded
+        } }
+    } }
+}
+
+/// Two perpendicular passes on a small square. At 1200 points the blur has a radius of 30.
+priv fn backdrop(pic: win.Image) -> win.Image {
+    let edge = std.num.min(pic.w, pic.h)
+    let side = 96i32
+    let size = (side * side).to_u64()
+    let pixels = Vec.with_capacity<u32>(size)
+    for y in 0..side { for x in 0..side {
+        let i = (pic.w - edge) / 2 + (2 * x + 1) * edge / (2 * side)
+        let j = (pic.h - edge) / 2 + (2 * y + 1) * edge / (2 * side)
+        pixels.push(pic.pixels[(j * pic.w + i).to_u64()])
+    } }
+    let weights: [f32; 15] = [0.0; 15]
+    let total = 0.0f32
+    for i in 0..15 {
+        let x = (i.to_f32() - 7.0) / 2.4
+        weights[i] = std.f32.exp(-0.5 * x * x)
+        total += weights[i]
+    }
+    let temp = Vec.filled(size, 0u32)
+    for _ in 0..2 {
+        for y in 0..side { for x in 0..side {
+            let (r, g, b) = (0.0f32, 0.0f32, 0.0f32)
+            for i in 0..15 {
+                let col = std.num.clamp(x + i.to_i32() - 7, 0, side - 1)
+                let v = pixels[(y * side + col).to_u64()]
+                r += (v >> 16 & 255).to_f32() * weights[i]
+                g += (v >> 8 & 255).to_f32() * weights[i]
+                b += (v & 255).to_f32() * weights[i]
+            }
+            temp[(x * side + y).to_u64()] = 0xFF000000 | (r / total + 0.5).to_u32() << 16 | (g / total + 0.5).to_u32() << 8 | (b / total + 0.5).to_u32()
+        } }
+        std.mem.swap(mut pixels, mut temp)
+    }
+    win.Image { w: side, h: side, pixels }
+}
+
+fn State.sleeve(s: State, mut p: pane.Pane<Spot>, at: pane.Rect, radius: f32) needs { pane.Ink } {
+    let c = s.theme
+    p.ring(at, radius, c.pick(0x29000000, 0x18FFFFFF))
+    if p.kept(COVER).is_some() { p.image(COVER, at.within(1.0)) }
+    else {
+        p.inside(at, radius, c.pick(0xFFEEEEEE, 0xFF1C1C1C))
+        glyph(mut p, if s.position.video { "\u{E8B2}" } else { "\u{EC4F}" }, std.f32.round(at.h / 3.0), c.text_secondary(), at)
+    }
+}
+
+fn State.cover(s: State, mut p: pane.Pane<Spot>) needs { pane.Ink } {
+    if p.kept(BACKDROP).is_none() && p.kept(COVER) is .Some(pic) {
+        let bg = backdrop(pic)
+        p.keep(BACKDROP, move bg)
+    }
+    let wide = std.num.max(p.w, p.h)
+    let bare = s.covered(p.w, p.h)
+    p.image(BACKDROP, pane.rect((p.w - wide) / 2.0, (p.h - wide) / 2.0, wide, wide), if bare { 255 } else { 43 })
+    if bare { return }
+    let small = s.narrow() || p.h < 440.0
+    let side = if small { 120.0f32 } else { 256.0f32 }
+    let pad = if small { 8.0f32 } else { 16.0f32 }
+    let at = pane.rect(pad, p.h - s.bar_height() - side - pad, side, side)
+    p.shadow(at, 8.0, 10.0, 16.0, 0.15)
+    s.sleeve(mut p, at, 8.0)
+}

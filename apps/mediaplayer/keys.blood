@@ -1,0 +1,176 @@
+namespace mediaplayer
+
+@derive(Copy, Eq)
+enum Access { Off, Controls, Pages, Commands }
+
+const TRANSPORT_KEYS: [(u32, Spot); 11] = [
+    (65, .Back), (83, .Seek), (72, .Shuffle), (66, .Previous), (80, .Play), (70, .Next)
+    (84, .Repeat), (86, .Volume), (85, .Full), (77, .Mini), (82, .More)
+]
+/// The letter after Alt, N and the Ctrl shortcut. Home also holds Shift.
+const PAGE_KEYS: [(u32, Spot, u32); 8] = [
+    ('H', .Expand, 0), ('E', .Search, 'E'), ('O', .Nav(.Home), 'F'), ('S', .Nav(.Songs), 'R'), ('V', .Nav(.Videos), 'D')
+    ('Q', .Nav(.Queue), 'Q'), ('P', .Nav(.Lists), 'Y'), ('G', .Nav(.Settings), 'G')
+]
+const COMMAND_KEYS: [(u32, Spot); 5] = [('F', .Open), ('M', .OpenMenu), ('A', .AddFolder), ('X', .Clear), ('W', .AddTo)]
+
+fn Spot.access(id: Spot) -> str needs { win.Sys } {
+    for (key, spot, _) in PAGE_KEYS { if id == spot { return "Alt, N, ${win.key_name(key)}" } }
+    for (key, spot) in COMMAND_KEYS { if id == spot { return "Alt, C, ${win.key_name(key)}" } }
+    for (key, spot) in TRANSPORT_KEYS { if id == spot { return "Alt, ${win.key_name(key)}" } }
+    ""
+}
+
+fn page_key(code: u32, shift: bool) -> Option<Spot> {
+    for (_, id, key) in PAGE_KEYS {
+        if key != 0 && code == key && shift == (id == .Nav(.Home)) { return .Some(id) }
+    }
+    .None
+}
+
+fn State.alt(mut s: State) {
+    if s.prompt.is_some() || s.menus.is_open() || s.error != "" { return }
+    s.access = if s.access == .Off { .Controls } else { .Off }
+    s.last_move = win.now()
+}
+
+fn State.focus_search(mut s: State, mut p: pane.Pane<Spot>) {
+    s.now_playing = false
+    s.expanded = s.rail() < 320.0
+    p.focus = .Some(.Search)
+    s.query.select_all()
+}
+
+fn State.access_key(mut s: State, code: u32, mut p: pane.Pane<Spot>, w: win.Window) -> bool needs { All } {
+    if code == 18 || s.prompt.is_some() || s.error != "" { return false }
+    let level = s.access
+    s.access = .Off
+    if code == 27 && level != .Off {
+        if level != .Controls { s.access = .Controls }
+        return true
+    }
+    if level == .Pages {
+        for (key, spot, _) in PAGE_KEYS {
+            if code == key {
+                if spot == .Search { s.focus_search(mut p) }
+                else if p.place(spot).is_some() || spot is .Nav(_) && (s.rail() > 0.0 || s.expanded) { s.act(spot, mut p, w) }
+                return true
+            }
+        }
+        return true
+    }
+    if level == .Commands {
+        if code == 'J' && s.view.page == .Queue && p.place(.Clear).is_some() { p.focus = .Some(.Clear) }
+        for (key, spot) in COMMAND_KEYS {
+            if code == key && p.place(spot).is_some() { s.act(spot, mut p, w, true); break }
+        }
+        return true
+    }
+    if (code == 'N' || code == 'C') && !s.now_playing {
+        s.access = if code == 'N' { .Pages } else { .Commands }
+        return true
+    }
+    for (key, spot) in TRANSPORT_KEYS {
+        if code == key {
+            if p.place(spot).is_none() { return true }
+            if spot == .Seek { p.focus = .Some(.Seek) }
+            else { s.act(spot, mut p, w, true) }
+            return true
+        }
+    }
+    false
+}
+
+priv fn State.key_tip(s: State, mut p: pane.Pane<Spot>, key: u32, id: Spot, prefix: str = "") needs { All } {
+    let at = p.place(id) ?? { return }
+    let side: fluent.Side = match id {
+        .Nav(_) | .Search | .Expand | .Find | .Back => .Right
+        .Open if at.w <= 72.0 => .Left
+        .OpenMenu if s.narrow() => .Right
+        .Open | .OpenMenu | .AddFolder | .Clear | .AddTo => .Below
+        _ => .Above
+    }
+    let name = "$prefix${win.key_name(key)}"
+    if s.now_playing { p.float(at, { mut p => s.theme.key_label(mut p, at, name, side, 32.0) }) }
+    else { s.theme.key_label(mut p, at, name, side, 32.0) }
+}
+
+fn State.access_tips(s: State, mut p: pane.Pane<Spot>) needs { All } {
+    let all = s.access == .Controls
+    if !s.now_playing && (all || s.access == .Pages) {
+        for (key, id, _) in PAGE_KEYS {
+            if id == .Nav(.Settings) && s.rail() < 320.0 { continue }
+            let spot = if id == .Search && p.place(.Search).is_none() { Spot.Find } else { id }
+            s.key_tip(mut p, key, spot, if all { "N" } else { "" })
+        }
+    }
+    if !s.now_playing && (all || s.access == .Commands) {
+        for (key, id) in COMMAND_KEYS { s.key_tip(mut p, key, id, if all { "C" } else { "" }) }
+    }
+    if all {
+        for (key, id) in TRANSPORT_KEYS { s.key_tip(mut p, key, id) }
+    }
+}
+
+fn State.tip(mut s: State, mut p: pane.Pane<Spot>) needs { All } {
+    if p.focus != s.given { s.given = .None }
+    for id in p.explainable() { if s.given != .Some(id) || p.hot == .Some(id) { s.explain(mut p, id) } }
+}
+
+priv fn State.explain(mut s: State, mut p: pane.Pane<Spot>, id: Spot) needs { All } {
+    if id is .List(_) | .Row(_, _) | .Picture | .Search | .PageArea { return }
+    let (text, key) = s.description(id)
+    if text == "" { return }
+    if id is .ArtistLink(_, _) | .AlbumLink(_, _) && p.place(id) is .Some(b) && p.width(text, fluent.CAPTION) + 24.0 <= b.w { return }
+    let seen = p.explains(id) ?? { return }
+    s.theme.tip(mut p, id, seen, .Above, s.hint(text, key))
+}
+
+fn State.hint(mut s: State, text: str, key: str) -> str needs { win.Sys } {
+    if key == "" { return text.clone() }
+    let keys = key.replace("Ctrl", s.words.get("VirtualKeyModifierControl", "Ctrl", "STRG"))
+    if keys.contains("Shift") { keys = keys.replace("Shift", s.words.get("VirtualKeyModifierShift", "Shift", "UMSCHALT")) }
+    s.words.get("ToolTipWithKeyboardShortcut", "{0} ({1})", "{0} ({1})").replace("{0}", text).replace("{1}", keys)
+}
+
+fn State.description(mut s: State, id: Spot) -> (str, str) needs { win.Sys } {
+    if id is .RemoveFolder(_) { return (s.words.get("RemoveLibraryFolderButton/AutomationProperties/Name", "Remove folder", "Ordner entfernen"), "") }
+    if id is .Nav(page) {
+        for (_, spot, key) in PAGE_KEYS {
+            if id == spot { return (s.label(page), if page == .Home { "Ctrl+Shift+F" } else { "Ctrl+${win.key_name(key)}" }) }
+        }
+    }
+    match id {
+        .Play => (if s.loaded && !s.position.paused { s.words.get("MTCPauseButton", "Pause", "Pause") } else { s.words.get("MTCPlayButton", "Play", "Wiedergabe") }, "Ctrl+P")
+        .Shuffle => (if s.queue.order.is_empty() { s.words.get("MTCShuffleButtonDisabled", "Shuffle: Off", "Zufallswiedergabe: Aus") } else { s.words.get("MTCShuffleButtonEnabled", "Shuffle: On", "Zufallswiedergabe: Ein") }, "Ctrl+H")
+        .Previous => (s.words.get("MTCPreviousTrackButton/Label", "Previous", "Zurück"), "Ctrl+B")
+        .Next => (s.words.get("MTCNextTrackButton/Label", "Next", "Weiter"), "Ctrl+F")
+        .Repeat => (match s.queue.repeat {
+            .Off => s.words.get("MTCRepeatNone", "Repeat: Off", "Wiederholen: Aus")
+            .All => s.words.get("MTCRepeatAll", "Repeat: All", "Wiederholen: Alle")
+            .One => s.words.get("MTCRepeatOne", "Repeat: One", "Wiederholen: Eins")
+        }, "Ctrl+T")
+        .Forward => (s.words.get("MTCSkipForwardButton/Label", "Skip forward 30 seconds", "30\u{A0}Sekunden vorwärts springen"), "")
+        .Rewind => (s.words.get("MTCSkipBackwardButton/Label", "Skip back 10 seconds", "10\u{A0}Sekunden zurück springen"), "")
+        .Now => (if s.now_playing { s.words.get("MTCMediaInformationButtonExitNowPlayingTooltip", "Exit now playing", "Aktuelle Wiedergabe verlassen") } else { s.words.get("MTCMediaInformationButtonEnterNowPlayingTooltip", "Now playing", "Aktuelle Wiedergabe") }, "Ctrl+N")
+        .Full => (if s.full.is_some() { s.words.get("MTCExitFullScreen", "Exit full screen", "Vollbild beenden") } else { s.words.get("MTCEnterFullScreen", "Full screen", "Vollbild") }, "F11")
+        .Mini => (if s.mini.is_some() { s.words.get("MTCExitMiniPlayer", "Exit mini player", "Miniplayer verlassen") } else { s.words.get("MTCEnterMiniPlayer", "Mini player", "Miniplayer") }, "Ctrl+M")
+        .More | .RowMore(_, _) => (s.words.get("MTCOverFlowButton/Label", "More options", "Weitere Optionen"), "")
+        .Languages => (s.words.get("MTCLanguageButton/Label", "Languages and subtitles", "Sprachen und Untertitel"), "")
+        .Volume => (s.words.get("", "Volume", "Lautstärke"), "")
+        .Open => (s.open_label(), "Ctrl+O")
+        .OpenMenu if s.view.page == .Queue => (s.words.get("AddFilesSplitBtnOptionsTooltip", "More options for adding media to the play queue", "Weitere Optionen zum Hinzufügen von Medien zur Wiedergabewarteschlange"), "")
+        .OpenMenu => (s.words.get("OpenFilesSplitBtnOptionsTooltip", "More options for opening media", "Weitere Optionen zum Öffnen von Medien"), "")
+        .Clear => (s.words.get("PlayQueueCommandClear/Label", "Clear", "Leeren"), "Ctrl+Shift+X")
+        .Back if s.rail() == 0.0 && s.expanded => (s.words.get("", "Close", "Schließen"), "")
+        .Back => (if s.fresh { s.label(.Home) } else { s.words.get("", "Back", "Zurück") }, "")
+        .Find if s.rail() == 48.0 && !s.expanded => (s.words.get("", "Click to search", "Klicken, um zu suchen"), "")
+        .Find => (s.words.get("CommandBarSearchMenu/PlaceholderText", "Search", "Suchen"), "")
+        .Expand => (if s.expanded { s.words.get("", "Close navigation", "Navigation schließen") } else { s.words.get("", "Open navigation", "Navigation öffnen") }, "")
+        .ArtistLink(_, row) => (s.artist(s.track(s.file(row)).artist()), "")
+        .AlbumLink(_, row) => (s.album(s.track(s.file(row)).tags.album), "")
+        .RowPlay(_, _) => (s.words.get("MTCPlayButton", "Play", "Wiedergabe"), "")
+        .Mute => (if s.settings.muted { s.words.get("", "Unmute", "Ton einschalten") } else { s.words.get("", "Mute", "Stummschalten") }, "")
+        _ => ("", "")
+    }
+}

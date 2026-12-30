@@ -1,0 +1,185 @@
+namespace mediaplayer
+
+const LOGO: u32 = 1
+const BAR: f32 = 117.0
+const INDEX_BAR: f32 = 49.0
+const DESCRIPTION: pane.Font = pane.Font { face: fluent.FACES, size: 14.0 }
+const TITLE: pane.Font = pane.Font { size: 40.0, ..fluent.SUBTITLE }
+const HEADING: pane.Font = pane.Font { size: 28.0, ..fluent.SUBTITLE }
+const TAB: pane.Font = pane.Font { face: 0, size: 18.0 }
+
+fn State.narrow(s: State) -> bool { s.width < 674.0 }
+fn State.rail(s: State) -> f32 { if s.narrow() || s.height < 441.0 { 0.0 } else if s.width < 1066.0 { 48.0 } else { 320.0 } }
+fn State.search_y(s: State) -> f32 { if s.rail() == 48.0 { 89.0 } else { 49.0 } }
+fn State.margin(s: State) -> f32 { if s.narrow() { 16.0 } else { 56.0 } }
+fn State.left(s: State) -> f32 { s.margin() + if s.rail() == 0.0 { 0.0 } else { s.rail() + 1.0 } }
+// In full screen the controls keep clear of the edges of the display.
+fn State.edge(s: State) -> f32 { if s.full.is_some() { 24.0 } else { 0.0 } }
+/// The height of the controls.
+fn State.bar_height(s: State) -> f32 { if s.full.is_some() { BAR + 32.0 } else { BAR } }
+fn State.room(s: State) -> f32 { s.width - s.left() - s.margin() }
+
+fn State.label(mut s: State, page: Page) -> str needs { win.Sys } {
+    match page {
+        .Home => s.words.get("CommandBarHomePage/Content", "Home", "Startseite")
+        .Songs => s.words.get("CommandBarMusicLibrary/Content", "Music library", "Musikbibliothek")
+        .Videos => s.words.get("CommandBarVideoLibrary/Content", "Video library", "Videobibliothek")
+        .Queue => s.words.get("CommandBarPlayQueueMenu/Content", "Play queue", "Wiedergabewarteschlange")
+        .Lists => s.words.get("CommandBarPlaylists/Content", "Playlists", "Wiedergabelisten")
+        .Settings => s.words.get("SettingsHeader/Text", "Settings", "Einstellungen")
+        .Disc => s.words.get("DefaultAudioDiscName", "Audio CD", "Audio-CD")
+        _ => s.view.name.clone()
+    }
+}
+
+fn State.page_title(mut s: State) -> str needs { win.Sys } {
+    match s.view.page {
+        .Songs | .Albums | .Artists => s.words.get("MusicLibraryPageTitle", "Music", "Musik")
+        .Videos | .Folders => s.words.get("VideoLibraryPageTitle", "Video", "Video")
+        .Results => {
+            let (key, en, de) = match s.view.result {
+                .Some(.Artist) => ("Artist", "Artist results", "Interpretenergebnisse")
+                .Some(.Album) => ("Album", "Album results", "Albumergebnisse")
+                .Some(.Song) => ("Track", "Song results", "Titelergebnisse")
+                .Some(.Video) => ("Video", "Video results", "Videoergebnisse")
+                .Some(.Playlist) => ("Playlist", "Playlist results", "Wiedergabelistenergebnisse")
+                _ => ("", "Search results", "Suchergebnisse")
+            }
+            s.words.get("${key}SearchResultsPageTitle", "$en for \"{0}\"", "$de für „{0}“").replace("{0}", s.view.name)
+        }
+        _ => s.label(s.view.page)
+    }
+}
+
+fn State.tab(mut s: State, page: Page) -> str needs { win.Sys } {
+    match page {
+        .Songs => s.words.get("MusicLibraryTracks", "Songs", "Titel")
+        .Albums => s.words.get("MusicLibraryAlbums", "Albums", "Alben")
+        .Artists => s.words.get("MusicLibraryArtists", "Artists", "Interpreten")
+        .Videos => s.words.get("VideoLibraryAllVideos", "All videos", "Alle Videos")
+        .Folders => s.words.get("VideoLibraryVideoFolders", "Video folders", "Videoordner")
+        _ => s.label(page)
+    }
+}
+
+fn glyph(mut p: pane.Pane<Spot>, icon: str, size: f32, ink: u32, at: pane.Rect) needs { pane.Ink } {
+    p.glyph(icon, fluent.glyphs(size), ink, at)
+}
+
+/// Writes a heading whose first letter starts right at `x`, without the gap that belongs to it.
+fn heading(mut p: pane.Pane<Spot>, text: str, font: pane.Font, ink: u32, x: f32, y: f32, w: f32) needs { pane.Ink } {
+    let lead = p.letters.lead(text, font)
+    p.text(text, font, ink, pane.rect(x - lead, y, w + lead, font.size * 1.4), .Left, true)
+}
+
+fn State.icon(s: State, mut p: pane.Pane<Spot>, id: Spot, at: pane.Rect, icon: str, size: f32, enabled: bool = true, control: bool = true) needs { pane.Ink } {
+    let c = s.theme
+    if !enabled { glyph(mut p, icon, size, c.text_disabled(), at); return }
+    let lit = p.spot(at, id, control)
+    c.subtle_button(mut p, at, lit)
+    glyph(mut p, icon, size, c.text_of(lit), at)
+    if control { c.stop(mut p, at, id) }
+}
+
+fn State.title_bar(mut s: State, mut p: pane.Pane<Spot>) needs { pane.Ink } {
+    let h = if s.now_playing { 34.0f32 } else { 50.0f32 }
+    let small = s.rail() == 0.0 && !s.now_playing
+    let mini = s.mini.is_some()
+    if !mini {
+        let back = pane.rect(4.0, (h - 36.0) / 2.0, 40.0, 36.0)
+        let enabled = s.now_playing || s.expanded || !s.history.is_empty()
+        s.fresh = s.fresh && s.now_playing
+        if s.fresh { s.icon(mut p, .Back, back, "\u{E80F}", 16.0) }
+        else { s.icon(mut p, .Back, back, "\u{E72B}", 12.0, enabled) }
+        if p.reading && !enabled { s.unavailable(mut p, .Back, back) }
+    }
+    if small { s.icon(mut p, .Expand, pane.rect(44.0, 7.0, 40.0, 36.0), "\u{E700}", 16.0) }
+    let x = if mini { 20.0f32 } else if small { 108.0f32 } else { 68.0f32 }
+    let logo = pane.rect(x - 9.0, h / 2.0 - 9.0, 18.0, 18.0)
+    if p.kept(LOGO).is_some() { p.image(LOGO, logo) }
+    else {
+        p.round(logo, 10.0, s.theme.accent())
+        glyph(mut p, "\u{E768}", 12.0, s.theme.text_on_accent(), logo)
+    }
+    p.within(pane.rect(0.0, 0.0, s.width - if mini { 96.0 } else { 140.0 }, h), { mut p =>
+        p.text(s.title, fluent.CAPTION, s.theme.text(), pane.rect(x + 20.0, h / 2.0 - 8.0, s.width, 16.0))
+    })
+}
+
+fn State.page_bottom(s: State) -> f32 {
+    let indexing = s.scanning && s.index_notice_at != 0 && win.now() >= s.index_notice_at
+    s.height - BAR - if indexing { INDEX_BAR } else { 0.0 }
+}
+
+priv fn State.index_notice(mut s: State, mut p: pane.Pane<Spot>, x: f32) needs { All } {
+    if !s.scanning || s.index_notice_at == 0 { return }
+    let now = win.now()
+    if now < s.index_notice_at { p.later((s.index_notice_at - now).to_u32()); return }
+    let c = s.theme
+    let at = pane.rect(x, s.page_bottom(), p.w - x, INDEX_BAR)
+    let title = s.words.get("IndexerNotice/Title", "Indexing libraries…", "Bibliotheken werden indiziert...")
+    let width = std.num.min(at.w - 92.0, std.f32.ceil(p.width(title, fluent.BODY_STRONG)))
+    let start = x + std.num.max(8.0, std.f32.floor((at.w - width - 77.0) / 2.0))
+    let label = pane.rect(start + 30.0, at.y + 16.0, width, 19.0)
+    let ring = pane.rect(start, at.y + 17.0, 16.0, 16.0)
+    p.ring(at, 4.0, c.divider())
+    p.inside(at, 4.0, c.pick(0x80FFFFFF, 0x403C3C3C))
+    c.busy(mut p, ring.x, ring.y, now)
+    if p.reading {
+        p.element(at, win.Control { role: .StatusBar, class_name: "Microsoft.UI.Xaml.Controls.InfoBar", automation_id: "indexerNotice" })
+        p.element(ring, win.Control { role: .Progress, class_name: "Microsoft.UI.Xaml.Controls.ProgressRing", name: s.words.get("", "Busy ", "Beschäftigt ") })
+    }
+    p.label(title, fluent.BODY_STRONG, c.text(), label, "Title")
+    s.icon(mut p, .HideIndex, pane.rect(p.w - 43.0, at.y + 6.0, 38.0, 38.0), "\u{E711}", 14.0)
+    if p.reading { p.describe(.HideIndex, win.Control { automation_id: "CloseButton", name: s.words.get("", "Close", "Schließen") }) }
+}
+
+fn State.draw(mut s: State, mut p: pane.Pane<Spot>) needs { All } {
+    // A film and all that lies over it are dark, except for dialogs.
+    let theme = s.theme
+    let film = s.now_playing && s.position.video
+    if film { s.theme.dark = true }
+    let c = s.theme
+    if s.now_playing { s.visual(mut p) }
+    else {
+        let rail = s.rail()
+        if p.reading { p.element(pane.rect(0.0, 1.0, p.w, p.h - BAR - 1.0), win.Control { role: .Custom, automation_id: "navigationBar" }) }
+        if rail != 0.0 { p.fill(pane.rect(rail, 0.0, 1.0, p.h - BAR), c.any(0x0F000000, 0x1A000000, { _ => 0 })) }
+        let x = rail + if rail > 0.0 { 1.0 } else { 0.0 }
+        p.fill(pane.rect(x, 0.0, p.w - x, p.h - BAR), c.pick(0x80FFFFFF, 0x403C3C3C))
+        let overlay = s.expanded && rail < 320.0
+        if !overlay {
+            s.title_bar(mut p)
+            s.navigation(mut p)
+        }
+        if p.reading { p.element(pane.rect(x, 37.0, p.w - x, s.page_bottom() - 37.0), win.Control { role: .Group, automation_id: "frame", class_name: "LandmarkTarget" }) }
+        s.body(mut p)
+        s.index_notice(mut p, x)
+        s.transport(mut p)
+        if overlay {
+            let cover = pane.rect(0.0, 0.0, p.w, p.h - BAR)
+            let _ = p.spot(cover, .Dismiss, false)
+            p.wheel(cover, .Dismiss)
+            if p.reading {
+                p.element(pane.rect(rail, 1.0, p.w - rail, p.h - BAR - 1.0), win.Control {
+                    automation_id: "LightDismiss", class_name: "SplitViewLightDismiss", focusable: false, name: s.words.get("", "Close", "Schließen")
+                }, .Some(.Dismiss))
+            }
+            let panel = pane.rect(-8.0, 0.0, 329.0, p.h - BAR)
+            p.round(panel, 8.0, c.base())
+            p.ring(panel, 8.0, c.card_line())
+            s.title_bar(mut p)
+            s.navigation(mut p)
+        }
+    }
+    s.overlays(mut p)
+    if s.prompt.is_some() || s.error != "" || s.picker.is_open() {
+        s.theme = theme
+        s.dialogs(mut p)
+        if film { s.theme.dark = true }
+    }
+    if p.reading { s.accessible(mut p) }
+    if s.access != .Off { s.access_tips(mut p) }
+    else if !s.menus.is_open() && s.prompt.is_none() && s.error == "" { s.tip(mut p) }
+    s.theme = theme
+}

@@ -1,0 +1,122 @@
+namespace mediaplayer
+
+struct Drive {
+    name: str
+    disc: media.Disc
+    tags: Vec<media.Tags>
+    status: Vec<Progress>
+    cover: str = ""
+}
+
+fn State.drive(mut s: State, move disc: media.Disc) -> Drive needs { win.Sys } {
+    let name = "${win.narrow([disc.drive.to_u16()])}:"
+    let album = s.label(.Disc)
+    let track = s.words.get("DefaultAudioTrackName", "Track {0}", "Titel {0}")
+    let tags: Vec<media.Tags> = []
+    for t in disc.tracks {
+        tags.push(media.Tags { title: track.replace("{0}", "${t.number}"), album: album.clone(), track: t.number.to_u32(), duration: t.duration(), bitrate: 1411200 })
+    }
+    let status: Vec<Progress> = Vec.filled(tags.len(), .None)
+    Drive { name, disc, tags, status }
+}
+
+fn State.drive_id(s: State) -> Option<u64> {
+    for i in 0..s.drives.len() { if s.drives[i].name == s.view.file { return .Some(i) } }
+    .None
+}
+
+fn State.cd(s: State, path: str) -> Option<(u64, u64)> {
+    if s.drives.is_empty() || path.len() != 14 || path.byte(1) != 58 || !path.lower().ends_with(".cda") { return .None }
+    for i in 0..s.drives.len() {
+        let d = s.drives[i].disc
+        if d.drive != (path.byte(0) & 0xDF) { continue }
+        let name = path.lower()
+        if !name.contains(":\\track") { return .None }
+        let number = std.num.parse_u64(name[8..10]) ?? { return .None }
+        for j in 0..d.tracks.len() { if d.tracks[j].number.to_u64() == number { return .Some((i, j)) } }
+    }
+    .None
+}
+
+fn State.inserted(mut s: State, discs: [media.Disc]) needs { All } {
+    let drives: Vec<Drive> = []
+    let playing = s.cd(s.queue.current())
+    for d in discs {
+        let known = false
+        for drive in s.drives {
+            if drive.disc.tracks == d.tracks { drives.push(drive.clone()); known = true; break }
+        }
+        if !known { drives.push(s.drive(d.clone())) }
+    }
+    if playing is .Some((i, _)) && !drives.any({ d => d.disc.tracks == s.drives[i].disc.tracks }) { s.clear() }
+    s.drives = move drives
+    if s.view.page == .Disc {
+        s.unmark()
+        s.selection = .None
+        if s.drive_id().is_none() {
+            s.prompt = .None
+            s.info = Info {}
+            s.go(View {})
+        }
+    }
+    s.history.retain({ v => v.0.page != .Disc || discs.any({ d => v.0.file.byte(0) == d.drive }) })
+}
+
+fn State.progress(mut s: State, t: media.DiscTrack, status: Progress) {
+    for i in 0..s.drives.len() {
+        if s.drives[i].disc.drive != t.drive { continue }
+        for j in 0..s.drives[i].disc.tracks.len() {
+            if s.drives[i].disc.tracks[j] == t { s.drives[i].status[j] = status; return }
+        }
+    }
+}
+
+fn State.begin_rip(mut s: State, edit: bool) needs { win.Sys } {
+    if s.ripping { s.cancel_rip = true; return }
+    let i = s.drive_id() ?? { return }
+    if edit {
+        let changes = s.info.edits()
+        for change in changes.changes {
+            if s.cd(change.before.path) is .Some((d, j)) && d == i {
+                s.drives[i].tags[j] = change.after.clone()
+                if change.before.path == s.queue.current() { s.tags = change.after.clone(); s.announce = true }
+            }
+        }
+        if changes.picture != "" { s.drives[i].cover = changes.picture.clone() }
+    }
+    let tracks: Vec<Cut> = []
+    for j in 0..s.drives[i].disc.tracks.len() {
+        let t = s.drives[i].disc.tracks[j]
+        if !edit && (s.marked.len() > 0 && !s.marked.contains(j) || !s.target.is_empty() && !s.target.contains(t.path())) { continue }
+        tracks.push(Cut { track: t, tags: s.drives[i].tags[j].clone() })
+        s.drives[i].status[j] = .None
+    }
+    if tracks.is_empty() { return }
+    s.unmark()
+    s.ripping = true
+    s.rip = .Some(Rip { tracks, audio: s.settings.rip.audio(), cover: s.drives[i].cover.clone() })
+}
+
+fn State.ripped(mut s: State, status: Progress) needs { win.Sys, System } {
+    s.ripping = false
+    let text = match status {
+        .Failed => s.words.get("CDRipFailedNotificationMessage", "We were not able to complete the CD rip operation.", "Die CD konnte nicht vollständig kopiert werden.")
+        .Cancelled => s.words.get("CDRipCanceledNotificationMessage", "Rip canceled", "Kopieren abgebrochen")
+        _ => s.words.get("CDRipFinishedNotificationMessage", "Rip complete", "Kopieren abgeschlossen")
+    }
+    s.tell(text, 4500)
+}
+
+/// Explorer can deliver an AutoPlay action before the first drive scan has returned.
+fn State.find_disc(mut s: State, letter: u8) -> Option<u64> needs { win.Sys, media.Api } {
+    let drive = letter & 0xDF
+    for i in 0..s.drives.len() { if s.drives[i].disc.drive == drive { return .Some(i) } }
+    let disc = media.disc(drive) ?? { return .None }
+    let entry = s.drive(move disc)
+    s.drives.push(move entry)
+    .Some(s.drives.len() - 1)
+}
+
+fn cd_action(lower: str) -> bool {
+    lower == "play-cd-audio" || lower == "play-enhancedcd-audio"
+}

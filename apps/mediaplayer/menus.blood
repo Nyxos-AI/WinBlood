@@ -1,0 +1,368 @@
+namespace mediaplayer
+
+fn item(choice: Spot, move text: str, icon: u32 = 0, keys: str = "", apart: bool = false) -> fluent.Item<Spot> {
+    fluent.Item { choice: .Some(choice), text, icon, keys: keys.clone(), apart }
+}
+
+priv fn State.add_menu(mut s: State, mut items: Vec<fluent.Item<Spot>>) needs { win.Sys } {
+    items.push(item(.Enqueue, s.words.get("AddToPlayQueueEndCommand", "Play queue", "Wiedergabewarteschlange"), 0xE90B))
+    items.push(item(.MakeList, s.words.get("AddToNewPlaylistCommand", "New playlist", "Neue Wiedergabeliste"), 0xE710, "", true))
+    for i in 0..s.library.lists.len() {
+        items.push(item(.AddList(i), s.library.lists[i].name.clone()))
+    }
+}
+
+struct FileNote { id: Spot, lines: Vec<str> }
+
+/// Open and Add have the same three destinations, with different explanations.
+priv fn State.file_choices(mut s: State, mut p: pane.Pane<Spot>, mut choices: Vec<fluent.Item<Spot>>) -> f32 needs { win.Sys, pane.Ink } {
+    let rows: [(Spot, str, str); 3] = if s.view.page == .Queue {
+        [
+            (.Open, s.words.get("AddFilesMenuText", "Add file(s) to play queue", "Datei(en) der Wiedergabewarteschlange hinzufügen"),
+                s.words.get("AddFilesMenuSecondaryText", "Browse for files to add to the play queue", "Suchen nach Dateien, die der Wiedergabewarteschlange hinzugefügt werden sollen"))
+            (.OpenFolder, s.words.get("AddFolderMenuText", "Add folder to play queue", "Ordner zur Wiedergabewarteschlange hinzufügen"),
+                s.words.get("AddFolderMenuSecondaryText", "Choose a folder, and add all the media in that folder to the play queue", "Wählen Sie einen Ordner aus, und fügen Sie alle Medien in diesem Ordner der Wiedergabewarteschlange hinzu."))
+            (.OpenUrl, s.words.get("AddUrlMenuText", "Add media from URL to play queue", "Medien aus URL der Wiedergabewarteschlange hinzufügen"),
+                s.words.get("AddUrlMenuSecondaryText", "Enter a URL, and add the media from that address to the play queue", "Geben Sie eine URL ein, und fügen Sie die Medien von dieser Adresse der Wiedergabewarteschlange hinzu."))
+        ]
+    } else {
+        [
+            (.Open, s.words.get("OpenFilesMenuText", "Open file(s)", "Datei(en) öffnen"),
+                s.words.get("OpenFilesMenuSecondaryText", "Browse for files to play", "Nach wiederzugebenden Dateien suchen"))
+            (.OpenFolder, s.words.get("OpenFolderMenuText", "Open folder", "Ordner öffnen"),
+                s.words.get("OpenFolderMenuSecondaryText", "Choose a folder, and play all the media in that folder", "Wählen Sie einen Ordner aus, und geben Sie alle Medien in diesem Ordner wieder."))
+            (.OpenUrl, s.words.get("OpenUrlMenuText", "Open URL", "URL öffnen"),
+                s.words.get("OpenUrlMenuSecondaryText", "Enter a URL, and stream media from that address", "Geben Sie eine URL ein und streamen Sie Medien von dieser Adresse aus."))
+        ]
+    }
+    let width = 0.0f32
+    for (id, text, note) in rows {
+        let lines = p.wrap(note, fluent.CAPTION, 380.0)
+        width = std.num.max(width, p.width(text, fluent.BODY))
+        for line in lines { width = std.num.max(width, p.width(line, fluent.CAPTION)) }
+        choices.push(fluent.Item { text: text.clone(), choice: .Some(id), high: 32.0 + lines.len().to_f32() * 16.0 })
+        s.file_notes.push(FileNote { id, lines })
+    }
+    std.f32.ceil(width) + 60.0
+}
+
+priv fn FileNote.draw(note: FileNote, mut p: pane.Pane<Spot>, at: pane.Rect, title: str, icons: pane.Font, ink: u32, light: u32) needs { pane.Ink } {
+    let icon = match note.id { .Open => "\u{E838}", .OpenFolder => "\u{F2CE}", _ => "\u{E774}" }
+    p.text(icon, icons, ink, pane.rect(at.x + 16.0, at.y + at.h / 2.0 - 8.0, 16.0, 16.0), .Middle)
+    let text = pane.rect(at.x + 44.0, at.y + 6.0, at.w - 60.0, 19.0)
+    p.text(title, fluent.BODY, ink, text)
+    for i in 0..note.lines.len() {
+        let line = pane.Rect { y: text.y + 19.0 + i.to_f32() * 16.0, h: 16.0, ..text }
+        p.text(note.lines[i], fluent.CAPTION, light, line)
+    }
+}
+
+/// The ways to sort or filter a page.
+priv fn State.filter_choices(mut s: State, id: Spot, mut choices: Vec<fluent.Item<Spot>>) needs { win.Sys } {
+    if id == .Sort {
+        let orders: Vec<By> = match s.view.page {
+            .Songs => [By.Alphabet, .Artist, .Album, .Year, .Added]
+            .Albums => [By.Alphabet, .Year, .Artist, .Added]
+            _ => [By.Alphabet, .Changed]
+        }
+        for order in orders { choices.push(option(.Order(order), s.order_name(order), order == s.view.by)) }
+        return
+    }
+    let genres = s.library.genres()
+    for i in 0..genres.len() + 1 {
+        let genre: Option<str> = if i == 0 { .None } else { .Some(genres[i - 1].clone()) }
+        choices.push(option(.Filter(i), s.genre_name(genre), s.view.genre == genre))
+    }
+}
+
+/// What can be done with what plays.
+priv fn State.playing_choices(mut s: State, mut choices: Vec<fluent.Item<Spot>>) needs { All } {
+    let props = s.words.get("MTCViewFileInfo/Text", "Properties", "Eigenschaften")
+    let any = s.playable()
+    let video = s.loaded && s.position.video
+    choices.push(fluent.Item { usable: any, ..item(.Properties, props, 0xE946, s.shortcut("Ctrl+I"), !choices.is_empty()) })
+    choices.push(fluent.Item { usable: video, ..s.clipchamp() })
+    choices.push(item(.Equalizer, s.words.get("MTCShowEqualizer/Text", "Equalizer", "Equalizer"), 0xE9E9, s.shortcut("Ctrl+Shift+E"), true))
+    choices.push(fluent.Item { text: s.words.get("MTCPlaybackRateButton/Text", "Speed", "Geschwindigkeit"), icon: 0xEC4A, usable: any })
+    for (rate, name, key) in [
+        (25u32, "0.25 ×", "VerySlow"), (50u32, "0.5 ×", "Slow"), (100u32, "1 ×", "Default")
+        (150u32, "1.5 ×", "Fast"), (200u32, "2 ×", "VeryFast")
+    ] {
+        let speed = option(.Speed(rate), name.clone(), s.settings.speed * 100.0 == rate.to_f64(), 1)
+        speed.automation_id = "MTCPlaybackRateButton$key"
+        choices.push(move speed)
+    }
+    let cast = if s.casting is .Some(c) && c.link.is_some() { s.words.get("", "Disconnect", "Trennen") }
+        else { s.words.get("MTCCastToButton/Text", "Cast to device", "Auf Gerät wiedergeben") }
+    choices.push(fluent.Item { automation_id: "MTCCastToButton", usable: s.loaded, ..item(.Cast, cast, 0xEC15, s.shortcut("Ctrl+K")) })
+    choices.push(fluent.Item { text: s.words.get("MTCVideoSettings/Text", "Video settings", "Videoeinstellungen"), icon: 0xE714, usable: video })
+    let effects = s.player is .Some(e) && e.surface.is_some() && e.remote.is_none()
+    let rotate = s.words.get("MTCRotateVideo/Text", "Rotate video", "Video drehen")
+    let zoom = s.words.get("MTCZoomToFillButton/Text", "Zoom to fill", "Zum Ausfüllen zoomen")
+    let enhance = s.words.get("MTCVideoEnhancer/Text", "Video enhancements", "Videoverbesserungen")
+    choices.push(fluent.Item { level: 1, usable: effects, ..item(.Rotate, rotate, 0xE7AD, s.shortcut("Ctrl+Shift+R")) })
+    choices.push(fluent.Item { level: 1, mark: if s.fill { .Tick } else { .Off }, ..item(.Zoom, zoom, 0xE9A6) })
+    choices.push(fluent.Item { automation_id: "videoEnhancerItem", level: 1, usable: effects, ..item(.Enhance, enhance, 0xE794, s.shortcut("Ctrl+Shift+V")) })
+}
+
+fn State.menu(mut s: State, id: Spot, mut p: pane.Pane<Spot>, keyed: bool = false) needs { All } {
+    s.opener = .Some(id)
+    s.file_notes.clear()
+    let choices: Vec<fluent.Item<Spot>> = []
+    let at = p.place(if id == .OpenMenu { Spot.Open } else { id }) ?? pane.rect(p.w - 44.0, p.h - 56.0, 40.0, 36.0)
+    let anchor = fluent.Anchor { x: at.x + at.w / 2.0, below: at.y + at.h + 3.0, above: at.y - 3.0, side: .Middle }
+    let least = 164.0f32
+    let pitch = 0.0f32
+    let bar = false
+    let props = s.words.get("MTCViewFileInfo/Text", "Properties", "Eigenschaften")
+    match id {
+        .OpenMenu => least = s.file_choices(mut p, mut choices)
+        .More => {
+            s.target.clear()
+            anchor.rises = true
+            s.playing_choices(mut choices)
+            let any = s.playable()
+            if !s.now_playing || s.width < 850.0 {
+                for (action, icon, name, keys) in [(Spot.Rewind, 0xED3Cu32, "Backward", "Ctrl+Left"), (Spot.Forward, 0xED3Du32, "Forward", "Ctrl+Right")] {
+                    let button = "MTCOverflowSkip${name}Button"
+                    let fallback = s.description(action).0
+                    let label = s.words.get("${button}/Text", fallback, fallback)
+                    choices.push(fluent.Item { automation_id: button, usable: s.position.duration > 0, ..item(action, label, icon, s.shortcut(keys)) })
+                }
+            }
+            if s.narrow() {
+                choices.push(fluent.Item { automation_id: "OverflowShuffleButton", usable: any, ..item(.Shuffle, s.description(.Shuffle).0.clone(), 0xE8B1, s.shortcut("Ctrl+H")) })
+                let repeat = match s.queue.repeat { .Off => 0xF5E7u32, .All => 0xE8EEu32, .One => 0xE8EDu32 }
+                choices.push(fluent.Item { automation_id: "OverflowRepeatButton", ..item(.Repeat, s.description(.Repeat).0.clone(), repeat, s.shortcut("Ctrl+T")) })
+            }
+            if s.width < 850.0 {
+                choices.push(fluent.Item { automation_id: "MTCOverflowFullWindowButton", usable: any, ..item(.Full, s.description(.Full).0.clone(), 0xE740, "F11") })
+            }
+        }
+        .Picture => {
+            s.target.clear()
+            let (x, y) = p.mouse()
+            anchor = fluent.Anchor { x, below: y, above: y }
+            choices.push(item(.Open, s.words.get("OpenFilesMenuFlyoutItem/Text", "Open file(s)", "Datei(en) öffnen"), 0xE838, s.shortcut("Ctrl+O")))
+            choices.push(item(.Nav(.Queue), s.words.get("OpenPlayQueueMenuFlyoutItem/Text", "Show play queue", "Wiedergabewarteschlange anzeigen"), 0xE90B, s.shortcut("Ctrl+Q")))
+            let track = s.track(s.queue.current())
+            if s.full.is_none() && s.mini.is_none() && !track.video && !stream(track.path) {
+                s.target = [track.path.clone()]
+                choices.push(item(.ShowAlbum, s.words.get("ShowAlbumMenuFlyoutItem/Text", "Show album", "Album anzeigen"), 0xE93C, "", true))
+                choices.push(item(.ShowArtist, s.words.get("ShowArtistMenuFlyoutItem/Text", "Show artist", "Interpret anzeigen"), 0xE77B))
+            }
+            s.playing_choices(mut choices)
+        }
+        .Languages => s.languages(mut choices)
+        .MoreTabs => {
+            anchor = fluent.Anchor { x: at.x + at.w, below: at.y + at.h, above: at.y, side: .Right }
+            least = 0.0
+            for tab in s.tucked {
+                let text = s.tab(tab)
+                least = std.num.max(least, std.f32.ceil(p.width(text, fluent.BODY)) + 52.0)
+                choices.push(item(.Tab(tab), text))
+            }
+            pitch = 48.0
+        }
+        .MoreCrumbs => {
+            least = 0.0
+            let names = s.crumb_names()
+            for i in 0..s.folded {
+                let name = names[s.folded - 1 - i]
+                least = std.num.max(least, std.f32.ceil(p.width(name, fluent.BODY)) + 32.0)
+                choices.push(item(.Crumb(s.folded - 1 - i), name.clone()))
+            }
+            anchor = fluent.Anchor { x: std.num.max(at.x + at.w / 2.0, least / 2.0), below: at.y + at.h + 4.0, above: at.y - 4.0, side: .Middle }
+            pitch = 41.0
+        }
+        .Sort | .Genre => {
+            least = 0.0
+            s.filter_choices(id, mut choices)
+            for choice in choices { least = std.num.max(least, std.f32.ceil(p.width(choice.text, fluent.BODY)) + 36.0) }
+        }
+        .DetailMore if s.view.page is .Songs | .Albums | .Videos | .Folder => {
+            bar = true
+            for i in s.shown[0]..s.view.page.filters().len() {
+                let filter = s.view.page.filters()[i]
+                let (label, choice) = s.filter_texts(filter)
+                least = std.num.max(least, std.f32.ceil(p.width("$label $choice", fluent.BODY)) + 67.0)
+                choices.push(fluent.Item { text: label, name: choice, high: 35.0 })
+                let from = choices.len()
+                s.filter_choices(filter, mut choices)
+                for j in from..choices.len() { choices[j].level = 1 }
+            }
+        }
+        .DetailMore | .SelectionMore => {
+            bar = true
+            least = 158.0
+            let marked = id == .SelectionMore
+            let actions = if marked { s.marked_actions() } else { s.actions() }
+            s.target = s.ordered(.None, marked).0
+            for i in s.shown[if marked { 1u64 } else { 0u64 }]..actions.len() {
+                if actions[i].choice == .Some(.AddTo) {
+                    choices.push(fluent.Item { text: actions[i].text.clone(), icon: 0xE710 })
+                    let from = choices.len()
+                    s.add_menu(mut choices)
+                    for j in from..choices.len() { choices[j].level = 1 }
+                } else { choices.push(actions[i].clone()) }
+            }
+        }
+        .AddTo => {
+            s.target = s.ordered(.None, s.marked.len() > 0).0
+            if s.target.is_empty() { return }
+            s.add_menu(mut choices)
+        }
+        .RowMore(i, row) => {
+            s.selection = .Some((i, row))
+            let page = s.view.page
+            let (tile, _) = s.behind(s.sections[i].tile, row)
+            let video = tile is .Video | .Folder || tile is .Recent | .Song && kind(s.file(row)) == .Video
+            let lined = page == .Queue || page == .Playlist
+            s.target = s.files(tile, row)
+            if p.hot != .Some(id) {
+                let (x, y) = p.mouse()
+                anchor = fluent.Anchor { x, below: y - 1.0, above: y - 1.0 }
+            }
+            choices.push(item(.PlayTarget, s.words.get("PlayCommand", "Play", "Wiedergeben"), 0xE768))
+            let next = s.words.get("AddToPlayQueueNextCommand", "Play next", "Als Nächstes wiedergeben")
+            choices.push(fluent.Item { usable: page != .Queue || row != s.queue.at, ..item(.PlayNext, next, 0xE893) })
+            if video { choices.push(s.clipchamp()) }
+            choices.push(fluent.Item { text: s.words.get("MenuFlyoutSubItemAddTo", "Add to", "Hinzufügen zu"), icon: 0xE710, apart: true })
+            let from = choices.len()
+            s.add_menu(mut choices)
+            for k in from..choices.len() { choices[k].level = 1 }
+            if tile == .Playlist && page != .Home {
+                choices.push(item(.RenameList, s.words.get("RenameCommand", "Rename", "Umbenennen"), 0xE8AC))
+                choices.push(item(.DeleteList, s.words.get("DeleteCommand", "Delete", "Löschen"), 0xE74D))
+            }
+            if lined || page == .Home {
+                choices.push(item(.Remove, s.words.get("RemoveItemCommand", "Remove", "Entfernen"), 0xE711))
+            }
+            if lined {
+                s.push_moves(mut choices, row)
+            }
+            if page == .Disc { choices.push(item(.Rip, s.rip_name(false), 0xE896)) }
+            else if !lined && !s.target.is_empty() && !s.target[0].lower().ends_with(".wav") && (tile == .Song || tile == .Album && s.track(s.target[0]).tags.album != "") {
+                let edit = if tile == .Album { Spot.EditAlbum } else { Spot.EditSong }
+                choices.push(item(edit, s.words.get("EditInfoCommand", "Edit info", "Informationen bearbeiten"), 0xE70F))
+            }
+            if tile is .Song | .Video | .Recent { choices.push(item(.Properties, props, 0xE946)) }
+            if page != .Disc && !s.target.is_empty() && (tile is .Song | .Album | .Recent || tile == .Artist && page == .Home) {
+                let track = s.track(s.target[0])
+                if !track.video && !stream(track.path) {
+                    if tile != .Artist { choices.push(item(.ShowAlbum, s.words.get("ShowAlbumCommand", "Show album", "Album anzeigen"), 0xE93C)) }
+                    choices.push(item(.ShowArtist, s.words.get("ShowArtistCommand", "Show artist", "Interpret anzeigen"), 0xE77B))
+                }
+            }
+            choices.push(item(.Select, s.words.get("SingleSelectCommand", "Select", "Auswählen"), 0xE762, "", true))
+            least = 218.0
+        }
+        _ => return
+    }
+    if bar {
+        anchor = fluent.Anchor { x: at.x + at.w + 6.0, below: at.y + at.h + 6.0, above: at.y - 6.0, side: .Right }
+        s.menus.show(move choices, anchor, least, 32.0, keyed, fluent.MenuOptions { style: .Overflow, uwp: .Some(.Window), filled: true })
+    } else { s.menus.show(move choices, anchor, least, pitch, keyed, fluent.MenuOptions { style: if id == .MoreCrumbs { .List } else { .Flyout }, uwp: .Some(.Window) }) }
+}
+
+/// Hands a video to Clipchamp.
+fn State.clipchamp(mut s: State) -> fluent.Item<Spot> needs { win.Sys } {
+    item(.Clipchamp, s.words.get("EditWithClipChampCommand", "Edit with Clipchamp", "Mit Clipchamp bearbeiten"), 0xE8B2, "", true)
+}
+
+const DIALOG_TITLE: pane.Font = pane.Font { face: 0, size: 20.0 }
+
+priv fn State.dialog(mut s: State, mut p: pane.Pane<Spot>) needs { All } {
+    let c = s.theme
+    if s.error != "" {
+        let close = s.words.get("MediaPropertiesCloseButtonText", "Close", "Schließen")
+        let ask: fluent.Ask<Spot> = fluent.Ask { title: s.title.clone(), heading: DIALOG_TITLE, text: s.error.clone(), buttons: [(close, .Cancel)], first: .Plain }
+        c.dialog_box(mut p, ask, { smoke => .Dialog(smoke) }, { _, _ => })
+        return
+    }
+    let prompt = s.prompt ?? { return }
+    if prompt == .Equalizer { s.equalizer(mut p); return }
+    if prompt == .RipOptions { s.disc_dialog(mut p); return }
+    if prompt == .Properties { s.show_properties(mut p); return }
+    if prompt == .Credits { s.credits(mut p); return }
+    if prompt == .EditSong || prompt == .EditAlbum { s.show_edit(mut p); return }
+    if prompt == .Lookup { s.search_album(mut p); return }
+    if prompt == .Online { s.confirm_art(mut p); return }
+    if prompt == .CodecHelp { s.confirm_codec(mut p); return }
+    if prompt == .NewList { s.new_list(mut p); return }
+    if prompt == .RenameList || prompt == .DeleteList { s.change_dialog(mut p, prompt == .RenameList); return }
+    let url = prompt == .OpenUrl
+    let cancel = s.words.get("UrlPickerCloseButtonText", "Cancel", "Abbrechen")
+    let title = if url { s.words.get("UrlPickerDialogTitle", "Open a URL", "URL öffnen") } else { s.words.get("AddToNewPlaylistDialogTitle", "Add to new playlist", "Zu neuer Wiedergabeliste hinzufügen") }
+    let ok = if url { s.words.get("UrlPickerPrimaryButtonText", "Open", "Öffnen") } else { s.words.get("AddToNewPlaylistCreateButtonText", "Create", "Erstellen") }
+    let hint = if url { s.words.get("UrlPickerTextBox/PlaceholderText", "URL of a file, stream or playlist", "URL einer Datei, eines Streams oder einer Wiedergabeliste") } else { s.words.get("PlaylistNameTextBox/AutomationProperties/Name", "Playlist name", "Name der Wiedergabeliste") }
+    // The box grows with what is in it, and the button that empties it.
+    let content = std.f32.ceil(p.width(if s.field.text == "" { hint } else { s.field.text }, fluent.BODY)) + if s.field.text == "" { 18.0f32 } else { 48.0 }
+    let ask: fluent.Ask<Spot> = fluent.Ask {
+        title, heading: DIALOG_TITLE, buttons: [(ok, .Accept), (cancel, .Cancel)]
+        first: if s.field.text.trim() == "" { .Waits } else { .Enter }
+        wide: if url { std.num.clamp(content, 290.0, 650.0) } else { std.num.clamp(content, 350.0, 498.0) }, body: 32.0
+    }
+    c.dialog_box(mut p, ask, { smoke => .Dialog(smoke) }, { mut p, at =>
+        c.text_box(mut p, at, mut s.field, hint, .Field, .ClearField, fluent.BoxOptions { uwp: true })
+    })
+}
+
+fn State.overlays(mut s: State, mut p: pane.Pane<Spot>) needs { All } {
+    let c = s.theme
+    s.propose(mut p)
+    if s.notice != "" && s.prompt.is_none() && s.error == "" { s.notification(mut p) }
+    if s.enhancer { s.video_options(mut p) }
+    if s.volume {
+        let right = if s.width >= 850.0 { 154.0f32 } else { 110.0f32 }
+        let x = std.num.min(s.width - 292.0, s.width - right - 142.0)
+        let y = s.height - 126.0
+        let box = pane.rect(x, y, 284.0, 62.0)
+        p.cover()
+        let _ = p.spot(pane.rect(0.0, 0.0, p.w, p.h), .Dismiss)
+        c.appear(mut p, box, .Volume, { mut p =>
+            s.icon(mut p, .Mute, pane.rect(x + 13.0, y + 13.0, 36.0, 36.0), s.speaker(), 16.0)
+            c.slider(mut p, pane.rect(x + 61.0, y + 15.0, 180.0, 32.0), s.settings.volume.to_f32() / 100.0, .Level, .LevelThumb, "")
+            if p.reading {
+                let range = win.Range { value: s.settings.volume.to_f64(), max: 100.0, inset: 9.0, small: 1.0, large: 10.0 }
+                p.describe(.Level, win.Control { role: .Slider, automation_id: "VolumeSlider", name: s.words.get("", "Volume", "Lautstärke"), range })
+            }
+            p.text("${s.settings.volume}", fluent.CAPTION, c.text(), pane.rect(x + 249.0, y + 23.0, 26.0, 16.0), .Middle)
+        })
+    }
+    if s.menus.is_open() {
+        let notes = s.file_notes
+        let icons = fluent.glyphs(16.0)
+        s.menus.draw(mut p, c, { depth, part => .Menu(depth, part) }, { mut p, item, at, ink =>
+            let noted = false
+            for note in notes {
+                if item.choice == .Some(note.id) { note.draw(mut p, at, item.text, icons, ink, c.text_secondary()); noted = true }
+            }
+            if item.icon != 0 { glyph(mut p, win.narrow([item.icon.to_u16()]), 16.0, ink, at) }
+            else if item.name != "" && item.choice.is_none() && item.usable {
+                let width = std.f32.ceil(p.width(item.text, fluent.BODY))
+                p.text(item.text, fluent.BODY, ink, pane.rect(at.x + 29.0, at.y + 8.0, width + 1.0, 20.0))
+                p.text(item.name, fluent.BODY, c.accent(), pane.rect(at.x + width + 33.0, at.y + 8.0, at.w, 20.0))
+                glyph(mut p, "\u{E76C}", 12.0, ink, pane.rect(at.x + at.w - 27.0, at.y, 16.0, at.h))
+            }
+            else if !noted {
+                let heading = item.choice.is_none() && item.usable
+                let font = if heading { fluent.CAPTION } else { fluent.BODY }
+                let color = if heading { c.text_secondary() } else { ink }
+                p.text(item.text, font, color, pane.rect(at.x + 20.0, at.y + (at.h - font.size - 5.0) / 2.0, at.w - 30.0, font.size + 5.0))
+            }
+        })
+    }
+}
+
+fn State.dialogs(mut s: State, mut p: pane.Pane<Spot>) needs { All } {
+    if s.prompt.is_some() || s.error != "" {
+        if s.video != win.NO_RECT {
+            p.float(pane.rect(0.0, 0.0, p.w, p.h), { mut p => s.dialog(mut p) })
+        } else { s.dialog(mut p) }
+    }
+    if s.picker.is_open() {
+        let owner = p.owner(s.picking)
+        s.picker.draw(mut p, s.theme, owner, { part => .Choices(part) }, .None, true)
+    }
+}

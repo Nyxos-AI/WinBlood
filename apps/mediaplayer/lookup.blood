@@ -1,0 +1,179 @@
+namespace mediaplayer
+
+struct Query { token: u64, title: str = "", artist: str = "", release: str = "" }
+struct SongInfo { title: str, artist: str, number: u32 }
+struct Release {
+    id: str
+    title: str
+    artist: str
+    date: str = ""
+    country: str = ""
+    genre: str = ""
+    songs: Vec<SongInfo> = []
+}
+
+enum Answer { Error, Choices(Vec<Release>), Album(Release) }
+
+/// Keep search terms in quotes in the service's Lucene query. Never send paths or filenames.
+fn term(text: str) -> str {
+    let value = text.trim()
+    if value.len() > 256 || value.contains("\\") || value.contains("://") || value.starts_with("/") || value.contains("@") || kind(value) != .Other { return "" }
+    for ch in value.chars() { if ch < 32 || ch == 127 { return "" } }
+    value.replace("\"", "\\\"")
+}
+
+fn Query.path(q: Query) -> str {
+    if q.release != "" {
+        if !release_id(q.release) { return "" }
+        return "/ws/2/release/${q.release}?inc=artist-credits+recordings+genres&fmt=json"
+    }
+    let title = term(q.title)
+    let artist = term(q.artist)
+    if title == "" { return "" }
+    let query = "release:\"$title\""
+    if artist != "" { query.push(" AND artist:\"$artist\"") }
+    let path = "/ws/2/release/?fmt=json&limit=5&query="
+    std.url.encode_component(mut path, query)
+    path
+}
+
+fn release_id(id: str) -> bool {
+    if id.len() != 36 { return false }
+    for i in 0..36u64 {
+        let c = id.byte(i)
+        if i == 8 || i == 13 || i == 18 || i == 23 { if c != 45 { return false } }
+        else if !(c >= 48 && c <= 57 || c >= 97 && c <= 102) { return false }
+    }
+    true
+}
+
+fn parts(bytes: [u8]) -> Vec<(str, str)> { win.json_parts(std.text.from_utf8_slice(bytes) ?? "") }
+
+/// A field of an object read with [[win.json_parts]].
+fn field<T: win.Json + std.Storable>(object: [(str, str)], name: str) -> Option<T> {
+    for (key, value) in object { if key == name { return win.from_json<T>(value) } }
+    .None
+}
+
+/// The parts of an object or a list in such a field.
+fn inside(object: [(str, str)], name: str) -> Vec<(str, str)> {
+    for (key, value) in object { if key == name { return win.json_parts(value) } }
+    []
+}
+
+fn metadata_text(object: [(str, str)], key: str) -> str {
+    let text = field<str>(object, key) ?? { return "" }
+    if text.len() > 512 { return "" }
+    for c in text.chars() { if c < 32 || c == 127 { return "" } }
+    text
+}
+
+priv fn credit(object: [(str, str)]) -> str {
+    let text = ""
+    for (_, name) in inside(object, "artist-credit") {
+        let row = win.json_parts(name)
+        text.push(metadata_text(row, "name"))
+        text.push(metadata_text(row, "joinphrase"))
+    }
+    text.trim()
+}
+
+priv fn release(v: [(str, str)]) -> Option<Release> {
+    let id = metadata_text(v, "id")
+    let title = metadata_text(v, "title")
+    if !release_id(id) || title == "" { return .None }
+    let album = Release { id, title, artist: credit(v), date: metadata_text(v, "date"), country: metadata_text(v, "country") }
+    let genres = inside(v, "genres")
+    if !genres.is_empty() { album.genre = metadata_text(win.json_parts(genres[0].1), "name") }
+    for (_, disc) in inside(v, "media") {
+        for (_, track) in inside(win.json_parts(disc), "tracks") {
+            let item = win.json_parts(track)
+            let title = metadata_text(item, "title")
+            let n = field<u64>(item, "position") ?? 0
+            if n == 0 || n > 999 || title == "" { continue }
+            album.songs.push(SongInfo { title, artist: credit(item), number: n.to_u32() })
+        }
+    }
+    .Some(album)
+}
+
+fn answer(bytes: [u8], id: str) -> Answer {
+    let v = parts(bytes)
+    if id != "" {
+        let item = release(v) ?? { return .Error }
+        if item.id != id { return .Error }
+        return .Album(item)
+    }
+    if !v.any({ x => x.0 == "releases" }) { return .Error }
+    let choices: Vec<Release> = []
+    for (_, row) in inside(v, "releases") {
+        if release(win.json_parts(row)) is .Some(item) { choices.push(item) }
+    }
+    .Choices(choices)
+}
+
+const AGENT: str = "WinBlood (Media Player for Windows 11)"
+
+fn musicbrainz(path: str, max_bytes: u64, mut next: u64) -> Vec<u8> needs { std.Unsafe, win.Sys, web.Client, std.sys.Clock } {
+    let request = web.Request {
+        host: "musicbrainz.org", path: path.clone(), agent: AGENT, max_bytes
+        timeout_ms: 1500, read_ms: 2000, budget_ms: 5000
+    }
+    let now = std.perf.now_ns()
+    if next > now { std.time.sleep(std.time.millis(((next - now + 999999) / 1000000).to_i64())) }
+    next = std.perf.now_ns() + 1_000_000_000
+    request.get()
+}
+
+fn Query.fetch(q: Query, mut next: u64) -> Answer needs { std.Unsafe, win.Sys, web.Client, std.sys.Clock } {
+    let path = q.path()
+    if path == "" { return .Choices([]) }
+    answer(musicbrainz(path, if q.release == "" { 131072 } else { 2097152 }, mut next), q.release)
+}
+
+/// Match a title before trusting a track number. A compilation can have several discs,
+/// each with a first track. Ambiguous numbers must not overwrite an existing title.
+fn Release.matching(r: Release, title: str, position: u32, numbered: bool) -> Option<u64> {
+    let name = title.trim().lower()
+    let found: Option<u64> = .None
+    let by_number: Option<u64> = .None
+    let duplicate = false
+    for i in 0..r.songs.len() {
+        let song = r.songs[i]
+        let same = position != 0 && position == song.number
+        if name != "" && name == song.title.lower() {
+            if same { return .Some(i) }
+            found = .Some(i)
+        }
+        if same {
+            duplicate = by_number.is_some()
+            by_number = .Some(i)
+        }
+    }
+    if found.is_some() || !numbered || duplicate { found } else { by_number }
+}
+
+fn Info.fill(mut info: Info, album: Release, disc: bool) {
+    info.fields[0].set(album.title)
+    if album.artist != "" { info.fields[1].set(album.artist) }
+    if album.genre != "" { info.fields[2].set(album.genre) }
+    if album.date.len() >= 4 {
+        let year = 0u32
+        for i in 0..4u64 {
+            let digit = album.date.byte(i)
+            if digit < 48 || digit > 57 { year = 0; break }
+            year = year * 10 + digit.to_u32() - 48
+        }
+        if year > 0 { info.fields[3].set("$year") }
+    }
+    for i in 0..info.tracks.len() {
+        let j = 4 + 3 * i
+        let n = std.num.parse_u64(info.fields[j].text) ?? 0
+        let blank = disc || info.tracks[i].tags.title == "" && info.fields[j + 1].text == info.initial[j + 1]
+        let index = album.matching(info.fields[j + 1].text, n.to_u32(), blank) ?? { continue }
+        let song = album.songs[index]
+        info.fields[j].set(number(song.number))
+        info.fields[j + 1].set(song.title)
+        if song.artist != "" { info.fields[j + 2].set(song.artist) }
+    }
+}

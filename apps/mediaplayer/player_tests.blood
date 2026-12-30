@@ -1,0 +1,444 @@
+namespace mediaplayer
+
+@tag("seek")
+test "the transport commands keep the paused or playing state and land on the recorded seconds" {
+    provide { std.Unsafe } { provide { win.Sys, win.Ordinals, winrt.Runtime, System, media.Api, record.Api, web.Client, image.Wic, pane.Gdi, pane.Write, std.sys.Host, std.tasks.PoolTasks } {
+        let text = std.sys.Fs.read_text("tests/references/mediaplayer.json")?
+        let reference = std.json.Cursor.new(text)
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let w = win.Window.open(win.Start { class: "TransportTest", title: "", dark: false })
+        defer w.close()
+        let p: pane.Pane<Spot> = pane.Pane.new([])
+        let s = State {
+            theme: Settings {}.colors(), settings: Settings {}, view: View {}, title: ""
+            words: suite.Labels.open("Test", dir.path()), library: Library.new(), art: Art {}
+            marked: Set.new<u64>(), known: Map.new<str, media.Tags>(), shut: []
+            query: pane.Field.new(), field: pane.Field.new(), menus: fluent.Menus.new<Spot>(), picker: fluent.Choices.uwp()
+            loaded: true, width: 1100.0, position: media.Position { duration: 90000, video: true, ready: true }
+        }
+        p.frame(w, false, { mut p => let _ = p.spot(pane.rect(0.0, 0.0, 36.0, 36.0), .Rewind) })
+        for paused in [true, false] {
+            s.position.paused = paused
+            s.seek(30000)
+            assert s.position.elapsed == reference.field("seek.seconds")?.as_u64()? * 1000
+            for (command, key) in [(Spot.Forward, "forward.seconds"), (Spot.Rewind, "back.seconds")] {
+                let tap = pane.Touch { id: command, kind: .Press, x: 0.0, y: 0.0 }
+                s.touch(tap, mut p, w)
+                s.touch(pane.Touch { kind: .Click, ..tap }, mut p, w)
+                assert p.focus == .Some(command)
+                assert s.position.elapsed == reference.field(key)?.as_u64()? * 1000
+                assert s.control_id(.Play) == if paused { "MTCPlayPauseButton.Play" } else { "MTCPlayPauseButton.Pause" }
+            }
+            s.key(39, win.NO_KEYS, mut p, w)
+            assert s.position.elapsed == 50000
+            s.key(13, win.NO_KEYS, mut p, w)
+            assert s.position.elapsed == 40000
+            assert p.focus == .Some(.Rewind)
+            s.key(32, win.NO_KEYS, mut p, w)
+            assert s.position.elapsed == 40000 && s.position.paused != paused
+            s.key(32, win.NO_KEYS, mut p, w)
+            assert s.position.paused == paused
+            s.seek(50000)
+            let press = pane.Touch { id: Spot.SeekThumb, kind: .Press, x: 0.0, y: 0.0 }
+            s.touch(press, mut p, w)
+            let dx = -(s.width - 2.0 * s.edge() - 172.0) * 2.0 / 9.0
+            s.touch(pane.Touch { kind: .Drag { dx: dx / 2.0, dy: 0.0 }, ..press }, mut p, w)
+            assert s.position.elapsed == 40000
+            // Move again before the decoder finishes the previous preview.
+            s.position.seeking = true
+            s.touch(pane.Touch { kind: .Drag { dx, dy: 0.0 }, ..press }, mut p, w)
+            assert s.position.elapsed == 40000 && s.drag == .Some(reference.field("drag.thumb")?.as_u64()? * 1000)
+            assert s.position.paused == paused && p.focus == .Some(.Seek)
+            s.touch(pane.Touch { kind: .Drop, ..press }, mut p, w)
+            assert s.position.elapsed / 1000 == reference.field("release.seconds")?.as_u64()?
+            assert s.position.paused == paused && s.drag.is_none()
+            s.position.seeking = false
+            s.key(39, win.NO_KEYS, mut p, w)
+            assert s.position.elapsed == 31000
+            s.key(37, win.NO_KEYS, mut p, w)
+            assert s.position.elapsed == 30000
+        }
+    } }
+}
+
+test "A missing stream offers only its own Microsoft Store decoder" {
+    for (subtype, name) in [("HEVC", "HEVC"), ("AV01", "AV1"), ("VP90", "VP9"), ("MPEG-2", "MPEG-2")] {
+        let pack = codec_pack("Movie.mkv", subtype) ?? { assert false; return }
+        assert pack.name == name && pack.file == "Movie.mkv" && !pack.waiting
+    }
+    assert codec_pack("Movie.mov", "apcn").is_none()
+    assert codec_pack("Movie.mp4", "H264").is_none()
+}
+
+test "CDs and expanded playlists scroll as one list above the fixed settings row" {
+    let rail = Rail { area: pane.rect(0.0, 93.0, 320.0, 86.0), drives: 2, lists: 35 }
+    for i in 0..rail.count() + 1 { assert rail.index(rail.item(i)) == .Some(i) }
+    assert rail.item(4) == .Drive(1) && rail.top(5) == 208.0
+    assert rail.item(5) == .Nav(.Queue) && rail.item(7) == .List(0)
+    assert rail.index(.Drive(2)).is_none() && rail.index(.List(35)).is_none()
+    let scroll = fluent.Scroll {}
+    rail.reveal(mut scroll, .Nav(.Songs))
+    assert scroll.to == 12.0
+    rail.reveal(mut scroll, .Nav(.Videos))
+    assert scroll.to == 52.0
+    rail.reveal(mut scroll, .List(34))
+    assert scroll.to + rail.area.h == rail.height()
+    rail.reveal(mut scroll, .Nav(.Settings))
+    assert scroll.to + rail.area.h == rail.height()
+    rail.reveal(mut scroll, .Nav(.Home))
+    assert scroll.to == 0.0
+}
+
+test "Navigation keys distinguish Ctrl+Shift+F for Home from Ctrl+F for Next" {
+    assert page_key('F', true) == .Some(.Nav(.Home))
+    assert page_key('F', false).is_none()
+    assert page_key('E', false) == .Some(.Search)
+    assert page_key('E', true).is_none()
+    assert page_key('R', false) == .Some(.Nav(.Songs))
+    assert page_key('D', false) == .Some(.Nav(.Videos))
+    assert page_key('Q', false) == .Some(.Nav(.Queue))
+    assert page_key('Y', false) == .Some(.Nav(.Lists))
+    assert page_key('G', false) == .Some(.Nav(.Settings))
+}
+
+test "Explorer selections play in launch order even when the last process reaches us first" {
+    let q = ShellFiles { latest: 20_000_000, order: 4 }
+    for (issued, path) in [(20_000_000u64, "B"), (19_980_000, "A"), (19_990_000, "B")] { q.add(issued, path) }
+    assert q.accepts(.Play, 19_960_000, 4)
+    assert !q.accepts(.Play, 26_000_000, 4)
+    assert !q.accepts(.Play, 20_010_000, 5)
+    assert !q.accepts(.Enqueue, 20_010_000, 4)
+    assert q.take() == ["/play", "A", "B", "B"]
+    q.add(20_030_000, "C")
+    assert q.take() == ["/enqueue", "C"] && !q.waits()
+    // The first one was the last to arrive.
+    q.add(19_970_000, "0")
+    assert q.take() == ["/play", "0", "A", "B", "B", "C"]
+}
+
+test "Shell schemes are commands only at the start of an argument" {
+    assert activation("mswindowsmusic:") == .Some(.Show)
+    assert activation("mswindowsmusic://search/?query=demo") == .Some(.Show)
+    assert activation("ms-media-player:") == .Some(.Show)
+    assert activation("ms-media-player://play?source=file%3a%2f%2f%2fm.wav&kind=0") == .Some(.Show)
+    assert activation("mswindowsvideo:") == .Some(.Videos)
+    assert activation("ms-playto-audio:") == .Some(.Cast)
+    assert activation("c:\\music\\mswindowsmusic.mp3").is_none()
+    assert activation("https://example.com/mswindowsvideo:").is_none()
+}
+
+test "Album edits keep unmatched years and genres and change only the chosen track" {
+    let info = Info { album: true }
+    for (year, genre, name) in [(1998u32, "Folk", "A"), (2006u32, "Pop", "B")] {
+        info.tracks.push(Track { path: "$name.mp3", added: 0, changed: 0, bytes: 0, video: false
+            tags: media.Tags { title: name.clone(), album: "Record", year, genre: genre.clone() }
+        })
+    }
+    for value in ["Record", "", "", "", "", "A", "", "", "B", ""] { info.add(value) }
+    info.fields[8].set("Finale")
+    let single = info.edits()
+    assert single.changes.len() == 1 && single.changes[0].after.title == "Finale"
+    info.fields[0].set("Hits")
+    let both = info.edits()
+    assert both.changes.len() == 2 && both.changes[0].after.album == "Hits"
+    assert both.changes[0].after.genre == "Folk" && both.changes[1].after.genre == "Pop"
+    assert both.changes[0].after.year == 1998 && both.changes[1].after.year == 2006
+    info.fields[3].set("4294967296")
+    assert !info.valid()
+}
+
+test "Playlist changes keep the order and repeated paths and protect streams" {
+    let rows = ["D:\\Musik & Film\\Frühling.wav", "https://example.test/a?b=c&d=e", "D:\\Musik & Film\\Frühling.wav"]
+    let file = "D:\\List.m3u8"
+    let text = sequence(file, "", rows) ?? { assert false; return }
+    let out = playlist(file, text)
+    assert out.len() == 3 && out[0] == rows[0] && out[1] == rows[1] && out[2] == rows[2]
+    let wpl = sequence("d.wpl", "<smil><head/><body><seq></seq></body></smil>", rows) ?? { assert false; return }
+    assert wpl.starts_with("<smil><head/>") && wpl.contains("&amp;")
+    assert playlist("d.wpl", wpl) == out
+    assert sequence(file, "#EXTM3U\n#EXT-X-TARGETDURATION:10", rows).is_none()
+    assert sequence(file, "", ["A\nB"]).is_none()
+}
+
+test "Editing a playlist preserves item metadata and relative paths" {
+    let source = "#EXTM3U\n#Mine\n#EXTINF:9,First\nA.wav\n#EXTINF:2,B\nB.wav\n#EXTINF:8,Last\nA.wav"
+    let edited = sequence("C:\\X.m3u", source, ["C:\\A.wav", "C:\\A.wav", "C:\\B.wav"]) ?? { assert false; return }
+    assert edited == "#EXTM3U\r\n#Mine\r\n#EXTINF:9,First\r\nA.wav\r\n#EXTINF:8,Last\r\nA.wav\r\n#EXTINF:2,B\r\nB.wav\r\n"
+    let smil = "<seq><media src='A.wav' tid='1'/><media src='B.wav' tid='2'/></seq>"
+    let wpl = sequence("X.wpl", smil, ["B.wav"]) ?? { assert false; return }
+    assert wpl.contains("tid='2'") && !wpl.contains("tid='1'")
+    assert sequence("X.wpl", "<seq><other/></seq>", []).is_none()
+}
+
+test "Playlist edits refuse another writer's changes and leave no partial file" {
+    provide { std.Unsafe } { provide { System, win.Sys, win.Ordinals, media.Api, std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("lists")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let file = dir.join("Menu.m3u8")?
+        let list = Playlist { name: "Menu", file: file.clone(), paths: ["D:\\Two.wav"] }
+        assert list.save(false)
+        list.paths.push("D:\\One.wav")
+        assert !list.save(false)
+        assert list.save(true)
+        let stale = list.clone()
+        let before = list.stamp ?? { assert false; return }
+        stale.stamp = .Some(win.FileStamp { size: before.size + 1, ..before })
+        stale.paths.clear()
+        assert !stale.save(true)
+        assert playlist(file, media.read_text(file)) == list.paths
+        assert std.sys.Fs.list(dir.path())?.len() == 1
+    } }
+}
+
+test "An exact count precedes singular and plural choices with a name inside" {
+    let pattern = "{0, plural, =1 {''{1}''} one {one} other {# entries}}"
+    assert win.counted(pattern, 1) == "'{1}'"
+    assert win.counted(pattern, 5) == "5 entries"
+}
+
+test "Linked bands follow each slider step, including changes of direction" {
+    let eq = Equalizer {}
+    eq.adjust(0, 15.0)
+    assert eq.gains() == [12.0, 1.8, 0.5, 0.2, 0.1, 0.1, 0.1, 0.0, 0.0]
+    for db in [11.0f64, 10.0, 9.0, 8.0, 7.0, 6.0, 5.0, 4.0, 3.0, 2.0] { eq.adjust(0, db) }
+    assert eq.gains() == [2.0, 4.5, 2.3, 1.1, 0.7, 0.4, 0.1, 0.0, 0.0]
+    eq.preset = 0
+    for db in [0.1f64, 0.5, 1.24, 2.77, 12.0, -7.5] { eq.adjust(4, db) }
+    assert eq.gains() == [0.0, 0.1, 0.2, 0.9, -7.5, 0.9, 0.2, 0.1, 0.0]
+}
+
+test "Custom gain precision survives changing presets and the spoken value follows the locale" {
+    let eq = Equalizer {}
+    eq.together = false
+    eq.adjust(8, -15.0)
+    eq.adjust(1, 1.24)
+    eq.preset = 2
+    assert eq.gains()[0] == 7.0
+    let saved = win.from_json<Equalizer>(win.to_json(eq)) ?? { assert false; return }
+    saved.preset = PRESETS.len
+    assert saved.gains() == [0.0, 1.24, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, -12.0]
+    assert decibels(saved.gains()[1], "{0} dB", ",") == "+1,2 dB"
+    assert decibels(-0.15, "{0} dB", ".") == "-0.2 dB"
+    assert decibels(0.0, "{0} dB", ".") == "0 dB"
+}
+
+test "Moving a queue item across the playing row never restarts a different occurrence" {
+    let q = Queue { paths: ["A", "B", "A", "D"], at: 2 }
+    q.reorder(0, 3)
+    assert q.at == 1 && q.current() == "A"
+    q.reorder(2, 0)
+    assert q.at == 2 && q.current() == "A"
+    q.reorder(2, 1)
+    assert q.at == 1 && q.current() == "A"
+    q.shuffle(103, true)
+    q.reorder(0, 3)
+    assert q.at == 3 && q.index(3) == 1
+    q.unshuffle()
+    assert q.at == 1 && q.paths == ["D", "A", "B", "A"]
+}
+
+test "shuffle remembers the exact occurrence of a song through queue edits" {
+    let q = Queue { paths: ["two", "one", "two", "three", "four"], at: 2 }
+    q.shuffle(78, true)
+    assert q.current() == "two" && q.index(0) == 2
+    q.add("next", true)
+    q.add("last", false)
+    assert q.step(false, true) && q.current() == "next"
+    q.remove(1)
+    assert q.step(true, false) && q.current() == "two"
+    let played = Set.new<u64>()
+    while true {
+        assert played.insert(q.index(q.at))
+        if !q.step(false, true) { break }
+    }
+    assert played.len() == 6 && q.current() == "last"
+    while q.step(true, false) {}
+    q.unshuffle()
+    assert q.at == 2 && q.paths == ["two", "one", "two", "three", "four", "last"]
+}
+
+test "repeat one lets the user skip and repeat all wraps in either direction" {
+    let q = Queue { paths: ["a", "b"], repeat: .One }
+    assert q.step(false, true) && q.current() == "a"
+    assert q.step(false, false) && q.current() == "b"
+    q.repeat = .All
+    assert q.step(false, true) && q.current() == "a"
+    assert q.step(true, false) && q.current() == "b"
+    q.remove(0)
+    assert q.current() == "b" && q.step(false, true)
+    q.remove(0)
+    assert q.current() == "" && !q.step(true, false)
+}
+
+test "playlists preserve repeats and resolve relative tracks beside the file" {
+    let list = "C:\\Müsik\\散歩.M3U8"
+    assert kind(list) == .Playlist && win.stem(list) == "散歩"
+    assert kind("a.mp3\\b") == .Other && kind("x.mp") == .Other
+    assert kind("a.b.MP3") == .Audio && kind("a.mp4") == .Video
+    let text = "#EXTM3U\r\n#EXTINF:90,North\r\nOne/North.mp3\r\nD:\\2.wav\nhttps://example.test/a\nOne/North.mp3"
+    assert playlist(list, text) == ["C:\\Müsik\\One\\North.mp3", "D:\\2.wav", "https://example.test/a", "C:\\Müsik\\One\\North.mp3"]
+    assert playlist(list, "#EXTM3U\n#EXT-X-TARGETDURATION:5\n1.ts") == [list]
+    assert playlist("C:\\Mix.wpl", "<smil><media src=\"A &amp; B.flac\"/><media src='B.mp3'/></smil>") == ["C:\\A & B.flac", "C:\\B.mp3"]
+}
+
+test "the album artist disambiguates albums, track numbers order them and search spans views" {
+    provide { win.Sys } {
+        let library = Library.new()
+        for (i, title, artist) in [(2u32, "After", "West"), (1u32, "Before", "West"), (1u32, "Home", "East")] {
+            library.add(Track { path: "$title.mp3", added: 0, changed: 0, bytes: 0, video: false
+                tags: media.Tags { title: title.clone(), album: "Maps", artist: artist.clone(), album_artist: artist.clone(), track: i }
+            })
+        }
+        let albums = library.browse(View { page: .Albums })
+        assert albums.len() == 1 && albums[0].rows.len() == 2 && albums[0].label == "M"
+        assert library.expand(.Album, [2, 0]) == ["Home.mp3", "Before.mp3", "After.mp3"]
+        let tracks = library.browse(View { page: .Album, name: "Maps", artist: "West" })
+        assert tracks.len() == 1 && tracks[0].rows == [1u64, 0u64]
+        let results = library.browse(View { page: .Results, name: "WEST" })
+        assert results.len() == 2 && results[0].tile == .Artist && results[1].rows == [0u64, 1u64]
+    }
+}
+
+test "A rescan can preserve selection only while tracks and playlists stay in place" {
+    let l = Library.new()
+    l.add(Track { path: "A.wav", added: 5, changed: 6, bytes: 42, video: false, tags: media.Tags {} })
+    l.lists.push(Playlist { name: "Mix", file: "Mix.m3u", paths: ["A.wav"] })
+    let next = l.clone()
+    assert l.same_files(next)
+    next.tracks[0].path = "B.wav"
+    assert !l.same_files(next)
+    next.tracks[0].path = "A.wav"
+    next.tracks[0].changed += 1
+    assert !l.same_files(next)
+    next.tracks[0].changed -= 1
+    next.lists.clear()
+    assert !l.same_files(next)
+}
+
+test "Published rows stay put until the new titles are ready" {
+    provide { win.Sys } {
+        let l = Library.new()
+        for path in ["A.mp3", "B.mp3", "C.mp4"] {
+            l.add(Track { path: path.clone(), added: 0, changed: 0, bytes: 0, video: kind(path) == .Video, tags: media.Tags {} })
+        }
+        l.order = .Some(l.alphabet())
+        let songs = View { page: .Songs }
+        assert l.browse(songs)[0].rows == [0u64]
+        assert l.browse(View { page: .Videos })[0].rows == [2u64]
+        l.tracks[0].tags = media.Tags { title: "Bonus", genre: "Rock" }
+        assert l.browse(songs)[0].label == "A"
+        l.order = .Some(l.alphabet())
+        let rows = l.browse(songs)
+        assert rows.len() == 1 && rows[0].label == "B" && rows[0].rows == [1u64, 0u64]
+        assert l.browse(View { page: .Songs, genre: .Some("Rock") })[0].rows == [0u64]
+        assert l.browse(View { page: .Songs, by: .Year })[0].label == ""
+        l.add(Track { path: "After.wav", added: 0, changed: 0, bytes: 0, video: false, tags: media.Tags {} })
+        assert l.browse(songs)[0].rows == [3u64]
+    }
+}
+
+test "A prepared search preserves numeric order, duplicate tracks and preview limits" {
+    provide { win.Sys } {
+        let l = Library.new()
+        for i in 0..18 {
+            let video = i >= 12
+            let n = 12 - i % 12
+            l.add(Track { path: "$i", added: 0, changed: 0, bytes: 0, video
+                tags: media.Tags { title: "Track $n", album: "Tracks", artist: "West", album_artist: "East" }
+            })
+        }
+        l.add(Track { path: "Copy.mp3", added: 0, changed: 0, bytes: 0, video: false, tags: media.Tags { title: "Track 2" } })
+        l.add(Track { path: ".mp3", added: 0, changed: 0, bytes: 0, video: false, tags: media.Tags { artist: "West" } })
+        l.lists.push(Playlist { name: "A Track", file: "Favorites.m3u", paths: ["Copy.mp3"] })
+        let fast = l.clone()
+        fast.order = .Some(fast.alphabet())
+        for query in ["tr", "2", "west", "east", "tracks", "nothing"] {
+            let plain = l.suggestions(query)
+            let indexed = fast.suggestions(query)
+            assert plain.len() == indexed.len()
+            for i in 0..plain.len() { assert plain[i].name == indexed[i].name && plain[i].icon == indexed[i].icon }
+            for result in [Option<Tile>.None, .Some(.Song), .Some(.Video)] {
+                let v = View { page: .Results, name: query.clone(), result }
+                let a = l.browse(v)
+                let b = fast.browse(v)
+                assert a.len() == b.len()
+                for j in 0..a.len() { assert a[j].tile == b[j].tile && a[j].more == b[j].more && a[j].rows == b[j].rows }
+            }
+        }
+    }
+}
+
+test "Queued selections keep their order and the exact playing copy" {
+    let q = Queue { paths: ["A", "B", "A", "C", "D"], at: 2 }
+    let chosen = Set.new<u64>()
+    let _ = chosen.insert(0)
+    let _ = chosen.insert(4)
+    q.move_next(chosen)
+    assert q.paths == ["B", "A", "A", "D", "C"] && q.at == 1
+    assert !q.remove_rows(chosen) && q.at == 0 && q.paths == ["A", "A", "D"]
+    q.add_many(["X", "Y"], true)
+    assert q.paths == ["A", "X", "Y", "A", "D"]
+    q.shuffle(56, true)
+    let removed = q.path(4)
+    let keep = q.path(1)
+    assert q.remove_rows(chosen) && q.at == 0 && q.current() == keep
+    q.add_many(["B", "C"], true)
+    assert q.current() == keep && q.path(1) == "B" && q.path(2) == "C"
+    q.unshuffle()
+    assert q.paths.len() == 5 && !q.paths.contains(removed) && q.current() == keep
+}
+
+test "Search finds word starts, sorts track numbers naturally and keeps albums separate from songs" {
+    provide { win.Sys } {
+        assert matches_word("Ärger / 東京", "ärg") && matches_word("Ärger / 東京", "東")
+        assert !matches_word("Ärger", "rger") && matches_word("My--Sound", "-so")
+        assert matches_word("My--Sound", "sound") && !matches_word("Song", "songs")
+        let l = Library.new()
+        for title in ["Track 10", "Track 2", "Track 3"] {
+            l.add(Track { path: "$title.mp3", added: 0, changed: 0, bytes: 0, video: false
+                tags: media.Tags { title: title.clone(), album: "Coast", artist: "Harbour" }
+            })
+        }
+        l.lists.push(Playlist { name: "Examples", file: "D:\\Examples.m3u", paths: ["Track 3.mp3"] })
+        let rows = l.suggestions(" TR ")
+        assert rows.len() == 3 && rows[0].name == "Track 2" && rows[2].name == "Track 10"
+        assert l.suggestions("2").len() == 1 && l.suggestions("oa").is_empty()
+        assert l.suggestions("coa").len() == 1 && l.suggestions("HAR").len() == 1
+        let album = l.browse(View { page: .Results, name: "co" })
+        assert album.len() == 1 && album[0].tile == .Album && album[0].rows.len() == 1
+        let artists = l.browse(View { page: .Artists })
+        assert artists.len() == 1 && artists[0].label == ""
+        let guest = View { page: .Artist, name: "Harbour" }
+        assert l.browse(guest).is_empty() && l.details(guest).songs == 0
+        assert l.details(View { page: .Artist }).songs == 3
+        assert l.browse(View { page: .Artist }, true)[0].rows.len() == 3
+        assert l.browse(View { page: .Results, name: "har" })[0].tile == .Artist
+        let lists = l.browse(View { page: .Results, name: "ex" })
+        assert lists.len() == 1 && lists[0].tile == .Playlist && lists[0].rows == [0u64]
+        assert l.browse(View { page: .Results, name: "tr" })[0].rows == [1u64, 2u64, 0u64]
+    }
+}
+
+test "a page keeps the pictures of all its cards and a saved file's are read anew" {
+    provide { std.Unsafe } { provide { win.Sys, win.Ordinals, pane.Gdi, pane.Write } {
+        let p: pane.Pane<Spot> = pane.Pane.new([])
+        let queue: win.Line<Work> = win.Line.new()
+        defer win.Line.release(move queue)
+        let at = pane.rect(0.0, 0.0, 64.0, 64.0)
+        let a = Art {}
+        for _ in 0..2 {
+            a.visible = 0
+            for i in 0..120 { let _ = a.draw(mut p, "$i.mp3", at, 4.0) }
+            a.request(mut p, queue)
+            assert a.cards.len() == 120
+        }
+        assert a.next == 220
+        a.forget(mut p, "7.mp3")
+        let _ = a.draw(mut p, "7.mp3", at, 4.0)
+        assert a.next == 221 && a.cards.len() == 120
+        a.visible = 1
+        a.request(mut p, queue)
+        assert a.cards.len() == 33 && a.cards[32].path == "7.mp3"
+    } }
+}

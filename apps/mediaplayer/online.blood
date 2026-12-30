@@ -1,0 +1,115 @@
+namespace mediaplayer
+
+const PORTRAIT: str = ":artist:"
+
+fn State.confirm_art(mut s: State, mut p: pane.Pane<Spot>) needs { All } {
+    let text = s.words.get("", "Send album and artist names to MusicBrainz to find missing pictures on the Internet Archive and Wikimedia Commons?", "Album- und Interpretennamen an MusicBrainz senden, um fehlende Bilder im Internet Archive und auf Wikimedia Commons zu suchen?")
+    let allow = s.words.get("", "Allow", "Zulassen")
+    let cancel = s.words.get("UrlPickerCloseButtonText", "Cancel", "Abbrechen")
+    let ask: fluent.Ask<Spot> = fluent.Ask { title: s.title.clone(), text, heading: DIALOG_TITLE, buttons: [(allow, .Accept), (cancel, .Cancel)], first: .Plain }
+    s.theme.dialog_box(mut p, ask, { smoke => .Dialog(smoke) }, { _, _ => })
+}
+
+fn State.web_images(mut s: State, mut p: pane.Pane<Spot>, allow: bool) {
+    s.settings.web_images = allow
+    s.art.forget(mut p)
+    s.art.remote.clear()
+    s.art.cover.clear()
+    s.art.shared = false
+    let _ = p.take(COVER)
+    let _ = p.take(BACKDROP)
+}
+
+struct Artwork {
+    picture: Picture
+    artist: str
+    album: str = ""
+}
+
+fn artist_picture(name: str, enabled: bool) -> str {
+    if !enabled || name == "" { "" } else { "$PORTRAIT$name" }
+}
+
+priv fn Artwork.release(a: Artwork, mut next: u64) -> str needs { std.Unsafe, win.Sys, web.Client, std.sys.Clock } {
+    let query = Query { token: 0, title: a.album.clone(), artist: a.artist.clone() }
+    let result = query.fetch(mut next)
+    if result is .Choices(items) {
+        for item in items {
+            if item.title.lower() == a.album.lower() && item.artist.lower() == a.artist.lower() { return item.id.clone() }
+        }
+    }
+    ""
+}
+
+fn artist_id(bytes: [u8], name: str) -> str {
+    let artists = inside(parts(bytes), "artists")
+    if artists.is_empty() { return "" }
+    let first = win.json_parts(artists[0].1)
+    let id = metadata_text(first, "id")
+    if release_id(id) && metadata_text(first, "name").lower() == name.lower() { id } else { "" }
+}
+
+fn artist_image(bytes: [u8]) -> str {
+    for (_, relation) in inside(parts(bytes), "relations") {
+        let rel = win.json_parts(relation)
+        if metadata_text(rel, "type") != "image" { continue }
+        let src = metadata_text(inside(rel, "url"), "resource")
+        let prefix = "https://commons.wikimedia.org/wiki/File:"
+        if !src.starts_with(prefix) { continue }
+        let file = src[prefix.len()..src.len()]
+        if file == "" || file.contains("/") || file.contains("\\") || file.contains("?") || file.contains("#") { continue }
+        return "/wiki/Special:FilePath/$file?width=320"
+    }
+    ""
+}
+
+priv fn Artwork.portrait(a: Artwork, mut next: u64, active: std.sync.Atomic<u64>) -> str needs { std.Unsafe, win.Sys, web.Client, std.sys.Clock } {
+    let name = term(a.artist)
+    if name == "" { return "" }
+    let path = "/ws/2/artist/?fmt=json&limit=1&query="
+    std.url.encode_component(mut path, "artist:\"$name\"")
+    let id = artist_id(musicbrainz(path, 131072, mut next), a.artist)
+    if id == "" || active.load(.Relaxed) == 0 { return "" }
+    artist_image(musicbrainz("/ws/2/artist/$id?fmt=json&inc=url-rels", 524288, mut next))
+}
+
+/// Cover Art Archive and Commons each redirect thumbnails to their file servers.
+fn art_location(url: str, portrait: bool) -> Option<(str, str)> {
+    if !url.starts_with("https://") || url.contains("\\") || url.contains("#") { return .None }
+    let i = url.find_from("/", 8) ?? { return .None }
+    let host = url[8..i].lower()
+    for c in host.chars() {
+        if !(c >= 97 && c <= 122 || c >= 48 && c <= 57 || c == 45 || c == 46) { return .None }
+    }
+    let path = url[i..url.len()]
+    if portrait {
+        if host != "upload.wikimedia.org" || !path.starts_with("/wikipedia/commons/") { return .None }
+    } else {
+        if host != "archive.org" && !host.ends_with(".archive.org") { return .None }
+        if !path.contains("/mbid-") { return .None }
+    }
+    .Some((host, path.clone()))
+}
+
+fn Artwork.fetch(a: Artwork, mut next: u64, active: std.sync.Atomic<u64>) -> Option<win.Image> needs { std.Unsafe, web.Client, std.sys.Clock, image.Imaging } {
+    if term(a.artist) == "" || active.load(.Relaxed) == 0 { return .None }
+    let portrait = a.picture.path.starts_with(PORTRAIT)
+    let (host, path) = if portrait { ("commons.wikimedia.org", a.portrait(mut next, active)) } else {
+        if a.album == "" { return .None }
+        let id = a.release(mut next)
+        if id == "" { return .None }
+        ("coverartarchive.org", "/release/$id/front-250")
+    }
+    if path == "" { return .None }
+    for _ in 0..4 {
+        if active.load(.Relaxed) == 0 { break }
+        let request = web.Request { host: host.clone(), path: path.clone(), agent: AGENT, max_bytes: 1048576, timeout_ms: 1200, read_ms: 1500, budget_ms: 3500 }
+        let location = ""
+        let bytes = request.fetch(mut location)
+        if location == "" { return image.from_bytes(bytes, 320) }
+        let redirect = art_location(location, portrait) ?? { break }
+        host = redirect.0
+        path = redirect.1
+    }
+    .None
+}

@@ -1,0 +1,168 @@
+namespace mediaplayer
+
+fn Settings.take_over(mut s: Settings, home: str) -> Option<str> needs { win.Sys } {
+    let app = suite.Former.find(FAMILY, home)?
+    if s.former != app.kept {
+        s.former = app.kept
+        s.imported = false
+        if app.settings() is .Some(saved) {
+            defer saved.close()
+            s.preferences(saved)
+        }
+        if win.file_text("${app.folder}\\LocalState\\AppState.json", std.u32.MAX) is .Some(text) { s.restore(text) }
+    }
+    if s.imported { .None } else { .Some("${app.folder}\\LocalState\\MediaPlayer.db") }
+}
+
+priv fn Settings.preferences(mut s: Settings, saved: win.AppSettings) needs { win.Sys } {
+    s.look = match saved.number("ApplicationTheme") ?? 0 { 1u64 => .Light, 2 => .Dark, _ => .System }
+    s.system_accent = saved.number("AccentColor") == .Some(1)
+    s.volume = std.f64.round(std.num.clamp(saved.double("Volume") ?? 1.0, 0.0, 1.0) * 100.0).to_u32()
+    s.muted = saved.is_on("IsMuted", false)
+    s.history = saved.is_on("IsOpenedItemsHistoryEnabled", true)
+    if !s.history { s.recent.clear() }
+    s.artist_list = saved.is_on("ArtistDetailsLibraryCurrentIsListViewDisplayModeEnabled", false)
+    // The original's permission does not cover our artwork services.
+    s.web_images = s.web_images && saved.is_on("IsWebImageRetrievalEnabled", false)
+    s.orders.clear()
+    for (page, key) in [(Page.Songs, "Track"), (Page.Albums, "Album"), (Page.Videos, "Video"), (Page.Lists, "Playlist")] {
+        let by: By = match saved.number("${key}LibraryCurrentSorting") ?? 0 { 1u64 => .Year, 2 => .Artist, 3 => .Album, 4 => .Changed, 5 => .Added, _ => .Alphabet }
+        s.orders.push(View { page, by })
+    }
+    s.eq.on = saved.is_on("IsEqualizerEnabled", false)
+    s.eq.together = saved.is_on("IsEqualizerSliderStickinessModeEnabled", true)
+    s.eq.preset = saved.number("EqualizerSelectedPresetIndex") ?? 0
+    s.eq.custom.clear()
+    for i in 0..9 {
+        let value = saved.single("EqualizerCustomPresetBandGainValues_$i") ?? 0.0
+        s.eq.custom.push(std.num.clamp(value.to_f64(), -12.0, 12.0) * 10.0)
+    }
+    s.folders.clear()
+    for (video, key) in [(false, "Music"), (true, "Video")] {
+        if saved.text("$key.LibraryDefinition") is .Some(paths) { s.locations(paths, video) }
+    }
+    s.customized = !s.folders.is_empty()
+}
+
+/// Windows saves the frame's back stack, current page and forward stack in one string.
+priv fn last_page(state: str) -> Page {
+    let parts = state.split(",")
+    if parts.len() < 7 { return .Home }
+    let current = std.num.parse_u64(parts[2]) ?? { return .Home }
+    if current >= (parts.len() - 3) / 4 { return .Home }
+    match parts[4 + 4 * current] {
+        "Microsoft.Media.Player.App.Pages.TrackLibraryPage" => .Songs
+        "Microsoft.Media.Player.App.Pages.VideoLibraryPage" => .Videos
+        "Microsoft.Media.Player.App.Pages.PlaylistLibraryPage" => .Lists
+        "Microsoft.Media.Player.App.Pages.PlayQueuePage" => .Queue
+        "Microsoft.Media.Player.App.Pages.SettingsPage" => .Settings
+        _ => .Home
+    }
+}
+
+priv fn playback_time(clock: str) -> u64 {
+    let parts = clock.split(".")
+    if parts.is_empty() || parts.len() > 2 { return 0 }
+    let ms = media.start_time(parts[0]) ?? { return 0 }
+    if parts.len() == 1 { return ms }
+    let fraction = parts[1]
+    if fraction.len() == 0 || fraction.len() > 7 { return 0 }
+    let digits = std.num.parse_u64(fraction) ?? { return 0 }
+    for i in fraction.len()..7 { digits *= 10 }
+    ms + digits / 10000
+}
+
+fn saved_source(path: str) -> bool {
+    if path == "" || path.contains("\0") || path.contains("\n") || path.contains("\r") { return false }
+    stream(path) || path.starts_with("file:///") || stored_path(path)
+}
+
+priv fn Settings.restore(mut s: Settings, text: str) {
+    let components = inside(win.json_parts(text), "ComponentStates")
+    if components.is_empty() { return }
+    s.last = last_page(field<str>(inside(components, "NavigationService"), "HostState") ?? "")
+    s.folded = !(field<bool>(inside(components, "AppChromeViewModel"), "IsPlaylistsListExpanded") ?? true)
+    let player = inside(components, "PlayerModel")
+    s.speed = field<f64>(player, "PlaybackRate") ?? 1.0
+    let saved = inside(components, "PlayQueueModel")
+    if saved.is_empty() { return }
+    let q = Queue {}
+    if field<bool>(player, "IsRepeatOneEnabled") ?? false { q.repeat = .One }
+    else if field<bool>(saved, "IsRepeatAllEnabled") ?? false { q.repeat = .All }
+    let items = inside(saved, "Items")
+    for (_, item) in items {
+        let path = field<str>(win.json_parts(item), "Source") ?? { continue }
+        if saved_source(path) { q.paths.push(path) }
+    }
+    if q.paths.len() == items.len() {
+        q.at = field<u64>(saved, "CurrentItemIndex") ?? 0
+        q.elapsed = playback_time(field<str>(player, "CurrentPosition") ?? "")
+        let order = field<Vec<u64>>(saved, "Permutation") ?? []
+        if (field<bool>(saved, "IsShuffleEnabled") ?? false) && order.len() == items.len() { q.order = move order }
+    }
+    s.queue = move q
+}
+
+/// Unlike a protocol argument, a location in the user's library may be a share.
+priv fn stored_path(path: str) -> bool {
+    if !path.starts_with("\\\\") { return win.valid_local_path(path) }
+    let parts = path[2..path.len()].clone().split("\\")
+    parts.len() >= 2 && parts.all({ part => win.valid_name(part) })
+}
+
+priv fn Settings.locations(mut s: Settings, paths: str, video: bool) {
+    for raw in paths.split("|") {
+        let path = raw.replace("/", "\\")
+        if path.len() > 3 && path.ends_with("\\") { path = path[0..path.len() - 1].clone() }
+        if path.len() == 3 && path.ends_with(":\\") {
+            let drive = path.byte(0) | 32
+            if drive < 'a' || drive > 'z' { continue }
+        } else if !stored_path(path) { continue }
+        let key = path.lower()
+        if !s.folders.any({ f => f.video == video && f.path.lower() == key }) {
+            s.folders.push(Folder { path, video })
+        }
+    }
+}
+
+test "music and video definitions retain their order, including a shared folder and a drive root" {
+    let s = Settings {}
+    s.locations("D:\\Musik|C:\\Öffentlich\\|D:/musik|relative||E:\\", false)
+    s.locations("C:\\Öffentlich|F:\\Film|\\\\Server\\Archiv|\\\\?\\C:\\|\\\\.\\Bad", true)
+    assert s.folders.len() == 6
+    assert s.folders[0].path == "D:\\Musik" && s.folders[1].path == "C:\\Öffentlich"
+    assert s.folders[2].path == "E:\\" && !s.folders[2].video
+    assert s.folders[3].video && s.folders[3].path == s.folders[1].path
+    assert s.folders[5].path == "\\\\Server\\Archiv"
+}
+
+test "a saved play queue keeps repeated tracks, shuffle order and the position in milliseconds" {
+    let items = "[{\"Source\":\"D:\\\\One.wav\",\"Kind\":1},{\"Source\":\"D:\\\\Two.wav\",\"Kind\":1},{\"Source\":\"D:\\\\One.wav\",\"Kind\":1}]"
+    let queue = "{\"Items\":$items,\"CurrentItemIndex\":1,\"IsShuffleEnabled\":true,\"Permutation\":[2,0,1],\"IsRepeatAllEnabled\":true}"
+    let player = "{\"IsRepeatOneEnabled\":true,\"PlaybackRate\":1.5,\"CurrentPosition\":\"01:02:03.4567890\"}"
+    let navigation = "{\"HostState\":\"1,3,1,41,Microsoft.Media.Player.App.Pages.HomePage,0,0,46,Microsoft.Media.Player.App.Pages.PlayQueuePage,0,0,45,Microsoft.Media.Player.App.Pages.SettingsPage,0,0\"}"
+    let text = "{\"ComponentStates\":{\"NavigationService\":$navigation,\"PlayQueueModel\":$queue,\"PlayerModel\":$player,\"AppChromeViewModel\":{\"IsPlaylistsListExpanded\":false}}}"
+    let s = Settings {}
+    s.restore(text)
+    let kept = win.from_json<Settings>(win.to_json(s)) ?? { assert false; return }
+    kept.queue.prepare()
+    assert kept.last == .Queue && kept.folded && kept.speed == 1.5
+    assert kept.queue.repeat == .One && kept.queue.elapsed == 3723456
+    assert kept.queue.at == 1 && kept.queue.index(1) == 0 && kept.queue.current() == "D:\\One.wav"
+    assert kept.queue.index(0) == 2 && kept.queue.path(2) == "D:\\Two.wav"
+}
+
+test "a partial session never indexes a missing queue item or reuses its playback position" {
+    let s = Settings {}
+    let items = "[{\"Source\":\"D:\\\\Two.wav\"},{\"Source\":\"relative\"},{\"Source\":\"https://example.test/stream\"},{}]"
+    s.restore("{\"ComponentStates\":{\"PlayQueueModel\":{\"Items\":$items,\"CurrentItemIndex\":1},\"PlayerModel\":{\"CurrentPosition\":\"00:45:00\"}}}")
+    assert s.queue.paths.len() == 2 && s.queue.current() == "D:\\Two.wav" && s.queue.elapsed == 0
+    assert playback_time("00:00:02.5") == 2500 && playback_time("00:00:04") == 4000
+    assert playback_time("00:60:40.9") == 0 && playback_time("00:01:02.00000008") == 0
+    assert last_page("1,2,99999999999999999,0,0,0,0") == .Home
+    for order in [[0u64, 0], [1, 2]] {
+        let q = Queue { paths: ["1", "2"], order: order.to_vec(), at: 4294967295, elapsed: 32000 }
+        q.prepare()
+        assert q.current() == "1" && q.order.is_empty() && q.elapsed == 0
+    }
+}
