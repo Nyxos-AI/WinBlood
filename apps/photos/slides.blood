@@ -1,0 +1,130 @@
+namespace photos
+
+/// A still is visible for about four seconds, including its entrance.
+const SLIDE_TIME: u64 = 4300
+const BLEND_TIME: u64 = 680
+
+@derive(Copy, Eq, win.Json)
+struct SlideSettings {
+    animations: bool = true
+    transitions: bool = true
+    repeat: bool = true
+    volume: u32 = 50
+    muted: bool = false
+}
+
+@derive(Copy, Eq)
+enum SlideOption { Animations, Transitions, Loop, Music }
+
+@derive(Copy, Eq)
+enum Flyout { None, Options, Sound }
+
+/// Keep loading time out of the duration. Pausing also holds a slide's pan and zoom.
+struct SlideClock {
+    since: u64 = 0
+    elapsed: u64 = 0
+    paused: bool = false
+}
+
+fn SlideClock.time(c: SlideClock, tick: u64) -> u64 {
+    if c.since == 0 || c.paused { c.elapsed } else { c.elapsed + tick.saturating_sub(c.since) }
+}
+
+fn SlideClock.pause(mut c: SlideClock, tick: u64) {
+    c.elapsed = c.time(tick)
+    if c.since != 0 { c.since = tick }
+    c.paused = !c.paused
+}
+
+struct Slideshow {
+    origin: str = ""
+    lens: Lens = Lens {}
+    gallery: bool = false
+    full: bool = false
+    /// Positions in the gallery. An empty list plays the entire view, including files still arriving.
+    selection: Vec<u64> = []
+    clock: SlideClock = SlideClock {}
+    last_move: u64 = 0
+    panel: Flyout = .None
+    slider: fluent.Slider = fluent.Slider {}
+    soundtrack: Option<media.Engine> = .None
+    track: str = ""
+    music: bool = false
+    error: bool = false
+    resume: Option<(u64, bool)> = .None
+    prior: Option<pane.Rect> = .None
+    /// Nothing is seen through the picture.
+    solid: bool = false
+    entered: u64 = 0
+}
+
+fn Slideshow.active(s: Slideshow) -> bool { s.origin != "" }
+
+fn Slideshow.count(s: Slideshow, total: u64) -> u64 {
+    if s.selection.is_empty() { total } else { s.selection.len() }
+}
+
+fn Slideshow.index(s: Slideshow, position: u64) -> u64 {
+    if s.selection.is_empty() { return position }
+    for i in 0..s.selection.len() { if s.selection[i] == position { return i } }
+    0
+}
+
+/// A timer or a gallery-wide command must not fetch a cloud library.
+/// The user can still open any slide with the arrows.
+fn Slideshow.local(s: Slideshow, from: u64, shown: [u64], files: [Photo], repeat: bool) -> Option<u64> needs { win.Sys } {
+    let count = s.count(shown.len)
+    let first = s.index(from)
+    if first >= count { return .None }
+    let end = if repeat { first + count } else { count }
+    for i in first..end {
+        let k = if s.selection.is_empty() { i % count } else { s.selection[i % count] }
+        if k < shown.len && files[shown[k]].local() { return .Some(k) }
+    }
+    .None
+}
+
+fn Slideshow.item(s: Slideshow, position: u64, total: u64, step: i32, repeat: bool) -> Option<u64> {
+    let count = s.count(total)
+    let i = s.index(position)
+    if count == 0 || i >= count { return .None }
+    let k = 0u64
+    if step > 0 {
+        if i + 1 == count && !repeat { return .None }
+        k = (i + 1) % count
+    } else if step < 0 {
+        if i == 0 && !repeat { return .None }
+        k = (i + count - 1) % count
+    }
+    let at = if s.selection.is_empty() { k } else { s.selection[k] }
+    if at < total { .Some(at) } else { .None }
+}
+
+/// What the picture leaves free all the time that it is shown.
+fn slide_margins(area: pane.Rect, w: i32, h: i32, index: u64, motion: bool) -> Vec<pane.Rect> {
+    let (a, b) = (slide_bounds(area, w, h, index, 0, motion), slide_bounds(area, w, h, index, SLIDE_TIME, motion))
+    // Its edges can be rounded inwards.
+    let (l, t) = (std.num.max(a.x, b.x) + 1.0, std.num.max(a.y, b.y) + 1.0)
+    let (r, end) = (std.num.min(a.x + a.w, b.x + b.w) - 1.0, std.num.min(a.y + a.h, b.y + b.h) - 1.0)
+    [pane.rect(area.x, area.y, area.w, t - area.y), pane.rect(area.x, end, area.w, area.y + area.h - end), pane.rect(area.x, t, l - area.x, end - t), pane.rect(r, t, area.x + area.w - r, end - t)]
+}
+
+/// Leave the entire image visible while panning through space beside it.
+fn slide_bounds(area: pane.Rect, w: i32, h: i32, index: u64, elapsed: u64, motion: bool) -> pane.Rect {
+    let a = tile_size(area, std.num.max(1, w), std.num.max(1, h), false)
+    if !motion { return a }
+    let t = std.num.min(elapsed, SLIDE_TIME).to_f32() / SLIDE_TIME.to_f32()
+    let directed = if index % 2 == 0 { t } else { 1.0 - t }
+    if index % 4 >= 2 {
+        let travel = (directed - 0.5) * 0.03
+        a.x += std.num.max(0.0, std.num.min(area.w - a.w, a.w)) * travel
+        a.y += std.num.max(0.0, std.num.min(area.h - a.h, a.h)) * travel
+    } else {
+        let z = directed * 0.044
+        a.x -= a.w * z / 2.0
+        a.y -= a.h * z / 2.0
+        a.w *= 1.0 + z
+        a.h *= 1.0 + z
+    }
+    a
+}

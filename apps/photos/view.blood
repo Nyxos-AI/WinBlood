@@ -1,0 +1,106 @@
+namespace photos
+
+/// A zoom level is a ratio of physical pixels. Zero follows the window as it changes size.
+@derive(Copy)
+struct Lens { level: f32 = 0.0, x: f32 = 0.0, y: f32 = 0.0, fit: bool = false }
+
+@derive(Copy)
+struct Frame { area: pane.Rect, w: i32, h: i32, dpi: f32, actual: bool = true, most: f32 = 8.0 }
+
+fn Frame.fitted(f: Frame) -> f32 {
+    std.num.min(f.area.w / std.num.max(1, f.w).to_f32(), f.area.h / std.num.max(1, f.h).to_f32()) * f.dpi
+}
+
+fn Lens.ratio(z: Lens, f: Frame) -> f32 {
+    if z.level > 0.0 { return z.level }
+    let limit = if f.actual && !z.fit { 1.0 } else { f.most }
+    std.num.min(limit, f.fitted())
+}
+
+priv fn shift(delta: f32, rest: f32) -> f32 {
+    let edge = std.num.max(0.0, -rest / 2.0)
+    std.num.clamp(delta, -edge, edge)
+}
+
+fn Frame.pixel(f: Frame, at: f32) -> f32 { std.f32.round(at * f.dpi) / f.dpi }
+
+fn Lens.view(z: Lens, f: Frame) -> pane.View {
+    let scale = z.ratio(f) / f.dpi
+    let x = f.area.w - f.w.to_f32() * scale
+    let y = f.area.h - f.h.to_f32() * scale
+    pane.View { x: f.area.x + x / 2.0 + shift(z.x, x), y: f.area.y + y / 2.0 + shift(z.y, y), scale }
+}
+
+fn Lens.pan(mut z: Lens, f: Frame, dx: f32, dy: f32) {
+    let scale = z.ratio(f) / f.dpi
+    z.x = shift(z.x + dx, f.area.w - f.w.to_f32() * scale)
+    z.y = shift(z.y + dy, f.area.h - f.h.to_f32() * scale)
+}
+
+/// Keep the same point under the pointer unless that would expose an edge.
+fn Lens.zoom(mut z: Lens, f: Frame, level: f32, x: f32, y: f32) {
+    let old = z.view(f)
+    if old.scale <= 0.0 { return }
+    let (a, b) = old.pixel(x, y)
+    z = Lens { level: std.num.clamp(level, 0.01, f.most) }
+    let (u, v) = z.view(f).point(a, b)
+    z.pan(f, x - u, y - v)
+}
+
+struct CompareRow { start: u64, end: u64, width: f32, height: f32 }
+
+/// Each photo has unit area. The space between them scales with the pictures up to 40 points.
+priv fn compare_scale(room: f32, length: f32, gaps: u64) -> f32 {
+    let n = gaps.to_f32()
+    std.num.max(room / (length + n * 0.21), (room - n * 40.0) / length)
+}
+
+/// Balance rows in selection order, then choose the layout with the largest pictures.
+fn compared(area: pane.Rect, files: [Photo], chosen: [u64]) -> Vec<pane.Rect> {
+    if chosen.len == 0 || area.w <= 0.0 || area.h <= 0.0 { return [] }
+    let roots = [std.f32.sqrt(files[i].aspect().to_f32()) for i in chosen]
+    let sum = 0.0f32
+    for r in roots { sum += r }
+    let (side, height) = (0.0f32, 0.0f32)
+    let best: Vec<CompareRow> = []
+    for count in 1u64..chosen.len + 1 {
+        let margin = if count == 1 { 136.0f32 } else { 96.0 }
+        let free = area.w - std.num.min(margin, area.w * 0.26)
+        let (left, start, scale, total) = (sum, 0u64, area.w, 0.0f32)
+        let rows: Vec<CompareRow> = []
+        for j in 0..count {
+            let target = left / (count - j).to_f32()
+            let (end, wide, high) = (start, 0.0f32, 0.0f32)
+            while end < chosen.len - (count - j - 1) {
+                let r = roots[end]
+                if end > start && j + 1 < count && wide + r / 2.0 > target { break }
+                wide += r
+                high = std.num.max(high, 1.0 / r)
+                end += 1
+            }
+            rows.push(CompareRow { start, end, width: wide, height: high })
+            scale = std.num.min(scale, compare_scale(free, wide, end - start - 1))
+            left -= wide
+            total += high
+            start = end
+        }
+        scale = std.num.min(scale, compare_scale(std.num.max(1.0, area.h - 72.0), total, count - 1))
+        if scale > side { best = move rows; side = scale; height = total }
+    }
+    let gap = std.num.min(40.0, side * 0.21)
+    let y = area.y + (area.h - height * side - gap * (best.len() - 1).to_f32()) / 2.0
+    let cells: Vec<pane.Rect> = []
+    for j in 0..best.len() {
+        let row = best[j]
+        let gaps = (row.end - row.start - 1).to_f32()
+        let x = area.x + (area.w - row.width * side - gaps * gap) / 2.0
+        let align = if best.len() == 1 { 0.5f32 } else { 1.0 - j.to_f32() / (best.len() - 1).to_f32() }
+        for k in row.start..row.end {
+            let (wide, high) = (side * roots[k], side / roots[k])
+            cells.push(pane.rect(x, y + (row.height * side - high) * align, wide, high))
+            x += wide + gap
+        }
+        y += row.height * side + gap
+    }
+    cells
+}

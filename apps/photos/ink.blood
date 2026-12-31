@@ -1,0 +1,115 @@
+namespace photos
+
+fn ink_top(width: f32) -> f32 { if width < 640.0 { TOP } else { 0.0 } }
+
+fn Editor.ink_frame(e: Editor, w: f32, h: f32, dpi: f32) -> Frame {
+    let area = pane.rect(16.0, 56.0 + ink_top(w), w - 48.0, h - 105.0 - ink_top(w))
+    let c = e.drawing.sheet.bounds
+    Frame { area, w: c.w(), h: c.h(), dpi, actual: false }
+}
+
+fn State.ink_page(mut s: State, mut p: pane.Pane<Spot>, w: win.Window) needs { App } {
+    let frame = s.editor.ink_frame(p.w, p.h, p.scale)
+    let v = Lens {}.view(frame)
+    let sel = v.rect(s.editor.drawing.sheet.bounds)
+    let c = s.editor.history.current.crop
+    s.ink_caption(mut p, w)
+    s.edit_status(mut p, frame)
+    let _ = p.spot(sel, .Picture)
+    if p.reading { p.describe(.Picture, win.Control { role: .Image, name: win.file_name(s.file.path) }) }
+    p.within(sel, { mut p =>
+        if s.editor.preview.is_some() { p.image(EDITED, sel) }
+        else {
+            let at = pane.View { x: v.x - c.area.l.to_f32() * v.scale, y: v.y - c.area.t.to_f32() * v.scale, scale: v.scale }
+            p.image(PHOTO, at.rect(c.bounds()))
+        }
+        for i in 0..s.editor.drawing.sheet.count {
+            if !s.editor.drawing.erase.contains(i) { s.editor.drawing.sheet.marks[i].paint(mut p, v, 0) }
+        }
+        if s.editor.drawing.draft is .Some(m) { m.paint(mut p, v, 0) }
+    })
+    if s.editor.drawing.popup { s.ink_options(mut p); w.layout(0, []) }
+}
+
+fn State.ink_caption(mut s: State, mut p: pane.Pane<Spot>, w: win.Window) needs { App } {
+    let t = s.theme
+    s.edit_button(mut p, 2.0, .Undo)
+    s.edit_button(mut p, 42.0, .Redo)
+    p.fill(pane.rect(86.0, 12.0, 1.0, 24.0), t.divider())
+    let x = 91.0f32
+    for done in [false, true] {
+        let id = Spot.FinishInk(done)
+        let text = if done { s.edit_word("EditorTitleBar_Done", "Done", "Fertig") }
+            else { s.edit_word("EditorTitleBar_Cancel", "Cancel", "Abbrechen") }
+        let width = std.f32.ceil(p.width(text, fluent.BODY)) + if done { 24.0 } else { 22.0 }
+        let at = if done { pane.rect(x, 8.0, width, 32.0) } else { pane.rect(x, 9.0, width, 30.0) }
+        let hit = p.spot(at, id)
+        let accent = done && s.editor.drawing.sheet.changed()
+        if accent { t.accent_control(mut p, at, hit) }
+        else if done { t.control(mut p, at, hit) }
+        else { t.subtle_button(mut p, at, hit) }
+        let ink = if accent { t.text_on_accent(hit.down) } else { t.text_of(hit) }
+        p.text(text, fluent.BODY, ink, pane.rect(x, 14.0, width, 20.0), .Middle)
+        t.stop(mut p, at, id)
+        if p.reading {
+            let key = if done { "EditorTitleBarInkDoneButton" } else { "EditorTitleBarInkCancelButton" }
+            let name = if done { text } else { s.edit_word("EditorTitleBar_CancelInkMode", "Cancel ink mode", "Freihandmodus abbrechen") }
+            p.identify(id, key, name)
+        }
+        x += width + 8.0
+    }
+    let y = ink_top(p.w)
+    let start = p.w / 2.0 - 60.0
+    title_bar(p, w, [(0.0, x), (start, if y == 0.0 { start + 120.0 } else { start })])
+    for (brush, n) in [(Brush.Pen, 0.0f32), (.Highlighter, 40.0), (.Eraser, 80.0)] {
+        let at = pane.rect(start + n, y + 4.0, 40.0, 40.0)
+        let id = Spot.Brush(brush)
+        let hit = p.spot(at, id)
+        let active = brush == s.editor.drawing.brush
+        t.subtle(mut p, at.within(2.0), hit)
+        if active {
+            p.round(at.within(2.0), 4.0, t.control_fill(pane.Lit { over: false, down: false }))
+            p.ring(at.within(3.0), 3.0, t.pick(0xFFFFFFFF, 0xFF454545))
+            p.ring(at.within(2.0), 4.0, t.accent())
+            glyph(mut p, 0xE70D, pane.rect(at.x, y + 33.0, 40.0, 10.0), t.text(), 10.0)
+        }
+        let (key, en, de) = match brush {
+            .Pen => ("Pen", "Pen", "Stift")
+            .Highlighter => ("Highlighter", "Highlighter", "Textmarker")
+            .Eraser => ("Eraser", "Eraser", "Radierer")
+        }
+        s.brush_icon(mut p, at, brush, t.text_of(hit))
+        t.stop(mut p, at, id)
+        if p.reading || p.explains(id).is_some() {
+            let name = s.edit_word("EditorTitleBar_$key", en, de)
+            if p.reading { p.describe(id, win.Control { role: .Radio, automation_id: "EditorTitleBar${key}Button", name, selected: active, expandable: true }) }
+            else if !s.editor.drawing.popup && p.explains(id) is .Some(near) { t.tip(mut p, id, near, .Below, name) }
+        }
+    }
+}
+
+fn State.brush_icon(s: State, mut p: pane.Pane<Spot>, at: pane.Rect, brush: Brush, ink: u32) needs { pane.Ink } {
+    let x = at.x + 20.0
+    let y = at.y + 20.0
+    if brush == .Eraser {
+        glyph(mut p, 0xED60, at, ink)
+        return
+    }
+    let pen = brush == .Pen
+    let color = if pen { PENS[s.editor.drawing.pen.color] } else { MARKERS[s.editor.drawing.marker.color] }
+    // The colour lies on the outline and covers its inner half.
+    if pen {
+        p.stroke([(x - 6.5, y - 7.5), (x - 6.5, y - 3.5), (x - 1.5, y + 3.5), (x - 1.5, y + 7.5),
+            (x + 1.5, y + 7.5), (x + 1.5, y + 3.5), (x + 6.5, y - 3.5), (x + 6.5, y - 7.5)], 1.0, ink)
+        p.line([(x - 6.5, y - 3.5), (x + 6.5, y - 3.5)], 1.0, ink)
+        p.shape([(x - 1.5, y + 3.5), (x + 1.5, y + 3.5), (x + 1.5, y + 6.0), (x + 1.0, y + 7.5), (x - 1.0, y + 7.5), (x - 1.5, y + 6.0)], color)
+        p.line([(x + 3.5, y - 3.5), (x + 0.9, y + 1.6)], 1.1, color)
+    } else {
+        p.stroke([(x - 6.5, y - 7.5), (x - 6.5, y - 2.5), (x + 6.5, y - 2.5), (x + 6.5, y - 7.5)], 1.0, ink)
+        p.stroke([(x - 5.5, y - 2.5), (x - 5.5, y - 0.5), (x - 4.5, y + 0.5), (x + 4.5, y + 0.5), (x + 5.5, y - 0.5), (x + 5.5, y - 2.5)], 1.0, ink)
+        p.stroke([(x - 3.5, y + 0.5), (x - 3.5, y + 7.5), (x + 3.5, y + 4.0), (x + 3.5, y + 0.5)], 1.0, ink)
+        p.shape([(x - 3.5, y + 0.5), (x + 3.5, y + 0.5), (x + 3.5, y + 4.0), (x - 3.5, y + 7.5)], color)
+    }
+    let b = y - if pen { 3.5 } else { 2.5 }
+    for (l, r) in [(-6.5f32, 3.0f32), (4.0, 6.5)] { p.shape([(x + l, y - 7.0), (x + r, y - 7.0), (x + r, b), (x + l, b)], color) }
+}

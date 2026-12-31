@@ -1,0 +1,149 @@
+namespace photos
+
+fn video_time(ms: u64, hours: bool = false) -> str {
+    let second = ms / 1000
+    let h = second / 3600
+    let m = second / 60 % 60
+    let s = second % 60
+    let prefix = if hours || h != 0 { "${h / 10}${h % 10}:" } else { "" }
+    "${prefix}${m / 10}${m % 10}:${s / 10}${s % 10}"
+}
+
+fn State.playback(mut s: State, mut p: pane.Pane<Spot>, f: Frame) needs { pane.Ink } {
+    let area = f.area
+    let t = s.theme
+    t.dark = true
+    let m = s.movie ?? {
+        if s.file.issue == .Unsupported { s.transport(mut p, area, t) }
+        return
+    }
+    if !s.ready { return }
+    let until = m.last_move + 2400
+    let frame = s.entry == .Frame
+    let hide = !frame && !m.paused && !m.volume_open && !s.menus.is_open()
+    let shown = !hide || win.now() < until
+    if hide && shown { p.later(std.num.max(1u64, until.saturating_sub(win.now())).to_u32()) }
+    let bottom = area.y + area.h
+    if m.caption != "" {
+        let lines = p.lines(m.caption, fluent.SUBTITLE, area.w - 24.0, 4)
+        let height = lines.len().to_f32() * 27.0 + 8.0
+        let box = pane.rect(area.x + 8.0, bottom - (if shown { 88.0 } else { 22.0 }) - height, area.w - 16.0, height)
+        p.float(box, { mut p =>
+            for k in 0..lines.len() {
+                let w = std.num.min(box.w, std.f32.ceil(p.width(lines[k], fluent.SUBTITLE)) + 14.0)
+                let row = pane.rect(box.x + (box.w - w) / 2.0, box.y + k.to_f32() * 27.0, w, 27.0)
+                p.fill(row, 0xD0000000)
+                p.text(lines[k], fluent.SUBTITLE, t.text(), row, .Middle)
+            }
+        })
+    }
+    if !shown { return }
+    let center = area.x + area.w / 2.0
+    if m.paused && !frame {
+        let overlay = pane.rect(center - 39.0, area.y + area.h / 2.0 - 39.0, 78.0, 78.0)
+        p.float(overlay, { mut p =>
+            let hit = p.spot(overlay, .CenterPlay)
+            p.round(overlay, 39.0, if hit.over { 0xCA222222 } else { 0x8F202020 })
+            glyph(mut p, 0xF5B0, overlay, t.text_of(hit), 32.0)
+        })
+    }
+    s.transport(mut p, area, t)
+}
+
+priv fn State.transport(mut s: State, mut p: pane.Pane<Spot>, area: pane.Rect, t: fluent.Theme) needs { pane.Ink } {
+    let enabled = s.movie.is_some()
+    let frame = s.entry == .Frame
+    let (position, paused, repeat, volume) = if s.movie is .Some(m) { (m.position, m.paused, m.repeat, m.volume_icon()) }
+        else { (0u64, true, false, 0xE995u32) }
+    let width = if frame { std.f32.round((area.w - 2.0) * 0.56) } else { std.num.min(626.0, area.w - 32.0) }
+    if width < 128.0 { return }
+    let bar = pane.rect(area.x + (area.w - width) / 2.0, if frame { p.h - 64.0 } else { area.y + area.h - 72.0 }, width, 48.0)
+    let wide = width >= if frame { 500.0 } else { 480.0 }
+    let times = width >= 360.0
+    let extra = width >= 295.0
+    let (x, y) = (bar.x + 2.0, bar.y)
+    let volume_x = x + if wide { 122.0 } else { 42.0 }
+    p.float(bar, { mut p =>
+        if enabled { let _ = p.spot(bar, .MediaBar, false) }
+        p.round(bar, 8.0, 0xFB2B2B2B)
+        p.ring(bar, 8.0, 0x66757575)
+        s.transport_button(mut p, t, x, y, .Play, if paused { 0xF5B0 } else { 0xF8AE }, "MTC_PlayPause")
+        if wide {
+            s.transport_button(mut p, t, x + 40.0, y, .Backward, 0xED3C, "SkipBackwardButton")
+            s.transport_button(mut p, t, x + 80.0, y, .Forward, 0xED3D, "SkipForwardButton")
+        }
+        s.transport_button(mut p, t, volume_x, y, .Mute, volume, "VolumeButton")
+        let left = volume_x + 42.0
+        let right = bar.x + width - if extra { 86.0 } else { 44.0 }
+        if times {
+            for (at, time, name) in [(left, position, "VideoPlayTime"), (right - 48.0, s.file.duration.saturating_sub(position), "VideoDuration")] {
+                let box = pane.rect(at, y + 16.0, 48.0, 16.0)
+                let text = video_time(time)
+                p.text(text, fluent.CAPTION, t.text(), box, .Middle)
+                if p.reading { p.element(box, win.Control { role: .Text, name: text, automation_id: name.clone() }) }
+            }
+            left += 56.0
+            right -= 56.0
+        }
+        if right > left + 40.0 {
+            let percent = position.to_f32() / std.num.max(1u64, s.file.duration).to_f32()
+            let track = pane.rect(left, y + 8.0, right - left, 32.0)
+            t.slider(mut p, track, percent, .Seek, .Head, video_time(position), usable: enabled)
+            if p.reading {
+                let ctl = win.Control { role: .Slider, name: if win.language() & 1023 == 7 { "Suchen" } else { "Seek" }, disabled: !enabled,
+                    automation_id: "ProgressSlider", range: win.Range { value: position.to_f64(), max: s.file.duration.to_f64(), inset: 9.0, small: 1000.0, large: 10000.0 } }
+                if enabled { p.describe(.Seek, move ctl) } else { p.describe_at(track, move ctl) }
+            }
+        }
+        if extra {
+            s.transport_button(mut p, t, bar.x + width - 86.0, y, .Repeat, if repeat { 0xE8EE } else { 0xF5E7 }, "RepeatButton")
+        }
+        s.transport_button(mut p, t, bar.x + width - 44.0, y, .Transport, 0xE712, "MoreButton")
+    })
+    if s.movie is .Some(m) && m.volume_open {
+        m.show_volume(mut p, t, volume_x, y)
+    }
+}
+
+priv fn State.transport_button(mut s: State, mut p: pane.Pane<Spot>, t: fluent.Theme, x: f32, y: f32, id: Spot, code: u32, automation: str) needs { pane.Ink } {
+    let at = transport_area(x, y, id)
+    if s.movie.is_some() { player_button(mut p, t, x, y, id, code) }
+    else { glyph(mut p, code, at, t.text_disabled()) }
+    if p.reading { s.explain(mut p, id, automation, if s.movie.is_none() { .Some(at) } else { .None }) }
+}
+
+fn Movie.volume_icon(m: Movie) -> u32 {
+    if m.muted || m.volume == 0 { 0xE74F } else if m.volume <= 33 { 0xE993 } else if m.volume <= 66 { 0xE994 } else { 0xE995 }
+}
+
+fn Movie.show_volume(m: Movie, mut p: pane.Pane<Spot>, t: fluent.Theme, x: f32, y: f32) needs { pane.Ink } {
+    let at = pane.rect(std.num.clamp(x - 131.0, 0.0, p.w - 302.0), y - 46.0, 302.0, 46.0)
+    p.float(at, { mut p =>
+        t.pinned(mut p, at)
+        let _ = p.spot(at, .MediaBar, false)
+        let n = m.volume
+        player_button(mut p, t, at.x + 3.0, at.y - 1.0, .ToggleMute, m.volume_icon())
+        t.slider(mut p, pane.rect(at.x + 55.0, at.y + 6.0, 190.0, 32.0), n.to_f32() / 100.0, .Volume, .Loudness, "$n")
+        if p.reading {
+            p.describe(.Volume, win.Control { role: .Slider, name: if win.language() & 1023 == 7 { "Lautstärke" } else { "Volume" },
+                automation_id: "VolumeSlider", range: win.Range { value: n.to_f64(), max: 100.0, inset: 9.0, small: 1.0, large: 5.0 } })
+        }
+        p.text("$n", fluent.BODY, t.text(), pane.rect(at.x + 249.0, at.y + 12.0, 40.0, 22.0), .Middle)
+    })
+}
+
+fn player_button(mut p: pane.Pane<Spot>, t: fluent.Theme, x: f32, y: f32, id: Spot, code: u32) needs { pane.Ink } {
+    let at = pane.rect(x, y + 4.0, 40.0, 40.0)
+    let hit = p.spot(transport_area(x, y, id), id)
+    if id == .Mute {
+        p.wheel(at, id)
+        p.grip(at)
+    }
+    t.subtle_button(mut p, at, hit)
+    glyph(mut p, code, at, t.text_of(hit))
+    t.stop(mut p, at, id)
+}
+
+priv fn transport_area(x: f32, y: f32, id: Spot) -> pane.Rect {
+    if id is .Mute | .ToggleMute | .Transport { pane.rect(x, y + 4.0, 40.0, 40.0) } else { pane.rect(x, y, 40.0, 48.0) }
+}

@@ -1,0 +1,275 @@
+namespace photos
+
+priv fn State.submit_search(mut s: State, mut p: pane.Pane<Spot>, w: win.Window, jobs: Jobs) needs { App } {
+    let query = s.gallery.search.text.trim().clone()
+    if query == "" && !s.gallery.results() { s.gallery.search.set(""); return }
+    s.change_section(mut p, w, jobs, if query == "" { s.gallery.from } else { .Gallery }, query)
+}
+
+/// Like [[fluent.touch_text]] for a field of a page, where two clicks behind the text select its last word.
+fn touch_field(mut f: pane.Field, mut p: pane.Pane<Spot>, touch: pane.Touch<Spot>, padding: f32, font: pane.Font = fluent.WEB) needs { pane.Ink } {
+    fluent.touch_text(mut f, mut p, touch, win.Keys.now().shift, padding, font)
+    if touch.kind == .Twice { f.pick(2) }
+}
+
+/// What belongs to the search box, which is also above a picture of the gallery. A search from there returns to the gallery.
+fn State.search_event(mut s: State, mut p: pane.Pane<Spot>, w: win.Window, jobs: Jobs, event: win.Event, touch: Option<pane.Touch<Spot>>) -> bool needs { App } {
+    if !(event is .Key { .. }) && touch is .Some(a) && a.id == .Search {
+        touch_field(mut s.gallery.search, mut p, a, 35.0)
+        p.stale = true
+        return true
+    }
+    if p.focus != .Some(.Search) { return false }
+    let rest: Option<Spot> = if s.gallery.visible { .Some(.Grid) } else { .None }
+    if event is .Down { .. } { p.focus = rest; p.stale = true; return false }
+    if event is .Char(_) || event is .Key { code, .. } && code != 9 && code != 13 && code != 27 {
+        if event is .Char(unit) { let _ = s.gallery.search.type(unit) }
+        else if event is .Key { code, keys } { let _ = s.gallery.search.press(code, keys, w.hwnd) }
+        if s.gallery.search.text == "" && s.gallery.results() { s.submit_search(mut p, w, jobs); p.focus = .Some(.Search) }
+        p.stale = true
+        return true
+    }
+    if event is .Key { code, keys } {
+        if code == 27 { return true }
+        if code == 13 {
+            if !s.gallery.visible { s.enter_gallery(mut p, w, jobs) }
+            s.submit_search(mut p, w, jobs)
+            p.focus = .Some(.Grid)
+        } else { p.step(keys.shift) }
+        p.stale = true
+        return true
+    }
+    false
+}
+
+fn State.gallery_event(mut s: State, mut p: pane.Pane<Spot>, w: win.Window, jobs: Jobs, event: win.Event, touch: Option<pane.Touch<Spot>>) -> bool needs { App } {
+    if s.gallery.options { return s.options_event(mut p, w, event, touch) }
+    if s.gallery.calendar is .Some(page) { return s.calendar_event(mut p, w, page, event, touch) }
+    if s.gallery.filters && !s.gallery.bounds.is_empty() && s.bounds_event(mut p, w, event, touch) { return true }
+    if s.gallery.section is .Album(i) && s.name_event(mut p, w, i, event, touch) { return true }
+    if s.search_event(mut p, w, jobs, event, touch) { return true }
+    if event is .Key { code, keys } {
+        if code == 9 { p.step(keys.shift); return true }
+        let current = s.gallery.selection.cursor
+        let groups = s.gallery.section.groups()
+        if code == 93 || code == 121 && keys.shift {
+            if s.gallery.section == .Bin { return true }
+            if p.focus == .Some(.DateLabel) { s.gallery_menu(mut p, .DateLabel, true) }
+            else if groups { s.gallery_menu(mut p, .GroupMenu(current), true) }
+            else {
+                if s.gallery.selection.count == 0 { s.gallery.selection.context(current) }
+                s.gallery_menu(mut p, .Context, true)
+            }
+            p.stale = true
+            return true
+        }
+        if groups && current < s.gallery.groups.len() && p.focus == .Some(.Grid) {
+            let section = s.gallery.groups[current].section
+            if section is .Album(i) && code == 113 { s.run(mut p, w, jobs, .RenameAlbum(i)); return true }
+            if section is .Album(i) && code == 46 { s.run(mut p, w, jobs, .DeleteAlbum(i)); return true }
+        }
+        if s.gallery.section is .Album(i) && code == 113 { s.run(mut p, w, jobs, .RenameAlbum(i)); return true }
+        let action: Option<Spot> = if keys.alt { file_key(code, keys) } else if keys.ctrl { match code {
+            65 if !groups => { s.gallery.selection.reset(s.shown.len(), true); .None }
+            48 | 96 if !groups => .Some(.Larger(0))
+            107 | 187 if !groups => .Some(.Larger(1))
+            109 | 189 if !groups => .Some(.Larger(-1))
+            _ => file_key(code, keys)
+        } } else { match code {
+            27 => {
+                if s.gallery.selection.count > 0 { .Some(.ClearSelection) }
+                else if s.gallery.details.is_some() { .Some(.CloseInfo) }
+                else if s.gallery.filters { .Some(.Filters) }
+                else if s.gallery.results() { .None }
+                else if s.gallery.section is .Album(_) { .Some(.Section(.Albums)) }
+                else if s.gallery.section is .Folder(_) { .Some(.Crumb(s.gallery.path().len() - 1)) }
+                else if s.gallery.section != .Gallery { .Some(.Section(.Gallery)) }
+                else { .None }
+            }
+            33 | 34 | 35 | 36 | 37 | 38 | 39 | 40 => {
+                let k = s.gallery.grid.step(current, code, (p.h - GRID_TOP).to_i32())
+                if keys.shift && !groups { s.gallery.selection.choose(k, true, false) }
+                else { s.gallery.selection.cursor = k; s.gallery.selection.anchor = k }
+                s.gallery.reveal(k, p.h)
+                p.focus = .Some(.Grid)
+                .None
+            }
+            13 | 32 => if p.focus.is_none() || p.focus == .Some(.Grid) {
+                if groups { .Some(.Group(current)) } else if code == 13 { .Some(.Large(current)) } else { .Some(.Mark(current)) }
+            } else { p.focus }
+            46 => .Some(.Delete)
+            76 => .Some(.ToggleFavorite)
+            116 => if s.gallery.section == .Bin { s.refresh_gallery(jobs); .None } else { .Some(.Slide) }
+            _ => .None
+        } }
+        if action is .Some(id) { s.run(mut p, w, jobs, id) }
+        p.stale = true
+        return true
+    }
+    if event is .Move { .. } && (p.hot == .Some(.Timeline) || p.hot is .Some(.Jump(_))) { p.stale = true }
+    let a = touch ?? { return false }
+    if a.id == .Grid && a.kind is .Wheel { dy, ctrl, finger, .. } {
+        if ctrl && !s.gallery.section.groups() { s.run(mut p, w, jobs, .Larger(if dy < 0.0 { 1 } else { -1 })) }
+        else {
+            // The page moves by 100 points with each notch, whatever its height.
+            let view = p.h - GRID_TOP
+            s.gallery.scroll.touch(.Thumb, .Wheel { dx: 0.0, dy: if finger { dy } else { dy * 100.0 / (0.15 * view) }, ctrl, finger }, view, s.gallery.grid.height.to_f32(), win.now())
+        }
+    } else if a.id is .ImportBar(part) {
+        if s.importing.take() is .Some(i) { i.turn(part, a.kind); s.importing = .Some(move i) }
+    } else if a.id is .GridBar(part) {
+        s.gallery.scroll.touch(part, a.kind, p.h - 56.0, s.gallery.grid.height.to_f32() + 80.0, win.now())
+    } else if a.id == .Timeline && a.kind is .Press | .Drag { .. } | .Position(_) {
+        let ratio = if a.kind is .Position(v) { v } else { (a.y - 4.0) / (p.h - 172.0) }
+        s.gallery.jump(ratio * (s.gallery.grid.height.to_f32() - p.h + GRID_TOP), p.h)
+    } else if a.kind == .Menu && a.id == .DateLabel {
+        s.gallery_menu(mut p, .DateLabel)
+    } else if a.kind == .Menu && a.id is .Group(k) | .GroupMenu(k) {
+        if s.gallery.section is .Albums { s.gallery_menu(mut p, .GroupMenu(k)) }
+    } else if a.kind == .Menu {
+        if s.gallery.section == .Bin { return true }
+        if a.id is .Large(k) | .Mark(k) | .Favorite(k) | .Cell(k, _) { s.gallery.selection.context(k) }
+        s.gallery_menu(mut p, .Context)
+    } else if a.id is .Large(k) && a.kind == .Click {
+        let keys = win.Keys.now()
+        if event is .Access { action, .. } {
+            if action == .Select { s.gallery.selection.choose(k, false, false) }
+            else if action == .Add || action == .Remove {
+                if s.gallery.selection.has(k) == (action == .Remove) { s.gallery.selection.choose(k, false, true) }
+            } else { s.gallery_open(mut p, w, jobs, k) }
+        } else if keys.ctrl || keys.shift || s.gallery.selection.count > 0 {
+            s.gallery.selection.choose(k, keys.shift, keys.ctrl || !keys.shift)
+            p.focus = .Some(.Grid)
+        } else { s.gallery_open(mut p, w, jobs, k) }
+    } else if a.kind == .Click { s.run(mut p, w, jobs, a.id) }
+    else { return true }
+    p.stale = true
+    true
+}
+
+fn Filter.type(mut f: Filter, kind: Kind) {
+    let all = kind == .Video && !f.photos && f.video || kind == .Picture && f.photos && !f.video || kind == .Raw && !f.video && !f.photos
+    f.photos = all || kind == .Picture
+    f.raw = all || kind != .Video
+    f.video = all || kind == .Video
+}
+
+fn State.gallery_action(mut s: State, mut p: pane.Pane<Spot>, w: win.Window, jobs: Jobs, id: Spot) -> bool needs { App } {
+    if s.gallery.section == .Bin && !bin_action(id) { return true }
+    match id {
+        .DateLabel if !s.gallery.years.is_empty() && s.gallery.date != 0 => s.calendar_page(mut p, win.calendar(s.gallery.date)[0].to_i32())
+        .Context | .More | .DateLabel | .Add | .GroupMenu(_) | .Crumb(std.u64.MAX) => s.gallery_menu(mut p, id)
+        .ImportFrom(index) => s.start_import(mut p, w, jobs, index)
+        .Group(k) => if k < s.gallery.groups.len() {
+            let (section, place) = (s.gallery.groups[k].section, s.gallery.groups[k].place.clone())
+            s.gallery_section(mut p, section, place)
+        }
+        .Crumb(0) => s.gallery_section(mut p, .Folders)
+        .Crumb(k) => {
+            let path = s.gallery.path()
+            let section = s.gallery.section
+            if k <= path.len() { s.gallery_section(mut p, section, path[k - 1]) }
+        }
+        .Explore => win.launch(s.gallery.place)
+        .Section(section) => s.change_section(mut p, w, jobs, section)
+        .OpenBin => win.launch("shell:RecycleBinFolder")
+        .RestoreBin => s.restore_bin(mut p, jobs, .None)
+        .Back => s.gallery_section(mut p, .Albums)
+        .AddPhotos(i) => s.pick_photos(mut p, .Some(i))
+        .Grid | .ClearSelection => { s.gallery.selection.reset(s.gallery.grid.tiles.len()); p.focus = .Some(.Grid) }
+        .Large(k) => s.gallery_open(mut p, w, jobs, k)
+        .Cell(k, action) => if k < s.shown.len() {
+            s.gallery.selection.cursor = k
+            match action {
+                .Delete => {
+                    s.gallery.selection.choose(k, false, false)
+                    s.run(mut p, w, jobs, .Delete)
+                }
+                .Share => s.gallery_file(mut p, w, jobs, k, .Share)
+                .Restore => s.restore_bin(mut p, jobs, .Some(k))
+                .ShowBin => win.launch("shell:RecycleBinFolder")
+                .Details => if s.gallery.section == .Bin { s.turn_card(k) }
+                    else { s.gallery_file(mut p, w, jobs, k, .Info) }
+            }
+        }
+        .CloseInfo => { s.gallery.details = .None; p.focus = .Some(.Grid) }
+        .Location => if s.gallery.details is .Some(i) && i < s.catalog.files.len() {
+            let _ = win.try_copy(w.hwnd, win.folder_of(s.catalog.files[i].path))
+        }
+        .Info if s.gallery.section == .Bin => s.turn_card(s.gallery.selection.current())
+        .Edit | .Info | .Share | .Print | .ChooseApp | .Program(_) | .Background | .Lock => {
+            let at = s.gallery.selection.current()
+            if at >= s.shown.len() || s.gallery.selection.count > 1 { return true }
+            if id is .Print | .Background | .Lock && s.catalog.files[s.shown[at]].kind == .Video { return true }
+            if id is .Background | .Lock && s.gallery.selection.count == 0 { return true }
+            s.gallery_file(mut p, w, jobs, at, id)
+        }
+        .CloseToast => s.end_toast(mut p)
+        .Mark(k) => { s.gallery.selection.choose(k, win.Keys.now().shift, true); p.focus = .Some(.Grid) }
+        .ClearSearch => {
+            s.gallery.search.set("")
+            s.submit_search(mut p, w, jobs)
+            p.focus = .Some(.Search)
+        }
+        .Jump(k) => s.gallery.to_date(k, p.h)
+        .DateUp | .DateDown => {
+            s.gallery.scroll.touch(if id == .DateUp { .Before } else { .After }, .Press, p.h - GRID_TOP, s.gallery.grid.height.to_f32(), win.now())
+        }
+        .Sort(sort) => {
+            s.settings.sort = sort
+            s.gallery.scroll = fluent.Scroll {}
+            s.refresh_gallery(jobs)
+            let _ = s.settings.save(home())
+        }
+        .Dock => {
+            s.settings.docked = !s.gallery.docked
+            let _ = s.settings.save(home())
+        }
+        .GridOptions => {
+            s.gallery.options = true
+            p.focus = .Some(.LayoutChoice(.Square(s.settings.square)))
+        }
+        .Larger(by) => s.zoom_gallery(mut p, if by == 0 { 3 } else { s.settings.zoom_step() + by })
+        .Filters | .CloseFilters => {
+            s.gallery.details = .None
+            s.gallery.filters = !s.gallery.filters
+            s.gallery.progress = false
+            p.focus = .Some(if s.gallery.filters { .FilterType(.Picture) } else { .Filters })
+        }
+        .FilterType(_) | .Starred | .Aspect(_) | .Minimum(_) | .Custom | .ClearFilters | .ResetFilters => {
+            match id {
+                .FilterType(kind) => s.gallery.filter.type(kind)
+                .Starred => s.gallery.filter.favorites = !s.gallery.filter.favorites
+                .Aspect(value) => s.gallery.filter.aspect = if s.gallery.filter.aspect == value { .Any } else { value }
+                .Minimum(value) => {
+                    s.gallery.change_bounds(false)
+                    s.gallery.filter.pixels = if s.gallery.filter.pixels == value { 0 } else { value }
+                }
+                .Custom => {
+                    s.gallery.change_bounds(s.gallery.bounds.is_empty())
+                    p.focus = .Some(if s.gallery.bounds.is_empty() { .Custom } else { .Bound(0) })
+                }
+                _ => { s.gallery.filter = Filter {}; s.gallery.bounds.clear() }
+            }
+            s.filter_gallery(true)
+        }
+        .Delete => if s.gallery.selection.count > 0 { s.confirm_delete(mut p, w, jobs) }
+        .Slide => if !s.shown.is_empty() { s.present(mut p, w, jobs) }
+        .ViewSelection => s.gallery_open(mut p, w, jobs, s.gallery.selection.current())
+        .Copy | .CopyPath | .Reveal => {
+            if id == .Reveal && s.gallery.details is .Some(i) && i < s.catalog.files.len() && s.gallery.selection.count == 0 {
+                suite.reveal(s.catalog.files[i].path)
+                return true
+            }
+            let paths = s.selected_paths()
+            if !paths.is_empty() {
+                if id == .Reveal { suite.reveal(paths[0]) }
+                else if !(if id == .Copy { win.copy_files(w.hwnd, paths) } else { win.try_copy(w.hwnd, std.text.join(paths, "\r\n")) }) { s.error(mut p, id) }
+            }
+        }
+        .CreateAlbum | .RenameAlbum(_) | .DeleteAlbum(_) | .AddTo(_) | .Unlist | .SetCover | .AddFolder | .RemoveFolder(_) | .Favorite(_) | .ToggleFavorite => s.change_library(mut p, w, jobs, id)
+        .Open | .Settings | .Restore => return false
+        _ => {}
+    }
+    true
+}

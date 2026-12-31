@@ -1,0 +1,99 @@
+namespace photos
+
+const SWATCH: u32 = 8
+
+const PRESETS: [(str, str, str); 16] = [
+    ("Original", "Original", "Original"), ("Punch", "Punch", "Punch")
+    ("Golden", "Golden", "Goldfarben"), ("Radiate", "Radiate", "Strahlen")
+    ("Warm_Contrast", "Warm contrast", "Warmer Kontrast"), ("Calm", "Calm", "Cottage")
+    ("Cool_Light", "Cool light", "Kühles Licht"), ("Vivid_Cool", "Vivid cool", "Lebendig und kühl")
+    ("Dramatic_Cool", "Dramatic cool", "Dramatisch kühl"), ("BW", "B&W", "Schwarz/Weiß")
+    ("BW_Cool", "B&W Cool", "Schwarz/Weiß – Kühl"), ("BW_Warm", "B&W Warm", "Schwarz/Weiß – Warm")
+    ("BW_High_Contrast", "B&W Contrast", "B&W-Kontrast"), ("Burn", "Burn", "Feuer")
+    ("Film", "Film", "Film"), ("Vintage", "Vintage", "Vintage")
+]
+
+/// Each filter starts from the same crop and adjustments, even when another filter is active.
+fn Editor.prepare_filters(mut e: Editor, mut p: pane.Pane<Spot>) needs { image.Imaging } {
+    let edit = e.history.current
+    let a = edit.crop.area
+    let n = std.num.min(a.w(), a.h())
+    let square = pane.Box.new((a.l + a.r - n) / 2, (a.t + a.b - n) / 2, n, n)
+    edit.adjust.preset = 0
+    edit.adjust.strength = 100
+    let (size, corner) = if e.web { (93.0f32, 2.0f32) } else { (56.0f32, 4.0f32) }
+    let side = win.px(size, p.scale)
+    let key = Preview { crop: edit.crop, adjust: edit.adjust, repairs: edit.repairs, scale: scale_to(square, side * 4) }
+    if e.swatches == .Some(key) { return }
+    let source = p.kept(PHOTO) ?? { return }
+    let base = edit.render(source, square, key.scale)
+    if image.resize(base, side, side) is .Some(small) { base = move small }
+    let radius = base.w.to_f32() * corner / size
+    for i in 0..PRESETS.len {
+        let thumb = base.clone()
+        filter_picture(mut thumb, i, 100, e.tables)
+        thumb.round_corners(radius)
+        p.keep(SWATCH + i.to_u32(), move thumb)
+    }
+    e.swatches = .Some(key)
+}
+
+fn State.filter_swatch(mut s: State, mut p: pane.Pane<Spot>, i: u64, y: f32, selected: bool) needs { pane.Ink } {
+    let t = s.theme
+    let (asset, en, de) = PRESETS[i]
+    let key = asset.replace("_", "")
+    let name = s.edit_word(if i == 12 { "Filters_BWContrast" } else { "Filter_$key" }, en, de)
+    let id = Spot.Preset(i)
+    let x = 16.0 + (i % 4).to_f32() * 72.0
+    let box = pane.rect(x, y, 72.0, 100.0)
+    let hit = p.spot(box, id)
+    let at = pane.rect(x + 8.0, y, 56.0, 56.0)
+    let image = if hit.down { at.within(1.0) } else if hit.over { at.within(-1.0) } else { at }
+    p.image(SWATCH + i.to_u32(), image)
+    if selected { p.ring(image, 4.0, t.accent(), 2.0) }
+    let active = s.editor.tile ?? s.editor.history.current.adjust.preset
+    if i == active || i == 0 && !s.editor.more && active >= 8 {
+        t.stop(mut p, image, id)
+        s.editor.reveal(id, box, p.h)
+    }
+    let font = if selected { pane.Font { face: 1, ..fluent.CAPTION } } else { fluent.CAPTION }
+    let lines = p.lines(name, font, 56.0, 2)
+    for j in 0..lines.len() {
+        p.text(lines[j], font, t.text_of(hit), pane.rect(x + 8.0, y + 64.0 + j.to_f32() * 16.0, 56.0, 16.0), .Middle)
+    }
+    if p.reading { p.describe(id, win.Control { role: .ListItem, class_name: "GridViewItem", automation_id: "FilterTile.$key", name: name.clone(), selected }) }
+    if p.explains(id) is .Some(near) { t.tip(mut p, id, near, .Above, name) }
+}
+
+fn State.style_tools(mut s: State, mut p: pane.Pane<Spot>) needs { pane.Ink } {
+    let selected = s.editor.history.current.adjust.preset
+    let more = s.editor.more
+    let rows = if more { 4u64 } else { 2u64 }
+    let slider = selected > 0 && selected / 4 < rows
+    let body = 49.0 + 116.0 * rows.to_f32() + if slider { 88.0 } else { 0.0 }
+    s.editor.length = s.drawer(mut p, .Filters, 0.0, body) - 8.0
+    if !s.editor.filters { return }
+    let y = 56.0f32
+    for row in 0..rows {
+        for j in 0u64..4 {
+            let i = row * 4 + j
+            s.filter_swatch(mut p, i, y, i == selected)
+        }
+        y += 116.0
+        if slider && selected / 4 == row {
+            s.adjust_slider(mut p, .Filter, y)
+            y += 88.0
+        }
+    }
+    let label = if more { s.edit_word("Filters_Less", "Less", "Weniger") } else { s.edit_word("Filters_More", "More", "Mehr") }
+    let t = s.theme
+    let at = pane.rect(9.0, y - 8.0, 302.0, 32.0)
+    let hit = p.spot(at, .MoreFilters)
+    t.subtle_button(mut p, at, hit)
+    t.stop(mut p, at, .MoreFilters)
+    s.editor.reveal(.MoreFilters, at, p.h)
+    let width = std.f32.ceil(p.width(label, fluent.BODY))
+    p.text(label, fluent.BODY, t.text_of(hit), pane.rect(151.0 - width / 2.0, y - 2.0, width + 2.0, 20.0))
+    glyph(mut p, if more { 0xE70E } else { 0xE70D }, pane.rect(158.0 + width / 2.0, y - 8.0, 12.0, 32.0), t.text_of(hit), 10.0)
+    if p.reading { p.identify(.MoreFilters, "FilterMoreButton", label) }
+}

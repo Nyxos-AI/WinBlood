@@ -1,0 +1,90 @@
+/// The folder window a picture was opened from. The viewer goes through its files in the order shown there.
+namespace photos
+
+shareable extern service Views {
+    @indirect fn item(f: u64, list: u64, @ptr index: [u64], mut item: u64) -> i32;
+    @indirect fn part(f: u64, object: u64, @ptr service: [u64], @ptr interface: [u64], mut part: u64) -> i32;
+    @indirect fn items(f: u64, view: u64, which: u32, @ptr interface: [u64], mut items: u64) -> i32;
+}
+
+/// A folder window can stop answering in the middle of any ShellWindows call.
+/// List the directory in parallel and keep its order if the window takes too long.
+fn Catalog.beside(opened: [str], windows: win.Worker<str, Vec<str>>, cancelled: () -> bool) -> Catalog needs { win.Sys, win.Ordinals } {
+    if opened.len != 1 { return Catalog.selected(opened, cancelled) }
+    let path = opened[0]
+    let folder = win.folder_of(path)
+    windows.reset()
+    let until = win.now() + 700
+    let asked = windows.ask(path.clone())
+    let c = Listing { roots: [folder.clone()], deep: false, sort: .Name }.read(cancelled)
+    if !asked || cancelled() { return c }
+    let reply = windows.ready.next_within(until.saturating_sub(win.now()) * 1_000_000) ?? { return c }
+    if reply.generation != windows.generation.load(.Acquire) || reply.value.is_empty() { return c }
+    let shown = reply.value
+    // Results of a search come from several folders. Nothing new joins them.
+    if shown.any({ file => win.folder_of(file) != folder }) { return Catalog.selected(shown, cancelled) }
+    let places = win.Names.new()
+    for i in 0..c.files.len() { places.insert(c.files[i].path.clone(), i) }
+    c.order.clear()
+    for file in shown { if places.get(file) is .Some(i) { c.order.push(i) } }
+    c
+}
+
+/// The files of the window in which only `path` is selected, or none if there is no such window.
+fn shown_beside(path: str) -> Vec<str> needs { Views, win.Sys, win.Ordinals } {
+    // ShellWindows, IShellWindows
+    let windows = win.Object.new([0x11CFF6A89BA05972, 0x398F0AC9A00042A4], [0x11CF4D9585CB6900, 0x85EEF4C780000C96]) ?? { return [] }
+    defer windows.release()
+    let count = 0u64
+    let _ = windows.get(7, mut count)
+    for i in 0..count & 0xFFFF_FFFF {
+        let at = 0u64
+        if Views.item(windows.method(8), windows.at, [3, i, 0], mut at) != 0 || at == 0 { continue }
+        let window = win.Object { at }
+        defer window.release()
+        let view = window.folder_view() ?? { continue }
+        defer view.release()
+        let chosen = view.files(SELECTED)
+        if chosen.len() == 1 && chosen[0] == path { return view.files(ALL_AS_SHOWN) }
+    }
+    []
+}
+
+priv const E_PENDING: i32 = -2147483638
+priv const SELECTED: u32 = 1
+priv const ALL_AS_SHOWN: u32 = 0x8000_0002
+
+/// The IFolderView of a window.
+priv fn win.Object.folder_view(window: win.Object) -> Option<win.Object> needs { Views, win.Sys, win.Ordinals } {
+    let services = window.cast([0x11CE74366D5140C1, 0xFA096000AA003480])?
+    defer services.release()
+    let at = 0u64
+    // SID_SFolderView
+    if Views.part(services.method(3), services.at, FOLDER_VIEW, FOLDER_VIEW, mut at) == 0 { .Some(win.Object { at }) } else { .None }
+}
+
+priv const FOLDER_VIEW: [u64; 2] = [0x4519CCC9CDE725B0, 0xCEB4FA725D327E91]
+
+priv fn win.Object.files(view: win.Object, which: u32) -> Vec<str> needs { Views, win.Sys, win.Ordinals } {
+    let (at, end) = (0u64, win.now() + 500)
+    // IFolderView.Items, IShellItemArray. The Explorer of WinBlood says E_PENDING until it has the list.
+    loop {
+        let result = Views.items(view.method(8), view.at, which, [0x456F1F85B63EA76D, 0x8B85FA9E15489CA1], mut at)
+        if result == 0 { break }
+        if result != E_PENDING || win.now() > end { return [] }
+        win.Sys.sleep(5)
+    }
+    let items = win.Object { at }
+    defer items.release()
+    let count = 0u64
+    let _ = items.get(7, mut count)
+    let files: Vec<str> = []
+    for i in 0..count & 0xFFFF_FFFF {
+        let item = 0u64
+        if items.ask(8, i, mut item) != 0 { continue }
+        let one = win.Object { at: item }
+        files.push(one.name(0x8005_8000))
+        one.release()
+    }
+    files
+}

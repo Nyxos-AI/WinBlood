@@ -1,0 +1,218 @@
+namespace photos
+
+fn State.edit_label(mut s: State, id: Spot) -> str needs { win.Sys } {
+    let (key, en, de) = match id {
+        .Back => ("Back", "Back", "Zurück")
+        .Original => ("CompareEdits", "Compare edits", "Bearbeitungen vergleichen")
+        .Revert => ("Revert", "Revert", "Wiederherstellen")
+        .Undo => ("Undo", "Undo", "Rückgängig machen")
+        .Redo => ("Redo", "Redo", "Wiederholen")
+        .Ink => ("EnterInkMode", "Enter ink mode", "In den Freihandmodus wechseln")
+        .SaveEdit => ("Save", "Save", "Speichern")
+        .SaveAs => ("SaveAsCopy", "Save as copy", "Als Kopie speichern")
+        .Copy => ("CopyImage", "Copy image", "Bild kopieren")
+        .SaveOptions => ("SaveOptions", "Save options", "Speicheroptionen")
+        _ => ("MoreOptions", "More options", "Weitere Optionen")
+    }
+    s.edit_word("EditorTitleBar_$key", en, de)
+}
+
+fn Editor.available(e: Editor, id: Spot) -> bool {
+    match id {
+        .Original => e.history.differs()
+        .Revert | .SaveEdit => e.history.changed()
+        .Undo => if e.drawing.active() { e.drawing.sheet.can_undo() } else { e.history.position > 0 }
+        .Redo => if e.drawing.active() { e.drawing.sheet.can_redo() } else { e.history.can_redo() }
+        _ => true
+    }
+}
+
+fn State.edit_menu(mut s: State, mut p: pane.Pane<Spot>, id: Spot) needs { pane.Ink } {
+    let box = p.place(id) ?? { return }
+    p.focus = .Some(id)
+    let save = id == .SaveOptions
+    let ids: Vec<Spot> = if save { [.SaveEdit, .SaveAs, .Copy] } else { [.Revert, .Undo, .Redo, .Ink] }
+    let items: Vec<fluent.Item<Spot>> = []
+    let wide = 120.0f32
+    for cmd in ids {
+        let text = s.edit_label(cmd)
+        wide = std.num.max(wide, std.f32.ceil(p.width(text, fluent.BODY)) + 26.0)
+        let usable = s.editor.available(cmd) && (cmd != .SaveEdit || s.overwrites())
+        items.push(fluent.Item { text, choice: .Some(cmd), usable })
+    }
+    let x = if save { box.x + (box.w - wide) / 2.0 } else { box.x }
+    s.menus.show(move items, fluent.Anchor { x, below: 45.0, above: 3.0 }, wide, 30.0, p.marks(id), fluent.MenuOptions { width: wide })
+}
+
+/// A frame that is whole on the left of a line and dashed on its right.
+fn compare_icon(mut p: pane.Pane<Spot>, x: f32, y: f32, ink: u32) {
+    for (left, top, w, h) in [
+        (5.0f32, 0.0f32, 1.0f32, 12.0f32), (0.0, 2.0, 1.0, 8.0), (1.0, 1.0, 3.0, 1.0), (1.0, 10.0, 3.0, 1.0)
+        (7.0, 1.0, 2.0, 1.0), (7.0, 10.0, 2.0, 1.0), (10.0, 1.0, 1.0, 1.0), (10.0, 10.0, 1.0, 1.0), (11.0, 2.0, 1.0, 1.0), (11.0, 9.0, 1.0, 1.0), (11.0, 4.0, 1.0, 3.0)
+    ] { p.fill(pane.rect(x + left, y + top, w, h), ink) }
+}
+
+/// The box of a button, which has a line only in contrast themes.
+fn bare(mut p: pane.Pane<Spot>, t: fluent.Theme, at: pane.Rect, hit: pane.Lit, usable: bool = true) {
+    if t.contrast is .Some(c) { if usable { t.control(mut p, at, hit) } else { p.ring(at, 4.0, c.grey) } }
+    else if usable { t.subtle_button(mut p, at, hit) }
+}
+
+fn State.edit_button(mut s: State, mut p: pane.Pane<Spot>, x: f32, id: Spot) needs { pane.Ink } {
+    let t = s.theme
+    let (code, key): (u32, str) = match id {
+        .Back => (0xE72Bu32, "BackButton")
+        .Original => (0, "EditorTitleBarCompareButton")
+        .Undo => (0xE7A7, if s.editor.drawing.active() { "EditorTitleBarInkUndoButton" } else { "EditorTitleBarUndoButton" })
+        .Redo => (0xE7A6, if s.editor.drawing.active() { "EditorTitleBarInkRedoButton" } else { "EditorTitleBarRedoButton" })
+        .Ink => (0xEE56, "EditorTitleBarInkButton")
+        _ => (0xE712, "EditorTitleBarMoreButton")
+    }
+    let at = pane.rect(x, 4.0, 40.0, 40.0)
+    let usable = s.editor.available(id)
+    let hit = if usable { p.spot(at, id) } else { pane.Lit { over: false, down: false } }
+    let ink = if usable { t.text_of(hit) } else { t.text_disabled() }
+    bare(mut p, t, if t.contrast.is_some() { at.within(4.0) } else { at }, hit, usable)
+    if usable { t.stop(mut p, at.within(4.0), id) }
+    if id == .Original { compare_icon(mut p, x + 13.0, 17.0, ink) } else if id == .Back { glyph(mut p, code, pane.Rect { y: at.y + 1.0, ..at }, ink, 12.0) }
+    else { glyph(mut p, code, pane.rect(at.x - 1.0, at.y - 1.0, at.w, at.h), ink, 12.0) }
+    if p.reading { p.describe_at(at, win.Control { automation_id: key, name: s.edit_label(id), disabled: !usable }) }
+    if usable && p.explains(id) is .Some(near) {
+        let tip = if id == .Original {
+            s.edit_word("EditorTitleBar_CompareEditsTooltip", "View original (click and hold image)", "Original anzeigen (Bild gedrückt halten)")
+        } else { s.edit_label(id) }
+        t.tip(mut p, id, near, .Below, tip)
+    }
+}
+
+fn State.edit_caption(mut s: State, mut p: pane.Pane<Spot>, w: win.Window) needs { App } {
+    let t = s.theme
+    let label = s.edit_label(.SaveEdit)
+    let width = std.f32.ceil(p.width(label, fluent.BODY)) + 44.0
+    let end = p.w - 152.0
+    let at = pane.rect(end - width, 8.0, width, 32.0)
+    let first = if s.entry == .Edit { 3.0f32 } else { 42.0 }
+    if s.entry != .Edit { s.edit_button(mut p, 2.0, .Back) }
+    s.edit_button(mut p, first, .Original)
+    let changed = s.editor.history.changed()
+    let x = first + 40.0
+    if p.w < 760.0 { s.edit_button(mut p, x, .EditMore); x += 40.0 }
+    else {
+        let revert = s.edit_label(.Revert)
+        let wide = std.f32.ceil(p.width(revert, fluent.BODY)) + 22.0
+        let box = pane.rect(x, 9.0, wide, 30.0)
+        let hit = if changed { p.spot(box, .Revert) } else { pane.Lit { over: false, down: false } }
+        bare(mut p, t, box, hit, changed)
+        if changed { t.stop(mut p, box, .Revert) }
+        let color = if changed { t.text() } else { t.text_disabled() }
+        p.text(revert, fluent.BODY, color, pane.rect(x, 14.0, wide, 20.0), .Middle)
+        if p.reading { p.describe_at(box, win.Control { automation_id: "EditorTitleBarRevertButton", name: revert, disabled: !changed }) }
+        x += wide
+        s.edit_button(mut p, x, .Undo)
+        s.edit_button(mut p, x + 40.0, .Redo)
+        p.fill(pane.rect(x + 84.0, 12.0, 1.0, 24.0), t.divider())
+        s.edit_button(mut p, x + 89.0, .Ink)
+        x += 129.0
+    }
+    title_bar(p, w, [(0.0, x), (at.x, end)])
+    let free = std.num.min(360.0, std.num.max(0.0, at.x - x - 16.0))
+    p.text(win.file_name(s.file.path), fluent.CAPTION, t.text(), pane.rect((x + at.x - free) / 2.0, 16.0, free, 16.0), .Middle)
+    let lit = p.spot(at, .SaveOptions)
+    if changed { t.accent_control(mut p, at, lit) } else { t.control(mut p, at, lit) }
+    t.stop(mut p, at, .SaveOptions)
+    let ink = if changed { t.text_on_accent(lit.down) } else { t.text_of(lit) }
+    p.text(label, fluent.BODY, ink, pane.rect(at.x + 12.0, 14.0, width - 34.0, 20.0))
+    glyph(mut p, 0xE70D, pane.rect(end - 28.0, 8.0, 20.0, 32.0), if changed { ink } else { t.text_secondary() }, 10.0)
+    if p.reading { p.describe(.SaveOptions, win.Control { class_name: "Microsoft.UI.Xaml.Controls.DropDownButton", automation_id: "EditorTitleBarSaveButton", name: s.edit_label(.SaveOptions) }) }
+}
+
+/// The hint below the save button distinguishes an unsupported format from
+/// an ordinary JPEG whose motion would be lost by writing the edited still.
+fn State.save_notice(mut s: State, mut p: pane.Pane<Spot>) needs { pane.Ink } {
+    let save = p.place(.SaveOptions) ?? { return }
+    let heading = s.edit_word("EditorTitleBar_SaveOptionsNoticeTitle", "Save a copy after editing", "Speichern Sie eine Kopie nach der Bearbeitung.")
+    let ext = extension(s.file.path)
+    let message = if s.file.motion != 0 {
+        s.edit_word("EditorTitleBar_MotionPhotoNotice", "Unable to save photos containing motion, so you'll need to save as copy to keep your edits.", "Fotos, die Bewegungen enthalten, können nicht gespeichert werden, daher müssen Sie sie als Kopie speichern, um Ihre Bearbeitungen beizubehalten.")
+    } else if ext.len() > 1 {
+        s.edit_word("EditorTitleBar_UnsupportedFileFormatNoticeFormat", "Unable to save {0} photos in their original format, so you'll need to save as copy to keep your edits.", "{0} Fotos können nicht im originalen Format gespeichert werden. Daher müssen Sie als Kopie speichern, um Ihre Bearbeitungen beizubehalten.").replace("{0}", ext[1..].upper())
+    } else {
+        s.edit_word("EditorTitleBar_UnsupportedFileFormatNoticeFallback", "Unable to save this photo in its original format, so you'll need to save as copy to keep your edits.", "Dieses Foto kann nicht im ursprünglichen Format gespeichert werden. Speichern Sie eine Kopie, um Ihre Änderungen beizubehalten.")
+    }
+    let text = s.edit_word("EditorTitleBar_SaveOptionsNoticeCloseButton", "Ok", "OK")
+    let width = std.num.min(320.0, p.w - 16.0)
+    let (title, body) = (p.wrap(heading, fluent.BODY_STRONG, width - 26.0), p.wrap(message, fluent.BODY, width - 26.0))
+    let (x, y) = (save.x + save.w / 2.0, save.y + save.h + 8.0)
+    let at = pane.rect(std.num.clamp(x - width / 2.0, 8.0, p.w - width - 8.0), y, width, 69.0 + 19.0 * (title.len() + body.len()).to_f32())
+    let t = s.theme
+    p.named(at, .Window, heading, "SaveOptionsNotice")
+    t.popup(mut p, at, pane.Rect { y: y - 9.0, h: at.h + 9.0, ..at }, 1.0, { mut p =>
+        p.shape([(x - 8.0, y + 1.0), (x, y - 7.5), (x + 8.0, y + 1.0)], t.flyout() | 0xFF000000)
+        p.line([(x - 8.0, y + 0.5), (x, y - 7.5), (x + 8.0, y + 0.5)], 1.0, t.pick(0x0F000000, 0x33000000))
+        let top = y + 13.0
+        for line in title { p.text(line, fluent.BODY_STRONG, t.text(), pane.rect(at.x + 13.0, top, width - 25.0, 19.0)); top += 19.0 }
+        for line in body { p.text(line, fluent.BODY, t.text(), pane.rect(at.x + 13.0, top, width - 25.0, 19.0)); top += 19.0 }
+        let ok = pane.rect(at.x + 13.0, top + 11.0, width - 26.0, 32.0)
+        let hit = p.spot(ok, .DismissSaveNotice)
+        t.control(mut p, ok, hit)
+        t.stop(mut p, ok, .DismissSaveNotice)
+        p.text(text, fluent.BODY, t.text_of(hit), pane.rect(ok.x, ok.y + 6.0, ok.w, 20.0), .Middle)
+        if p.reading { p.identify(.DismissSaveNotice, "SaveOptionsNoticeCloseButton", text) }
+    })
+}
+
+fn Editor.minimum(e: Editor, f: Frame) -> f32 {
+    if e.tab != .Crop { return f.fitted() }
+    let (width, height) = e.history.current.crop.extent()
+    std.num.min(f.most, std.num.min(f.area.w / width, f.area.h / height) * f.dpi)
+}
+
+fn State.edit_status(mut s: State, mut p: pane.Pane<Spot>, f: Frame) needs { pane.Ink } {
+    let t = s.theme
+    let y = p.h - BOTTOM
+    p.fill(pane.rect(0.0, y, p.w, BOTTOM), t.content())
+    if t.contrast is .Some(c) { p.fill(pane.rect(0.0, y - 1.0, p.w, 1.0), c.text) }
+    let end = s.file_status(mut p, 12.0, true)
+    let x = std.num.max(end, p.w - 389.0)
+    let drawing = s.editor.drawing.active()
+    let ratio = if drawing { Lens {}.ratio(f) } else { s.editor.lens.ratio(f) }
+    let label = "${std.f32.round(ratio * 100.0).to_i32()} %"
+    let low = if drawing { ratio } else { std.num.min(s.editor.minimum(f), ratio) }
+    let fitted = if s.editor.tab == .Crop || drawing { low } else { f.fitted() }
+    let fit = pane.rect(x, y, 32.0, BOTTOM)
+    if drawing {
+        glyph(mut p, 0xE9A6, fit, t.text_disabled())
+    } else {
+        s.button(mut p, fit, .Fit, 0xE9A6)
+    }
+    if ratio == fitted { glyph(mut p, 0xE915, fit, if drawing { t.text_disabled() } else { t.text() }) }
+    s.zoom_box(mut p, x + 44.0, y, label, drawing)
+    let value = if low >= 8.0 { 0.0f32 } else { (ratio - low) / (8.0 - low) }
+    let bar = pane.rect(x + 185.0, y, p.w - x - 237.0, BOTTOM)
+    for (step, left, code) in [(-1i32, x + 139.0, 0xE71Fu32), (1, p.w - 42.0, 0xE8A3)] {
+        if step == 1 { t.slider(mut p, bar, value, .Scale, .Thumb, label, usable: !drawing && low < 8.0) }
+        let box = pane.rect(left, y + 1.0, 40.0, 30.0)
+        let disabled = drawing || step == -1 && value <= 0.0001 || step == 1 && ratio >= 8.0
+        if disabled {
+            p.round(box, 4.0, t.pick(0x4DF9F9F9, 0x0BFFFFFF))
+            glyph(mut p, code, box, t.text_disabled())
+        } else {
+            s.button(mut p, box, .ZoomBy(step), code)
+            p.repeat(.ZoomBy(step), 400, 140)
+        }
+        if p.reading {
+            let key = if step == 1 { "ZoomInButton" } else { "ZoomOutButton" }
+            let name = s.edit_word("EditorStatusBar_${key}_AutomationName", if step == 1 { "Zoom in" } else { "Zoom out" },
+                if step == 1 { "Vergrößern" } else { "Verkleinern" })
+            p.describe_at(box, win.Control { role: .RepeatButton, name, automation_id: key, disabled })
+        }
+    }
+    if p.reading {
+        let button = if ratio == fitted { s.edit_word("EditorStatusBar_ActualSizeButton_AutomationName", "Actual size", "Originalgröße") }
+            else { s.edit_word("EditorStatusBar_FitToWindowButton_AutomationName", "Fit to window", "An Fenster anpassen") }
+        p.describe_at(fit, win.Control { name: button, automation_id: "ZoomFitToViewButton", disabled: drawing })
+        p.describe_at(bar, win.Control { role: .Slider, name: s.edit_word("EditorStatusBar_ZoomSlider_AutomationName", "Zoom level", "Zoomfaktor"),
+            automation_id: "ZoomSlider", disabled: drawing || low >= 8.0,
+            range: win.Range { value: zoom_percent(ratio), min: zoom_percent(low), max: 800.0, small: 1.0, large: 20.0, inset: 9.0 } })
+    }
+}

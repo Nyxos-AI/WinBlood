@@ -1,0 +1,115 @@
+namespace photos
+
+fn State.gallery_file(mut s: State, mut p: pane.Pane<Spot>, w: win.Window, jobs: Jobs, k: u64, action: Spot) needs { App } {
+    let i = s.shown[k]
+    let path = s.catalog.files[i].path.clone()
+    let ok = match action {
+        .Info => {
+            s.gallery.filters = false
+            s.gallery.progress = false
+            s.gallery.details = .Some(i)
+            p.focus = .Some(.Grid)
+            if !s.catalog.files[i].measured && !s.gallery.measuring && !s.gallery.loading {
+                s.gallery.measuring = jobs.folders.ask(.Measure([(i, path.clone())]))
+            }
+            true
+        }
+        .Edit => {
+            s.gallery_open(mut p, w, jobs, k)
+            s.on_open = .Some((.Edit, 0))
+            true
+        }
+        .ChooseApp => { choose_app(w.hwnd, path); true }
+        .Program(n) => {
+            let source = win.shell_item(path) ?? { s.error(mut p, .OpenIn); return }
+            defer source.release()
+            n < s.gallery.programs.len() && win.open_with(source, win.extension(path), s.gallery.programs[n]) < 0x80000000
+        }
+        .Share | .Lock => s.transfer_file(w, action, move path)
+        .Print => print(w.hwnd, path)
+        .Background => s.set_background(path)
+        _ => false
+    }
+    if !ok { s.error(mut p, action) }
+}
+
+fn Gallery.panel(p: pane.Pane<Spot>) -> pane.Rect { pane.rect(p.w - 376.0, 68.0, 320.0, p.h - 84.0) }
+
+fn side_panel(mut p: pane.Pane<Spot>, t: fluent.Theme, id: Spot, area: pane.Rect) {
+    let _ = p.spot(area, id, false)
+    p.wheel(area, id)
+    t.web_shadow(mut p, area, 16.0)
+    p.round(area, 16.0, t.pick(0xFFF4F4F4, 0xFF1C1C1C))
+    p.ring(area, 16.0, t.pick(0x0D000000, 0x1AFFFFFF))
+}
+
+priv fn moment(ticks: u64, words: bool) -> str needs { win.Sys } {
+    if ticks == 0 { return "" }
+    let a = win.calendar(ticks)
+    let day = if words { short_date(ticks) } else { win.date(a[0], a[1], a[3], if win.language() & 1023 == 7 { "d.M.yyyy" } else { "" }) }
+    "$day, ${win.clock(a)}"
+}
+
+/// The pages give sizes to two decimals at most.
+fn page_size(bytes: u64) -> str {
+    let (size, unit) = (bytes.to_f64(), 0u64)
+    while size >= 1024.0 && unit < 4 { size /= 1024.0; unit += 1 }
+    let n = std.f64.round(size * 100.0).to_u64()
+    let rest = if n % 100 == 0 { "" } else if n % 10 == 0 { ".${n / 10 % 10}" } else { ".${n / 10 % 10}${n % 10}" }
+    "${n / 100}$rest ${["B", "KB", "MB", "GB", "TB"][unit]}"
+}
+
+/// What is known about a file. Beside the picture itself the pane doesn't repeat it.
+fn State.gallery_details(mut s: State, mut p: pane.Pane<Spot>, jobs: Jobs, i: u64, at: pane.Rect, preview: bool) needs { pane.Ink } {
+    let t = s.theme
+    side_panel(mut p, t, .InfoPane, at)
+    let (strong, plain, faint, dim) = if preview { (t.web_strong(), t.web_text(), t.web_faint(), t.pick(0xFF707070, 0xFF999999)) } else { (0xFFF3F2F1u32, 0xFFD2D0CEu32, 0xFFA19F9Du32, 0xFF797775u32) }
+    let x = at.x + 18.0
+    let height = if preview { std.num.clamp(at.h - 418.0, 128.0, 252.0) } else { 0.0 }
+    let box = pane.rect(x, at.y + if preview { 72.0 } else { 56.0 }, 284.0, height)
+    let file = s.catalog.files[i]
+    p.text(moment(file.stamp(), true), pane.Font { size: 18.0, ..fluent.WEB_STRONG }, strong, pane.rect(at.x + 15.0, at.y + 20.0, 246.0, 25.0))
+    s.rail_button(mut p, .CloseInfo, pane.rect(at.x + 276.0, at.y + 12.0, 36.0, 36.0), 0xE711, false, "btnClose", "Close", "Schließen")
+    if preview {
+        let _ = s.cache.ask(jobs, file, i, 512, [0, 0])
+        let key = FIRST_TILE + i.to_u32()
+        if p.kept(key) is .Some(pic) {
+            let fit = tile_size(box, pic.w, pic.h, true)
+            p.within(box, { mut p => p.image(key, fit) })
+            corners(mut p, box, t.pick(0xFFF4F4F4, 0xFF1C1C1C), 8.0)
+        }
+    }
+    let y = box.y + height
+    let empty = s.said("detailsNoDesc", "No description", "Keine Beschreibung")
+    p.text(empty, fluent.WEB, dim, pane.rect(x, y + 24.0, 284.0, 20.0), .Middle)
+    let caption = if file.kind == .Video { s.word("", "About this video", "Über dieses Video") } else { s.said("detailsAboutPhoto", "About this photo", "Über dieses Foto") }
+    p.text(caption, pane.Font { size: 12.0, ..fluent.WEB_STRONG }, faint, pane.rect(x, y + 74.0, 284.0, 16.0))
+    let source = s.said("detailsSourceThisPc", "On this PC", "Auf diesem PC")
+    let added = s.word("", "Added", "Hinzugefügt")
+    let changed = s.said("detailsLastModified", "Modified", "Geändert")
+    let size = page_size(file.bytes)
+    let (wide, high) = if preview { (if file.measured { file.w } else { 0 }, file.h) } else { (s.file.w, s.file.h) }
+    if wide > 0 { size.push(" · $wide×$high") }
+    let folder = win.folder_of(file.path)
+    let dir = if folder.len() > 3 { folder[0..folder.len() - 1].clone() } else { folder }
+    for (icon, top, label, value, width) in [
+        (0xE8B7u32, y + 99.0, source, dir, 222.0f32)
+        (0xEB9F, y + 149.0, win.file_name(file.path), size, 250.0)
+        (0xE72C, y + 209.0, "$added ${moment(file.created, false)}", "$changed ${moment(file.modified, false)}", 250.0)
+    ] {
+        gallery_icon(mut p, icon, pane.rect(x, top + 2.0, 20.0, 20.0), faint)
+        p.text(label, fluent.WEB, plain, pane.rect(x + 30.0, top, width, 20.0))
+        p.text(value, fluent.WEB, faint, pane.rect(x + 30.0, top + 22.0, width, 20.0))
+    }
+    s.rail_button(mut p, .Location, pane.rect(x + 244.0, y + 103.0, 36.0, 36.0), 0xE8C8, false, "btnCopyFilePath", "Copy path", "Pfad kopieren")
+    let show = s.said("btnOpenExplorer", "Open in File Explorer", "Im Datei-Explorer öffnen")
+    let button = pane.rect(x, y + 283.0, 284.0, 32.0)
+    let hit = p.spot(button, .Reveal)
+    p.round(button, 8.0, if hit.over { t.pick(0xFFEBEBEB, 0xFF333333) } else { t.pick(0xFFF0F0F0, 0xFF242424) })
+    let width = p.width(show, fluent.WEB_STRONG)
+    let left = x + (284.0 - width - 25.0) / 2.0
+    gallery_icon(mut p, 0xE8B7, pane.rect(left, button.y, 18.0, 32.0), if hit.over { strong } else { plain }, hit.over)
+    p.text(show, fluent.WEB_STRONG, if hit.over { strong } else { plain }, pane.rect(left + 25.0, button.y + 6.0, width + 2.0, 20.0))
+    t.web_stop(mut p, button, .Reveal, 8.0)
+    if p.reading { p.identify(.Reveal, "", show) }
+}

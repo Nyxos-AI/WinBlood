@@ -1,0 +1,106 @@
+namespace photos
+
+/// The page with what Bing finds in a picture, which gets it no larger than it uses.
+fn look_up(path: str) -> Option<str> needs { image.Imaging, web.Client, win.Sys, std.Unsafe } {
+    let pic = image.read(path, 1500) ?? { return .None }
+    web.visual_search(image.encoded(".jpg", pic) ?? { return .None }, "SBIWPA", "WinBlood")
+}
+
+fn State.clear_text(mut s: State) needs { ocr.Reading } {
+    s.reader.clear()
+    if s.toast is .Some(t) && t.kind == .Info { s.toast = .None }
+}
+
+fn State.no_text(mut s: State) needs { App } {
+    let text = if s.reader.unavailable {
+        s.word("", "Text recognition is unavailable for this picture or language.", "Für dieses Bild oder diese Sprache ist keine Texterkennung verfügbar.")
+    } else { s.word("OcrScanResult_NoTextScanned_NotificationMessage", "No text detected.", "Es wurde kein Text erkannt.") }
+    s.reader.clear()
+    s.toast = .Some(Toast { text, since: win.now(), until: win.now() + 6000, kind: .Info })
+}
+
+fn State.text_action(mut s: State, mut p: pane.Pane<Spot>, w: win.Window, id: Spot) needs { App } {
+    if id == .Text {
+        if !s.reader.area.is_empty() { s.clear_text(); return }
+        if !s.ready || s.animation.is_some() || s.file.kind == .Video { return }
+        let pic = p.kept(PHOTO) ?? { return }
+        s.clear_text()
+        s.reader.start(pic, pane.Box.new(0, 0, pic.w, pic.h))
+        if s.reader.unavailable { s.no_text() }
+        return
+    }
+    if s.reader.words.is_empty() { return }
+    if id == .SelectText {
+        s.reader.first = .Some(0)
+        s.reader.last = s.reader.words.len() - 1
+        return
+    }
+    let (a, b) = s.reader.range()
+    if a == b { return }
+    let text = ocr.text(s.reader.words[a..b], .Lines, [])
+    if id == .SearchText { win.search_online(text) }
+    else if !win.try_copy(w.hwnd, text) { s.error(mut p, .Copy) }
+}
+
+/// While Windows reads the picture a blue-to-pink gradient turns about its centre.
+fn scanning(mut p: pane.Pane<Spot>, at: pane.Rect, animated: bool) {
+    let span = std.num.min(at.w, at.h)
+    if span <= 0.0 { return }
+    let width = std.num.min(6.0, span / 2.0)
+    let angle = if animated { (win.now() % 1800).to_f32() * (6.2831853 / 1800.0) } else { 0.0 }
+    let (dx, dy) = (std.f32.cos(angle) / span, std.f32.sin(angle) / span)
+    for vertical in [false, true] {
+        let length = if vertical { at.h } else { at.w }
+        let n = std.num.clamp((length / 4.0).to_u32(), 1, 512)
+        let step = length / n.to_f32()
+        for end in [false, true] {
+            for i in 0..n {
+                let offset = i.to_f32() * step
+                let r = if vertical { pane.rect(if end { at.w - width } else { 0.0 }, offset, width, step) }
+                    else { pane.rect(offset, if end { at.h - width } else { 0.0 }, step, width) }
+                let part = 0.5 + (r.x + (r.w - at.w) / 2.0) * dx + (r.y + (r.h - at.h) / 2.0) * dy
+                let color = pane.mix(0xFF2669D2, 0xFFC173CB, (std.num.clamp(part, 0.0, 1.0) * 255.0).to_u32())
+                p.fill(pane.Rect { x: at.x + r.x, y: at.y + r.y, ..r }, color)
+            }
+        }
+    }
+    if animated { p.moves = true }
+}
+
+fn State.detected(s: State, mut p: pane.Pane<Spot>, f: Frame) {
+    let at = s.photo(f)
+    if p.reading { p.named(at, .Custom, "", "OcrControl") }
+    if s.reader.job.is_some() { scanning(mut p, at, s.theme.animated) }
+    else { s.reader.highlight(mut p, s.lens.view(f), 0x510078D4, 0xA0505050) }
+}
+
+fn State.text_event(mut s: State, mut p: pane.Pane<Spot>, w: win.Window, event: win.Event, touch: Option<pane.Touch<Spot>>) -> bool needs { App } {
+    if !s.comparison.is_empty() { return false }
+    if event is .Key { code, keys } {
+        if code == 27 { s.clear_text() }
+        else if keys.ctrl && code == 65 { s.text_action(mut p, w, .SelectText) }
+        else if keys.ctrl && !keys.shift && code == 67 && s.reader.first.is_some() { s.text_action(mut p, w, .CopyText) }
+        else { return false }
+        p.stale = true
+        return true
+    }
+    let a = touch ?? { return false }
+    if a.id != .Picture || a.kind is .Wheel { .. } { return false }
+    let f = s.viewport(p)
+    let (x, y) = (a.x + f.area.x, a.y + f.area.y)
+    p.stale = true
+    if !s.reader.select(s.lens.view(f), x, y, a.kind) { return false }
+    if a.kind == .Menu {
+        let copy = s.word("Viewer_OcrContextMenuItem_Copy/Text", "Copy text", "Text kopieren")
+        let all = s.word("Viewer_OcrContextMenuItem_SelectAll/Text", "Select all text", "Gesamten Text auswählen")
+        let find = s.word("Viewer_OcrContextMenuItem_SearchInWeb/Text", "Search in web with Bing", "Mit Bing im Web suchen")
+        let ctrl = if win.language() & 1023 == 7 { "Strg" } else { "Ctrl" }
+        let items: Vec<fluent.Item<Spot>> = [
+            fluent.Item { text: copy, choice: .Some(.CopyText), icon: 0xE8C8, keys: "$ctrl+C", automation_id: "OcrCopyToClipboardMenuFlyoutItem" }
+            fluent.Item { text: all, choice: .Some(.SelectText), icon: 0xE8B3, keys: "$ctrl+A", automation_id: "OcrSelectAllMenuFlyoutItem" }
+            fluent.Item { text: find, choice: .Some(.SearchText), icon: 0xF6FA, automation_id: "OcrSearchInWebMenuFlyoutItem" }
+        ]
+        s.menus.show(move items, fluent.Anchor { x, below: y, above: y }, 244.0, 33.0, false)
+    }
+    true
+}

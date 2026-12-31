@@ -1,0 +1,216 @@
+namespace photos
+
+const ASPECTS: [(i32, i32); 22] = [
+    (0, 0), (0, 0), (1, 1), (9, 16), (16, 9), (4, 5), (5, 4), (3, 4), (4, 3), (2, 3),
+    (3, 2), (5, 7), (7, 5), (1, 2), (2, 1), (9, 16), (4, 5), (4, 5), (3, 1), (16, 9), (6, 1), (191, 100)
+]
+
+/// Coordinates after the quarter turns, before resampling. Angle is in tenths of a degree.
+@derive(Copy, Eq)
+struct Crop {
+    w: i32
+    h: i32
+    area: pane.Box
+    turns: u32 = 0
+    horizontal: bool = false
+    vertical: bool = false
+    angle: i32 = 0
+    aspect: u64 = 0
+}
+
+fn Crop.new(w: i32, h: i32) -> Crop { Crop { w, h, area: pane.Box.new(0, 0, w, h) } }
+
+fn Crop.rotate(mut c: Crop, right: bool) {
+    let a = c.area
+    c.area = if right { pane.Box.new(c.h - a.b, a.l, a.h(), a.w()) } else { pane.Box.new(a.t, c.w - a.r, a.h(), a.w()) }
+    c.turns = (c.turns + if right { 1 } else { 3 }) % 4
+    let (w, flip) = (c.w, c.horizontal)
+    c.w = c.h
+    c.h = w
+    c.horizontal = c.vertical
+    c.vertical = flip
+    if c.aspect >= 3 && c.aspect <= 14 { c.aspect = if c.aspect % 2 == 0 { c.aspect - 1 } else { c.aspect + 1 } }
+    else if c.aspect > 14 { c.aspect = 0 }
+}
+
+fn Crop.flip(mut c: Crop, horizontal: bool) {
+    let a = c.area
+    if horizontal {
+        c.horizontal = !c.horizontal
+        c.area = pane.Box.new(c.w - a.r, a.t, a.w(), a.h())
+    } else {
+        c.vertical = !c.vertical
+        c.area = pane.Box.new(a.l, c.h - a.b, a.w(), a.h())
+    }
+    c.angle = -c.angle
+}
+
+fn Crop.ratio(c: Crop) -> f32 {
+    if c.aspect == 0 { return 0.0 }
+    let (w, h) = if c.aspect == 1 { (c.w, c.h) } else { ASPECTS[c.aspect] }
+    w.to_f32() / h.to_f32()
+}
+
+fn Crop.slope(c: Crop) -> (f32, f32) {
+    let a = c.angle.to_f32() * 0.001745329252
+    (std.f32.cos(a), std.f32.sin(a))
+}
+
+/// Keep the fractional edge until the zoom level is known.
+fn Crop.extent(c: Crop) -> (f32, f32) {
+    let (cos, sin) = c.slope()
+    let s = std.f32.abs(sin)
+    let r = if c.aspect == 0 { c.area.w().to_f32() / c.area.h().to_f32() } else { c.ratio() }
+    let h = std.num.min(c.w.to_f32() / (cos * r + s), c.h.to_f32() / (s * r + cos))
+    (h * r, h)
+}
+
+/// Fit a centred rectangle inside the tilted image without inventing pixels at the corners.
+fn Crop.fit(mut c: Crop, aspect: u64, angle: i32) {
+    c.aspect = aspect
+    c.angle = std.num.clamp(angle, -450, 450)
+    let (width, height) = c.extent()
+    let w = std.num.max(1, (width + 0.0001).to_i32())
+    let h = std.num.max(1, (height + 0.0001).to_i32())
+    // A preset fits whole multiples of its two sides, down to one complete unit.
+    if aspect > 1 {
+        let (x, y) = ASPECTS[aspect]
+        let count = h / y
+        if count > 0 { w = x * count; h = y * count }
+    }
+    c.area = pane.Box.new((c.w - w) / 2, (c.h - h) / 2, w, h)
+}
+
+fn Crop.bounds(c: Crop) -> pane.Box {
+    let (cos, sin) = c.slope()
+    let s = std.f32.abs(sin)
+    let w = std.f32.ceil(cos * c.w.to_f32() + s * c.h.to_f32()).to_i32()
+    let h = std.f32.ceil(cos * c.h.to_f32() + s * c.w.to_f32()).to_i32()
+    pane.Box.new((c.w - w) / 2, (c.h - h) / 2, w, h)
+}
+
+fn Crop.contains(c: Crop, a: pane.Box) -> bool {
+    let (cos, sin) = c.slope()
+    let x = (a.l + a.r - c.w).to_f32()
+    let y = (a.t + a.b - c.h).to_f32()
+    let s = std.f32.abs(sin)
+    let w = std.f32.abs(cos * x + sin * y) + cos * a.w().to_f32() + s * a.h().to_f32()
+    let h = std.f32.abs(cos * y - sin * x) + cos * a.h().to_f32() + s * a.w().to_f32()
+    w <= c.w.to_f32() + 1.0 && h <= c.h.to_f32() + 1.0
+}
+
+/// A side is -1 at the near edge, 1 at the far edge and 0 in the middle.
+priv fn resized(a: pane.Box, sx: i32, sy: i32, dx: i32, dy: i32, ratio: f32) -> pane.Box {
+    if sx == 0 && sy == 0 { return a.moved(dx, dy) }
+    let w = std.num.max(1, a.w() + sx * dx)
+    let h = std.num.max(1, a.h() + sy * dy)
+    if ratio > 0.0 {
+        if sx != 0 && (sy == 0 || std.f32.abs(dx.to_f32()) >= std.f32.abs(dy.to_f32()) * ratio) {
+            h = std.num.max(1, std.f32.round(w.to_f32() / ratio).to_i32())
+        } else { w = std.num.max(1, std.f32.round(h.to_f32() * ratio).to_i32()) }
+    }
+    let l = if sx == 0 { (a.l + a.r - w) / 2 } else if sx < 0 { a.r - w } else { a.l }
+    let t = if sy == 0 { (a.t + a.b - h) / 2 } else if sy < 0 { a.b - h } else { a.t }
+    pane.Box.new(l, t, w, h)
+}
+
+fn Crop.drag(c: Crop, sx: i32, sy: i32, dx: i32, dy: i32) -> pane.Box {
+    let ratio = c.ratio()
+    let wanted = resized(c.area, sx, sy, dx, dy, ratio)
+    if c.contains(wanted) { return wanted }
+    // Stop at the first side of the rotated picture touched by any corner.
+    let (lo, hi, best) = (0.0f32, 1.0f32, c.area)
+    for _ in 0..16 {
+        let t = (lo + hi) / 2.0
+        let box = resized(c.area, sx, sy, (dx.to_f32() * t).to_i32(), (dy.to_f32() * t).to_i32(), ratio)
+        if c.contains(box) { best = box; lo = t } else { hi = t }
+    }
+    best
+}
+
+/// Inverse rotation and reflection about the picture's centre.
+@derive(Copy)
+struct Matrix { xx: f32, xy: f32, yx: f32, yy: f32 }
+
+fn Crop.matrix(c: Crop) -> Matrix {
+    let (a, b) = c.slope()
+    let x = if c.horizontal { -1.0f32 } else { 1.0f32 }
+    let y = if c.vertical { -1.0f32 } else { 1.0f32 }
+    match c.turns {
+        0 => Matrix { xx: x*a, xy: x*b, yx: -y*b, yy: y*a }
+        1 => Matrix { xx: -y*b, xy: y*a, yx: -x*a, yy: -x*b }
+        2 => Matrix { xx: -x*a, xy: -x*b, yx: y*b, yy: -y*a }
+        _ => Matrix { xx: y*b, xy: -y*a, yx: x*a, yy: x*b }
+    }
+}
+
+/// A place in the source, to a part in 16384 of a pixel.
+@inline
+priv fn fixed(v: f32) -> i32 { std.f32.round(v * 16384.0).to_i32() }
+
+/// Fills a row with the means of the pixels at `covered` places around each one's, two channels at a time.
+@overflow(wrap)
+priv fn mean(pic: win.Image, covered: [(i32, i32)], from: (i32, i32), step: (i32, i32), mut row: [u32]) {
+    let share = 65535 / covered.len.to_u32() + 1
+    let (x, y) = from
+    let (right, bottom) = (pic.w << 14, pic.h << 14)
+    for i in 0..row.len {
+        if x >= 0 && y >= 0 && x <= right && y <= bottom {
+            let (even, odd) = (0u32, 0u32)
+            for (dx, dy) in covered {
+                let u = std.num.clamp((x + dx) >> 14, 0, pic.w - 1)
+                let v = std.num.clamp((y + dy) >> 14, 0, pic.h - 1)
+                let color = pic.pixels[(v * pic.w + u).to_u64()]
+                even += color & 0xFF00FF
+                odd += color >> 8 & 0xFF00FF
+            }
+            row[i] = (odd >> 16) * share >> 16 << 24 | (even >> 16) * share >> 16 << 16 | (odd & 0xFFFF) * share >> 16 << 8 | (even & 0xFFFF) * share >> 16
+        }
+        x += step.0
+        y += step.1
+    }
+}
+
+/// A preview may be smaller than the source. Below half its size each pixel is the mean of four or nine
+/// spread over those it covers, or fine lines would come and go. A quarter turn alone never interpolates.
+fn Crop.render(c: Crop, pic: win.Image, part: pane.Box, scale: f32 = 1.0) -> win.Image {
+    let (w, h) = (part.w(), part.h())
+    let width = std.num.max(1, std.f32.round(scale * w.to_f32()).to_i32())
+    let height = std.num.max(1, std.f32.round(scale * h.to_f32()).to_i32())
+    let m = c.matrix()
+    let (u, v) = (w.to_f32() / width.to_f32(), h.to_f32() / height.to_f32())
+    let (x, y) = (part.l.to_f32() + 0.5 * (u - c.w.to_f32()), part.t.to_f32() + 0.5 * (v - c.h.to_f32()))
+    let left = m.xx * x + m.xy * y + pic.w.to_f32() / 2.0
+    let top = m.yx * x + m.yy * y + pic.h.to_f32() / 2.0
+    let pixels = Vec.filled(width.to_u64() * height.to_u64(), 0u32)
+    if c.angle == 0 && scale == 1.0 {
+        let start = top.to_i32() * pic.w + left.to_i32()
+        let dx = m.xx.to_i32() + m.yx.to_i32() * pic.w
+        let dy = m.xy.to_i32() + m.yy.to_i32() * pic.w
+        for row in 0..height {
+            let from = start + row * dy
+            for col in 0..width { pixels[(row * width + col).to_u64()] = pic.pixels[(from + col * dx).to_u64()] }
+        }
+    } else {
+        let n: i32 = if u < 2.0 { 1 } else if u <= 4.0 { 2 } else { 3 }
+        let covered: Vec<(i32, i32)> = []
+        for i in 0..n * n {
+            let dx = (((i % n).to_f32() + 0.5) / n.to_f32() - 0.5) * u
+            let dy = (((i / n).to_f32() + 0.5) / n.to_f32() - 0.5) * v
+            covered.push((fixed(dx * m.xx + dy * m.xy), fixed(dx * m.yx + dy * m.yy)))
+        }
+        for row in 0..height {
+            let sx = left + row.to_f32() * v * m.xy
+            let sy = top + row.to_f32() * v * m.yy
+            let line = (row * width).to_u64()
+            if n > 1 { mean(pic, covered, (fixed(sx), fixed(sy)), (fixed(u * m.xx), fixed(u * m.yx)), mut pixels[line..line + width.to_u64()]); continue }
+            for col in 0..width {
+                let px = sx + col.to_f32() * u * m.xx
+                let py = sy + col.to_f32() * u * m.yx
+                if px < 0.0 || py < 0.0 || px > pic.w.to_f32() || py > pic.h.to_f32() { continue }
+                pixels[line + col.to_u64()] = pane.sample(pic, px - 0.5, py - 0.5)
+            }
+        }
+    }
+    win.Image { w: width, h: height, pixels }
+}

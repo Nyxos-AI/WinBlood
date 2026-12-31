@@ -1,0 +1,154 @@
+namespace photos
+
+const EDITED: u32 = 3
+const OUTPUT: u32 = 4
+
+fn State.edit_word(mut s: State, key: str, english: str, german: str) -> str needs { win.Sys } {
+    s.labels.get("/Photos.Controls.ImageEditing/Resources/$key", english, german)
+}
+
+fn State.start_editor(mut s: State, mut p: pane.Pane<Spot>, w: win.Window) needs { App } {
+    if !s.ready || s.file.kind == .Video { return }
+    s.animate(mut p)
+    s.stop_animation()
+    if s.full.is_some() { s.fullscreen(w) }
+    s.clear_text()
+    s.info.visible = false
+    s.info.edit = .None
+    s.comparison.clear()
+    s.editor = Editor.new(s.file.w, s.file.h)
+    s.editor.web = s.gallery.loaded && !s.gallery.outside
+    s.editor.notice = !s.editor.web && (s.file.motion != 0 || !s.file.writable_format() && extension(s.file.path) != ".gif")
+    if s.editor.web { p.lead() }
+    p.focus = if s.editor.web { .Some(.Tab(.Crop)) } else if s.entry == .Edit { .Some(if p.w < 760.0 { .EditMore } else { .Ink }) }
+        else if p.focus == .Some(.Edit) { .Some(.Back) } else { .None }
+    p.stale = true
+}
+
+/// Keep the unmodified picture throughout the session. Panning the crop must not resample it.
+fn State.prepare_edit(mut s: State, mut p: pane.Pane<Spot>) needs { image.Imaging } {
+    let drawing = s.editor.drawing.active()
+    if !drawing && s.editor.tab == .Style && s.editor.filters {
+        if s.editor.tables.is_empty() && s.labels.resources.package.path != "" { s.editor.tables = color_tables(s.labels.resources.package.path) }
+        s.editor.prepare_filters(mut p)
+    }
+    let edit = s.editor.history.current
+    let crop = edit.crop
+    let original = p.held == .Some(.Original) || s.editor.original
+    s.editor.history.mend(mut p, if original { 0 } else { edit.repairs })
+    if original { return }
+    if crop.turns == 0 && !crop.horizontal && !crop.vertical && crop.angle == 0 && edit.adjust == (Adjust {}) {
+        if s.editor.preview.is_some() { s.editor.preview = .None; let _ = p.take(EDITED) }
+        return
+    }
+    let whole = s.editor.tab == .Crop && !drawing
+    let area = if whole { crop.bounds() } else { crop.area }
+    let level = s.zoom_level(p)
+    let scale = scale_to(area, if p.held is .Some(.Angle) | .Some(.AngleThumb) { 720 } else { 1920 })
+    let sharp = level > scale && scale < 1.0
+    if !whole && !drawing { scale = std.num.min(scale, level) }
+    let key = Preview { crop: Crop { area, aspect: 0, ..crop }, adjust: edit.adjust, repairs: edit.repairs, scale }
+    // Every pixel of a large picture takes too long while something changes.
+    if sharp && s.editor.preview is .Some(last) && key == (Preview { scale, ..last }) {
+        if p.held is .None | .Some(.CropRegion) | .Some(.Grip(_, _)) { key.scale = 1.0 } else { key.scale = last.scale }
+    } else if sharp { p.later(150) }
+    if s.editor.preview == .Some(key) { return }
+    let pic = p.kept(PHOTO) ?? { return }
+    let proof: win.Image = if edit.adjust == (Adjust {}) { crop.render(pic, area, key.scale) } else {
+        let plain = Preview { adjust: Adjust {}, ..key }
+        let kept = s.editor.plain.take()
+        if kept is .Some((what, _)) && what != plain { kept = .None }
+        let (_, from) = kept ?? (plain, crop.render(pic, area, key.scale))
+        let out = from.clone()
+        s.editor.plain = .Some((plain, move from))
+        edit.adjust.apply(mut out, s.editor.tables)
+        move out
+    }
+    p.keep(EDITED, move proof)
+    s.editor.preview = .Some(key)
+}
+
+fn History.output(e: History, mut p: pane.Pane<Spot>, tables: Vec<ColorTable>) -> Option<win.Image> needs { pane.Ink } {
+    let part = e.current.crop.area
+    let pic = p.kept(PHOTO) ?? { return .None }
+    let pixels = e.current.render(pic, part, 1.0, tables)
+    if e.current.layer == 0 { return .Some(move pixels) }
+    p.keep(OUTPUT, move pixels)
+    let out = e.sheet(part).render(mut p, OUTPUT, 0)
+    let _ = p.take(OUTPUT)
+    .Some(move out)
+}
+
+fn State.save_picture(mut s: State, mut p: pane.Pane<Spot>, w: win.Window, jobs: Jobs, id: Spot) needs { App } {
+    if id == .SaveEdit && !s.editor.history.changed() { return }
+    let to = s.file.path.clone()
+    let before: Option<win.FileStamp> = .None
+    if id == .SaveAs || id == .SaveEdit && !s.overwrites() {
+        if s.editor.web { to = gallery_copy(to) } else {
+            let pick = save_picker(to, if extension(to) == ".jpeg" { ".jpeg" } else { FORMATS[Resize.new(to, s.file.w, s.file.h).format] }).show(w.hwnd) ?? { return }
+            to = pick.paths[0].clone()
+            before = win.FileStamp.at(to)
+        }
+    }
+    s.editor.history.mend(mut p, s.editor.history.current.repairs)
+    let pic = s.editor.history.output(mut p, s.editor.tables) ?? { return }
+    if id == .Copy {
+        if !image.copy(w.hwnd, pic) { s.error(mut p, .Copy) }
+        return
+    }
+    if !s.file.save(to, pic, before) { s.error(mut p, .SaveAs); return }
+    s.end_edit(mut p, w, false)
+    s.open(mut p, w, jobs, move to)
+    s.neighbours(jobs)
+}
+
+fn State.editor_page(mut s: State, mut p: pane.Pane<Spot>, w: win.Window) needs { App } {
+    if s.editor.web { s.web_editor(mut p, w); return }
+    if s.editor.drawing.active() { s.ink_page(mut p, w); return }
+    let f = s.editor.frame(p.w, p.h, p.scale)
+    s.edit_caption(mut p, w)
+    s.edit_canvas(mut p, w, f)
+    s.edit_controls(mut p)
+    s.edit_status(mut p, f)
+    if s.editor.notice && s.dialog.is_none() { s.save_notice(mut p) }
+}
+
+fn State.edit_canvas(mut s: State, mut p: pane.Pane<Spot>, w: win.Window, f: Frame) needs { App } {
+    let area = s.editor.canvas(p.w, p.h)
+    let crop = s.editor.history.current.crop
+    if p.held == .Some(.Original) || s.editor.original {
+        let frame = Frame { w: s.file.w, h: s.file.h, ..f }
+        p.image(PHOTO, Lens {}.view(frame).rect(pane.Box.new(0, 0, frame.w, frame.h)))
+        return
+    }
+    let v = s.editor.view(f)
+    if p.held is .Some(.Grip(_, _)) && s.editor.drag is .Some(d) { v = d.view }
+    let b = v.rect(crop.area)
+    v.x += f.pixel(b.x) - b.x
+    v.y += f.pixel(b.y) - b.y
+    let sel = v.rect(crop.area)
+    let part = if s.editor.preview is .Some(key) { key.crop.area } else { crop.bounds() }
+    let image = if s.editor.preview.is_some() { EDITED } else { PHOTO }
+    let content = v.rect(part)
+    let at = pane.View { x: content.x, y: content.y, scale: v.scale }
+    p.wheel(area, .CropRegion)
+    p.grip(area)
+    p.within(area, { mut p =>
+        let _ = p.spot(sel, .CropRegion, s.editor.tab == .Crop)
+        if p.reading && s.editor.tab == .Crop {
+            let name = s.edit_word("Crop_RectangleAriaLabel", "Drag or use the arrow keys to move the picture. Size is {0} by {1} pixels.", "Bild durch Ziehen oder mit den Pfeiltasten verschieben. Größe ist {0} x {1} Pixel.")
+                .replace("{0}", "${crop.area.w()}").replace("{1}", "${crop.area.h()}")
+            p.describe(.CropRegion, win.Control { role: .Image, class_name: "CropRegion", automation_id: "CropRegion", name })
+        }
+        let clip = if s.editor.tab == .Crop { area } else { sel }
+        p.within(clip, { mut p =>
+            if s.editor.history.current.layer == 0 { p.image(image, content) }
+            else { s.editor.history.sheet(part).paint(mut p, at, image, 0, []) }
+        })
+        if s.editor.tab == .Crop {
+            if s.editor.web { web_ring(mut p, sel, .CropRegion) } else { s.theme.stop(mut p, sel, .CropRegion, 0.0) }
+            p.as_is({ mut p => s.crop_edges(mut p, v, crop, sel) })
+        }
+    })
+    if s.editor.tab == .Repair { s.repair_view(mut p, w, area, sel, v) }
+}

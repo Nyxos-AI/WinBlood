@@ -1,0 +1,68 @@
+namespace photos
+
+test "imports keep both shots with the same name and skip only byte-identical copies" {
+    provide { win.Sys, std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("photos-import")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let a = dir.join("DCIM\\1")?
+        let b = dir.join("DCIM\\2")?
+        let dest = dir.join("Imported")?
+        std.sys.Fs.make_dir_all(a)?
+        std.sys.Fs.make_dir_all(b)?
+        std.sys.Fs.make_dir_all(dest)?
+        let name = "Grün.V2.jpg"
+        let first = "$a\\$name"
+        let second = "$b\\$name"
+        let bytes = Vec.filled(262151, 0x5Au8)
+        std.sys.Fs.write(first, bytes)?
+        bytes[262149] = 0xFF
+        std.sys.Fs.write(second, bytes)?
+        let l = Photo.from_file(first)
+        let r = Photo.from_file(second)
+        assert l.import_to(dest) == .Added && r.import_to(dest) == .Added
+        assert l.import_to(dest) == .Duplicate && r.import_to(dest) == .Duplicate
+        assert l.import_to(a) == .Duplicate
+        assert scan([dest.clone()], false, { => false }).0.len() == 2
+        let one = win.file_bytes("$dest\\$name", 300000) ?? { assert false; return }
+        assert one[262149] == 0x5A && win.file_bytes(first, 300000) == .Some(one)
+        assert win.file_bytes("$dest\\Grün.V2 (2).jpg", 300000) == .Some(bytes.clone())
+        assert win.file_bytes(second, 300000) == .Some(bytes)
+    }
+}
+
+test "import leaves changed, offline, missing and non-media sources alone" {
+    provide { win.Sys, std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("photos-source")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let dest = dir.join("Gallery")?
+        std.sys.Fs.make_dir_all(dest)?
+        let path = dir.join("Clip.mp4")?
+        std.sys.write_text(path, "old")?
+        let before = Photo.from_file(path)
+        std.sys.write_text(path, "new content")?
+        assert before.import_to(dest) == .Failed
+        assert win.file_text(path, 64) == .Some("new content")
+        assert win.Sys.set_attributes(win.wide(path), 0x1000) != 0
+        defer { let _ = win.Sys.set_attributes(win.wide(path), 128) }
+        assert Photo.from_file(path).import_to(dest) == .Failed
+        assert Photo.from_file(dir.join("missing.png")?).import_to(dest) == .Failed
+        let note = dir.join("note.txt")?
+        std.sys.write_text(note, "abc")?
+        assert Photo.from_file(note).import_to(dest) == .Failed
+        assert win.Entry.at("$dest\\Clip.mp4").is_none() && win.Entry.at("$dest\\note.txt").is_none()
+    }
+}
+
+priv fn shot(created: u64, modified: u64) -> Photo { Photo { path: "a.jpg", kind: .Picture, created, modified } }
+
+test "an import offers what is newer than the last one, and everything when nothing is" {
+    let i = Import { source: "E:\\", name: "Card", target: "D:\\Pictures", key: "1\\", since: 20, begun: 40 }
+    i.receive([shot(10, 5), shot(12, 30), shot(25, 25)])
+    assert i.fresh == 2 && !i.all && i.count() == 2
+    if i.photos is .Some(list) { assert list[0].modified == 30 && list[2].created == 10 } else { assert false }
+    i.receive([shot(10, 5)])
+    assert i.fresh == 0 && i.all && i.count() == 1
+    i.since = 0
+    i.receive([shot(10, 5), shot(25, 25)])
+    assert i.all && i.count() == 2
+}

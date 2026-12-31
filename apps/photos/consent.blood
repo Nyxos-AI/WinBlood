@@ -1,0 +1,58 @@
+namespace photos
+
+/// Ask Windows about both the location and a file's saved Internet zone.
+fn needs_consent(path: str) -> bool needs { win.Sys, win.Ordinals, Desktop } {
+    if path == "" { return false }
+    let network = path.starts_with("\\\\") && !path.starts_with("\\\\?\\") || path.starts_with("\\\\?\\UNC\\")
+    let create = win.function("urlmon.dll", "CoInternetCreateSecurityManager")
+    let at = 0u64
+    if create == 0 || Desktop.security(create, 0, mut at, 0) < 0 { return network }
+    let manager = win.Object { at }
+    defer manager.release()
+    // MUTZ_ISFILE | MUTZ_DONT_UNESCAPE. Check the share's location before any file access.
+    let zone = 0u32
+    let name = win.wide(path)
+    if network && (Desktop.zone(manager.method(5), at, name, mut zone, 0x803) < 0 || zone >= 3) { return true }
+    Desktop.zone(manager.method(5), at, name, mut zone, 0x802) >= 0 && zone is 3 | 4
+}
+
+fn State.consent(mut s: State, mut p: pane.Pane<Spot>, move request: Launch) {
+    s.ask(mut p, .Consent(move request))
+    p.focus = .Some(.Answer(0))
+    p.lead()
+}
+
+priv fn paragraph(mut p: pane.Pane<Spot>, r: pane.Rect, value: str, lines: [str], ink: u32) needs { pane.Ink } {
+    for i in 0..lines.len { p.text(lines[i], fluent.BODY, ink, pane.Rect { y: r.y + fluent.BODY_LINE * i.to_f32(), h: 20.0, ..r }) }
+    p.named(r, .Text, value)
+}
+
+fn State.consent_box(mut s: State, mut p: pane.Pane<Spot>, path: str) needs { pane.Ink } {
+    let title = s.word("SecurityWarningConsentTitle", "Is this file from a trusted source?", "Stammt diese Datei von einer vertrauenswürdigen Quelle?")
+    let source = s.word("SecurityWarningConsentFilePathFromNetwork", "You’re opening a file from a location that may be unsafe:", "Sie öffnen eine Datei von einem Speicherort aus, der möglicherweise unsicher ist:")
+    let warning = s.word("SecurityWarningConsentFilePathFromNetworkSecurityRisk", "Files from unknown or untrusted sources can be security risks. Make sure you trust this file source before opening it.", "Dateien aus unbekannten oder nicht vertrauenswürdigen Quellen können Sicherheitsrisiken darstellen. Stellen Sie sicher, dass Sie dieser Dateiquelle vertrauen, bevor Sie sie öffnen.")
+    let allow = s.word("SecurityWarningConsentAllowButton", "Continue opening", "Öffnen fortsetzen")
+    let cancel = s.word("SecurityWarningConsentCancelButton", "Cancel", "Abbrechen")
+    let t = theme(.System)
+    let w = 398.0f32
+    let head = std.text.join(p.wrap(title, fluent.SUBTITLE, w), "\n")
+    let text = fluent.dialog_text(mut p, head, "", w)
+    let (a, b, c) = (p.wrap(source, fluent.BODY, w), p.lines(path, fluent.BODY, w - 10.0, 5), p.wrap(warning, fluent.BODY, w))
+    let y = std.f32.ceil(text.top) + 10.0
+    let at = y + std.f32.ceil(fluent.BODY_LINE * a.len().to_f32()) + 10.0
+    let after = at + std.f32.ceil(fluent.BODY_LINE * b.len().to_f32()) + 10.0
+    let bottom = after + std.f32.ceil(fluent.BODY_LINE * c.len().to_f32()) + 24.0
+    t.dialog_frame(mut p, text, bottom, .None, { smoke => .Dialog(smoke) }, { mut p =>
+        paragraph(mut p, pane.rect(25.0, y, w, at - y - 10.0), source, a, t.text())
+        paragraph(mut p, pane.rect(35.0, at, w - 10.0, after - at - 10.0), path, b, t.text())
+        paragraph(mut p, pane.rect(25.0, after, w, bottom - after - 24.0), warning, c, t.text())
+        let first = pane.rect(25.0, bottom + 25.0, 195.0, 32.0)
+        let last = pane.Rect { x: 228.0, ..first }
+        t.button(mut p, first, allow, .Answer(0), if p.focus == .Some(.Answer(1)) { .Plain } else { .Enter })
+        t.button(mut p, last, cancel, .Answer(1))
+        if p.reading {
+            p.describe_at(first, win.Control { automation_id: "PrimaryButton" })
+            p.describe_at(last, win.Control { automation_id: "SecondaryButton" })
+        }
+    })
+}

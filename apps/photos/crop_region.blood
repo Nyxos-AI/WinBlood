@@ -1,0 +1,93 @@
+namespace photos
+
+/// A single even-odd polygon darkens the rotated picture outside the crop without
+/// darkening the window in its transparent corners.
+fn Crop.shade(c: Crop, mut p: pane.Pane<Spot>, v: pane.View, at: pane.Rect) {
+    if c.angle == 0 && c.area == c.bounds() { return }
+    let (a, b) = c.slope()
+    let x = c.w.to_f32() / 2.0
+    let y = c.h.to_f32() / 2.0
+    let corners: Vec<(f32, f32)> = []
+    for (u, w) in [(-x, -y), (x, -y), (x, y), (-x, y), (-x, -y)] {
+        corners.push(v.point(x + u * a - w * b, y + u * b + w * a))
+    }
+    let (l, t, r, d) = (at.x, at.y, at.x + at.w, at.y + at.h)
+    for pt in [(l, t), (r, t), (r, d), (l, d), (l, t)] { corners.push(pt) }
+    p.shape(corners, 0x4D000000, .EvenOdd)
+}
+
+fn crop_note(mut p: pane.Pane<Spot>, x: f32, y: f32, text: str) needs { pane.Ink } {
+    let w = std.f32.ceil(p.width(text, fluent.BODY)) + 16.0
+    p.round(pane.rect(x - w / 2.0, y, w, 26.0), 2.0, 0xB3000000)
+    p.text(text, fluent.BODY, 0xFFFFFFFF, pane.rect(x - w / 2.0, y + 3.0, w, 20.0), .Middle)
+}
+
+fn Crop.proportion(c: Crop) -> str {
+    let (w, h) = if c.aspect == 0 { (c.area.w(), c.area.h()) } else if c.aspect == 1 { (c.w, c.h) } else { ASPECTS[c.aspect] }
+    let (a, b) = (w, h)
+    while b > 0 { let r = a % b; a = b; b = r }
+    "${w / a} : ${h / a}"
+}
+
+/// What marks the crop in the viewer: thirds while it changes, a line around it and its size.
+priv fn State.crop_frame(s: State, mut p: pane.Pane<Spot>, v: pane.View, c: Crop, at: pane.Rect) needs { pane.Ink } {
+    c.shade(mut p, v, at)
+    let (l, t, r, b) = (at.x, at.y, at.x + at.w, at.y + at.h)
+    if p.held is .Some(.Grip(_, _)) | .Some(.CropRegion) | .Some(.AngleThumb) | .Some(.Angle) {
+        for k in [1.0f32 / 3.0, 2.0f32 / 3.0] {
+            p.fill(pane.rect(l + at.w * k, t, 1.0, at.h), 0xA6FFFFFF)
+            p.fill(pane.rect(l, t + at.h * k, at.w, 1.0), 0xA6FFFFFF)
+        }
+    }
+    p.line([(l, t), (r, t), (r, b), (l, b), (l, t)], 1.0, s.theme.pick(0x9C000000, 0xFFFFFFFF))
+    let x = (l + r) / 2.0
+    let left = s.editor.hint_until.saturating_sub(win.now()).to_f32()
+    if left == 0.0 || at.h < 80.0 || at.w < 116.0 { return }
+    if left < 600.0 { p.moves = true } else { p.later((left - 600.0).to_u32()) }
+    p.faded(std.num.min(left / 600.0, 1.0), { mut p =>
+        crop_note(mut p, x, t + 5.0, c.proportion())
+        crop_note(mut p, x, b - 40.0, "${c.area.w()} x ${c.area.h()}")
+    })
+}
+
+fn State.crop_edges(mut s: State, mut p: pane.Pane<Spot>, v: pane.View, c: Crop, at: pane.Rect) needs { pane.Ink } {
+    if s.editor.web { s.web_frame(mut p, c, at) } else { s.crop_frame(mut p, v, c, at) }
+    let (x, y) = (at.x + at.w / 2.0, at.y + at.h / 2.0)
+    for (sy, down) in [(-1i32, "Top"), (0, ""), (1, "Bottom")] {
+        for (sx, across) in [(-1i32, "Left"), (0, ""), (1, "Right")] {
+            if sx == 0 && sy == 0 { continue }
+            let (dx, dy) = (sx.to_f32(), sy.to_f32())
+            let (u, w) = (x + dx * at.w / 2.0, y + dy * at.h / 2.0)
+            let id = Spot.Grip(sx, sy)
+            let hit = pane.rect(u - 12.0, w - 12.0, 24.0, 24.0)
+            let _ = p.spot(hit, id)
+            if s.editor.web { web_grip(mut p, at, sx, sy); web_ring(mut p, hit, id) } else { s.theme.stop(mut p, hit, id) }
+            let color = if p.held == .Some(id) { s.theme.accent() } else { 0xFFFFFFFFu32 }
+            if sx != 0 && !s.editor.web {
+                let box = pane.rect(u + dx * 3.0 - 3.0, w - dy * 10.0 - 16.0, 6.0, 32.0)
+                p.round(box.within(-0.75), 3.75, 0x18000000)
+                p.round(box, 3.0, color)
+            }
+            if sy != 0 && !s.editor.web {
+                let box = pane.rect(u - dx * 10.0 - 16.0, w + dy * 3.0 - 3.0, 32.0, 6.0)
+                p.round(box.within(-0.75), 3.75, 0x18000000)
+                p.round(box, 3.0, color)
+            }
+            if p.reading {
+                let kind = if sx != 0 && sy != 0 { "Corner" } else { "Edge" }
+                let x = if sx < 0 { c.area.l } else { c.area.r }
+                let y = if sy < 0 { c.area.t } else { c.area.b }
+                let edge = if sx < 0 { "links" } else if sx > 0 { "rechts" } else { "" }
+                let side = if sy < 0 { "oben" } else if sy > 0 { "unten" } else { "" }
+                let en = "$down $across".trim()
+                let de = "$side $edge".trim()
+                let pos = if sx == 0 { "$y px" } else if sy == 0 { "$x px" } else { "$x × $y px" }
+                let name = s.edit_word("Crop_$down$across${kind}AriaLabel", "$en crop handle, $pos", "Zuschneideziehpunkt $de, $pos")
+                    .replace("{0}", "$x").replace("{1}", "$y")
+                let axis = if sx == 0 { "VerticalEdge" } else if sy == 0 { "HorizontalEdge" } else { "Corner" }
+                let help = s.edit_word("Crop_${axis}KeyboardHelpText", "Use the arrow keys to move the crop handle", "Mit den Pfeiltasten den Zuschneideziehpunkt verschieben")
+                p.describe(id, win.Control { role: .Thumb, class_name: "CropHandle", automation_id: "Crop${kind}Handle_$down$across", name, help, value: pos })
+            }
+        }
+    }
+}

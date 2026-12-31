@@ -1,0 +1,123 @@
+namespace photos
+
+struct Group {
+    section: Section
+    /// Set for a folder inside the one the section names.
+    place: str = ""
+    title: str
+    cover: Option<u64> = .None
+    photos: u64 = 0
+    videos: u64 = 0
+    /// Whether its cover has been blurred for the tab.
+    hazed: bool = false
+}
+
+fn Section.groups(section: Section) -> bool { section is .Albums | .Folders }
+
+priv fn Group.count(mut g: Group, kind: Kind) { if kind == .Video { g.videos += 1 } else { g.photos += 1 } }
+
+/// Folders count everything below them, one inside another as well as its parent. The newest file is the cover.
+priv fn Catalog.count(c: Catalog, ids: win.Names, mut groups: Vec<Group>) {
+    if groups.is_empty() { return }
+    for i in c.order {
+        let file = c.files[i]
+        if file.removed { continue }
+        let dir = win.folder_of(file.path).lower()
+        while dir != "" {
+            if ids.get(dir) is .Some(k) {
+                let later = if groups[k].cover is .Some(j) { c.files[j].stamp() < file.stamp() } else { true }
+                if later { groups[k].cover = .Some(i) }
+                groups[k].count(file.kind)
+            }
+            if dir.len() <= 3 { break }
+            dir = win.folder_of(dir[0..dir.len() - 1])
+        }
+    }
+}
+
+/// The folders directly inside another, by name.
+fn Catalog.inside(c: Catalog, section: Section, place: str) -> Vec<Group> needs { win.Sys } {
+    let root = place.lower()
+    let found: Vec<str> = []
+    let keys: Vec<str> = []
+    for folder in c.folders {
+        if folder.len() <= root.len() || win.folder_of(folder[0..folder.len() - 1]).lower() != root { continue }
+        found.push(folder.clone())
+        keys.push(win.sort_key(folder_title(folder), true))
+    }
+    let ids = win.Names.new()
+    let groups: Vec<Group> = []
+    for i in win.sorted(found.len(), { a, b => keys[a].cmp(keys[b]) }) {
+        let folder = found[i]
+        ids.insert(folder.lower(), groups.len())
+        groups.push(Group { section, title: folder_title(folder), place: folder.clone() })
+    }
+    c.count(ids, mut groups)
+    groups
+}
+
+/// The file list may already be large. Index it once for all albums and use
+/// the first available item of each album as its cover.
+fn Collection.groups(c: Collection, catalog: Catalog, section: Section) -> Vec<Group> {
+    let groups: Vec<Group> = []
+    let ids = win.Names.new()
+    if section == .Albums {
+        if c.albums.is_empty() { return [] }
+        for i in catalog.order {
+            if !catalog.files[i].removed { ids.insert(catalog.files[i].path.lower(), i) }
+        }
+        for i in 0..c.albums.len() {
+            let album = c.albums[i]
+            let group = Group { section: .Album(i), title: album.title.clone() }
+            for path in album.paths {
+                if ids.get(path.lower()) is .Some(k) {
+                    if group.cover.is_none() { group.cover = .Some(k) }
+                    group.count(catalog.files[k].kind)
+                }
+            }
+            groups.push(move group)
+        }
+    } else {
+        for i in 0..c.folders.len() {
+            ids.insert(base(c.folders[i]).lower(), i)
+            groups.push(Group { section: .Folder(i), title: folder_title(c.folders[i]) })
+        }
+        catalog.count(ids, mut groups)
+    }
+    move groups
+}
+
+/// Cards at least so wide: folders 5 to 4, or albums, closer together and 4 to 3.
+fn Grid.groups(width: i32, count: u64, least: i32, albums: bool = false) -> Grid {
+    let grid = Grid { width }
+    if width <= 0 || count == 0 { return grid }
+    let gap = if albums { 20 } else { 40 }
+    let columns = std.num.max(1, (width + gap) / (least + gap))
+    let step = (width + gap) / columns
+    let height = if albums { (step - gap) * 3 / 4 } else { (step - gap) * 4 / 5 }
+    for i in 0..count {
+        let x = i.to_i32() % columns * step
+        let y = i.to_i32() / columns * (height + gap)
+        grid.tiles.push(Tile { x, y, w: step - gap, h: height })
+        grid.height = y + height
+    }
+    grid
+}
+
+fn Grid.lower(mut g: Grid, by: i32) {
+    for tile in mut g.tiles { tile.y += by }
+    g.height += by
+}
+
+/// Moves the pictures of a folder below the cards of the folders inside it.
+fn Grid.below(move pictures: Grid, move cards: Grid, left: i32, edge: i32, width: i32) -> Grid {
+    let grid = move pictures
+    for card in mut cards.tiles { card.x += left; card.y += 12 }
+    let end = if cards.tiles.is_empty() { 0 } else { cards.height + 12 }
+    grid.width = width
+    grid.row = if end == 0 { 13 } else { end + 61 }
+    for tile in mut grid.tiles { tile.x += edge }
+    if grid.tiles.is_empty() { grid.height = if end == 0 { 0 } else { end + 40 } } else { grid.lower(grid.row + 71) }
+    grid.folders = move cards.tiles
+    grid
+}

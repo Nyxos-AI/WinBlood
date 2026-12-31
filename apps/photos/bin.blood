@@ -1,0 +1,74 @@
+namespace photos
+
+struct Bin {
+    files: Vec<win.DeletedFile> = []
+    restoring: bool = false
+}
+
+fn bin_contains(folders: [str], original: str) -> bool {
+    if kind(original) == .Other { return false }
+    let file = original.lower()
+    folders.any({ root => file.starts_with(root) })
+}
+
+fn read_bin(roots: [str], restore: [win.DeletedFile], cancelled: () -> bool) -> Found needs { win.Sys, win.Ordinals } {
+    let count = win.restore_deleted(restore)
+    let folders = [base(root).lower() for root in roots]
+    let entries = win.deleted_files({ path => kind(path) != .Other }, cancelled) ?? { return .Deleted(Catalog {}, [], .Some(.OpenBin)) }
+    entries.retain({ entry => bin_contains(folders, entry.original) })
+    let c = Catalog {}
+    for entry in entries {
+        let v = entry.version
+        c.files.push(Photo { path: entry.path.clone(), kind: kind(entry.original), created: v.created, modified: v.modified, bytes: v.size })
+    }
+    c.order = win.sorted(entries.len(), { a, b =>
+        let (x, y) = (entries[a].deleted, entries[b].deleted)
+        if x == y { entries[a].original.cmp(entries[b].original) } else { y.cmp(x) }
+    })
+    .Deleted(move c, move entries, if count < restore.len { .Some(.RestoreBin) } else { .None })
+}
+
+fn State.change_section(mut s: State, mut p: pane.Pane<Spot>, w: win.Window, jobs: Jobs, section: Section, query: str = "") needs { App } {
+    if s.gallery.section != .Bin && section != .Bin { s.gallery_section(mut p, section, "", query); return }
+    s.cache.clear(mut p, jobs)
+    s.gallery.bin = Bin {}
+    s.shown.clear()
+    s.catalog = Catalog {}
+    s.gallery_section(mut p, section, "", query)
+    s.gallery.watch(w, jobs)
+    s.refresh_gallery(jobs)
+}
+
+fn State.restore_bin(mut s: State, mut p: pane.Pane<Spot>, jobs: Jobs, single: Option<u64>) needs { win.Sys } {
+    if s.gallery.section != .Bin || s.gallery.bin.restoring { return }
+    let files: Vec<win.DeletedFile> = []
+    for k in 0..s.shown.len() {
+        let chosen = if single is .Some(at) { k == at } else { s.gallery.selection.count == 0 || s.gallery.selection.has(k) }
+        if chosen { files.push(s.gallery.bin.files[s.shown[k]].clone()) }
+    }
+    if files.is_empty() { return }
+    jobs.folders.reset()
+    s.refresh_at = 0
+    s.gallery.measuring = false
+    s.gallery.bin.restoring = jobs.folders.ask(.Bin(s.gallery.collection.folders.clone(), move files))
+    if !s.gallery.bin.restoring { s.error(mut p, .RestoreBin) }
+    s.end_toast(mut p)
+    p.focus = .Some(.Grid)
+}
+
+fn State.card_name(s: State, i: u64) -> str {
+    if s.gallery.section == .Bin { win.file_name(s.gallery.bin.files[i].original) } else { win.file_name(s.catalog.files[i].path) }
+}
+
+fn State.turn_card(mut s: State, k: u64) {
+    if k >= s.shown.len() { return }
+    let id = s.shown[k]
+    s.catalog.files[id].show_info = !s.catalog.files[id].show_info
+    s.gallery.grid.width = 0
+}
+
+/// Never pass a Recycle Bin path to the normal editing or file commands.
+fn bin_action(id: Spot) -> bool {
+    id is .Grid | .Section(_) | .Large(_) | .Mark(_) | .Cell(_, .Details) | .Cell(_, .Restore) | .Cell(_, .ShowBin) |
+        .Info | .RestoreBin | .OpenBin | .Restore | .ClearSelection | .ClearSearch | .Open | .Settings | .Dock | .Larger(_) | .DateUp | .DateDown
+}

@@ -1,0 +1,114 @@
+namespace photos
+
+fn Drawing.choose(mut d: Drawing, id: Spot) {
+    let n = d.nib()
+    match id {
+        .Brush(b) => { d.brush = b; d.popup = true }
+        .InkColor(i) => d.set(Nib { color: i, ..n })
+        .InkStyle(i) => d.set(Nib { style: i, ..n })
+        .Undo => d.sheet.undo()
+        .Redo => d.sheet.redo()
+        .EraseAll => { d.clear(); d.popup = false }
+        .OutsideInk => d.popup = false
+        _ => {}
+    }
+}
+
+fn Drawing.progress(d: Drawing) -> f32 {
+    let (low, high) = d.range()
+    (d.nib().size - low).to_f32() / (high - low).to_f32()
+}
+
+fn Drawing.ink_arrow(mut d: Drawing, id: Spot, code: u32) -> Spot {
+    let n = d.nib()
+    let delta = if code == 37 || code == 38 { -1 } else { 1 }
+    match id {
+        .InkColor(i) => {
+            let last = if d.brush == .Pen { 29 } else { 5 }
+            let at = match code { 36 => 0, 35 => last, 38 | 40 => i.to_i32() + 6 * delta, _ => i.to_i32() + delta }
+            let color = std.num.clamp(at, 0, last).to_u64()
+            d.set(Nib { color, ..n })
+            .InkColor(color)
+        }
+        .InkStyle(i) => {
+            let pen = d.brush == .Pen
+            let last = if pen { 5 } else { 3 }
+            let at = match code { 36 => 0, 35 => last, _ => i.to_i32() + delta * if pen { 1 } else { 3 } }
+            let style = std.num.clamp(at, 0, last).to_u64()
+            d.set(Nib { style, ..n })
+            .InkStyle(style)
+        }
+        .InkSize | .InkThumb => {
+            let (low, high) = d.range()
+            let size = match code { 36 => low, 35 => high, 33 => n.size + 10, 34 => n.size - 10, 37 | 40 => n.size - 1, _ => n.size + 1 }
+            d.set(Nib { size: std.num.clamp(size, low, high), ..n })
+            .InkSize
+        }
+        .Brush(b) => {
+            let at = match b { .Pen => 0, .Highlighter => 1, .Eraser => 2 }
+            d.brush = [Brush.Pen, .Highlighter, .Eraser][((at + delta + 3) % 3).to_u64()]
+            .Brush(d.brush)
+        }
+        _ => id
+    }
+}
+
+fn Editor.ink_command(mut e: Editor, mut p: pane.Pane<Spot>, id: Spot) {
+    p.stale = true
+    if id is .FinishInk(apply) { e.finish_ink(apply); p.focus = .Some(.Ink); return }
+    e.drawing.choose(id)
+    match id {
+        .Brush(b) => p.focus = .Some(if b == .Eraser { .EraseAll } else { .InkColor(e.drawing.nib().color) })
+        .OutsideInk | .EraseAll => p.focus = .Some(.Brush(e.drawing.brush))
+        .InkColor(_) | .InkStyle(_) => p.focus = .Some(id)
+        _ => {}
+    }
+}
+
+fn Editor.ink_event(mut e: Editor, mut p: pane.Pane<Spot>, w: win.Window, event: win.Event, touch: Option<pane.Touch<Spot>>) -> bool needs { App } {
+    if e.drawing.popup && event is .Changed && !w.focused() { e.ink_command(mut p, .OutsideInk) }
+    if event is .Key { code, keys } {
+        if code == 9 { p.step(keys.shift); return true }
+        if code == 27 || keys.alt && code == 37 || code == 13 && touch.is_none() {
+            if e.drawing.popup { p.lead(); e.ink_command(mut p, .OutsideInk) }
+            else { e.ink_command(mut p, .FinishInk(code == 13)) }
+            return true
+        }
+        if keys.ctrl && (code == 90 || code == 89) {
+            e.ink_command(mut p, if code == 89 || keys.shift { .Redo } else { .Undo })
+            return true
+        }
+        if code >= 33 && code <= 40 {
+            p.focus = .Some(e.drawing.ink_arrow(p.focus ?? .Brush(e.drawing.brush), code))
+            p.stale = true
+            return true
+        }
+        if touch.is_none() { return true }
+    }
+    let a = touch ?? { return false }
+    match a.id {
+        .Picture => {
+            let v = Lens {}.view(e.ink_frame(p.w, p.h, p.scale))
+            let (mx, my) = p.mouse()
+            let (x, y) = v.pixel(mx, my)
+            if a.kind is .Press | .Twice { p.focus = .None }
+            e.drawing.stroke(a.kind, x, y, v.scale)
+        }
+        .InkSize | .InkThumb => {
+            let (low, high) = e.drawing.range()
+            let part = e.slider.touch(a, .InkThumb, 280.0, e.drawing.progress())
+            let size = low + std.f32.round((high - low).to_f32() * part).to_i32()
+            e.drawing.set(Nib { size, ..e.drawing.nib() })
+            p.focus = .Some(.InkSize)
+        }
+        .OutsideInk => if a.kind is .Press | .Twice | .Right { e.ink_command(mut p, .OutsideInk) }
+        .Brush(b) if event is .Access { action: .Select, .. } => e.drawing.brush = b
+        .Brush(_) if event is .Access { action: .Expand(false), .. } => e.ink_command(mut p, .OutsideInk)
+        _ => if a.kind == .Click || a.id is .Brush(_) && a.kind == .Menu {
+            if a.id == .EraseAll && event is .Key { .. } { p.lead() }
+            e.ink_command(mut p, a.id)
+        }
+    }
+    p.stale = true
+    true
+}

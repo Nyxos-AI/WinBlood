@@ -1,0 +1,237 @@
+/// The tools that take things out of a picture. The original's own run on models that only it can read, so what it does with light and backgrounds is missing here.
+namespace photos
+
+const STROKE: u32 = 28
+/// The smallest and the largest brush.
+const ERASER: (i32, i32) = (10, 100)
+
+/// Drawn in pixels of the shown picture, and what is on screen of it.
+struct Eraser {
+    size: i32 = 42
+    open: bool = true
+    about: bool = false
+    /// Nothing was drawn since this page was opened.
+    fresh: bool = true
+    stroke: Stroke = Stroke { points: [], reach: 0.0 }
+    seen: pane.Rect = pane.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+    busy: bool = false
+}
+
+fn Editor.erases(e: Editor) -> bool { e.tab == .Repair && e.eraser.open && !e.eraser.busy }
+
+fn Editor.stop_erasing(mut e: Editor, jobs: Jobs) {
+    if e.eraser.busy { jobs.repairs.reset() }
+    e.eraser.busy = false
+    e.eraser.stroke.points.clear()
+}
+
+/// A colour between three down the height of what was drawn, light or in the shade of a stripe.
+priv fn stripe(down: f32, dark: f32, busy: bool) -> u32 {
+    let tones: [[f32; 3]; 6] = if busy { [[207.0, 222.0, 252.0], [191.0, 232.0, 253.0], [184.0, 213.0, 251.0], [173.0, 196.0, 226.0], [159.0, 208.0, 226.0], [160.0, 188.0, 226.0]] }
+        else { [[150.0, 174.0, 249.0], [111.0, 210.0, 248.0], [97.0, 171.0, 247.0], [110.0, 141.0, 214.0], [84.0, 180.0, 214.0], [60.0, 118.0, 208.0]] }
+    let i = if down < 0.5 { 0u64 } else { 1 }
+    let part = 2.0 * down - i.to_f32()
+    let out: u32 = 0
+    for k in 0..3u64 {
+        let light = tones[i][k] + (tones[i + 1][k] - tones[i][k]) * part
+        let shade = tones[i + 3][k] + (tones[i + 4][k] - tones[i + 3][k]) * part
+        out = out << 8 | (light + (shade - light) * dark + 0.5).to_u32()
+    }
+    out
+}
+
+/// The stroke as it lies on the picture, with `k` pixels of the screen for each of its points.
+fn Editor.show_stroke(mut e: Editor, mut p: pane.Pane<Spot>, k: f32) {
+    // Twice as fine, so that its edge comes out smooth.
+    let fine = Stroke { points: [(x * k * 2.0, y * k * 2.0) for (x, y) in e.eraser.stroke.points], reach: e.eraser.stroke.reach * k * 2.0 }
+    let limit = std.i32.MAX / 4
+    let at = fine.bounds(limit, limit)
+    at = pane.Box { l: at.l & -2, t: at.t & -2, r: at.r + 1 & -2, b: at.b + 1 & -2 }
+    let cover = fine.cover(at, e.eraser.busy)
+    let (w, h) = (at.w() / 2, at.h() / 2)
+    let wide = at.w().to_u64()
+    let picture = win.Image { w, h, pixels: [] }
+    let step = 14.0 * p.scale
+    for y in 0..h.to_u64() {
+        for x in 0..w.to_u64() {
+            let n: u32 = 0
+            for i in [2 * y * wide + 2 * x, (2 * y + 1) * wide + 2 * x] { for j in [i, i + 1] { if cover[j] { n += 1 } } }
+            if n == 0 { picture.pixels.push(0); continue }
+            let along = (x + y).to_f32() % step
+            let dark = std.num.clamp(step / 4.0 + 0.5 - std.f32.abs(along - step / 2.0), 0.0, 1.0)
+            picture.pixels.push(pane.mix(0, stripe(y.to_f32() / h.to_f32(), dark, e.eraser.busy), n * if e.eraser.busy { 50 } else { 47 }))
+        }
+    }
+    e.eraser.seen = pane.rect(at.l.to_f32() / (2.0 * k), at.t.to_f32() / (2.0 * k), w.to_f32() / k, h.to_f32() / k)
+    p.keep(STROKE, move picture)
+}
+
+/// The brush on the picture. What it went over is erased once it is lifted.
+fn State.erase(mut s: State, mut p: pane.Pane<Spot>, jobs: Jobs, f: Frame, kind: pane.TouchKind) {
+    let v = s.editor.view(f)
+    let (mx, my) = p.mouse()
+    let at = v.pixel(mx, my)
+    match kind {
+        .Press | .Twice => {
+            s.editor.commit()
+            s.editor.eraser.fresh = false
+            s.editor.eraser.stroke = Stroke { points: [at], reach: s.editor.eraser.size.to_f32() / (2.0 * v.scale) }
+        }
+        _ if s.editor.eraser.stroke.points.is_empty() => return
+        .Drag { .. } => s.editor.eraser.stroke.points.push(at)
+        .Click | .Drop => {
+            let pic = p.kept(PHOTO) ?? { return }
+            let damage = Damage.new(pic, s.editor.eraser.stroke.on_photo(s.editor.history.current.crop)) ?? { s.editor.eraser.stroke.points.clear(); return }
+            s.editor.eraser.busy = jobs.repairs.ask(.Mend(move damage))
+        }
+        _ => return
+    }
+    s.editor.show_stroke(mut p, v.scale * p.scale)
+}
+
+/// The same on the picture before it was turned and cropped.
+fn Stroke.on_photo(s: Stroke, crop: Crop) -> Stroke {
+    let t = crop.matrix()
+    let (x, y) = (crop.w.to_f32() / 2.0, crop.h.to_f32() / 2.0)
+    let (left, top) = if crop.turns % 2 == 0 { (x, y) } else { (y, x) }
+    Stroke { points: [(t.xx * (u - x) + t.xy * (v - y) + left, t.yx * (u - x) + t.yy * (v - y) + top) for (u, v) in s.points], reach: s.reach }
+}
+
+fn State.repair_tools(mut s: State, mut p: pane.Pane<Spot>) needs { pane.Ink } {
+    let t = s.theme
+    s.editor.length = s.drawer(mut p, .Objects, 0.0, 84.0) - 8.0
+    let info = pane.rect(227.0, 0.0, 40.0, 40.0)
+    if t.contrast is .Some(c) { p.ring(info.within(4.0), 4.0, c.button) }
+    s.button(mut p, info, .EraserInfo, 0xE946)
+    if p.reading { p.describe(.EraserInfo, win.Control { name: s.edit_word("EditorRefresh_RepairEraseInfoAutomationName", "About Generative Erase", "Informationen zum generierenden Löschen"), automation_id: "GenerativeEraseInfoButton" }) }
+    if !s.editor.eraser.open { return }
+    let (low, high) = ERASER
+    let size = s.editor.eraser.size
+    let name = s.edit_word("EditorRefresh_RepairBrushSize", "Brush size", "Pinselgröße")
+    let usable = !s.editor.eraser.busy
+    glyph(mut p, 0xECCA, pane.rect(25.0, 60.0, 16.0, 16.0), t.text())
+    p.text(name, fluent.BODY, t.text(), pane.rect(49.0, 58.0, 214.0, 20.0))
+    p.text("$size", fluent.BODY, t.text(), pane.rect(245.0, 58.0, 50.0, 20.0), .Right)
+    let at = pane.rect(25.0, 58.0 + p.line_height(fluent.BODY) + p.snap(4.0), 270.0, 32.0)
+    s.editor.reveal(.EraserSize, at, p.h)
+    t.slider(mut p, at, (size - low).to_f32() / (high - low).to_f32(), .EraserSize, .EraserThumb, "$size", usable: usable)
+    if p.reading { p.describe_at(at, win.Control { role: .Slider, name, automation_id: "BrushSizeSlider", disabled: !usable, range: win.Range { value: size.to_f64(), min: low.to_f64(), max: high.to_f64(), small: 1.0, large: 10.0, inset: 9.0 } }) }
+}
+
+/// An eraser that leaves sparks.
+fn eraser_icon(mut p: pane.Pane<Spot>, x: f32, y: f32, ink: u32) {
+    p.shift(x, y, { mut p =>
+        p.stroke([(8.4, 1.4), (9.6, 0.6), (15.4, 5.8), (15.4, 6.8), (7.2, 15.0), (5.0, 15.4), (0.6, 11.0), (0.6, 9.8)], 1.0, ink)
+        p.line([(4.0, 8.6), (8.6, 13.2)], 1.0, ink)
+        p.line([(5.0, 15.5), (13.0, 15.5)], 1.0, ink)
+        for (u, v, r) in [(4.8f32, 3.0f32, 3.0f32), (2.0, 7.6, 2.0)] {
+            let q = 0.28 * r
+            p.shape([(u, v - r), (u + q, v - q), (u + r, v), (u + q, v + q), (u, v + r), (u - q, v + q), (u - r, v), (u - q, v - q)], ink)
+        }
+    })
+}
+
+/// What lies on the picture while something is erased: the stroke, the brush, a frame that says it is being worked on, and what to do.
+fn State.repair_view(mut s: State, mut p: pane.Pane<Spot>, w: win.Window, area: pane.Rect, sel: pane.Rect, v: pane.View) needs { App } {
+    let t = s.theme
+    let busy = s.editor.eraser.busy
+    if !s.editor.eraser.stroke.points.is_empty() {
+        let at = s.editor.eraser.seen
+        p.within(sel, { mut p => p.image(STROKE, pane.rect(v.x + at.x * v.scale, v.y + at.y * v.scale, at.w * v.scale, at.h * v.scale)) })
+    }
+    if busy {
+        let (l, top) = (std.num.max(sel.x - 6.0, area.x), std.num.max(sel.y - 6.0, area.y))
+        glow(mut p, pane.rect(l, top, std.num.min(sel.x + sel.w + 6.0, area.x + area.w) - l, std.num.min(sel.y + sel.h + 6.0, area.y + area.h) - top))
+        p.moves = true
+    } else if s.editor.eraser.open && (p.hot == .Some(.CropRegion) || p.held == .Some(.CropRegion)) {
+        let (x, y) = p.mouse()
+        let r = s.editor.eraser.size.to_f32() / 2.0 - 1.0
+        p.within(area, { mut p =>
+            for i in 0..16u32 { p.line([(x + r * std.f32.cos(a), y + r * std.f32.sin(a)) for a in [(i.to_f32() - 0.5 + j.to_f32() / 4.0) * 0.3926991 for j in 0..5u32]], 2.0, if i % 2 == 0 { 0xFF000000 } else { 0xFFFFFFFF }) }
+        })
+    }
+    let middle = area.x + area.w / 2.0
+    let bottom = area.y + area.h - 25.0
+    if busy {
+        let text = s.edit_word("EditorRefresh_EraseInProgress", "Erasing object...", "Objekt wird gelöscht...")
+        let stop = s.edit_word("EditorRefresh_EraseCancel", "Cancel", "Abbrechen")
+        let (wide, button) = (std.f32.ceil(p.width(text, fluent.BODY)), std.f32.ceil(p.width(stop, fluent.BODY)) + 24.0)
+        let box = pane.rect(std.f32.floor(middle - (wide + button + 48.0) / 2.0), bottom - 50.0, wide + button + 48.0, 50.0)
+        s.repair_note(mut p, box)
+        p.text(text, fluent.BODY, t.text_tertiary(), pane.rect(box.x + 16.0, box.y + 15.0, wide + 2.0, 20.0))
+        if p.reading { p.element(pane.rect(box.x + 16.0, box.y + 15.0, wide, 20.0), win.Control { role: .Text, name: text, automation_id: "EraseProgressText" }) }
+        let at = pane.rect(box.x + box.w - 9.0 - button, box.y + 9.0, button, 32.0)
+        let hit = p.spot(at, .StopErasing)
+        t.control(mut p, at, hit)
+        t.stop(mut p, at, .StopErasing)
+        p.text(stop, fluent.BODY, t.text_of(hit), pane.rect(at.x, at.y + 6.0, at.w, 20.0), .Middle)
+        if p.reading { p.identify(.StopErasing, "EraseCancelButton", stop) }
+    } else if s.editor.eraser.open && s.editor.eraser.fresh {
+        let text = s.edit_word("EditorRefresh_EraseGestureGuidance", "Circle or brush over the area you want to remove.", "Kreisen oder streichen Sie über den Bereich, den Sie entfernen möchten.")
+        let lines = p.wrap(text, fluent.BODY, std.num.min(276.0, area.w - 64.0))
+        let wide = 0.0f32
+        for line in lines { wide = std.num.max(wide, std.f32.ceil(p.width(line, fluent.BODY))) }
+        let high = 19.0 * lines.len().to_f32()
+        if lines.len() > 1 { wide = 275.0 }
+        let box = pane.rect(std.f32.floor(middle - (wide + 66.0) / 2.0), bottom - high - 29.0, wide + 66.0, high + 30.0)
+        s.repair_note(mut p, box)
+        glyph(mut p, 0xE946, pane.rect(box.x + 15.0, box.y + box.h / 2.0 - 10.0, 16.0, 16.0), t.text())
+        for i in 0..lines.len() { p.text(lines[i], fluent.BODY, t.text(), pane.rect(box.x + 46.0, box.y + 15.0 + 19.0 * i.to_f32(), wide + 4.0, 20.0)) }
+        if p.reading { p.element(box, win.Control { role: .Text, name: text, automation_id: "EraseCanvasGuidance" }) }
+    }
+    if s.editor.eraser.about { s.about_erasing(mut p) }
+}
+
+priv fn State.repair_note(s: State, mut p: pane.Pane<Spot>, at: pane.Rect) {
+    let t = s.theme
+    p.round(at, 8.0, t.pick(0x0F000000, 0x33000000))
+    p.round(at.within(1.0), 7.0, t.flyout())
+}
+
+/// The original's words up to where they speak of what isn't used here.
+priv fn State.about_erasing(mut s: State, mut p: pane.Pane<Spot>) needs { pane.Ink } {
+    let t = s.theme
+    let b = p.place(.EraserInfo) ?? { return }
+    let title = s.edit_word("EditorRefresh_RepairEraseInfoTitle", "Remove distractions", "Ablenkungen entfernen")
+    let text = s.edit_word("EditorRefresh_RepairEraseInfoSubtitle", "Brush over the entire area you want removed from your photo.", "Pinseln Sie über den gesamten Bereich, den Sie aus Ihrem Foto entfernen möchten.")
+    let end = text.find(". ") ?? text.len()
+    let lines = p.wrap(text[0..std.num.min(end + 1, text.len())], fluent.BODY, 292.0)
+    let (x, y) = (b.x + b.w / 2.0, b.y + b.h + 8.0)
+    let at = pane.rect(x - 296.0, y, 317.0, 60.0 + 20.0 * lines.len().to_f32())
+    let _ = p.element(at, win.Control { role: .Window, name: title.clone(), automation_id: "GenerativeEraseTeachingTip" })
+    t.popup(mut p, at, pane.Rect { y: y - 9.0, h: at.h + 9.0, ..at }, 1.0, { mut p =>
+        p.shape([(x - 8.0, y + 1.0), (x, y - 7.5), (x + 8.0, y + 1.0)], t.flyout() | 0xFF000000)
+        p.line([(x - 8.0, y + 0.5), (x, y - 7.5), (x + 8.0, y + 0.5)], 1.0, t.pick(0x0F000000, 0x33000000))
+        p.text(title, fluent.BODY_STRONG, t.text(), pane.rect(at.x + 12.0, y + 13.0, 292.0, 20.0))
+        for i in 0..lines.len() { p.text(lines[i], fluent.BODY, t.text(), pane.rect(at.x + 12.0, y + 40.0 + 20.0 * i.to_f32(), 296.0, 20.0)) }
+    })
+}
+
+/// A frame whose colours go round.
+priv fn glow(mut p: pane.Pane<Spot>, at: pane.Rect) {
+    let tones: [[f32; 3]; 5] = [[230.0, 125.0, 199.0], [209.0, 95.0, 254.0], [115.0, 84.0, 241.0], [23.0, 106.0, 220.0], [115.0, 84.0, 241.0]]
+    let ring: Vec<(f32, f32)> = []
+    let (l, t, r, b) = (at.x + 2.0, at.y + 2.0, at.x + at.w - 2.0, at.y + at.h - 2.0)
+    for (cx, cy, from) in [(l + 6.0, t + 6.0, 4u32), (r - 6.0, t + 6.0, 6), (r - 6.0, b - 6.0, 0), (l + 6.0, b - 6.0, 2)] {
+        for i in 0..5u32 {
+            let a = (from.to_f32() + i.to_f32() / 2.0) * 0.7853982
+            ring.push((cx + 6.0 * std.f32.cos(a), cy + 6.0 * std.f32.sin(a)))
+        }
+    }
+    let turn = (win.now() % 3000).to_f32() / 3000.0
+    let (dx, dy) = (std.f32.cos(turn * 6.2831855 + 0.6), std.f32.sin(turn * 6.2831855 + 0.6))
+    for i in 0..ring.len() {
+        let ((x, y), (u, v)) = (ring[i], ring[(i + 1) % ring.len()])
+        let n = std.num.max(1u32, (std.num.max(std.f32.abs(u - x), std.f32.abs(v - y)) / 16.0).to_u32())
+        for j in 0..n {
+            let (a, c) = (j.to_f32() / n.to_f32(), (j + 1).to_f32() / n.to_f32())
+            let (px, py) = (x + (u - x) * a, y + (v - y) * a)
+            let place = 3.0 * std.num.clamp(0.5 + ((px - at.x) / at.w - 0.5) * dx * 0.7 + ((py - at.y) / at.h - 0.5) * dy * 0.7, 0.0, 0.999)
+            let (k, part) = (place.to_u64(), place - std.f32.floor(place))
+            let color: u32 = 0xFF
+            for m in 0..3u64 { color = color << 8 | (tones[k][m] + (tones[k + 1][m] - tones[k][m]) * part + 0.5).to_u32() }
+            p.line([(px, py), (x + (u - x) * c, y + (v - y) * c)], 4.0, color)
+        }
+    }
+    p.ring(at.within(4.0), 5.0, 0xFF454545, 2.0)
+}

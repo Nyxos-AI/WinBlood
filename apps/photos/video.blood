@@ -1,0 +1,180 @@
+namespace photos
+
+struct Movie {
+    engine: media.Engine
+    area: Option<VideoArea> = .None
+    position: u64 = 0
+    paused: bool = false
+    ended: bool = false
+    muted: bool = true
+    volume: u32 = 75
+    repeat: bool = false
+    seek: fluent.Slider = fluent.Slider {}
+    loudness: fluent.Slider = fluent.Slider {}
+    volume_open: bool = false
+    last_move: u64 = 0
+    casting: Option<media.Cast> = .None
+    resume: Option<(u64, bool)> = .None
+    caption: str = ""
+    subtitle_file: str = ""
+    cues: Vec<media.Cue> = []
+    external: bool = false
+}
+
+@derive(Copy, Eq)
+struct VideoArea { frame: pane.Box, clip: pane.Box }
+
+priv fn physical(r: pane.Rect, dpi: f32) -> pane.Box {
+    pane.Box { l: win.px(r.x, dpi), t: win.px(r.y, dpi), r: win.px(r.x + r.w, dpi), b: win.px(r.y + r.h, dpi) }
+}
+
+fn video_area(f: Frame, z: Lens) -> Option<VideoArea> {
+    if f.w <= 0 || f.h <= 0 || f.area.w <= 0.0 || f.area.h <= 0.0 { return .None }
+    let frame = physical(z.view(f).rect(pane.Box.new(0, 0, f.w, f.h)), f.dpi)
+    let clip = physical(f.area, f.dpi).meet(frame)
+    if clip.is_empty() { .None } else { .Some(VideoArea { frame, clip }) }
+}
+
+fn VideoArea.source(a: VideoArea) -> Option<[f32; 4]> {
+    if a.frame == a.clip { return .None }
+    let (w, h) = (a.frame.w().to_f32(), a.frame.h().to_f32())
+    .Some([(a.clip.l - a.frame.l).to_f32() / w, (a.clip.t - a.frame.t).to_f32() / h,
+        (a.clip.r - a.frame.l).to_f32() / w, (a.clip.b - a.frame.t).to_f32() / h])
+}
+
+fn State.start_video(mut s: State, w: win.Window) needs { App } {
+    let engine = media.Engine.new(w.hwnd, video: true) ?? { s.file.issue = .Unsupported; return }
+    let active = s.slide.active()
+    let volume = if active { s.settings.slideshow.volume } else { 75u32 }
+    let muted = !active || s.settings.slideshow.muted
+    engine.volume(volume, muted)
+    if engine.open(s.file.path) < 0 || !s.slide.clock.paused && engine.play() < 0 {
+        engine.close()
+        s.file.issue = .Unsupported
+        return
+    }
+    s.movie = .Some(Movie { engine, volume, muted, last_move: win.now() })
+    s.lens = Lens { fit: true }
+}
+
+fn State.close_movie(mut s: State) needs { media.Media, winrt.Runtime } {
+    s.motion.close()
+    if s.movie.take() is .Some(m) {
+        if m.casting is .Some(c) { c.close() }
+        m.engine.close()
+    }
+}
+
+fn State.read_movie(mut s: State, mut p: pane.Pane<Spot>) needs { App } {
+    let m = s.movie.take() ?? { return }
+    let pos = m.engine.position()
+    if pos.error != 0 {
+        s.cut = record.Trim {}
+        s.movie = .Some(move m)
+        s.close_movie()
+        s.ready = false
+        s.file.issue = .Unsupported
+        s.file.w = 0
+        p.stale = true
+        return
+    }
+    if pos.ready && m.resume is .Some((point, paused)) {
+        m.engine.seek(point)
+        if !paused { let _ = m.engine.play() }
+        m.resume = .None
+    }
+    if !s.ready && pos.ready {
+        let (w, h) = (0u32, 0u32)
+        if media.Api.size(m.engine.player.method(40), m.engine.player.at, mut w, mut h) >= 0 && w != 0 && h != 0 {
+            s.file.w = w.to_i32()
+            s.file.h = h.to_i32()
+            s.ready = true
+            m.last_move = win.now()
+            let _ = p.take(PHOTO)
+            p.stale = true
+        }
+    }
+    let pause = pos.paused || pos.ended
+    if m.position != pos.elapsed || pause != m.paused || s.file.duration != pos.duration { p.stale = true }
+    s.file.duration = pos.duration
+    m.position = pos.elapsed
+    m.paused = pause
+    m.ended = pos.ended
+    if m.external { m.caption = media.subtitle(m.cues, m.position) }
+    if s.cut.active() && !pos.paused && (pos.ended || pos.elapsed >= s.cut.right) {
+        m.engine.pause()
+        m.engine.seek(s.cut.left)
+        m.paused = true
+    } else if pos.ended && m.repeat && !s.cut.active() {
+        m.engine.seek(0)
+        let _ = m.engine.play()
+        m.paused = false
+    }
+    s.movie = .Some(move m)
+}
+
+fn State.place_movie(mut s: State, p: pane.Pane<Spot>) needs { media.Media } {
+    let m = s.movie.take() ?? { return }
+    let visible = s.ready && !s.prefs.visible && !s.dropping && s.comparison.is_empty() && s.dialog.is_none() && s.export.is_none()
+    let area: Option<VideoArea> = if visible { video_area(s.viewport(p), s.lens) } else { .None }
+    if m.area != area {
+        if area is .Some(a) {
+            let b = a.clip
+            m.engine.place(b.pixels(), 0, a.source())
+        } else { m.engine.place(win.NO_RECT) }
+        m.area = area
+    }
+    s.movie = .Some(move m)
+}
+
+fn Movie.signal(mut m: Movie, signal: u64, path: str) -> bool needs { App } {
+    if signal == media.FRAME { m.area = .None; return true }
+    if signal == media.CAPTION { if !m.external { m.caption = m.engine.caption() }; return true }
+    let c = m.casting.take() ?? { return true }
+    let out = c.route(mut m.engine, signal)
+    m.casting = .Some(move c)
+    match out {
+        .Failed => false
+        .Same => true
+        .Ended => { m.paused = true; true }
+        .Changed => {
+            m.engine.place(win.NO_RECT)
+            m.area = .None
+            m.resume = .Some((m.position, m.paused))
+            m.engine.volume(m.volume, m.muted)
+            m.engine.open(path) >= 0
+        }
+    }
+}
+
+fn Movie.play(mut m: Movie, cut: record.Trim) needs { media.Media } {
+    if m.paused {
+        if cut.active() && (m.position < cut.left || m.position + 1 >= cut.right) { m.engine.seek(cut.left) }
+        else if m.engine.position().ended { m.engine.seek(0) }
+        let _ = m.engine.play()
+    } else { m.engine.pause() }
+    m.last_move = win.now()
+}
+
+fn Movie.volume_by(mut m: Movie, level: i32) needs { media.Media } {
+    m.volume = std.num.clamp(level, 0, 100).to_u32()
+    m.muted = m.volume == 0
+    m.engine.volume(m.volume, m.muted)
+}
+
+fn Movie.skip(m: Movie, forward: bool, duration: u64) needs { media.Media } {
+    let pos = if forward { std.num.min(m.position + 30000, duration) } else { m.position.saturating_sub(10000) }
+    m.engine.seek(pos)
+}
+
+/// When a modal dialog hides the native video child, keep its last frame behind the dimmer.
+fn State.poster(s: State, mut p: pane.Pane<Spot>) needs { App } {
+    if s.dialog.is_none() && s.export.is_none() {
+        if p.kept(PHOTO).is_some() { let _ = p.take(PHOTO) }
+        return
+    }
+    let movie = s.movie ?? { return }
+    if movie.area.is_some() && p.kept(PHOTO).is_none() {
+        if record.frame_at(s.file.path, movie.position, s.file.duration) is .Some(pic) { p.keep(PHOTO, move pic) }
+    }
+}

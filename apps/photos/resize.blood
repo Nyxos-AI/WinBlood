@@ -1,0 +1,66 @@
+namespace photos
+
+const FORMATS: [str; 7] = [".jpg", ".png", ".bmp", ".tif", ".gif", ".jxr", ".webp"]
+const ENCODERS: [u64; 6] = [1, 0, 3, 2, 5, 6]
+
+@derive(Copy, Eq)
+struct Resize {
+    original_w: i32
+    original_h: i32
+    w: i32
+    h: i32
+    format: u64
+    quality: u32 = 100
+    linked: bool = true
+    percent: bool = false
+}
+
+fn Resize.new(path: str, w: i32, h: i32) -> Resize {
+    let format = match extension(path) {
+        ".jpg" | ".jpeg" => 0u64
+        ".bmp" => 2
+        ".tif" | ".tiff" => 3
+        ".gif" => 4
+        ".jxr" | ".wdp" | ".hdp" => 5
+        ".webp" => 6
+        _ => 1
+    }
+    Resize { original_w: w, original_h: h, w, h, format }
+}
+
+fn Resize.lossy(r: Resize) -> bool { r.format == 0 || r.format == 5 || r.format == 6 }
+
+fn Resize.fits(r: Resize) -> bool {
+    let limit = if r.format == 6 { 16384 } else { 65535 }
+    r.w > 0 && r.h > 0 && r.w <= limit && r.h <= limit && r.w.to_u64() * r.h.to_u64() <= 0x3FFFFFFF
+}
+
+fn Resize.value(r: Resize, width: bool) -> i32 {
+    let (a, b) = if width { (r.w, r.original_w) } else { (r.h, r.original_h) }
+    if r.percent { ((100 * a.to_i64() + b.to_i64() / 2) / b.to_i64()).to_i32() } else { a }
+}
+
+/// Resolve both axes from the original dimensions, never from a previous rounded value.
+fn Resize.change(mut r: Resize, width: bool, value: i32) -> bool {
+    if value <= 0 { return false }
+    let (a, b) = if width { (r.original_w.to_i64(), r.original_h.to_i64()) } else { (r.original_h.to_i64(), r.original_w.to_i64()) }
+    let n = value.to_i64()
+    let x = if r.percent { (n * a + 50) / 100 } else { n }
+    if x < 1 || x > 65535 { return false }
+    let y = if !r.linked { (if width { r.h } else { r.w }).to_i64() }
+        else if r.percent { std.num.max(1, (n * b + 50) / 100) }
+        else { std.num.max(1, (x * b + a / 2) / a) }
+    // The WIC pixel buffer length is a UINT.
+    if y > 65535 || y > 0x3FFFFFFF / x { return false }
+    r.w = (if width { x } else { y }).to_i32()
+    r.h = (if width { y } else { x }).to_i32()
+    true
+}
+
+fn Resize.estimate(r: Resize, pic: win.Image) -> Option<u64> needs { image.Imaging } {
+    if !r.fits() { return .None }
+    let suffix = FORMATS[r.format]
+    if pic.w == r.w && pic.h == r.h { return .Some(image.encoded(suffix, pic, r.quality)?.len()) }
+    let scaled = image.resize(pic, r.w, r.h)?
+    .Some(image.encoded(suffix, scaled, r.quality)?.len())
+}

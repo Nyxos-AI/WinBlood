@@ -1,0 +1,176 @@
+namespace photos
+
+/// The crop tool shows the surrounding picture. Other tools work inside the selected pixels.
+@derive(Copy, Eq)
+enum Tab { Crop, Enhance, Repair, Style }
+
+/// The gallery's editor has no page for repairs.
+fn Editor.tabs(e: Editor) -> Vec<Tab> { if e.web { [.Crop, .Enhance, .Style] } else { [.Crop, .Enhance, .Repair, .Style] } }
+
+@derive(Copy, Eq)
+enum SectionTool { Light, Color, Filters, Objects }
+
+@derive(Copy, Eq)
+enum Level { Channel(u64), Auto, Filter }
+
+@derive(Copy)
+struct Drag {
+    crop: Crop
+    view: pane.View
+    lens: Lens
+}
+
+@derive(Copy, Eq)
+struct Preview {
+    crop: Crop
+    adjust: Adjust
+    repairs: u64
+    scale: f32
+}
+
+/// The largest that a part of so many pixels may be for its longer side to have no more than `limit`.
+fn scale_to(b: pane.Box, limit: i32) -> f32 { std.num.min(1.0, limit.to_f32() / std.num.max(b.w(), b.h()).to_f32()) }
+
+struct Editor {
+    /// Whether it has the look of the gallery's pages, where the save button opens a menu and the ratios have a page of their own.
+    web: bool = false
+    saving: bool = false
+    notice: bool = false
+    choosing: bool = false
+    across: f32 = 0.0
+    history: History
+    drawing: Drawing
+    eraser: Eraser = Eraser {}
+    tab: Tab = .Crop
+    lens: Lens = Lens {}
+    drag: Option<Drag> = .None
+    glide: Option<Crop> = .None
+    // A series of zooms must not keep magnifying the previous rounding error.
+    zoom_from: Option<pane.Box> = .None
+    notches: f32 = 0.0
+    commit_at: u64 = 0
+    hint_until: u64 = 0
+    original: bool = false
+    preview: Option<Preview> = .None
+    /// The preview without the adjustments, which change more often than the rest.
+    plain: Option<(Preview, win.Image)> = .None
+    scroll: fluent.Scroll = fluent.Scroll {}
+    seeking: Option<Spot> = .None
+    tile: Option<u64> = .None
+    length: f32 = 0.0
+    slider: fluent.Slider = fluent.Slider {}
+    light: bool = false
+    color: bool = false
+    filters: bool = true
+    more: bool = false
+    swatches: Option<Preview> = .None
+    tables: Vec<ColorTable> = []
+}
+
+fn Editor.new(w: i32, h: i32) -> Editor {
+    Editor { history: History.new(w, h), drawing: Drawing { sheet: markup.Sheet.new(0, 0) } }
+}
+fn Editor.active(e: Editor) -> bool { e.history.current.crop.w > 0 }
+
+/// Keep the newly focused tool in view. A later turn of the wheel is free to move it away.
+fn Editor.reveal(mut e: Editor, id: Spot, at: pane.Rect, height: f32) {
+    if e.seeking != .Some(id) { return }
+    let view = e.room(height)
+    e.scroll.show(at.y - 20.0, at.h + 40.0, view, std.num.max(e.length, at.y + at.h + 20.0))
+}
+
+/// The height of what scrolls beside the picture.
+fn Editor.room(e: Editor, h: f32) -> f32 { h - if e.web { PAGE_TOP } else { 220.0 } }
+
+/// Where the picture can be seen.
+fn Editor.canvas(e: Editor, w: f32, h: f32) -> pane.Rect {
+    if e.web { pane.rect(0.0, PAGE_TOP, w - if e.tab == .Crop { 0.0 } else { WEB_PANEL }, std.num.max(1.0, h - PAGE_TOP)) }
+    else { pane.rect(16.0, 56.0, std.num.max(1.0, w - 368.0), std.num.max(1.0, h - 105.0)) }
+}
+
+fn Editor.frame(e: Editor, w: f32, h: f32, dpi: f32) -> Frame {
+    let area = e.canvas(w, h)
+    if e.web && e.tab == .Crop { area.h -= 120.0 }
+    if e.web || e.tab == .Crop { area = area.within(if e.web { 42.0 } else { 24.0 }) }
+    let crop = e.history.current.crop.area
+    Frame { area, w: crop.w(), h: crop.h(), dpi, actual: false, most: if e.web { 100.0 } else { 8.0 } }
+}
+
+fn Editor.view(e: Editor, frame: Frame) -> pane.View {
+    let v = e.lens.view(frame)
+    let a = e.history.current.crop.area
+    pane.View { x: v.x - a.l.to_f32() * v.scale, y: v.y - a.t.to_f32() * v.scale, scale: v.scale }
+}
+
+/// A requested zoom and the buttons round towards the change. The wheel uses the nearest pixel.
+priv fn zoom_side(n: i32, limit: i32, factor: f32, rounding: Rounding) -> i32 {
+    let size = n.to_f32() * factor
+    let pixels = match rounding { .Nearest => std.f32.round(size), .Out => std.f32.ceil(size), .In => size }
+    std.num.clamp(pixels.to_i32(), 1, limit)
+}
+
+@derive(Copy)
+enum Rounding { Nearest, In, Out }
+
+/// Magnifying the crop shrinks the selected pixels around their centre. When zooming out,
+/// slide the selection inward just far enough for all four corners to stay on the photograph.
+fn Crop.zoomed(c: Crop, factor: f32, rounding: Rounding = .Nearest) -> pane.Box {
+    let a = c.area
+    let fit = c
+    fit.fit(c.aspect, c.angle)
+    let w = zoom_side(a.w(), fit.area.w(), factor, rounding)
+    let h = zoom_side(a.h(), fit.area.h(), factor, rounding)
+    fit.area = pane.Box.new((c.w - w) / 2, (c.h - h) / 2, w, h)
+    fit.drag(0, 0, (a.l + a.r - c.w) / 2, (a.t + a.b - c.h) / 2)
+}
+
+/// A factor for each notch of the wheel.
+fn notched(factor: f32, notches: f32) -> f32 {
+    let (n, all) = (std.f32.abs(notches), 1.0f32)
+    while n >= 1.0 { all *= factor; n -= 1.0 }
+    all *= 1.0 + (factor - 1.0) * n
+    if notches < 0.0 { 1.0 / all } else { all }
+}
+
+fn Editor.changed(mut e: Editor, time: u64) {
+    e.hint_until = time + 3100
+    e.lens = Lens {}
+    e.zoom_from = .None
+}
+
+fn Editor.commit(mut e: Editor) {
+    e.history.commit()
+    e.commit_at = 0
+    e.glide = .None
+    e.notches = 0.0
+    e.drag = .None
+}
+
+fn Editor.wheel(mut e: Editor, notches: f32, time: u64, rounding: Rounding = .Nearest) {
+    if time >= e.commit_at { e.commit() }
+    let initial = e.glide ?? e.history.current.crop
+    e.glide = .Some(initial)
+    e.notches += notches
+    e.history.current.crop.area = initial.zoomed(if e.web { notched(0.95, e.notches) } else { std.num.max(0.01, 1.0 - 0.05 * e.notches) }, rounding)
+    e.commit_at = time + 280
+    e.changed(time)
+}
+
+fn Editor.grab(mut e: Editor, f: Frame) {
+    e.commit()
+    e.drag = .Some(Drag { crop: e.history.current.crop, view: e.view(f), lens: e.lens })
+}
+
+fn Editor.move_crop(mut e: Editor, sx: i32, sy: i32, dx: f32, dy: f32, time: u64) {
+    let start = e.drag ?? { return }
+    let scale = if sx == 0 && sy == 0 { -start.view.scale } else { start.view.scale }
+    if scale == 0.0 { return }
+    e.history.current.crop.area = start.crop.drag(sx, sy, std.f32.round(dx / scale).to_i32(), std.f32.round(dy / scale).to_i32())
+    e.changed(time)
+}
+
+fn Edit.render(e: Edit, pic: win.Image, area: pane.Box, scale: f32 = 1.0, tables: Vec<ColorTable> = []) -> win.Image {
+    let out = e.crop.render(pic, area, scale)
+    e.adjust.apply(mut out, tables)
+    move out
+}

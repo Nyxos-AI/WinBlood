@@ -1,0 +1,93 @@
+namespace photos
+
+@derive(Copy, Eq)
+struct Year { number: u16, start: u64, count: u64 }
+
+/// Equal years (or months within a year) are contiguous in either date order.
+priv fn boundary(files: [Photo], order: [u64], start: u64, end: u64, unit: u64) -> (u16, u64) needs { win.Sys } {
+    let stamp = files[order[start]].stamp()
+    let number = if stamp == 0 { 0u16 } else { win.calendar(stamp)[unit] }
+    let (lo, hi) = (start + 1, end)
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        let time = files[order[mid]].stamp()
+        let next = if time == 0 { 0u16 } else { win.calendar(time)[unit] }
+        if next == number { lo = mid + 1 } else { hi = mid }
+    }
+    (number, lo)
+}
+
+fn years(files: [Photo], order: [u64], sort: Order) -> Vec<Year> needs { win.Sys } {
+    let labels: Vec<Year> = []
+    if sort is .Name | .Largest { return labels }
+    let start = 0u64
+    while start < order.len {
+        let (number, next) = boundary(files, order, start, order.len, 0)
+        if number != 0 { labels.push(Year { number, start, count: next - start }) }
+        start = next
+    }
+    labels
+}
+
+fn months(files: [Photo], order: [u64], spans: [Year], page: u64) -> [Option<u64>; 12] needs { win.Sys } {
+    let items: [Option<u64>; 12] = [.None; 12]
+    if page >= spans.len { return items }
+    let start = spans[page].start
+    let end = if page + 1 < spans.len { spans[page + 1].start } else { order.len }
+    while start < end {
+        let (number, next) = boundary(files, order, start, end, 1)
+        if number >= 1 && number <= 12 { items[number.to_u64() - 1] = .Some(start) }
+        start = next
+    }
+    items
+}
+
+/// A separate line for each local date. Skip equal dates in increasingly large steps
+/// so even a bulk import needs very few calls to Windows.
+fn days(files: [Photo], order: [u64]) -> Vec<u64> needs { win.Sys } {
+    let rows: Vec<u64> = []
+    let at = 0u64
+    while at < order.len {
+        rows.push(at)
+        let date = win.calendar(files[order[at]].stamp())
+        let step = 1u64
+        let (lo, hi) = (at + 1, order.len)
+        while lo < hi {
+            let i = if hi == order.len { std.num.min(lo + step - 1, hi - 1) } else { lo + (hi - lo) / 2 }
+            let current = win.calendar(files[order[i]].stamp())
+            if current[0] == date[0] && current[1] == date[1] && current[3] == date[3] {
+                lo = i + 1
+                step *= 2
+            } else { hi = i }
+        }
+        at = lo
+    }
+    rows
+}
+fn Grid.progress(g: Grid, at: u64, height: i32) -> f32 {
+    if at >= g.tiles.len() || g.height <= height { return 0.0 }
+    std.num.min(1.0, g.tiles[at].y.to_f32() / (g.height - height).to_f32())
+}
+
+/// Preserve the first visible photograph and the distance scrolled into it when its row changes height.
+fn Grid.anchor(g: Grid, top: i32) -> (u64, i32) {
+    let first = g.first(top)
+    if first >= g.tiles.len() { return (0, 0) }
+    (first, top - g.tiles[first].y)
+}
+
+fn Grid.offset(g: Grid, anchor: (u64, i32), height: i32) -> i32 {
+    let (i, inside) = anchor
+    if i >= g.tiles.len() || i == 0 && inside <= 0 { return 0 }
+    std.num.clamp(g.tiles[i].y + inside, 0, std.num.max(0, g.height - height))
+}
+
+/// Thumbnails can change row heights after a jump. Keep the chosen tile at the
+/// same distance from the top, or the final row in view if we were at the end.
+fn Grid.reflow(g: Grid, next: Grid, top: i32, height: i32, cursor: u64) -> i32 {
+    if top == 0 { return 0 }
+    if top + height >= g.height { return std.num.max(0, next.height - height) }
+    let (first, dy) = g.anchor(top)
+    let chosen = cursor < g.tiles.len() && cursor < next.tiles.len() && g.tiles[cursor].y + dy == top
+    next.offset((if chosen { cursor } else { first }, dy), height)
+}

@@ -1,0 +1,234 @@
+namespace photos
+
+fn Level.low(k: Level) -> i32 { if k is .Channel(_) { -100 } else { 0 } }
+
+fn Adjust.value(a: Adjust, k: Level) -> i32 {
+    match k {
+        .Channel(i) => a.levels[i]
+        .Filter => a.strength
+        .Auto => if a.auto is .Some(b) { b.amount } else { 0 }
+    }
+}
+
+fn Adjust.set(mut a: Adjust, k: Level, value: i32) {
+    let n = std.num.clamp(value, k.low(), 100)
+    match k {
+        .Channel(i) => a.levels[i] = n
+        .Filter => a.strength = n
+        .Auto => if a.auto is .Some(b) { a.auto = .Some(Enhance { amount: n, ..b }) }
+    }
+}
+
+fn Adjust.part(a: Adjust, k: Level) -> f32 { (a.value(k) - k.low()).to_f32() / (100 - k.low()).to_f32() }
+
+fn Editor.level_input(mut e: Editor, p: pane.Pane<Spot>, a: pane.Touch<Spot>, k: Level) {
+    if a.kind is .Drop | .Click { e.commit(); return }
+    if !(a.kind is .Press | .Twice | .Drag { .. }) { return }
+    if a.kind is .Press | .Twice { e.commit() }
+    let bar = p.place(.Level(k)) ?? { return }
+    let pos = e.history.current.adjust.part(k)
+    let wide = bar.w
+    // The page's thumb reaches both ends of its line with its middle.
+    let inset = if e.web { 9.0f32 } else { 0.0 }
+    if e.web { pos = k.place(e.history.current.adjust.value(k)) }
+    let part = e.slider.touch(pane.Touch<Spot> { x: a.x + inset, ..a }, .Knob(k), wide + 2.0 * inset, pos)
+    let value = if e.web { k.value_at(part) } else { k.low() + std.f32.round((100 - k.low()).to_f32() * part).to_i32() }
+    e.history.current.adjust.set(k, value)
+    if p.held.is_none() { e.commit() }
+}
+
+fn Editor.expanded(e: Editor, k: SectionTool) -> bool {
+    match k { .Light => e.light, .Color => e.color, .Filters => e.filters, .Objects => e.eraser.open }
+}
+
+fn Editor.adjust(mut e: Editor, p: pane.Pane<Spot>, id: Spot) {
+    match id {
+        .Drawer(.Light) => e.light = !e.light
+        .Drawer(.Color) => e.color = !e.color
+        .Drawer(.Filters) => e.filters = !e.filters
+        .Drawer(.Objects) => e.eraser.open = !e.eraser.open
+        .MoreFilters => e.more = !e.more
+        .Preset(i) => {
+            if i == e.history.current.adjust.preset { return }
+            e.history.current.adjust.preset = i
+            e.history.current.adjust.strength = 100
+            e.commit()
+        }
+        .Auto => {
+            if e.history.current.adjust.auto.is_some() { e.history.current.adjust.auto = .None }
+            else if p.kept(PHOTO) is .Some(pic) { e.history.current.adjust.auto = .Some(Enhance.read(pic)) }
+            e.commit()
+        }
+        _ => {}
+    }
+}
+
+fn State.drawer(mut s: State, mut p: pane.Pane<Spot>, k: SectionTool, top: f32, body: f32) -> f32 needs { pane.Ink } {
+    let t = s.theme
+    let open = s.editor.expanded(k)
+    let (key, en, de, icon): (str, str, str, u32) = match k {
+        .Light => ("EnhanceLight", "Light", "Hell", 0xE793u32)
+        .Color => ("EnhanceColor", "Color", "Farbe", 0xE790)
+        .Filters => ("Filters", "Filters", "Filter", 0)
+        .Objects => ("RepairEraseObjects", "Remove objects", "Objekte entfernen", 0)
+    }
+    let name = s.edit_word("EditorRefresh_$key", en, de)
+    let id = Spot.Drawer(k)
+    let height = 40.0 + if open { body } else { 0.0 }
+    let head = pane.rect(8.0, top, 304.0, 40.0)
+    let hit = p.spot(head, id)
+    p.round(pane.rect(8.0, top, 304.0, height), 4.0, t.card_low())
+    p.ring(pane.rect(8.0, top, 304.0, height), 4.0, t.card_line())
+    p.round(head.within(1.0), 3.0, if hit.over { t.pick(0x80F9F9F9, 0x0FFFFFFF) } else { t.pick(0xB3FFFFFF, 0x06FFFFFF) })
+    if t.contrast is .Some(c) { p.ring(head, 4.0, c.text, 2.0) }
+    else if open { p.fill(pane.rect(9.0, top + 39.0, 302.0, 1.0), t.pick(0x0F000000, 0x08FFFFFF)) }
+    if k == .Filters {
+        p.ring(pane.rect(25.0, top + 13.0, 10.0, 10.0), 5.0, t.text_of(hit))
+        p.ring(pane.rect(29.0, top + 17.0, 10.0, 10.0), 5.0, t.text_of(hit))
+        // What the circles share is filled.
+        let lens: Vec<(f32, f32)> = []
+        for (middle, turn) in [(0.0f32, -0.1829f32), (4.0, 2.9587)] {
+            for i in 0..9 {
+                let a = turn + i.to_f32() * 0.2421
+                lens.push((30.0 + middle + 5.0 * std.f32.cos(a), top + 18.0 + middle + 5.0 * std.f32.sin(a)))
+            }
+        }
+        p.shape(lens, t.text_of(hit))
+    } else if k == .Objects { eraser_icon(mut p, 25.0, top + 13.0, t.text_of(hit)) }
+    else { glyph(mut p, icon, pane.rect(17.0, top + 1.0, 32.0, 40.0), t.text_of(hit)) }
+    p.text(name, fluent.BODY, t.text_of(hit), pane.rect(if k == .Filters { 47.0 } else { 49.0 }, top + 11.0, 206.0, 20.0))
+    glyph(mut p, if open { 0xE70E } else { 0xE70D }, pane.rect(271.0, top, 32.0, 40.0), t.text_of(hit), 12.0)
+    t.stop(mut p, head, id)
+    s.editor.reveal(id, head, p.h)
+    if p.reading { p.describe(id, win.Control { name, class_name: "Microsoft.UI.Xaml.Controls.Expander", automation_id: "${key}Expander", expandable: true, expanded: open }) }
+    top + height + 8.0
+}
+
+const CHANNELS: [(str, str, str); 10] = [
+    ("LightBrightness", "Brightness", "Helligkeit"), ("LightExposure", "Exposure", "Belichtung")
+    ("LightContrast", "Contrast", "Kontrast"), ("LightHighlights", "Highlights", "Highlights")
+    ("LightShadows", "Shadows", "Schatten"), ("LightVignette", "Vignette", "Vignette")
+    ("ColorSaturation", "Saturation", "Sättigung"), ("ColorWarmth", "Warmth", "Wärme")
+    ("ColorTint", "Tint", "Farbton"), ("ColorSharpness", "Sharpness", "Schärfe")
+]
+
+/// A point of a sign in the direction of the light, from the upper left.
+priv fn slanted(along: f32, across: f32) -> (f32, f32) { (8.0 + 0.70710677 * (along + across), 8.0 + 0.70710677 * (along - across)) }
+
+/// The gallery fills the first two, on what is `below` them.
+fn adjustment_icon(mut p: pane.Pane<Spot>, i: u64, x: f32, top: f32, ink: u32, below: u32 = 0) needs { pane.Ink } {
+    p.shift(x, top + 2.0, { mut p =>
+        let oval = pane.rect(0.0, 0.0, 16.0, 16.0)
+        if i >= 1 && i <= 4 { p.ring(oval, 8.0, ink) }
+        match i {
+            0 => {
+                if below != 0 { p.round(pane.rect(3.4, 3.4, 8.8, 8.8), 4.4, ink) } else { p.ring(pane.rect(4.0, 4.0, 8.0, 8.0), 4.0, ink) }
+                for j in 0..8 {
+                    let (a, b) = (std.f32.cos(j.to_f32() * 0.7853982), std.f32.sin(j.to_f32() * 0.7853982))
+                    p.line([(8.0 + 6.8 * a, 8.0 + 6.8 * b), (8.0 + 7.4 * a, 8.0 + 7.4 * b)], 1.1, ink)
+                }
+            }
+            1 => {
+                if below != 0 { p.shape([(8.0 + 8.0 * std.f32.cos(2.3561945 + j.to_f32() * 0.19634954), 8.0 + 8.0 * std.f32.sin(2.3561945 + j.to_f32() * 0.19634954)) for j in 0..17], ink) }
+                let plus = if below != 0 { below } else { ink }
+                p.line([(2.5, 13.5), (13.5, 2.5)], 1.0, ink)
+                let small = if below != 0 { 1.0f32 } else { 0.0 }
+                p.line([(3.0 + small, 5.5), (8.0 - small, 5.5)], 1.0, plus)
+                p.line([(5.5, 3.0 + small), (5.5, 8.0 - small)], 1.0, plus)
+                p.line([(8.0 + small, 10.5), (13.0, 10.5)], 1.0, ink)
+            }
+            2 => p.within(pane.rect(0.0, 0.0, 8.0, 16.0), { mut p => p.round(oval, 8.0, ink) })
+            3 | 4 => {
+                // A crescent of short lines at the light or the shaded side.
+                if i == 4 {
+                    let points: Vec<(f32, f32)> = []
+                    for j in 0..32 {
+                        let a = (j.to_f32() + 0.5) * 0.19634954
+                        let along = 8.0 * std.f32.sin(a)
+                        points.push(slanted(if along > 0.0 { along - 4.2 } else { along }, 8.0 * std.f32.cos(a)))
+                    }
+                    p.shape(points, ink)
+                }
+                for j in -3i32..4 {
+                    let across = j.to_f32() * 2.12
+                    let edge = std.f32.sqrt(60.0 - across * across)
+                    p.line(if i == 3 { [slanted(-edge, across), slanted(3.8 - edge, across)] } else { [slanted(edge - 4.2, across), slanted(edge, across)] }, 1.0, ink)
+                }
+            }
+            5 => {
+                let points: Vec<(f32, f32)> = [(0.0, 0.0), (16.0, 0.0), (16.0, 16.0), (0.0, 16.0), (0.0, 0.0)]
+                for j in 0..33 {
+                    let a = j.to_f32() * 0.19634954
+                    points.push((8.0 + 7.0 * std.f32.cos(a), 8.0 + 7.0 * std.f32.sin(a)))
+                }
+                p.shape(points, ink, .EvenOdd)
+            }
+            6 => glyph(mut p, 0xEF3C, oval, ink)
+            7 => {
+                p.ring(pane.rect(5.5, 0.0, 5.0, 12.0), 2.5, ink)
+                p.ring(pane.rect(4.0, 8.0, 8.0, 8.0), 4.0, ink)
+                p.round(pane.rect(6.5, 10.5, 3.0, 3.0), 1.5, ink)
+            }
+            8 => p.shape([(8.0, 0.0), (13.5, 8.0), (14.0, 10.0), (13.5, 12.5), (12.0, 14.5), (10.0, 15.7), (8.0, 16.0),
+                (6.0, 15.7), (4.0, 14.5), (2.5, 12.5), (2.0, 10.0), (2.5, 8.0)], ink)
+            _ => {
+                p.line([(0.5, 5.5), (3.5, 1.0), (12.5, 1.0), (15.5, 5.5), (8.0, 15.0), (0.5, 5.5), (15.5, 5.5)], 1.0, ink)
+                p.line([(6.5, 1.0), (5.0, 5.5), (8.0, 15.0), (11.0, 5.5), (9.5, 1.0)], 1.0, ink)
+            }
+        }
+    })
+}
+
+fn State.adjust_slider(mut s: State, mut p: pane.Pane<Spot>, k: Level, top: f32) needs { pane.Ink } {
+    let t = s.theme
+    let x = if k == .Auto { 16.0f32 } else if k == .Filter { 24.0 } else { 25.0 }
+    let indent = if k is .Channel(_) { 24.0f32 } else { 0.0 }
+    let (key, name) = if k is .Channel(i) {
+        let (key, en, de) = CHANNELS[i]
+        adjustment_icon(mut p, i, x, top, t.text())
+        ("Enhance${key}Slider", s.edit_word("EditorRefresh_$key", en, de))
+    } else {
+        let (key, resource) = if k == .Auto { ("EnhanceAutoIntensitySlider", "EnhanceIntensity") } else { ("FilterIntensitySlider", "FilterIntensity") }
+        (key, s.edit_word("EditorRefresh_$resource", "Intensity", "Intensität"))
+    }
+    let n = s.editor.history.current.adjust.value(k)
+    let part = s.editor.history.current.adjust.part(k)
+    p.text(name, fluent.BODY, t.text(), pane.rect(x + indent, top, 206.0, 20.0))
+    p.text("$n", fluent.BODY, t.text_secondary(), pane.rect(270.0 - x, top, 50.0, 20.0), .Right)
+    let at = pane.rect(x, top + 23.0, 320.0 - 2.0 * x, 32.0)
+    s.editor.reveal(.Level(k), at, p.h)
+    if k is .Channel(_) { s.center_slider(mut p, at, part, .Level(k), .Knob(k), "$n") }
+    else { t.slider(mut p, at, part, .Level(k), .Knob(k), "$n") }
+    if p.reading {
+        let spoken = if k == .Auto { s.edit_word("EditorRefresh_AutoEnhanceIntensityAutomationName", "Auto enhance intensity", "Intensität automatisch verbessern") } else { name }
+        p.describe(.Level(k), win.Control { role: .Slider, class_name: "CenterSlider", name: spoken, automation_id: key,
+            range: win.Range { value: n.to_f64(), min: k.low().to_f64(), max: 100.0, small: 1.0, large: 10.0, inset: 9.0 } })
+    }
+}
+
+fn State.enhance_tools(mut s: State, mut p: pane.Pane<Spot>) needs { pane.Ink } {
+    let t = s.theme
+    let auto = s.editor.history.current.adjust.auto.is_some()
+    let name = s.edit_word("EditorRefresh_EnhanceAuto", "Auto enhance", "Automatisch verbessern")
+    let at = pane.rect(16.0, 8.0, 288.0, 32.0)
+    let hit = p.spot(at, .Auto)
+    if auto { t.accent_control(mut p, at, hit) } else { t.control(mut p, at, hit) }
+    t.stop(mut p, at, .Auto)
+    s.editor.reveal(.Auto, at, p.h)
+    let ink = if auto { t.text_on_accent(hit.down) } else { t.text_of(hit) }
+    let w = std.num.min(238.0, std.f32.ceil(p.width(name, fluent.BODY)))
+    let left = 148.0 - w / 2.0
+    glyph(mut p, 0xE793, pane.rect(left, 8.0, 16.0, 32.0), ink)
+    p.text(name, fluent.BODY, ink, pane.rect(left + 24.0, 14.0, w + 2.0, 20.0))
+    if p.reading { p.describe(.Auto, win.Control { role: .Toggle, name, automation_id: "EnhanceAutoButton", selected: auto }) }
+    let y = 56.0f32
+    if auto { s.adjust_slider(mut p, .Auto, y); y += 71.0 }
+    for (k, from, count) in [(SectionTool.Light, 0u64, 6u64), (.Color, 6, 4)] {
+        let bottom = s.drawer(mut p, k, y, 25.0 + count.to_f32() * 63.0)
+        if s.editor.expanded(k) {
+            for i in 0..count { s.adjust_slider(mut p, .Channel(i + from), y + 56.0 + 63.0 * i.to_f32()) }
+        }
+        y = bottom
+    }
+    s.editor.length = y + 12.0
+}

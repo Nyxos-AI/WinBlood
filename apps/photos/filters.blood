@@ -1,0 +1,197 @@
+namespace photos
+
+fn State.selected_label(mut s: State, count: u64) -> str needs { win.Sys } {
+    s.said(if count == 1 { "fabSelectedOne" } else { "fabSelectedOther" }, "%1!d! selected", "%1!d! ausgewählt").replace("%1!d!", "$count")
+}
+
+fn State.selection_bar(mut s: State, mut p: pane.Pane<Spot>, right: f32) needs { pane.Ink } {
+    let count = s.gallery.selection.count
+    let label = s.selected_label(count)
+    let t = s.theme
+    let area = pane.rect(s.gallery.rail, 68.0, right - s.gallery.rail + 6.0, 56.0)
+    p.shadow(area, 28.0, 24.0, 12.0, 0.44)
+    p.round(area, 28.0, t.pick(0xFFF3F3F3, 0xFF1F1F1F))
+    p.ring(area, 28.0, 0x1FFFFFFF)
+    let wide = pill_width(mut p, label)
+    let close = pane.rect(right - wide, 74.0, wide, 44.0)
+    let lit = p.spot(close, .ClearSelection)
+    p.round(close, 22.0, if lit.over { t.pick(0xFFF5F5F5, 0xFF141414) } else { t.pick(0xFFEBEBEB, 0xFF000000) })
+    p.text(label, fluent.WEB_STRONG, t.web_strong(), pane.rect(close.x + 14.0, 86.0, wide - 49.0, 20.0))
+    gallery_icon(mut p, 0xE711, pane.rect(right - 36.0, 74.0, 28.0, 44.0), t.web_strong(), lit.over)
+    t.web_stop(mut p, close, .ClearSelection, 22.0)
+    if p.reading {
+        p.describe(.ClearSelection, win.Control { automation_id: "ClearSelection", name: s.said("btnClearSelection", "Clear selection", "Auswahl aufheben"), value: label })
+    }
+    let x = s.gallery.rail + 12.0
+    let current = s.gallery.selection.current()
+    let bin = s.gallery.section == .Bin
+    if !bin && current < s.shown.len() && area.w > 630.0 {
+        let stamp = short_date(s.catalog.files[s.shown[current]].stamp())
+        let font = pane.Font { size: 18.0, ..fluent.WEB_STRONG }
+        let width = std.f32.ceil(p.width(stamp, font)) + 20.0
+        p.text(stamp, font, t.web_strong(), pane.rect(x + 8.0, 83.0, width, 25.0))
+        x += width + 9.0
+        p.fill(pane.rect(x, 84.0, 1.0, 24.0), t.pick(0xFFE0E0E0, 0xFF525252))
+        x += 9.0
+    }
+    let album = s.gallery.section is .Album(_)
+    let text = bin || area.w >= if album { 1400.0 } else { 940.0 }
+    let favorite = !bin && s.all_favorites()
+    let commands: Vec<(Spot, u32, str, str, str)> = if bin { [
+        (Spot.RestoreBin, 0xE72C, "recycleRestore", "Restore", "Wiederherstellen")
+        (.OpenBin, 0xE8B7, "btnOpenExplorer", "Open in File Explorer", "Im Explorer öffnen")
+    ] } else { [
+        (Spot.Share, 0xE72Du32, "menuShare", "Share", "Teilen")
+        if favorite { (.ToggleFavorite, 0xE735, "menuUnfavorite", "Remove from favorites", "Aus Favoriten entfernen") }
+            else { (.ToggleFavorite, 0xE734, "menuFavorite", "Add to favorites", "Zu Favoriten hinzufügen") }
+        (.Add, 0xE710, "menuAddToAlbum", "Add to album", "Zu Album hinzufügen")
+        (.Delete, 0xE74D, "menuDelete", "Delete", "Löschen")
+        (.More, 0xE712, "ouMoreActions", "More actions", "Weitere Aktionen")
+    ] }
+    if album {
+        commands[2] = (.Add, 0xE82D, "fabSelAddToAlbum", "Add to album", "Zu Album hinzufügen")
+        commands.swap(1, 2)
+        commands.insert(2, (.SetCover, 0xE8B5, "fabSelSetCover", "Set cover photo", "Deckblattfoto festlegen")) ?? {}
+        commands.insert(3, (.Unlist, 0xEA39, "albumsRemoveFrom", "Remove from album", "Aus Album entfernen")) ?? {}
+    }
+    for (id, icon, key, en, de) in commands {
+        if id is .Share | .SetCover && count > 1 { continue }
+        let name = s.said(key, en, de)
+        let width = if text && id != .More { pill_width(mut p, name) } else { 44.0f32 }
+        if x + width > close.x && id == .More { break }
+        if x + width + 54.0 > close.x && id != .More { continue }
+        let at = pane.rect(x, 74.0, width, 44.0)
+        let hit = p.spot(at, id)
+        if hit.over { p.round(at, 22.0, if hit.down { t.pick(0xFFDBDBDB, 0xFF141414) } else { t.pick(0xFFF0F0F0, 0xFF333333) }) }
+        gallery_icon(mut p, icon, pane.rect(x, 74.0, 44.0, 44.0), t.web_strong(), hit.over || icon == 0xE735)
+        if text && id != .More { p.text(name, fluent.WEB_STRONG, t.web_strong(), pane.rect(x + 38.0, 86.0, width - 40.0, 20.0)) }
+        t.web_stop(mut p, at, id, 22.0)
+        if p.reading { p.identify(id, "", name) }
+        page_tip(mut p, id, name)
+        x += width + 8.0
+    }
+}
+
+/// Leads through the pictures in time, beside `height` points of them.
+fn State.timeline(mut s: State, mut p: pane.Pane<Spot>, area: pane.Rect, height: f32, pos: f32, list: Spot) needs { pane.Ink } {
+    let t = s.theme
+    let x = area.x + 26.0
+    let track = pane.rect(x - 24.0, area.y + 40.0, 48.0, area.h - 108.0)
+    let view = height.to_i32()
+    let travel = std.num.max(0, s.gallery.grid.height - view).to_f32()
+    let progress = if travel > 0.0 { pos / travel } else { 0.0 }
+    let start = track.y + 4.0
+    let length = track.h - 8.0
+    let hit = p.spot(track, .Timeline)
+    p.wheel(area, list)
+    t.web_stop(mut p, track, .Timeline, 6.0)
+    if p.reading {
+        p.describe(.Timeline, win.Control { role: .ScrollBar, name: s.word("", "Timeline", "Zeitachse"), automation_id: "Timeline",
+            range: win.Range { value: progress.to_f64() } })
+    }
+    // Of years close to each other the one with more pictures is named, and none beside the bar.
+    let years = s.gallery.years.clone()
+    let bar = start + progress * length
+    let named: Vec<f32> = []
+    for i in win.sorted(years.len(), { a, b => years[b].count.cmp(years[a].count) }) {
+        let year = years[i]
+        let y = start + length * s.gallery.grid.progress(year.start, view)
+        if named.any({ other => std.f32.abs(y - other) < 22.0 }) { continue }
+        named.push(y)
+        if std.f32.abs(y - bar) < 18.0 { continue }
+        let box = pane.rect(x - 22.0, y - 10.0, 44.0, 20.0)
+        let id = Spot.Jump(year.start)
+        let on = p.spot(box, id)
+        p.round(box, 8.0, if on.over { t.pick(0xFFF0F0F0, 0xFF1F1F1F) } else { base_ink(t) })
+        p.text("${year.number}", fluent.WEB_CAPTION, if on.over { t.web_strong() } else { t.web_faint() }, box, .Middle)
+    }
+    p.round(pane.rect(x - 10.0, bar - 2.0, 20.0, 4.0), 2.0, t.web_accent())
+    if hit.down || p.is_over(track) {
+        // What the pointer would lead to.
+        let (_, at) = p.mouse()
+        let y = std.num.clamp(at, start, start + length)
+        if !hit.down { p.round(pane.rect(x - 10.0, y - 2.0, 20.0, 4.0), 2.0, t.web_text()) }
+        let k = std.num.min(s.gallery.grid.first(((y - start) / length * travel).to_i32()), s.shown.len() - 1)
+        let stamp = s.catalog.files[s.shown[k]].stamp()
+        if stamp != 0 && !(s.settings.sort is .Name | .Largest) {
+            let label = month_label(stamp)
+            let wide = p.width(label, fluent.WEB_STRONG) + 24.0
+            let pill = pane.rect(area.x + 8.0 - wide, y - 11.0, wide, 22.0)
+            p.float(pill, { mut p =>
+                p.shadow(pill, 11.0, 20.0, 4.0, 0.4)
+                p.glass(pill, 11.0, pane.Glass { light: if t.dark { 31.0 } else { 243.0 }, solid: if t.dark { 0.8 } else { 0.9 }, veil: .Some(30) })
+                p.text(label, fluent.WEB_STRONG, t.web_text(), pill, .Middle)
+            })
+        }
+    }
+    s.timeline_arrow(mut p, .DateUp, pane.rect(x - 12.0, area.y + 8.0, 24.0, 28.0), pos <= 0.0)
+    s.timeline_arrow(mut p, .DateDown, pane.rect(x - 12.0, area.y + area.h - 40.0, 24.0, 28.0), pos >= travel - 1.0)
+}
+
+/// At its end the arrow rests.
+priv fn State.timeline_arrow(mut s: State, mut p: pane.Pane<Spot>, id: Spot, at: pane.Rect, end: bool) needs { pane.Ink } {
+    let t = s.theme
+    let icon: u32 = if id == .DateUp { 0xE70E } else { 0xE70D }
+    if end { gallery_icon(mut p, icon, at, t.web_disabled(), false, 16.0); return }
+    let hit = p.spot(at, id)
+    if hit.over { p.round(at, 12.0, if hit.down { t.pick(0xFFDBDBDB, 0xFF141414) } else { t.pick(0xFFF0F0F0, 0xFF333333) }) }
+    gallery_icon(mut p, icon, at, if hit.over { t.web_text() } else { t.pick(0xFF707070, 0xFF999999) }, hit.over, 16.0)
+    t.web_stop(mut p, at, id, 12.0)
+    if p.explains(id).is_some() {
+        let label = if id == .DateUp { s.said("btnScrollUp", "Scroll up", "Nach oben scrollen") } else { s.said("btnScrollDown", "Scroll down", "Nach unten scrollen") }
+        if p.reading { p.describe(id, win.Control { name: label.clone() }) }
+        page_tip(mut p, id, label)
+    }
+}
+
+fn chip(mut p: pane.Pane<Spot>, t: fluent.Theme, x: f32, y: f32, id: Spot, label: str, selected: bool) -> f32 needs { pane.Ink } {
+    let font = if selected { fluent.WEB_STRONG } else { fluent.WEB }
+    let width = std.f32.ceil(p.width(label, font)) + 30.0
+    let at = pane.rect(x, y, width, 36.0)
+    let ink = choice(mut p, t, at, id, selected)
+    p.text(label, font, ink, pane.rect(x, y + 8.0, width, 20.0), .Middle)
+    if p.reading { p.describe(id, win.Control { role: .Toggle, name: label.clone(), selected }) }
+    x + width + 8.0
+}
+
+fn State.filter_pane(mut s: State, mut p: pane.Pane<Spot>) needs { pane.Ink } {
+    let t = s.theme
+    let at = pane.Rect { h: p.h - 88.0, ..Gallery.panel(p) }
+    side_panel(mut p, t, .FilterPane, at)
+    let x = at.x + 14.0
+    let f = s.gallery.filter.clone()
+    p.text(s.said("filter", "Filter", "Filter"), pane.Font { size: 18.0, ..fluent.WEB_STRONG }, t.web_strong(), pane.rect(x + 2.0, at.y + 17.0, 152.0, 26.0))
+    let label = s.said("filterClearAll", "Clear all", "Alle löschen")
+    let clear = pane.rect(x + 169.0, at.y + 17.0, 81.0, 26.0)
+    let hit = p.spot(clear, .ResetFilters)
+    t.web_hover(mut p, clear, 8.0, hit)
+    p.ring(clear, 8.0, t.pick(0xFFD1D1D1, 0xFF666666))
+    p.text(label, fluent.WEB_CAPTION, if hit.over { t.web_strong() } else { t.web_text() }, pane.rect(clear.x, clear.y + 4.0, clear.w, 18.0), .Middle)
+    t.web_stop(mut p, clear, .ResetFilters, 8.0)
+    if p.reading { p.identify(.ResetFilters, "", label) }
+    s.rail_button(mut p, .CloseFilters, pane.rect(at.x + 276.0, at.y + 12.0, 36.0, 36.0), 0xE711, false, "", "Close filters", "Filter schließen")
+    let custom = !s.gallery.bounds.is_empty()
+    let space = if custom { std.num.clamp((at.h - 524.0) / 3.0, 10.0, 20.0) } else { 20.0f32 }
+    let y = at.y + 88.0
+    let row = 60.0 + space
+    for (dy, key, en, de) in [(0.0f32, "filterMediaType", "Media type", "Medientyp"), (row, "filterSpecialPhotos", "Special photos", "Besondere Fotos"),
+        (row * 2.0, "filterOrientation", "Orientation", "Ausrichtung"), (row * 3.0 + 44.0, "filterResolution", "Resolution", "Auflösung")] {
+        p.text(s.said(key, en, de), pane.Font { size: 12.0, ..fluent.WEB_STRONG }, t.web_faint(), pane.rect(x, y + dy - 24.0, 286.0, 18.0))
+    }
+    let next = chip(mut p, t, x, y, .FilterType(.Picture), s.said("filterPhotos", "Photos", "Fotos"), !f.video && f.photos)
+    let next = chip(mut p, t, next, y, .FilterType(.Video), s.said("filterVideos", "Videos", "Videos"), !f.photos && f.video)
+    if s.gallery.raw { let _ = chip(mut p, t, next, y, .FilterType(.Raw), "RAW", !f.photos && !f.video) }
+    y += row
+    let _ = chip(mut p, t, x, y, .Starred, s.said("filterSpecialPhotosFavorites", "Favorites", "Favoriten"), f.favorites)
+    y += row
+    let next = chip(mut p, t, x, y, .Aspect(.Portrait), s.said("filterPortrait", "Portrait", "Hochformat"), f.aspect == .Portrait)
+    let _ = chip(mut p, t, next, y, .Aspect(.Landscape), s.said("filterLandscape", "Landscape", "Querformat"), f.aspect == .Landscape)
+    let _ = chip(mut p, t, x, y + 44.0, .Aspect(.Square), s.said("filterSquare", "Square", "Quadratisch"), f.aspect == .Square)
+    y += row + 44.0
+    let next = x
+    for (pixels, text) in [(921600u64, "HD+"), (2073600, "FHD+"), (8294400, "4k+")] {
+        next = chip(mut p, t, next, y, .Minimum(pixels), text, f.pixels == pixels)
+    }
+    let _ = chip(mut p, t, x, y + 44.0, .Custom, s.said("filterCustom", "Custom", "Benutzerdefiniert"), custom)
+    if custom { s.resolution(mut p, x + 2.0, y + 114.0) }
+}

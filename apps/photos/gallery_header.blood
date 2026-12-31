@@ -1,0 +1,302 @@
+namespace photos
+
+fn State.section_name(mut s: State) -> str needs { win.Sys } {
+    if s.gallery.results() { return s.said("searchResultsTitle", "Search results", "Suchergebnisse") }
+    match s.gallery.section {
+        .Gallery => s.said("navGallery", "Gallery", "Katalog")
+        .Favorites => s.said("navFavorites", "Favorites", "Favoriten")
+        .Bin => s.said("navRecycleBin", "Recycle Bin", "Papierkorb")
+        .Albums => s.said("navAlbums", "Albums", "Alben")
+        .Folders => s.said("navThisPc", "This PC", "Dieser PC")
+        .Album(i) => if i < s.gallery.collection.albums.len() { s.gallery.collection.albums[i].title.clone() } else { "" }
+        .Folder(i) => if i < s.gallery.collection.folders.len() { folder_title(s.gallery.collection.folders[i]) } else { "" }
+    }
+}
+
+fn folder_title(path: str) -> str {
+    let end = path.len()
+    while end != 0 && (path.byte(end - 1) == 92 || path.byte(end - 1) == 47) { end -= 1 }
+    let name = win.file_name(path[0..end])
+    if name == "" { path.clone() } else { name }
+}
+
+/// The name of the app and the buttons of the window, and the search box between them unless a picture is edited.
+fn State.title_bar(mut s: State, mut p: pane.Pane<Spot>, w: win.Window, searches: bool = true) needs { App } {
+    let t = s.theme
+    p.image(LOGO, pane.rect(17.0, 12.0, 32.0, 32.0))
+    p.text(s.said("appTitlePhotos", "Photos", "Fotos"), fluent.WEB, t.web_faint(), pane.rect(74.0, 18.0, 140.0, 20.0))
+    let width = 400.0f32
+    let field = pane.rect((p.w - width) / 2.0, 10.0, width, 36.0)
+    let k = p.scale
+    let bottom = win.px(56.0, k)
+    s.buttons().draw(mut p)
+    if !searches { w.layout(bottom, []); return }
+    w.layout(bottom, [win.Rect { left: win.px(field.x, k), right: win.px(field.x + width, k), top: 0, bottom }])
+    let search = s.said("searchPlaceholder", "Search for photos", "Nach Fotos suchen")
+    let typing = p.focus == .Some(.Search)
+    let over = p.spot(field, .Search)
+    let fill = if over.over && !typing { t.pick(0xFFEBEBEB, 0xFF333333) } else { t.pick(0xFFF0F0F0, 0xFF1F1F1F) }
+    p.round(field, 18.0, fill)
+    // The field lies deeper than the bar.
+    for (y, shade) in [(1.0f32, t.pick(14, 35)), (2.0, t.pick(9, 25)), (3.0, t.pick(2, 8)), (4.0, 0)] { p.round(pane.rect(field.x + 1.0, field.y + y, width - 2.0, 35.0 - y), 17.0, pane.mix(fill, 0, shade)) }
+    p.ring(field.within(1.0), 17.0, t.pick(0x04000000, 0x10000000))
+    if typing { p.ring(field, 18.0, t.web_accent()) } else if over.over { p.ring(field, 18.0, t.pick(0xFFD1D1D1, 0xFF666666)) }
+    gallery_icon(mut p, 0xE721, pane.rect(field.x + 6.0, 10.0, 26.0, 36.0), if typing { t.web_accent() } else if over.over { t.web_strong() } else { t.web_text() }, over.over || typing, 20.0)
+    let at = pane.rect(field.x + 35.0, 18.0, width - 71.0, 19.0)
+    if s.gallery.search.text == "" { p.text(search, fluent.WEB, t.web_text(), at) }
+    t.typed(mut p, at, mut s.gallery.search, typing, false, fluent.WEB)
+    let _ = p.stop(.Search)
+    if p.reading { p.describe(.Search, win.Control { role: .Edit, name: search, automation_id: "SearchBox", value: s.gallery.search.text.clone() }) }
+    if s.gallery.search.text != "" { s.rail_button(mut p, .ClearSearch, pane.rect(field.x + width - 34.0, 12.0, 30.0, 32.0), 0xE711, false, "btnClearSearch", "Clear search", "Suche löschen") }
+}
+
+fn State.gallery_header(mut s: State, mut p: pane.Pane<Spot>, w: win.Window) needs { App } {
+    s.title_bar(mut p, w)
+    if s.gallery.section is .Album(_) { return }
+    if s.gallery.docked { s.navigation(mut p, true) } else if !s.gallery.unfolded { s.navigation(mut p, false) }
+}
+
+/// While the pointer or the keyboard is at the icons, the navigation unfolds over the pictures. The pointer has to stay a moment.
+fn State.unfold_navigation(mut s: State, mut p: pane.Pane<Spot>) needs { pane.Ink } {
+    if s.gallery.docked || s.gallery.section is .Album(_) { return }
+    let at = pane.rect(0.0, 56.0, if s.gallery.unfolded { 240.0 } else { 68.0 }, p.h - 56.0)
+    let _ = p.spot(at, .Rail)
+    let keyed = p.focus is .Some(id) && p.marks(id) && (id is .Section(_) | .Slide | .Open | .Settings | .Dock)
+    let over = p.hot.is_some() && p.is_over(at)
+    if !over { s.gallery.unfold_at = 0 }
+    else if s.gallery.unfold_at == 0 { s.gallery.unfold_at = win.now() + if p.hot == .Some(.Rail) { 350 } else { 150 } }
+    let left = if over { s.gallery.unfold_at.saturating_sub(win.now()) } else { 0 }
+    if left > 0 { p.later(left.to_u32()) }
+    let unfolded = keyed || over && left == 0
+    if unfolded != s.gallery.unfolded { s.gallery.unfolded = unfolded; p.stale = true }
+    if !unfolded { return }
+    let t = s.theme
+    let at = pane.Rect { w: 240.0, ..at }
+    p.float(at, { mut p =>
+        let _ = p.spot(at, .Rail)
+        p.shadow(at, 0.0, 20.0, 0.0, 0.4)
+        p.glass(at, 0.0, pane.Glass { light: if t.dark { 10.0 } else { 250.0 }, solid: if t.dark { 0.88 } else { 0.8 }, veil: .Some(12) })
+        s.navigation(mut p, true)
+    })
+}
+
+priv fn State.navigation(mut s: State, mut p: pane.Pane<Spot>, words: bool) needs { pane.Ink } {
+    let t = s.theme
+    for (id, y, code, key, en, de) in [
+        (Spot.Slide, 94.0f32, 0xE786u32, "", "Slideshow", "Diashow")
+        (.Section(.Gallery), 132.0, 0xECA5, "navGallery", "Gallery", "Katalog")
+        (.Open, 170.0, 0xE8E5, "", "Open file", "Datei öffnen")
+        (.Section(.Albums), 208.0, 0xE7B8, "navAlbums", "Albums", "Alben")
+        (.Section(.Favorites), 246.0, 0xE734, "navFavorites", "Favorites", "Favoriten")
+        (.Section(.Folders), 284.0, 0xE8B7, "navThisPc", "This PC", "Dieser PC")
+        (.Section(.Bin), 322.0, 0xE74D, "navRecycleBin", "Recycle Bin", "Papierkorb")
+    ] {
+        let active = id == .Section(s.gallery.section) && !s.gallery.results() ||
+            id == .Section(.Folders) && s.gallery.section is .Folder(_)
+        let at = pane.rect(7.0, y - 18.0, if words { 228.0 } else { 56.0 }, 36.0)
+        let enabled = id != .Slide || !s.shown.is_empty() && s.gallery.section != .Bin
+        let hit = if enabled { p.spot(at, id) } else { pane.Lit { over: false, down: false } }
+        if hit.over { p.round(at, 12.0, if hit.down { t.pick(0xFFFAFAFA, 0xFF333333) } else { t.pick(0xFFF0F0F0, 0xFF1F1F1F) }) }
+        if active || hit.over { p.round(pane.rect(12.0, y - 8.0, 4.0, 16.0), 2.0, if active { t.web_accent() } else { t.web_faint() }) }
+        let label = s.said(key, en, de)
+        let color = if !enabled { t.web_disabled() } else if active || hit.over { t.web_strong() } else { t.web_text() }
+        gallery_icon(mut p, code, pane.rect(16.0, y - 18.0, 36.0, 36.0), if active { t.web_accent() } else { color }, active || hit.over)
+        if words { p.text(label, if active { fluent.WEB_STRONG } else { fluent.WEB }, color, pane.rect(52.0, y - 10.0, 163.0, 20.0)) }
+        if enabled { t.web_stop(mut p, at, id, 12.0, -2.0) }
+        if p.reading {
+            if enabled { p.describe(id, win.Control { role: if id is .Section(_) { .ListItem } else { .Button }, name: label, selected: active }) }
+            else { p.element(at, win.Control { name: label, disabled: true }) }
+        }
+    }
+    if !words { return }
+    s.rail_button(mut p, .Settings, pane.rect(140.0, p.h - 52.0, 36.0, 36.0), 0xE713, s.prefs.visible, "settings", "Settings", "Einstellungen")
+    s.rail_button(mut p, .Dock, pane.rect(189.0, p.h - 53.0, 36.0, 36.0), 0xE90C, false, "btnToggleSidebar", "Toggle sidebar", "Randleiste umschalten")
+}
+
+fn short_date(stamp: u64) -> str needs { win.Sys } {
+    if stamp == 0 { return "" }
+    let a = win.calendar(stamp)
+    if win.language() & 1023 != 7 { return win.date(a[0], a[1], a[3], "MMM d, yyyy") }
+    "${a[3]}. ${month_name(a, true)} ${a[0]}"
+}
+
+priv fn month_name(a: [u16; 8], german: bool) -> str needs { win.Sys } {
+    if !german { return win.date(a[0], a[1], 1, "MMM") }
+    if a[1] == 3 || a[1] >= 5 && a[1] <= 7 { return win.date(a[0], a[1], 1, "MMMM") }
+    if a[1] == 9 { return "Sept." }
+    win.date(a[0], a[1], 1, "MMM'.'")
+}
+
+fn month_label(stamp: u64) -> str needs { win.Sys } {
+    let a = win.calendar(stamp)
+    "${month_name(a, win.language() & 1023 == 7)} ${a[0]}"
+}
+
+fn date_span(first: u64, last: u64) -> str needs { win.Sys } {
+    if first == last || first == 0 || last == 0 { return short_date(first) }
+    let a = win.calendar(std.num.min(first, last))
+    let b = win.calendar(std.num.max(first, last))
+    let german = win.language() & 1023 == 7
+    let left = month_name(a, german)
+    if a[0] == b[0] && a[1] == b[1] {
+        return if a[3] == b[3] { short_date(first) } else { "$left ${a[0]}" }
+    }
+    let right = month_name(b, german)
+    if a[0] != b[0] { return "$left ${a[0]} – $right ${b[0]}" }
+    if german {
+        let end = if left.ends_with(".") { left.len() - 1 } else { left.len() }
+        return "${left[0..end]}–$right ${a[0]}"
+    }
+    "$left – $right ${a[0]}"
+}
+
+/// The dates of the pictures from one to another, or the order if that is not by date.
+fn State.span_label(mut s: State, first: u64, last: u64) -> (str, bool) needs { win.Sys } {
+    let stamp = s.catalog.files[s.shown[first]].stamp()
+    let through = if last < s.shown.len() { s.catalog.files[s.shown[last]].stamp() } else { stamp }
+    if stamp != s.gallery.date || through != s.gallery.through {
+        s.gallery.label = date_span(stamp, through)
+        s.gallery.date = stamp
+        s.gallery.through = through
+    }
+    if stamp == 0 || s.settings.sort is .Name | .Largest { return (s.sort_label(s.settings.sort), true) }
+    (s.gallery.label.clone(), false)
+}
+
+fn State.gallery_title(mut s: State, mut p: pane.Pane<Spot>, first: u64, last: u64, scrolled: bool) needs { pane.Ink } {
+    let t = s.theme
+    let end = s.gallery.rail + s.gallery.grid.width.to_f32()
+    if s.gallery.selecting() { s.selection_bar(mut p, end); return }
+    if s.gallery.section == .Bin { s.bin_title(mut p, end); return }
+    if s.gallery.results() { s.result_title(mut p, end, scrolled); return }
+    if s.gallery.section == .Favorites && s.shown.is_empty() && s.gallery.filter.count() == 0 {
+        p.text(s.section_name(), pane.Font { size: 48.0, ..fluent.WEB_BOLD }, t.web_strong(), pane.rect(s.gallery.rail, 58.0, end - s.gallery.rail, 64.0))
+        return
+    }
+    let count = s.gallery.filter.count()
+    let (label, order) = if first < s.shown.len() { s.span_label(first, if scrolled { last } else { first }) } else { (s.gallery.label.clone(), s.settings.sort is .Name | .Largest) }
+    let wide_date = p.width(label, DATE)
+    let long = if scrolled { std.f32.ceil(wide_date) + 39.0 } else { std.f32.floor(wide_date) + 28.0 }
+    let title = s.section_name()
+    let font = pane.Font { size: 48.0, ..fluent.WEB_BOLD }
+    let wide = std.f32.ceil(p.width(title, font)) + 2.0
+    let narrow = scrolled || p.w < 1200.0
+    let width = pill_width(mut p, s.said("createOrUpload", "Create or add", "Erstellen oder hinzufügen"))
+    let filter = pill_width(mut p, s.said("filter", "Filter", "Filter")) + if count > 0 { 42.0 } else { 0.0 }
+    // Beside an open pane the buttons lose their words where these would come too close to the date.
+    let compact = narrow || s.gallery.rail + wide + 9.0 + long + 36.0 > end - width - 60.0 - filter
+    if compact { width = 44.0; filter = if count == 0 { 44.0 } else if narrow { 111.0 } else { 85.0 } }
+    let right = end - width - 52.0 - if scrolled { 20.0 } else { 0.0 }
+    let x = right - 8.0 - filter
+    if scrolled {
+        let bar = pane.rect(x - 6.0, 68.0, end - x - 8.0, 56.0)
+        p.float(bar, { mut p =>
+            floating(mut p, t, bar, false)
+            s.title_buttons(mut p, x, right, width, true, true)
+        })
+    } else { s.title_buttons(mut p, x, right, width, compact, false) }
+    let label_x = s.gallery.rail
+    if !scrolled {
+        wide = std.num.min(x - s.gallery.rail - 56.0, wide)
+        p.text(title, font, t.web_strong(), pane.rect(s.gallery.rail, 58.0, wide, 64.0))
+        label_x += wide + 9.0
+    }
+    if first >= s.shown.len() && count == 0 || label == "" { return }
+    if label_x + long < x - 8.0 {
+        date_pill(mut p, t, pane.rect(label_x, if scrolled { 68.0 } else { 74.0 }, long, if scrolled { 56.0 } else { 44.0 }), label, order)
+    } else {
+        let at = pane.rect(x - 48.0, 76.0, 40.0, 40.0)
+        if order { s.rail_button(mut p, .DateLabel, at, 0xE8CB, false, "sort", "Sort", "Sortieren") }
+        else { s.rail_button(mut p, .DateLabel, at, 0xE787, false, "", "Go to date", "Zum Datum wechseln") }
+    }
+}
+
+/// The gallery's buttons to filter, for the view and to add, `bare` on a bar of their own.
+priv fn State.title_buttons(mut s: State, mut p: pane.Pane<Spot>, x: f32, right: f32, width: f32, compact: bool, bare: bool) needs { pane.Ink } {
+    let t = s.theme
+    let count = s.gallery.filter.count()
+    let filter = s.said("filter", "Filter", "Filter")
+    s.pill(mut p, .Add, pane.rect(right + 52.0, 74.0, width, 44.0), 0xE710, s.said("createOrUpload", "Create or add", "Erstellen oder hinzufügen"), true)
+    s.pill(mut p, .GridOptions, pane.rect(right, 74.0, 44.0, 44.0), 0xE9E9, s.said("gcOptions", "View options", "Ansichtsoptionen"), false, true, bare)
+    let button = pane.rect(x, 74.0, right - x - 8.0, 44.0)
+    if count == 0 { s.pill(mut p, .Filters, button, 0xE71C, filter, false, true, bare) }
+    else {
+        // It counts the filters and can clear them.
+        let hit = p.spot(button, .Filters)
+        p.round(button, 22.0, if hit.over { t.pick(0xFFEBEBEB, 0xFF333333) } else { t.pick(0xFFEDEDED, 0xFF161616) })
+        p.ring(button, 22.0, t.web_accent())
+        let funnel = bare || p.w < 1200.0
+        let badge = pane.rect(x + if funnel { 38.0 } else { 12.0 }, 86.0, 20.0, 20.0)
+        p.round(badge, 10.0, t.web_accent())
+        p.text("$count", pane.Font { size: 12.0, ..fluent.WEB_STRONG }, 0xFFFFFFFF, pane.rect(badge.x, 87.0, 20.0, 18.0), .Middle)
+        if funnel { gallery_icon(mut p, 0xE71C, pane.rect(x, 73.0, 44.0, 44.0), t.web_strong(), hit.over) }
+        else if !compact { p.text(filter, fluent.WEB_STRONG, t.web_strong(), pane.rect(x + 42.0, 85.0, button.w - 80.0, 20.0)) }
+        t.web_stop(mut p, button, .Filters, 22.0)
+        page_tip(mut p, .Filters, filter)
+        p.fill(pane.rect(button.x + button.w - 36.0, 88.0, 1.0, 16.0), t.pick(0xFFBEBEBE, 0xFF444444))
+        s.rail_button(mut p, .ClearFilters, pane.rect(button.x + button.w - 34.0, 80.0, 30.0, 32.0), 0xE711, false, "galleryClearFilters", "Clear filters", "Filter löschen")
+    }
+    if p.reading { p.identify(.Filters, "gc-filter-btn", filter) }
+}
+
+priv fn State.result_title(mut s: State, mut p: pane.Pane<Spot>, end: f32, scrolled: bool) needs { pane.Ink } {
+    let t = s.theme
+    let button = pane.rect(end - 44.0, if scrolled { 74.0 } else { 86.0 }, 44.0, 44.0)
+    s.pill(mut p, .GridOptions, button, 0xE9E9, s.said("gcOptions", "View options", "Ansichtsoptionen"), false)
+    let count = s.shown.len()
+    let source = s.said("searchTabThisPc", "This PC %2!s! %1!s!", "Dieser PC %2!s! %1!s!").replace("%2!s!", "·").replace("%1!s!", "$count")
+    let width = std.f32.ceil(p.width(source, fluent.WEB_STRONG)) + 50.0
+    let x = s.gallery.rail
+    if !scrolled && button.x - width - s.gallery.rail > 100.0 {
+        let title = s.section_name()
+        let room = button.x - width - s.gallery.rail - 20.0
+        let font = pane.Font { size: if room < 360.0 { 28.0 } else { 48.0 }, ..fluent.WEB_BOLD }
+        let size = std.num.min(room, std.f32.ceil(p.width(title, font)) + 2.0)
+        p.text(title, font, t.web_strong(), pane.rect(s.gallery.rail, if room < 360.0 { 84.0 } else { 70.0 }, size, 64.0))
+        x += size + 9.0
+    }
+    let tag = pane.rect(x, button.y, width, 44.0)
+    p.round(tag, 22.0, t.pick(0xFFF0F0F0, 0xFF1F1F1F))
+    p.ring(tag, 22.0, t.web_accent())
+    gallery_icon(mut p, 0xE8B7, pane.rect(x, tag.y, 44.0, 44.0), t.web_accent(), true)
+    p.text(source, fluent.WEB_STRONG, t.web_strong(), pane.rect(x + 38.0, tag.y + 12.0, width - 40.0, 20.0))
+    if p.reading { p.element(tag, win.Control { role: .Text, name: source }) }
+}
+
+fn State.rail_button(mut s: State, mut p: pane.Pane<Spot>, id: Spot, at: pane.Rect, icon: u32, active: bool, key: str, en: str, de: str) needs { pane.Ink } {
+    let t = s.theme
+    let hit = p.spot(at, id)
+    let beside = id is .Settings | .Dock
+    if beside && hit.over { p.round(at, 12.0, if hit.down { t.pick(0xFFFAFAFA, 0xFF333333) } else { t.pick(0xFFF0F0F0, 0xFF1F1F1F) }) }
+    else { t.web_hover(mut p, at, std.num.min(at.w, at.h) / 2.0, hit) }
+    let color = if active { t.web_accent() } else if hit.over || id is .CloseInfo | .Location | .ImportPane(_) { t.web_strong() } else { t.web_text() }
+    gallery_icon(mut p, icon, at, color, active || hit.over || id == .Dock && s.gallery.docked)
+    t.web_stop(mut p, at, id, 12.0)
+    if p.explains(id).is_some() {
+        let label = s.said(key, en, de)
+        if p.reading { p.describe(id, win.Control { name: label.clone(), selected: active }) }
+        page_tip(mut p, id, label)
+    }
+}
+
+fn pill_width(mut p: pane.Pane<Spot>, label: str) -> f32 needs { pane.Ink } { std.f32.floor(p.width(label, fluent.WEB_STRONG)) + 52.0 }
+
+/// A button of the pages, a circle if there is no room for its label.
+fn State.pill(mut s: State, mut p: pane.Pane<Spot>, id: Spot, at: pane.Rect, icon: u32, label: str, primary: bool, enabled: bool = true, bare: bool = false) needs { pane.Ink } {
+    let t = s.theme
+    let hit = if enabled { p.spot(at, id) } else { pane.Lit { over: false, down: false } }
+    if !bare || hit.over { p.round(at, 22.0, if primary {
+        if hit.down { 0xFF00398D } else if hit.over { t.pick(0xFF0055D4, 0xFF005EEB) } else { t.pick(0xFF005EEB, 0xFF0055D4) }
+    } else if !enabled { t.pick(0xFFF4F4F4, 0xFF141414) } else if hit.down { t.pick(0xFFDBDBDB, 0xFF141414) } else if hit.over { t.pick(0xFFEBEBEB, 0xFF333333) } else { t.pick(0xFFF0F0F0, 0xFF1F1F1F) }) }
+    let open = id == .Filters && s.gallery.filters || id == .GridOptions && s.gallery.options && s.dialog.is_none() || id == .PickOptions && s.gallery.options
+    let ink = if !enabled { t.pick(0xFF8E8E8E, 0xFF858585) } else if primary { 0xFFFFFFFF } else { t.web_strong() }
+    let up = if id == .Filters { 1.0f32 } else { 0.0 }
+    gallery_icon(mut p, icon, pane.rect(at.x, at.y - up, 44.0, 44.0), if !enabled { t.pick(0xFFDBDBDB, 0xFF333333) } else if open { t.web_accent() } else { ink }, id == .Add || open || hit.over)
+    if at.w > 44.0 { p.text(label, fluent.WEB_STRONG, ink, pane.rect(at.x + 38.0, at.y + 12.0 - up, at.w - 40.0, 20.0)) }
+    if !enabled {
+        if p.reading { p.element(at, win.Control { name: label.clone(), disabled: true }) }
+        return
+    }
+    t.web_stop(mut p, at, id, 22.0)
+    page_tip(mut p, id, label)
+}

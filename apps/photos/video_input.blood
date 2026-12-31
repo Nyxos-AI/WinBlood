@@ -1,0 +1,196 @@
+namespace photos
+
+fn State.movie_menu(mut s: State, p: pane.Pane<Spot>) needs { App } {
+    let box = p.place(.Transport) ?? { return }
+    let m = s.movie ?? { return }
+    let engine = m.engine
+    let imported = m.subtitle_file.clone()
+    let external = m.external
+    let items: Vec<fluent.Item<Spot>> = []
+    items.push(fluent.Item { text: s.word("TransportControl_SaveFrame_Label", "Save a frame", "Speichern eines Frames"), icon: 0xE60A, choice: .Some(.SaveFrame) })
+    items.push(fluent.Item { text: s.word("TransportControl_Cast_Label", "Cast to device", "Wiedergabe auf Gerät"), icon: 0xF117, choice: .Some(.Cast) })
+    items.push(fluent.Item { text: s.word("TransportControl_BrowseForSubtitle_Label", "Import subtitle file", "Untertiteldatei importieren"), icon: 0xED1E, choice: .Some(.ImportText) })
+    let text = engine.text_tracks()
+    let audio = engine.audio_tracks()
+    for sound in [false, true] {
+        let label = if sound { s.word("MTC_AudioTrackList_Button/Label", "Choose audio track", "Audiospur auswählen") }
+            else { s.word("MTC_CaptionTrackList_Button/Label", "Choose subtitles/CC", "Untertitel auswählen") }
+        items.push(fluent.Item { text: label, apart: !sound })
+        if !sound {
+            let none = s.word("MTC_CaptionTrackList_Button_No_Subtitle_Selected_Title", "None", "Keine")
+            let off = !external && !text.any({ t => t.active })
+            items.push(fluent.Item { text: none, level: 1, choice: .Some(.Captions(.None)), mark: if off { .Tick } else { .Off } })
+            if imported != "" {
+                items.push(fluent.Item { text: win.file_name(imported), level: 1, choice: .Some(.Subtitle), mark: if external { .Tick } else { .Off } })
+            }
+        } else if audio.is_empty() {
+            items.push(fluent.Item { text: s.word("MTC_NoAudioTrack", "No audio track", "Keine Audiospur"), level: 1, usable: false })
+        }
+        let tracks = if sound { audio } else { text }
+        for i in 0..tracks.len() {
+            let track = tracks[i]
+            let title = if track.title == "" { track.language.clone() } else { track.title.clone() }
+            if title == "" {
+                let key = if sound { "MTC_UntitledAudioTrack_Format_String" } else { "MTC_UntitledCaptionTrack_Format_String" }
+                title = s.word(key, "Untitled track {0}", "Unbenannte Spur {0}").replace("{0}", "${i + 1}")
+            } else if track.language != "" && track.language != title { title = "$title - ${track.language}" }
+            let id = if sound { Spot.Audio(track.id) } else { Spot.Captions(.Some(track.id)) }
+            items.push(fluent.Item { text: title, choice: .Some(id), level: 1, mark: if track.active { .Tick } else { .Off } })
+        }
+    }
+    let at = fluent.Anchor { x: box.x + box.w / 2.0, below: box.y + box.h,
+        above: box.y - 4.0, rises: true, side: .Middle }
+    s.menus.show(move items, at, 238.0, 35.0, p.marks(.Transport), fluent.MenuOptions { style: .Context, width: 238.0 })
+}
+
+fn save_frame(w: win.Window, file: Photo, point: u64) -> bool needs { App } {
+    let choice = save_picker(file.path, ".png").show(w.hwnd) ?? { return true }
+    let to = choice.paths[0]
+    if to.lower() == file.path.lower() { return false }
+    let before = win.FileStamp.at(to)
+    let pic = record.frame_at(file.path, point, file.duration) ?? { return false }
+    file.save(to, pic, before)
+}
+
+fn State.movie_command(mut s: State, mut p: pane.Pane<Spot>, w: win.Window, id: Spot) -> bool needs { App } {
+    if id == .Edit { s.start_trim(mut p, w); return true }
+    if s.cut.active() && id == .Back { s.leave_editor(mut p, w, s.entry != .View); return true }
+    if s.cut.active() && id == .SaveEdit { s.save_trim(mut p, w); return true }
+    if id == .Transport { s.movie_menu(p); return true }
+    let m = s.movie.take() ?? { return false }
+    let (handled, ok) = (true, true)
+    m.last_move = win.now()
+    match id {
+        .Play | .CenterPlay => m.play(s.cut)
+        .Backward | .Forward => m.skip(id == .Forward, s.file.duration)
+        .Mute => m.volume_open = !m.volume_open
+        .ToggleMute => {
+            m.muted = !m.muted
+            if !m.muted && m.volume == 0 { m.volume = 1 }
+            m.engine.volume(m.volume, m.muted)
+        }
+        .Repeat => m.repeat = !m.repeat
+        .SaveFrame => {
+            m.engine.pause()
+            ok = save_frame(w, s.file, m.position)
+        }
+        .Cast => {
+            if m.casting.is_none() { m.casting = media.Cast.new(w.hwnd, true) }
+            ok = if m.casting is .Some(c) { c.show(p.w, p.h) >= 0 } else { false }
+        }
+        .ImportText | .Subtitle => {
+            if id == .ImportText {
+                let picker = win.FileDialog { many: false, folder: win.folder_of(s.file.path), kinds: [("SubRip, WebVTT", "*.srt;*.vtt")] }
+                if picker.show(w.hwnd) is .Some(files) {
+                    let cues = media.subtitles(media.read_text(files.paths[0]))
+                    if cues.is_empty() { ok = false } else {
+                        m.subtitle_file = files.paths[0].clone()
+                        m.cues = move cues
+                        m.external = true
+                    }
+                }
+            } else { m.external = true }
+            if m.external { let _ = m.engine.select_text(.None); m.caption = media.subtitle(m.cues, m.position) }
+        }
+        .Audio(key) => ok = m.engine.select_audio(key) >= 0
+        .Captions(track) => {
+            ok = m.engine.select_text(track) >= 0 || track.is_none()
+            if ok {
+                m.external = false
+                m.caption = if track.is_some() { m.engine.caption() } else { "" }
+            }
+        }
+        _ => {
+            if id is .Settings | .Delete | .Rename | .SaveAs | .Choose(_) { m.engine.pause() }
+            handled = false
+        }
+    }
+    s.movie = .Some(move m)
+    if !ok { s.error(mut p, id) }
+    handled
+}
+
+fn State.movie_event(mut s: State, mut p: pane.Pane<Spot>, w: win.Window, event: win.Event, touch: Option<pane.Touch<Spot>>) -> bool needs { App } {
+    if event is .Signal(k) && s.movie.take() is .Some(m) {
+        let ok = m.signal(k, s.file.path)
+        s.movie = .Some(move m)
+        if !ok { s.error(mut p, .Cast) }
+        p.stale = true
+        return true
+    }
+    if s.dialog.is_some() || s.prefs.visible || s.info.edit.is_some() || s.info.picker.is_some() || s.menus.is_open() || !s.comparison.is_empty() { return false }
+    let m = s.movie.take() ?? { return false }
+    let action = m.input(mut p, event, touch, s.file.duration, mut s.cut, s.entry == .Frame)
+    s.movie = .Some(move m)
+    if action is .Some(id) {
+        if id != .MediaBar { let _ = s.movie_command(mut p, w, id) }
+        p.stale = true
+        return true
+    }
+    false
+}
+
+fn Movie.input(mut m: Movie, mut p: pane.Pane<Spot>, event: win.Event, touch: Option<pane.Touch<Spot>>, duration: u64, mut cut: record.Trim, frame: bool) -> Option<Spot> needs { App } {
+    if event is .Move { .. } {
+        if win.now() >= m.last_move + 2400 { p.stale = true }
+        m.last_move = win.now()
+    }
+    if m.volume_open && (event is .Down { .. } && !(touch is .Some(a) && a.id is .Volume | .Loudness | .Mute | .ToggleMute | .MediaBar) || event is .Key { code: 27, .. }) {
+        m.volume_open = false
+        if event is .Key { .. } { p.focus = .Some(.Mute); p.lead() }
+        return .Some(.MediaBar)
+    }
+    if cut.active() {
+        let width = std.num.min(716.0, p.w - 40.0) - 168.0
+        if !frame && MOVIE_BAR.input(mut cut, m.position, width, mut p.focus, event, touch) is .Some(point) {
+            m.engine.pause()
+            m.engine.seek(point)
+            return .Some(.MediaBar)
+        }
+        if event is .Key { code, keys } {
+            if code == 27 { return .Some(.Back) }
+            if keys.ctrl && code == 83 { return .Some(if frame { .SaveFrame } else { .SaveEdit }) }
+            if frame && (code == 37 || code == 39) && (p.focus == .Some(.Seek) || keys.ctrl) {
+                return .Some(if code == 37 { .Backward } else { .Forward })
+            }
+            if code == 9 { p.step(keys.shift); return .Some(.MediaBar) }
+            if code != 13 && code != 32 && code != 77 && code != 38 && code != 40 { return .Some(.MediaBar) }
+        }
+        if touch is .Some(a) && a.kind == .Menu { return .Some(.MediaBar) }
+    }
+    if event is .Key { code, keys } && !keys.alt {
+        if !keys.ctrl {
+            if code == 32 && !p.marks(p.focus ?? .Picture) || code == 75 { return .Some(.Play) }
+            if code == 77 { return .Some(.ToggleMute) }
+            if code == 38 || code == 40 {
+                m.volume_by(m.volume.to_i32() + if code == 38 { 5 } else { -5 })
+                return .Some(.MediaBar)
+            }
+        }
+        if keys.ctrl || p.focus == .Some(.Seek) {
+            if code == 37 { return .Some(.Backward) }
+            if code == 39 { return .Some(.Forward) }
+        }
+    }
+    let a = touch ?? { return .None }
+    if a.id == .Picture && a.kind == .Click { return .Some(.Play) }
+    if a.kind is .Wheel { dy, .. } && a.id is .Mute | .ToggleMute | .Volume | .Loudness {
+        m.volume_by(m.volume.to_i32() + if dy < 0.0 { 5 } else { -5 })
+        return .Some(.MediaBar)
+    }
+    if !(a.kind is .Press | .Twice | .Drag { .. }) { return .None }
+    if a.id is .Seek | .Head && p.place(.Seek) is .Some(box) && duration > 0 {
+        let length = duration.to_f32()
+        let ratio = m.seek.touch(a, .Head, box.w, m.position.to_f32() / length)
+        m.engine.seek((ratio * length).to_u64())
+        p.focus = .Some(.Seek)
+        return .Some(.MediaBar)
+    }
+    if a.id is .Volume | .Loudness && p.place(.Volume) is .Some(box) {
+        let ratio = m.loudness.touch(a, .Loudness, box.w, m.volume.to_f32() / 100.0)
+        m.volume_by(std.f32.round(ratio * 100.0).to_i32())
+        p.focus = .Some(.Volume)
+        return .Some(.MediaBar)
+    }
+    .None
+}

@@ -1,0 +1,154 @@
+namespace photos
+
+/// A gallery selection can contain every item in a folder. Merge it with the album in one pass.
+fn Album.update(mut a: Album, paths: [str], add: bool) {
+    let keys = win.Names.new()
+    if add {
+        for path in a.paths { keys.insert(path.lower()) }
+        for path in paths {
+            let key = path.lower()
+            if !keys.contains(key) { keys.insert(key); a.paths.push(path.clone()) }
+        }
+    } else {
+        for path in paths { keys.insert(path.lower()) }
+        a.paths = [path.clone() for path in a.paths if !keys.contains(path.lower())]
+    }
+}
+
+fn State.selected_paths(s: State) -> Vec<str> {
+    if s.on_page() { return [s.file.path.clone()] }
+    [s.catalog.files[i].path.clone() for i in s.gallery.selection.indices(s.shown)]
+}
+
+/// A selection can cover a whole folder, and the toolbar is drawn on every scroll frame.
+fn State.all_favorites(mut s: State) -> bool {
+    let count = s.gallery.selection.count
+    if count == 0 || count > s.gallery.stars.len() { return false }
+    if s.gallery.selection.starred is .Some(all) { return all }
+    let all = true
+    for k in 0..s.shown.len() {
+        if s.gallery.selection.has(k) && !s.gallery.stars.contains(s.catalog.files[s.shown[k]].path.lower()) { all = false; break }
+    }
+    s.gallery.selection.starred = .Some(all)
+    all
+}
+
+fn State.store_collection(mut s: State, mut p: pane.Pane<Spot>) -> bool needs { win.Sys, win.Ordinals, std.sys.Env } {
+    if s.gallery.collection.save(home()) { return true }
+    s.gallery.collection = Collection.load(home())
+    s.gallery.index_stars()
+    s.error(mut p, .SaveAs)
+    false
+}
+
+fn State.say_added(mut s: State, i: u64, count: u64) needs { win.Sys } {
+    let text = if count == 1 { s.said("ataAddedOne", "Added %1!d! photo to %2!s!", "%1!d! Foto zu %2!s! hinzugefügt") }
+        else { s.said("ataAddedOther", "Added %1!d! photos to %2!s!", "%1!d! Fotos zu %2!s! hinzugefügt") }
+    s.say(text.replace("%1!d!", "$count").replace("%2!s!", s.gallery.collection.albums[i].title))
+}
+
+/// An album gets what is selected, or else what one picks for it.
+fn State.create_album(mut s: State, mut p: pane.Pane<Spot>) needs { App } {
+    let paths = s.selected_paths()
+    if paths.is_empty() { s.pick_photos(mut p, .None); return }
+    let index = s.gallery.collection.create(s.gallery.title.text) ?? { return }
+    s.gallery.collection.albums[index].paths = move paths
+    if s.store_collection(mut p) { s.gallery_section(mut p, .Album(index)) }
+}
+
+fn State.change_library(mut s: State, mut p: pane.Pane<Spot>, w: win.Window, jobs: Jobs, id: Spot) needs { App } {
+    match id {
+        .CreateAlbum => {
+            s.gallery.title.set("")
+            s.ask(mut p, .Album)
+            p.focus = .Some(.Title)
+            return
+        }
+        .RenameAlbum(i) => {
+            if i >= s.gallery.collection.albums.len() { return }
+            if s.gallery.section != .Album(i) { s.gallery_section(mut p, .Album(i)) }
+            s.edit_name(mut p, i)
+            s.gallery.title.select_all()
+            return
+        }
+        .DeleteAlbum(i) => {
+            if i < s.gallery.collection.albums.len() { s.ask(mut p, .DeleteAlbum(i)) }
+            return
+        }
+        .AddFolder | .RemoveFolder(_) => {
+            if id is .RemoveFolder(i) {
+                let _ = s.gallery.collection.folders.remove(i) ?? { return }
+                s.gallery_section(mut p, .Folders)
+            } else {
+                let picker = win.FileDialog { folders: true, title: s.said("btnAddFolder", "Add folder", "Ordner hinzufügen") }
+                let chosen = picker.show(w.hwnd) ?? { return }
+                for path in chosen.paths {
+                    let key = base(path).lower()
+                    if !s.gallery.collection.folders.any({ folder => base(folder).lower() == key }) {
+                        s.gallery.collection.folders.push(path.clone())
+                    }
+                }
+            }
+            if s.store_collection(mut p) {
+                if s.gallery.section == .Folders { s.filter_gallery(false) }
+                s.gallery.watch(w, jobs)
+                s.refresh_gallery(jobs)
+            }
+            return
+        }
+        .AddTo(i) => if i < s.gallery.collection.albums.len() {
+            let paths = s.selected_paths()
+            s.gallery.collection.albums[i].update(paths, true)
+            s.say_added(i, paths.len())
+        }
+        .Unlist => if s.gallery.section is .Album(i) && i < s.gallery.collection.albums.len() {
+            let paths = s.selected_paths()
+            s.gallery.collection.albums[i].update(paths, false)
+        }
+        .SetCover => if s.gallery.section is .Album(i) && i < s.gallery.collection.albums.len() {
+            let paths = s.selected_paths()
+            let path = paths.pop() ?? { return }
+            // The first picture of an album is its cover.
+            s.gallery.collection.albums[i].include(path, false)
+            s.gallery.collection.albums[i].paths.insert(0, move path) ?? { return }
+            s.say(s.said("albumCoverSuccess", "Updated cover photo", "Deckblattfoto aktualisiert"))
+        }
+        .ToggleFavorite | .Favorite(_) => {
+            let paths: Vec<str> = if id is .Favorite(k) && k < s.shown.len() { [s.catalog.files[s.shown[k]].path.clone()] } else { s.selected_paths() }
+            if paths.is_empty() && s.gallery.selection.cursor < s.shown.len() {
+                paths.push(s.catalog.files[s.shown[s.gallery.selection.cursor]].path.clone())
+            }
+            let add = paths.any({ path => !s.gallery.stars.contains(path.lower()) })
+            s.gallery.collection.favorites.update(paths, add)
+            s.gallery.index_stars()
+            s.say(if add { s.said("statusFavoriteAdded", "Added to favorites", "Zu Favoriten hinzugefügt") } else { s.said("statusFavoriteRemoved", "Removed from favorites", "Aus Favoriten entfernt") })
+        }
+        _ => return
+    }
+    if s.store_collection(mut p) && s.gallery.visible && (id is .Unlist | .SetCover || s.gallery.section == .Favorites || s.gallery.filter.favorites) { s.filter_gallery(false) }
+}
+
+fn State.album_event(mut s: State, mut p: pane.Pane<Spot>, w: win.Window, event: win.Event, touch: Option<pane.Touch<Spot>>) -> bool needs { pane.Ink } {
+    if p.focus == .Some(.Title) {
+        if event is .Key { code, keys } && code != 9 && code != 13 && code != 27 {
+            let _ = s.gallery.title.press(code, keys, w.hwnd)
+            p.stale = true
+            return true
+        }
+        if event is .Char(unit) {
+            if s.gallery.title.type(unit) { p.stale = true }
+            return true
+        }
+    }
+    if touch is .Some(a) {
+        if a.id == .Title && a.kind is .Press | .Twice | .Drag { .. } {
+            touch_field(mut s.gallery.title, mut p, a, 11.0)
+            return true
+        }
+        if a.id == .ClearTitle {
+            if a.kind == .Click { s.gallery.title.replace_all(""); p.focus = .Some(.Title); p.stale = true }
+            return true
+        }
+    }
+    false
+}

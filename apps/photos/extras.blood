@@ -1,0 +1,106 @@
+/// Everything else a file says about its picture, below the rest of the info pane.
+namespace photos
+
+struct Extra {
+    group: u64
+    name: str
+    value: str
+    /// The pane has it further up, so here only the search finds it.
+    above: bool
+}
+
+/// What the search box has before its text for the magnifier.
+priv const QUERY_LEAD: f32 = 25.0
+
+/// The groups in their order, with the last part of their key.
+priv const GROUPS: [(str, str, str); 8] = [
+    ("Camera", "Camera", "Kamera"), ("Date", "Date", "Datum"), ("Exposure", "Exposure", "Belichtung"), ("Aperture", "Aperture", "Blende")
+    ("Lens", "Lens & zoom", "Fokus und Zoom"), ("Flash", "Flash", "Blitz"), ("Image", "Image", "Bild"), ("Other", "Other", "Andere")
+]
+
+priv fn group(name: str) -> u64 {
+    match name {
+        "Photo.EXIFVersion" | "Photo.CameraManufacturer" | "Photo.CameraModel" => 0
+        "Photo.DateTaken" => 1
+        "Photo.Brightness" | "Photo.Contrast" | "Photo.ExposureBias" | "Photo.ExposureIndex" | "Photo.ExposureProgram" | "Photo.ExposureTime" | "Photo.ISOSpeed" | "Photo.LightSource" |
+            "Photo.MeteringMode" | "Photo.ProgramMode" | "Photo.Saturation" | "Photo.Sharpness" | "Photo.ShutterSpeed" | "Photo.WhiteBalance" => 2
+        "Photo.Aperture" | "Photo.FNumber" | "Photo.MaxAperture" => 3
+        "Photo.DigitalZoom" | "Photo.FocalLength" | "Photo.FocalLengthInFilm" | "Photo.LensManufacturer" | "Photo.LensModel" | "Photo.SubjectDistance" => 4
+        "Photo.Flash" | "Photo.FlashEnergy" | "Photo.FlashManufacturer" | "Photo.FlashModel" => 5
+        "Photo.Orientation" => 6
+        _ => if name.starts_with("Image.") { 6 } else { 7 }
+    }
+}
+
+/// What of it has a name for people, by group and name.
+fn extras(store: win.Object) -> Vec<Extra> needs { win.Sys, win.Ordinals } {
+    let out: Vec<Extra> = []
+    for key in store.property_keys() {
+        let (system, name) = win.property_names(key)
+        let part = system.replace("System.", "")
+        if name == "" || !(part.starts_with("Photo.") || part.starts_with("Image.") || part == "Keywords") { continue }
+        let above = part is "Photo.CameraManufacturer" | "Photo.CameraModel" | "Photo.DateTaken" | "Photo.ExposureBias" | "Photo.ExposureTime" | "Photo.FNumber" | "Photo.Flash" | "Photo.FocalLength" | "Photo.ISOSpeed" |
+            "Image.BitDepth" | "Image.Dimensions" | "Image.HorizontalResolution" | "Image.HorizontalSize" | "Image.VerticalResolution" | "Image.VerticalSize"
+        let value = store.property_display(key)
+        if value != "" { out.push(Extra { group: group(part), name, value, above }) }
+    }
+    out.sort_by_key({ e => "${e.group}${e.name}" })
+    out
+}
+
+fn Extra.shown(e: Extra, query: str) -> bool {
+    if query == "" { !e.above } else { e.name.lower().contains(query) || e.value.lower().contains(query) }
+}
+
+/// The keyboard and the pointer in the search box.
+fn State.query_event(mut s: State, mut p: pane.Pane<Spot>, w: win.Window, event: win.Event, touch: Option<pane.Touch<Spot>>) -> bool needs { App } {
+    if touch is .Some(a) && a.id == .Query && a.kind is .Press | .Twice | .Drag { .. } { fluent.touch_text(mut s.info.query, mut p, a, win.Keys.now().shift, 11.0 + QUERY_LEAD) }
+    else if p.focus != .Some(.Query) { return false }
+    else if event is .Char(unit) { let _ = s.info.query.type(unit) }
+    else if event is .Key { code, keys } && code != 9 { let _ = s.info.query.press(code, keys, w.hwnd) }
+    else { return false }
+    p.stale = true
+    true
+}
+
+/// The part of the pane that opens for it, and where the next one would begin.
+fn State.extra_info(mut s: State, mut p: pane.Pane<Spot>, list: [Extra], top: f32) -> f32 needs { pane.Ink } {
+    let t = s.theme
+    let title = s.word("ExtraInfo_Header/Text", "Additional information", "Zusätzliche Informationen")
+    let button = pane.rect(260.0, top, 32.0, 32.0)
+    let hit = p.spot(pane.rect(0.0, top, 292.0, 32.0), .Extra)
+    p.text(title, fluent.BODY_STRONG, t.text(), pane.rect(0.0, top + 7.0, 240.0, 19.0))
+    t.subtle(mut p, button, hit)
+    t.fold_sign(mut p, 276.0, top + 16.0, if s.info.extra { 1.0 } else { 0.0 })
+    if p.reading { p.describe(.Extra, win.Control { automation_id: "InfoPane_ExtraInfoExpander", name: title, expandable: true, expanded: s.info.extra }) }
+    t.stop(mut p, pane.rect(0.0, top, 292.0, 32.0), .Extra)
+    if !s.info.extra { return top + 32.0 }
+    let box = pane.rect(1.0, top + 40.0, 290.0, 33.0)
+    t.text_box(mut p, box, mut s.info.query, s.word("ExtraInfo_SearchPlaceholder/PlaceholderText", "Search", "Suche"), .Query, .ClearQuery, fluent.BoxOptions { lead: QUERY_LEAD })
+    glyph(mut p, 0xE721, pane.rect(11.0, top + 40.0, 20.0, 33.0), t.text_secondary())
+    if p.reading { p.identify(.Query, "InfoPane_MetadataSearch", s.word("InfoPane_MetadataSearch/AutomationProperties/Name", "Search additional information", "Zusätzliche Informationen durchsuchen")) }
+    let query = s.info.query.text.trim().lower()
+    let row = p.line_height(fluent.BODY)
+    let y = top + 89.0
+    let last = 8u64
+    for e in list {
+        if !e.shown(query) { continue }
+        if e.group != last {
+            if last != 8 { y += 2.0 }
+            let (key, en, de) = GROUPS[e.group]
+            p.text(s.word("MetadataGroup_$key", en, de), fluent.BODY_STRONG, t.text_secondary(), pane.rect(1.0, y, 290.0, 19.0))
+            y += 27.0
+            last = e.group
+        }
+        let (names, values) = (p.lines(e.name, fluent.BODY, 133.0, 9), p.lines(e.value, fluent.BODY, 133.0, 9))
+        let high = std.f32.ceil(row * std.num.max(names.len(), values.len()).to_f32())
+        for (x, lines) in [(1.0f32, names), (146.0, values)] {
+            let line = y + (high - std.f32.ceil(row * lines.len().to_f32())) / 2.0
+            for text in lines { p.text(text, fluent.BODY, t.text_secondary(), pane.rect(x, line, 133.0, 19.0)); line += row }
+        }
+        y += high + 6.0
+    }
+    if last != 8 { return y - 6.0 }
+    p.text(s.word("ExtraInfo_NoSearchResults/Text", "No metadata matches your search", "Keine Metadaten entsprechen Ihrer Suche."), fluent.BODY, t.text_secondary(), pane.rect(1.0, y, 290.0, 19.0))
+    y + 19.0
+}

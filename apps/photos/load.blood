@@ -1,0 +1,309 @@
+namespace photos
+
+struct Listing { roots: Vec<str>, deep: bool, sort: Order }
+
+struct Catalog { files: Vec<Photo> = [], order: Vec<u64> = [], folders: Vec<str> = [] }
+
+enum Browse { Beside(Vec<str>), Library(Vec<str>, Order, str), Scan(Listing), Files(Vec<str>), Measure(Vec<(u64, str)>), Import(Photo, str), Bin(Vec<str>, Vec<win.DeletedFile>), Watch(u64, Vec<str>, u32), Mend(Damage), LookUp(str) }
+enum Found { Beside(Catalog), Files(Catalog), Sizes(Vec<Dimensions>), Copied(Imported), Deleted(Catalog, Vec<win.DeletedFile>, Option<Spot>), Watching(Vec<u32>, bool), Mended(Patch), Page(Option<str>) }
+
+struct Dimensions { index: u64, w: i32 = 0, h: i32 = 0, duration: u64 = 0 }
+
+@derive(Copy, Eq)
+enum Access { Local, Cached }
+
+/// Skip links even in an Explorer selection or when put in place after the scan.
+fn background_access(path: str) -> Option<Access> needs { win.Sys } {
+    let file = win.Entry.at(path)?
+    if file.attributes & 0x410 != 0 { return .None }
+    .Some(if win.in_cloud(file.attributes) { .Cached } else { .Local })
+}
+
+fn dimensions(index: u64, path: str) -> Dimensions needs { image.Imaging, media.Api } {
+    let access = background_access(path) ?? { return Dimensions { index } }
+    if kind(path) == .Video {
+        let tags = media.tags(path)
+        return Dimensions { index, w: tags.width.to_i32(), h: tags.height.to_i32(), duration: tags.duration }
+    }
+    if access == .Cached {
+        let o = win.property_store(path) ?? { return Dimensions { index } }
+        defer o.release()
+        // System.Image.HorizontalSize and VerticalSize
+        return Dimensions { index, w: o.property_number([0x11D14C8B6444048F, 0x031AB1360008708B, 3]).to_i32(), h: o.property_number([0x11D14C8B6444048F, 0x031AB1360008708B, 4]).to_i32() }
+    }
+    let source = image.Source.open(path) ?? { return Dimensions { index } }
+    defer source.close()
+    let (w, h) = source.size()
+    Dimensions { index, w, h }
+}
+
+fn browse(jobs: win.Worker<Browse, Found>, hwnd: u64, windows: win.Worker<str, Vec<str>>) needs { image.Imaging, media.Api, web.Client, Dates, std.Unsafe } {
+    jobs.stream(hwnd) { move request, batch => Browse.run(move request, jobs, batch, windows) }
+}
+
+priv fn Browse.run(move b: Browse, jobs: win.Worker<Browse, Found>, batch: win.Batch, windows: win.Worker<str, Vec<str>>) needs { image.Imaging, media.Api, web.Client, Dates, std.Unsafe } {
+    match move b {
+        .Bin(roots, files) => {
+            let result = read_bin(roots, files, { => jobs.cancelled(batch) })
+            let _ = jobs.reply(batch, move result)
+        }
+        // Its first folder costs the shell a tenth of a second of work, which a short look at a picture does without.
+        .Watch(hwnd, folders, later) => {
+            let before = changed(folders)
+            win.Sys.sleep(later)
+            if jobs.cancelled(batch) { return }
+            let watches = [win.watch_folder(hwnd, folder, !folder.starts_with("shell:")) for folder in folders]
+            let _ = jobs.reply(batch, .Watching(watches, changed(folders) != before))
+        }
+        .Mend(damage) => if Damage.mended(move damage, { => jobs.cancelled(batch) }) is .Some(patch) { let _ = jobs.reply(batch, .Mended(move patch)) }
+        .LookUp(path) => { let _ = jobs.reply(batch, .Page(look_up(path))) }
+        .Import(photo, folder) => { let _ = jobs.reply(batch, .Copied(photo.import_to(folder))) }
+        .Beside(opened) => {
+            let catalog = Catalog.beside(opened, windows, { => jobs.cancelled(batch) })
+            let _ = jobs.reply(batch, .Beside(move catalog))
+        }
+        .Library(roots, sort, dates) => {
+            let (files, folders) = scan(roots, true, { => jobs.cancelled(batch) })
+            read_dates(mut files, dates, { => jobs.cancelled(batch) }, { known =>
+                let _ = jobs.reply(batch, .Files(Catalog { files: known.to_vec(), order: ordered(known, sort), folders: folders.clone() }))
+            })
+            if jobs.cancelled(batch) { return }
+            let order = ordered(files, sort)
+            let _ = jobs.reply(batch, .Files(Catalog { files, order, folders }))
+        }
+        .Scan(list) => {
+            let catalog = list.read({ => jobs.cancelled(batch) })
+            let _ = jobs.reply(batch, .Files(move catalog))
+        }
+        .Files(paths) => {
+            let catalog = Catalog.selected(paths, { => jobs.cancelled(batch) })
+            let _ = jobs.reply(batch, .Files(move catalog))
+        }
+        .Measure(files) => {
+            let sizes: Vec<Dimensions> = []
+            for (i, path) in files {
+                if jobs.cancelled(batch) { return }
+                sizes.push(dimensions(i, path))
+            }
+            let _ = jobs.reply(batch, .Sizes(move sizes))
+        }
+    }
+}
+
+/// When something was added to folders last, or taken from them. The first that each contains is itself, and only that is sure to have the latest time.
+priv fn changed(folders: [str]) -> Vec<u64> needs { win.Sys } { [if win.Entry.at("$folder\\*") is .Some(f) { f.modified } else { 0 } for folder in folders] }
+
+fn Listing.read(l: Listing, cancelled: () -> bool) -> Catalog needs { win.Sys } {
+    let (files, folders) = scan(l.roots, l.deep, cancelled)
+    let order = if cancelled() { [] } else { ordered(files, l.sort) }
+    Catalog { files, order, folders }
+}
+
+/// An explicit selection can span folders. Its order also determines the slide show.
+fn Catalog.selected(paths: [str], cancelled: () -> bool) -> Catalog needs { win.Sys } {
+    let c = Catalog {}
+    let seen = win.Names.new()
+    for path in paths {
+        if cancelled() { return Catalog {} }
+        let name = path.lower()
+        if seen.contains(name) { continue }
+        let k = kind(path)
+        if k == .Other { continue }
+        let entry = win.Entry.at(path) ?? { continue }
+        if entry.attributes & 16 != 0 { continue }
+        seen.insert(name)
+        c.order.push(c.files.len())
+        c.files.push(Photo.from_entry(path.clone(), k, entry))
+    }
+    c
+}
+
+/// Files that went stay in the list, and new ones come last. Gives the place of each file, or none where its picture has changed.
+fn Catalog.renew(mut c: Catalog, now: Catalog) -> Vec<u64> {
+    let known = win.Names.new()
+    for i in 0..c.files.len() { known.insert(c.files[i].path.lower(), i) }
+    let places = [i for i in 0..c.files.len()]
+    for j in now.order {
+        let file = now.files[j]
+        if known.get(file.path.lower()) is .Some(i) {
+            if c.files[i].version() == file.version() && c.files[i].online_only == file.online_only { c.files[i].removed = false; continue }
+            c.files[i] = file.clone()
+            places[i] = std.u64.MAX
+        } else {
+            c.order.push(c.files.len())
+            c.files.push(file.clone())
+        }
+    }
+    places
+}
+
+fn Catalog.find(c: Catalog, path: str) -> Option<u64> {
+    for i in 0..c.files.len() { if c.files[i].path == path { return .Some(i) } }
+    let lower = path.lower()
+    for i in 0..c.files.len() { if c.files[i].path.lower() == lower { return .Some(i) } }
+    .None
+}
+
+/// A folder notification can change every index. Reuse dimensions, selections
+/// and thumbnails only for the same file, never for a replacement at its path.
+fn Catalog.match_files(mut c: Catalog, before: Catalog) -> Vec<u64> {
+    let next = Vec.filled(before.files.len(), std.u64.MAX)
+    let moved = win.Names.new()
+    for i in 0..before.files.len() {
+        let file = before.files[i]
+        if file.removed { continue }
+        if i < c.files.len() && file.path == c.files[i].path { next[i] = i }
+        else { moved.insert(file.path.clone(), i) }
+    }
+    if !moved.is_empty() {
+        for i in 0..c.files.len() {
+            if moved.get(c.files[i].path) is .Some(old) { next[old] = i }
+        }
+    }
+    for i in 0..next.len() {
+        let j = next[i]
+        if j == std.u64.MAX { continue }
+        let old = before.files[i]
+        if old.version() != c.files[j].version() || old.online_only != c.files[j].online_only { next[i] = std.u64.MAX; continue }
+        c.files[j].w = old.w
+        c.files[j].h = old.h
+        c.files[j].duration = old.duration
+        c.files[j].measured = old.measured
+        c.files[j].show_info = old.show_info
+    }
+    next
+}
+
+struct Request {
+    path: str
+    index: u64 = 0
+    side: i32 = 0
+    cell: [i32; 2] = [0, 0]
+    inspect: bool = false
+    estimate: Option<Resize> = .None
+}
+
+struct Picture {
+    index: u64 = 0
+    side: i32 = 0
+    opaque: bool = false
+    frames: u64 = 0
+    motion: u64 = 0
+    w: i32 = 0
+    h: i32 = 0
+    duration: u64 = 0
+    preview: bool = false
+    details: Option<Details> = .None
+    histogram: Histogram = Histogram {}
+    measured: Option<(Resize, u64)> = .None
+    image: Option<win.Image> = .None
+}
+
+fn Request.thumbnail(r: Request) -> Picture needs { image.Imaging, media.Api } {
+    let result = Picture { index: r.index, side: r.side }
+    let online = (background_access(r.path) ?? { return result }) == .Cached
+    if kind(r.path) == .Video {
+        let tags = media.tags(r.path)
+        result.w = tags.width.to_i32()
+        result.h = tags.height.to_i32()
+        result.duration = tags.duration
+        result.image = win.picture(r.path, r.side, true, online)
+    } else {
+        if r.side <= 512 || online { result.image = win.picture(r.path, r.side, true, online) }
+        if result.image.is_none() && !online { result.image = if extension(r.path) == ".svg" { drawing(r.path, r.side) } else { image.read(r.path, r.side.to_u32()) } }
+    }
+    // Fit once on the worker. Successive wheel frames can then copy the same pixels.
+    if r.cell[0] > 0 && result.image.take() is .Some(pic) {
+        if result.w == 0 {
+            result.w = pic.w
+            result.h = pic.h
+            // Rounding a very short edge in the shell cache can shift a whole row.
+            if pic.w > 3 * pic.h || pic.h > 3 * pic.w {
+                let d = dimensions(r.index, r.path)
+                if d.w > 0 && d.h > 0 { result.w = d.w; result.h = d.h }
+            }
+        }
+        if r.index >= COVERS {
+            // Only the upper part of a cover is seen.
+            let rows = std.f32.ceil(r.cell[1].to_f32() * pic.w.to_f32() / r.cell[0].to_f32()).to_i32()
+            if rows < pic.h { pic = win.Image { w: pic.w, h: rows, pixels: pic.pixels[0..(rows * pic.w).to_u64()].to_vec() } }
+        }
+        let (w, h) = cover(pic.w, pic.h, r.cell)
+        if (w != pic.w || h != pic.h) && image.resize(pic, w, h) is .Some(fitted) { result.image = .Some(move fitted) }
+        else { result.image = .Some(move pic) }
+        if result.image is .Some(kept) { result.opaque = kept.pixels.all({ p => p >> 24 == 255 }) }
+    }
+    result
+}
+
+/// Keep the whole picture. Extreme panoramas would use more memory here than the original thumbnail.
+fn cover(w: i32, h: i32, cell: [i32; 2]) -> (i32, i32) {
+    let (a, b) = (cell[0], cell[1])
+    if w <= 0 || h <= 0 || a <= 0 || b <= 0 { return (w, h) }
+    let scale = std.num.max(a.to_f32() / w.to_f32(), b.to_f32() / h.to_f32())
+    let wide = std.f32.round(w.to_f32() * scale).to_i32()
+    let high = std.f32.round(h.to_f32() * scale).to_i32()
+    if wide.to_i64() * high.to_i64() > 1048576 { (w, h) } else { (wide, high) }
+}
+
+/// A drawing in its own size, or at most `side` wide and high.
+priv fn drawing(path: str, side: i32) -> Option<win.Image> needs { image.Imaging } {
+    let (w, h) = image.svg_size(path)
+    if side == 0 { return image.any_svg(path, w, h) }
+    let scale = std.num.min(1.0, side.to_f32() / std.num.max(w, h).to_f32())
+    image.any_svg(path, std.f32.ceil(w.to_f32() * scale).to_u32(), std.f32.ceil(h.to_f32() * scale).to_u32())
+}
+
+/// Whether decoding takes longer than Windows needs for its small copy, about 100 ms the first time.
+priv fn slow(path: str, w: i32, h: i32) -> bool {
+    let quick = extension(path) is ".jpg" | ".jpeg"
+    w.to_u64() * h.to_u64() > if quick { 24_000_000 } else { 2_500_000 }
+}
+
+/// Publish the size with the preview. The full picture then replaces it without moving.
+fn Request.open(r: Request, jobs: win.Worker<Request, Picture>, batch: win.Batch) needs { image.Imaging, Desktop } {
+    let path = r.path
+    let out = Picture { index: r.index, side: r.side }
+    if r.estimate is .Some(size) {
+        let bytes = 0u64
+        if image.read(path) is .Some(pic) && !jobs.cancelled(batch) { bytes = size.estimate(pic) ?? 0 }
+        out.measured = .Some((size, bytes))
+        let _ = jobs.reply(batch, move out)
+        return
+    }
+    if r.inspect {
+        out.details = .Some(Details.read(path))
+        if !jobs.cancelled(batch) && kind(path) != .Video && image.read(path, 1536) is .Some(pic) { out.histogram = Histogram.read(pic) }
+        let _ = jobs.reply(batch, move out)
+        return
+    }
+    if kind(path) == .Video {
+        if win.picture(path, 1024, true, true) is .Some(pic) {
+            out.w = pic.w
+            out.h = pic.h
+            out.preview = true
+            out.image = .Some(move pic)
+            let _ = jobs.reply(batch, move out)
+        }
+        return
+    }
+    if image.Source.open(path) is .Some(source) {
+        defer source.close()
+        let (w, h) = source.size()
+        out.frames = source.frames()
+        out.w = w
+        out.h = h
+        if r.side == 0 && slow(path, w, h) {
+            // Without one, a smaller copy would take nearly as long to decode as the whole.
+            let small = win.picture(path, 1024, true, true)
+            if small.is_some() && !jobs.reply(batch, Picture { index: r.index, w, h, preview: true, image: small }) { return }
+        }
+        if jobs.cancelled(batch) { return }
+        if r.side == 0 { out.motion = motion_size(path) }
+        out.image = source.read(r.side.to_u32())
+    } else if extension(path) == ".svg" {
+        out.frames = 1
+        out.image = drawing(path, r.side)
+    }
+    let _ = jobs.reply(batch, move out)
+}

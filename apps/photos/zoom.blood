@@ -1,0 +1,187 @@
+namespace photos
+
+const ZOOM_LEVELS: [i32; 12] = [800, 700, 600, 500, 400, 300, 200, 100, 75, 50, 25, 10]
+
+/// The round level that a key or button goes on to: tens below 200 %, then 25s, from 600 % on 50s.
+fn next_level(level: f32, up: bool) -> f32 {
+    let n = std.f32.round(level * 100.0)
+    let step = if n < 200.0 { 10.0f32 } else if n < 600.0 { 25.0 } else { 50.0 }
+    (if up { std.f32.floor(n / step) + 1.0 } else { std.f32.ceil(n / step) - 1.0 }) * step / 100.0
+}
+
+fn zoom_percent(ratio: f32) -> f64 {
+    let n = ratio.to_f64() * 100.0
+    if std.f64.abs(n - std.f64.round(n)) < 0.0001 { std.f64.round(n) } else { n }
+}
+
+/// The viewer reads a decimal prefix and ignores zooms outside its range.
+/// The editor uses the regional number format and limits zoom to the crop.
+fn zoom_number(input: str, editing: bool, comma: bool) -> Option<f32> {
+    let a = input.trim()
+    if a.ends_with("%") { a = a[0..a.len() - 1].trim() }
+    if a.len() == 0 || a.len() > 32 { return .None }
+    for i in 0..a.len() {
+        let c = a.byte(i)
+        if c != '.' && c != ',' && (c < '0' || c > '9') { return .None }
+    }
+    let text = if !editing { a[0..a.find(",") ?? a.len()].clone() }
+        else if comma { a.replace(".", "").replace(",", ".") }
+        else { a.replace(",", "") }
+    let n = std.num.parse_f64(text) ?? { return .None }
+    if !std.f64.is_finite(n) { return .None }
+    if editing { return .Some(std.num.clamp(n, 0.0, 800.0).to_f32() / 100.0) }
+    if n < 1.0 || n > 800.0 { return .None }
+    .Some(std.f32.round(n.to_f32()) / 100.0)
+}
+
+fn complete_zoom(mut f: pane.Field) {
+    if f.text.is_empty() || f.text.len() > 3 || f.caret != f.text.len() { return }
+    for n in ZOOM_LEVELS {
+        let label = "$n %"
+        if label.starts_with(f.text) {
+            f.anchor = label.len()
+            f.text = move label
+            return
+        }
+    }
+}
+
+fn State.zoom_level(s: State, p: pane.Pane<Spot>) -> f32 {
+    if s.editor.active() { s.editor.lens.ratio(s.editor.frame(p.w, p.h, p.scale)) }
+    else { s.lens.ratio(s.viewport(p)) }
+}
+
+fn State.set_zoom(mut s: State, p: pane.Pane<Spot>, level: f32) {
+    if s.editor.active() {
+        let f = s.editor.frame(p.w, p.h, p.scale)
+        s.editor.commit()
+        s.editor.zoom(f, level)
+        s.editor.commit()
+    } else {
+        let f = s.viewport(p)
+        if f.w <= 0 || f.h <= 0 { return }
+        s.lens.zoom(f, level, f.area.x + f.area.w / 2.0, f.area.y + f.area.h / 2.0)
+    }
+}
+
+fn State.apply_percentage(mut s: State, p: pane.Pane<Spot>, text: str) needs { win.Sys } {
+    if text == "${std.f32.round(s.zoom_level(p) * 100.0).to_i32()} %" { return }
+    if zoom_number(text, s.editor.active(), win.locale(14) == ",") is .Some(level) { s.set_zoom(p, level) }
+}
+
+priv fn next_zoom(mut f: pane.Field, down: bool) {
+    let i = -1i32
+    for k in 0..ZOOM_LEVELS.len { if f.text == "${ZOOM_LEVELS[k]} %" { i = k.to_i32() } }
+    i += if down { 1 } else { -1 }
+    if i < 0 || i >= ZOOM_LEVELS.len.to_i32() { return }
+    f.set("${ZOOM_LEVELS[i.to_u64()]} %")
+    f.select_all()
+}
+
+priv fn percentage(label: str) -> pane.Field {
+    let f = pane.Field.new()
+    f.set(label)
+    f.select_all()
+    move f
+}
+
+fn State.zoom_box(mut s: State, mut p: pane.Pane<Spot>, x: f32, y: f32, label: str, disabled: bool) needs { pane.Ink } {
+    let t = s.theme
+    let edit = s.editor.active()
+    let combo = pane.rect(x, y + 5.0, 83.0, 22.0)
+    let outer = if edit { combo.within(-4.0) } else { pane.rect(x - 4.0, y, 91.0, BOTTOM) }
+    let inner = pane.rect(x, y + 7.0, 83.0, 18.0)
+    let text = pane.rect(x + 12.0, y + 8.0, 46.0, 16.0)
+    let open = p.focus == .Some(.Zoom) && s.menus.is_open()
+    let typing = !disabled && p.focus == .Some(.Percentage) && !open
+    if !t.dark { p.round(combo, 4.0, 0xFFF3F3F3) }
+    if disabled {
+        t.control(mut p, combo, pane.Lit { over: false, down: false })
+        p.round(combo, 4.0, t.pick(0x4DF9F9F9, 0x0BFFFFFF))
+    } else {
+        let over = p.spot(outer, .Zoom)
+        let field = p.spot(inner, .Percentage, typing)
+        let _ = p.spot(pane.rect(x + 55.0, y + 5.0, 28.0, 22.0), .Zoom, false)
+        over.over = over.over || field.over
+        t.control(mut p, combo, over)
+        if p.focus == .Some(.Zoom) { t.stop(mut p, outer, .Zoom) }
+        else { let _ = p.stop(.Percentage) }
+    }
+    let arrow = pane.rect(x + 49.0, y + 4.0, 30.0, 24.0)
+    if !disabled && p.is_over(arrow) { p.round(arrow, 4.0, t.hover()) }
+    let ink = if disabled { t.text_disabled() } else { t.text_secondary() }
+    if p.reading {
+        let name = if edit { s.edit_word("EditorStatusBar_ZoomComboBox_AutomationName", "Zoom selection", "Zoomauswahl") }
+            else { s.word("ZoomWidget_ZoomComboBox/AutomationProperties/Name", "Zoom selection", "Zoomauswahl") }
+        let control = win.Control { role: .ComboBox, name: name.clone(), automation_id: "ZoomComboBox", value: label.clone(), disabled, editable: true, expanded: open }
+        if disabled { p.element(outer, move control) } else { p.describe(.Zoom, move control) }
+        if typing { p.describe(.Percentage, win.Control { role: .Edit, name, class_name: "TextBox", automation_id: "EditableText" }) }
+    }
+    if typing {
+        let field = s.percentage.take() ?? percentage(label)
+        field.fit(mut p, text.w, fluent.CAPTION)
+        field.draw(mut p, text, fluent.CAPTION, t.text(), true, t.accents[3])
+        s.percentage = .Some(move field)
+    } else {
+        s.percentage = .None
+        if open { p.fill(pane.Rect { w: std.f32.ceil(p.width(label, fluent.CAPTION)), ..text }, t.accents[3]) }
+        p.text(label, fluent.CAPTION, if open { 0xFFFFFFFF } else { ink }, text)
+    }
+    glyph(mut p, 0xE70D, pane.rect(x + 55.0, y, 16.0, BOTTOM), ink, 10.0)
+}
+
+fn State.zoom_event(mut s: State, mut p: pane.Pane<Spot>, w: win.Window, event: win.Event, touch: Option<pane.Touch<Spot>>) -> bool needs { App } {
+    if p.focus == .Some(.Scale) && event is .Key { code, keys } && !keys.ctrl && !keys.alt && code >= 33 && code <= 40 {
+        let n = s.zoom_level(p)
+        s.set_zoom(p, match code {
+            36 => 0.01, 35 => 8.0, 33 => n + 0.20, 34 => n - 0.20
+            37 | 40 => n - 0.01, _ => n + 0.01
+        })
+        p.stale = true
+        return true
+    }
+    if event is .Access { key, action: .Replace } {
+        match p.access_id(key) {
+            .Some(.Zoom) => { s.apply_percentage(p, w.replacement()); return true }
+            .Some(.Percentage) => { s.percentage = .Some(percentage(w.replacement())); return true }
+            _ => {}
+        }
+    }
+    if p.focus == .Some(.Zoom) && event is .Key { code, keys } && fluent.Choices.toggle(code, keys) {
+        s.menu(mut p, .Zoom, true)
+        p.stale = true
+        return true
+    }
+    if touch is .Some(a) && a.id == .Percentage && !(event is .Key { .. }) {
+        let f = s.percentage.take() ?? percentage("${std.f32.round(s.zoom_level(p) * 100.0).to_i32()} %")
+        fluent.touch_text(mut f, mut p, a, win.Keys.now().shift, 12.0, fluent.CAPTION)
+        s.percentage = .Some(move f)
+        p.stale = true
+        return true
+    }
+    if s.percentage.is_some() && (event is .Down { .. } || event is .Changed && !w.focused() || p.focus != .Some(.Percentage)) {
+        if s.percentage.take() is .Some(f) && !s.editor.active() { s.apply_percentage(p, f.text) }
+        if s.editor.active() && s.editor.tab == .Crop && touch is .Some(a) && a.id == .CropRegion { s.editor.lens = Lens {} }
+        if p.focus == .Some(.Percentage) { p.focus = .None }
+        p.stale = true
+        return false
+    }
+    if p.focus != .Some(.Percentage) || !(event is .Key { .. } | .Char(_)) { return false }
+    let f = s.percentage.take() ?? percentage("${std.f32.round(s.zoom_level(p) * 100.0).to_i32()} %")
+    p.stale = true
+    if event is .Key { code, keys } {
+        if code == 13 || code == 9 || code == 27 {
+            if code != 27 { s.apply_percentage(p, f.text) }
+            if code == 9 { p.step(keys.shift) }
+            return true
+        }
+        if fluent.Choices.toggle(code, keys) { s.menu(mut p, .Zoom, true); return true }
+        if code == 38 || code == 40 { next_zoom(mut f, code == 40); s.percentage = .Some(move f); return true }
+        let handled = f.press(code, keys, w.hwnd)
+        s.percentage = .Some(move f)
+        return handled || !keys.ctrl && !keys.alt
+    }
+    if event is .Char(c) && f.type(c) { complete_zoom(mut f) }
+    s.percentage = .Some(move f)
+    true
+}

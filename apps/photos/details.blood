@@ -1,0 +1,117 @@
+namespace photos
+
+shareable extern service Dates {
+    fn ticks(@ptr time: [u16], @ptr mut out: [u64]) -> i32 = "SystemTimeToFileTime";
+    fn utc(zone: u64, @ptr time: [u16], @ptr mut utc: [u16]) -> i32 = "TzSpecificLocalTimeToSystemTime";
+    fn now(@ptr mut ticks: [u64]) = "GetSystemTimeAsFileTime";
+    fn stamp(file: u64, created: u64, accessed: u64, @ptr time: [u64]) -> i32 = "SetFileTime";
+}
+
+fn timestamp(time: [u16; 8]) -> Option<u64> needs { Dates, win.Sys } {
+    let utc: [u16; 8] = [0; 8]
+    let out: [u64; 1] = [0]
+    if Dates.utc(0, time, mut utc) == 0 || Dates.ticks(utc, mut out) == 0 { return .None }
+    // A wall clock time in the gap at the start of summer time does not exist.
+    let actual = win.calendar(out[0])
+    for i in [0u64, 1, 3, 4, 5, 6] { if actual[i] != time[i] { return .None } }
+    .Some(out[0])
+}
+
+/// What the info pane calls the description.
+const DESCRIPTION: [u64; 3] = [0x10684FF9F29F85E0, 0xD9B3272B000891AB, 2]
+
+/// System.Video.FrameRate
+priv const FRAME_RATE: [u64; 3] = [0x11D14C8B64440491, 0x031AB1360008708B, 6]
+
+struct Details {
+    description: str = ""
+    taken: u64 = 0
+    dpi: u32 = 0
+    depth: u32 = 0
+    device: str = ""
+    focal: str = ""
+    aperture: str = ""
+    exposure: str = ""
+    iso: str = ""
+    bias: str = ""
+    flash: str = ""
+    /// In thousandths of a picture a second.
+    rate: u64 = 0
+    extras: Vec<Extra> = []
+}
+
+/// The same exposure time in the smallest numbers.
+fn exposure(above: u64, below: u64) -> str {
+    if below == 0 { return "" }
+    let (a, b) = (above, below)
+    while b != 0 {
+        let rest = a % b
+        a = b
+        b = rest
+    }
+    if below == a { "${above / a}" } else { "${above / a}/${below / a}" }
+}
+
+/// A number with as many decimals as it needs up to the most.
+fn decimals(text: str, most: i32) -> str {
+    let n = std.num.parse_f64(text.replace(",", ".")) ?? { return "" }
+    let part = std.f64.pow(10.0, most.to_f64())
+    let out = "${std.f64.round(n * part) / part}"
+    if out.ends_with(".0") { out[0..out.len() - 2].clone() } else { out }
+}
+
+fn Details.read(path: str) -> Details needs { win.Sys, win.Ordinals } {
+    let o = win.property_store(path) ?? { return Details {} }
+    defer o.release()
+    let dpi = o.property_text([0x11D14C8B6444048F, 0x031AB1360008708B, 5])
+    let maker = o.property_text(image.exif(271))
+    let model = o.property_text(image.exif(272))
+    let brand = maker[0..maker.find(" ") ?? maker.len()].clone()
+    let (above, below) = (o.property_number([0x43239031257E44E2, 0x2E1B8752C58538AC, 100]), o.property_number([0x42E0AD1655E98597, 0x3898199A592124B6, 100]))
+    Details {
+        description: o.property_text(DESCRIPTION)
+        taken: o.property_number(image.exif(36867))
+        depth: o.property_number([0x11D14C8B6444048F, 0x031AB1360008708B, 7]).to_u32()
+        dpi: std.num.clamp(std.f64.round(std.num.parse_f64(dpi.replace(",", ".")) ?? 0.0), 0.0, 100000.0).to_u32()
+        device: if model.lower().contains(brand.lower()) { model } else { "$maker $model".trim().clone() }
+        focal: decimals(o.property_text(image.exif(37386)), 2)
+        aperture: decimals(o.property_text(image.exif(33437)), 3)
+        exposure: exposure(above, below)
+        iso: o.property_text(image.exif(34855))
+        bias: decimals(o.property_text(image.exif(37380)), 1)
+        flash: o.property_display(image.exif(37385))
+        rate: o.property_number(FRAME_RATE)
+        extras: extras(o)
+    }
+}
+
+fn change_date(file: Photo, taken: u64, ticks: u64) -> bool needs { win.Sys, win.Ordinals, Dates } {
+    let path = file.path
+    if !file.current() { return false }
+    let ext = extension(path)
+    if taken != 0 || ext == ".jpg" || ext == ".jpeg" || ext == ".tif" || ext == ".tiff" {
+        if image.set_date_taken(path, ticks, { => file.current() }) { return true }
+        if taken != 0 || !file.current() { return false }
+    }
+    let handle = win.Sys.open_file(win.wide(path), 0x100, 7, 0, 3, 0, 0)
+    if handle == std.u64.MAX { return false }
+    defer { let _ = win.Sys.close_handle(handle) }
+    Dates.stamp(handle, 0, 0, [ticks]) != 0
+}
+
+/// How often each value occurs, first of the brightness and then of red, green and blue. The peak is that of the colours.
+struct Histogram { bins: Vec<u32> = [], peak: u32 = 0 }
+
+fn Histogram.read(pic: win.Image) -> Histogram {
+    let bins = Vec.filled(1024, 0u32)
+    for pixel in pic.pixels {
+        if pixel >> 24 == 0 { continue }
+        let v = straight(pixel)
+        let n = steps(v)
+        bins[steps(every(std.simd.f32x4.reduce_add(v * colors(0.299, 0.587, 0.114))))[0].to_u64()] += 1
+        for k in 0u64..3 { bins[256 * (k + 1) + n[k].to_u64()] += 1 }
+    }
+    let peak = 0u32
+    for i in 256..bins.len() { peak = std.num.max(peak, bins[i]) }
+    Histogram { bins, peak }
+}

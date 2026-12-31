@@ -1,0 +1,130 @@
+namespace photos
+
+@derive(Copy, Eq)
+enum LayoutOption { Square(bool), Compact(bool), Inline(bool) }
+
+fn State.zoom_gallery(mut s: State, mut p: pane.Pane<Spot>, step: i32) needs { win.Sys, win.Ordinals, std.sys.Env } {
+    if !s.settings.grid_zoom(step) { return }
+    s.gallery.grid.width = 0
+    p.stale = true
+    let _ = s.settings.save(home())
+}
+
+priv fn State.apply_option(mut s: State, mut p: pane.Pane<Spot>, id: Spot, picking: bool) needs { win.Sys, win.Ordinals, std.sys.Env } {
+    if id is .Larger(by) { s.zoom_gallery(mut p, s.settings.zoom_step() + by); return }
+    if id is .LayoutChoice(option) {
+        match option {
+            .Square(on) => if picking { s.settings.picker_square = on } else { s.settings.square = on }
+            .Compact(on) => if picking { s.settings.picker_compact = on } else { s.settings.compact = on }
+            .Inline(on) => {
+                s.settings.inline_dates = on
+                s.gallery.days = if on && s.settings.sort is .Newest | .Oldest { days(s.catalog.files, s.shown) } else { [] }
+            }
+        }
+        s.gallery.grid.width = 0
+        p.focus = .Some(id)
+        p.stale = true
+        let _ = s.settings.save(home())
+    }
+}
+
+fn State.options_event(mut s: State, mut p: pane.Pane<Spot>, w: win.Window, event: win.Event, touch: Option<pane.Touch<Spot>>, picking: bool = false) -> bool needs { App } {
+    if event is .Key { code: 27, .. } || event is .Changed && !w.focused() || event is .Given(_) ||
+        touch is .Some(a) && a.id == .HidePanel && a.kind is .Press | .Right | .Twice {
+        s.gallery.options = false
+        p.focus = .Some(if picking { .PickOptions } else { .GridOptions })
+        if event is .Key { .. } { p.lead() }
+        p.stale = true
+        return !(event is .Changed | .Given(_))
+    }
+    if event is .Key { code, keys } {
+        if p.focus == .Some(.GridZoom) && code >= 33 && code <= 40 {
+            let at = s.settings.zoom_step()
+            let step = match code { 36 => 0, 35 => 4, 34 | 37 | 40 => at - 1, _ => at + 1 }
+            s.zoom_gallery(mut p, step)
+        } else if code == 9 { p.step(keys.shift) }
+        else if code >= 37 && code <= 40 { p.step(code == 37 || code == 38) }
+        else if code == 13 || code == 32 { if p.focus is .Some(id) { s.apply_option(mut p, id, picking) } }
+        return true
+    }
+    let a = touch ?? { return event is .Wheel { .. } | .Char(_) }
+    if a.id == .GridZoom && a.kind is .Press | .Twice | .Drag { .. } {
+        let step = if event is .Access { action: .Position(v), .. } { v.to_f32() } else { (a.x - 8.0) * 4.0 / 106.0 }
+        p.focus = .Some(.GridZoom)
+        s.zoom_gallery(mut p, std.f32.round(step).to_i32())
+    } else if a.kind == .Click { s.apply_option(mut p, a.id, picking) }
+    true
+}
+
+fn State.grid_options(mut s: State, mut p: pane.Pane<Spot>) needs { pane.Ink } {
+    // Where one picks pictures there is neither a date nor a zoom.
+    let picking = s.dialog is .Some(.Pick(_))
+    let edge = p.place(if picking { .PickOptions } else { .GridOptions }) ?? { s.gallery.options = false; return }
+    let x = edge.x + edge.w - 220.0
+    let y = edge.y + edge.h + 6.0
+    let (square, compact) = if picking { (s.settings.picker_square, s.settings.picker_compact) } else { (s.settings.square, s.settings.compact) }
+    let height = if picking { 266.0f32 } else { 476.0 }
+    let at = pane.rect(x, y, 220.0, height)
+    let t = s.theme
+    p.cover()
+    let _ = p.spot(pane.rect(0.0, 0.0, p.w, p.h), .HidePanel, false)
+    t.web_panel(mut p, at, { mut p =>
+        let _ = p.spot(at, .GridOptions, false)
+        let title = pane.Font { size: 12.0, ..fluent.WEB_STRONG }
+        for (dy, key, en, de) in [(0.0f32, "gcLayout", "Layout", "Layout"), (128.0, "gcDensity", "Density", "Dichte"), (256.0, "gcDate", "Date", "Datum"), (384.0, "gcZoom", "Zoom", "Zoom")] {
+            if picking && dy == 256.0 { break }
+            p.text(s.said(key, en, de), title, t.web_faint(), pane.rect(x + 16.0, y + dy + 15.0, 184.0, 18.0))
+        }
+        let first = pane.rect(x + 11.0, y + 47.0, 198.0, 36.0)
+        for (option, dy, key, en, de, selected, icon) in [
+            (LayoutOption.Square(false), 0.0f32, "gcRiver", "Flow", "Fluss", !square, 0xECA5u32)
+            (.Square(true), 44.0, "gcSquare", "Square", "Quadratisch", square, 0xE950)
+            (.Compact(false), 128.0, "gcRoomy", "Comfortable", "Geräumig", !compact, 0)
+            (.Compact(true), 172.0, "gcCompact", "Compact", "Kompakt", compact, 0)
+            (.Inline(false), 256.0, "gcDateDynamic", "Dynamic", "Dynamisch", !s.settings.inline_dates, 0)
+            (.Inline(true), 300.0, "gcDateInline", "Inline", "Inline", s.settings.inline_dates, 0)
+        ] {
+            if picking && option is .Inline(_) { break }
+            let box = pane.Rect { y: first.y + dy, ..first }
+            let id = Spot.LayoutChoice(option)
+            let label = s.said(key, en, de)
+            let ink = choice(mut p, t, box, id, selected)
+            let left = if icon == 0 { 12.0f32 } else { 34.0 }
+            if icon != 0 { gallery_icon(mut p, icon, pane.rect(box.x + 13.0, box.y, 16.0, 36.0), if selected { t.web_accent() } else { ink }, selected, 16.0) }
+            p.text(label, if selected { fluent.WEB_STRONG } else { fluent.WEB }, ink, pane.rect(box.x + left, box.y + 7.0, 189.0 - left, 20.0))
+            if p.reading { p.describe(id, win.Control { role: .Radio, name: label, selected }) }
+        }
+        if !picking { s.grid_slider(mut p, x + 11.0, y + 431.0) }
+    }, 16.0, true)
+}
+
+priv fn State.grid_slider(mut s: State, mut p: pane.Pane<Spot>, x: f32, y: f32) needs { pane.Ink } {
+    let t = s.theme
+    let step = s.settings.zoom_step()
+    let bar = pane.rect(x + 38.0, y, 122.0, 34.0)
+    let hit = p.spot(bar, .GridZoom)
+    let amount = 106.0 * step.to_f32() / 4.0
+    p.round(pane.rect(bar.x + 8.0, y + 15.0, 106.0, 4.0), 2.0, t.pick(0xFFD8D8D8, 0xFF000000))
+    if step != 0 { p.round(pane.rect(bar.x + 8.0, y + 15.0, amount, 4.0), 2.0, t.web_accent()) }
+    if hit.over || hit.down { p.round(pane.rect(bar.x + amount, y + 9.0, 16.0, 16.0), 8.0, t.web_accent()) }
+    if p.reading {
+        p.describe(.GridZoom, win.Control { role: .Slider, name: "Zoom", range: win.Range { value: step.to_f64(), max: 4.0, small: 1.0, large: 1.0, inset: 8.0 } })
+    }
+    for (by, dx, key, en, de, icon) in [(-1i32, 0.0f32, "gcZoomOut", "Zoom out", "Verkleinern", 0xE738u32), (1, 164.0, "gcZoomIn", "Zoom in", "Vergrößern", 0xE710)] {
+        if by == 1 { t.web_stop(mut p, bar, .GridZoom, 8.0) }
+        let id = Spot.Larger(by)
+        let at = pane.rect(x + dx, y, 34.0, 34.0)
+        let enabled = if by < 0 { step > 0 } else { step < 4 }
+        if enabled {
+            let hit = p.spot(at, id)
+            t.web_hover(mut p, at, 17.0, hit)
+            t.web_stop(mut p, at, id, 17.0)
+        }
+        if p.reading {
+            let name = s.said(key, en, de)
+            if enabled { p.identify(id, "", name) } else { p.element(at, win.Control { name, disabled: true }) }
+        }
+        p.ring(at, 17.0, t.pick(0x33000000, 0x33FFFFFF))
+        gallery_icon(mut p, icon, at, if enabled { t.web_text() } else { t.web_disabled() }, false, 16.0)
+    }
+}

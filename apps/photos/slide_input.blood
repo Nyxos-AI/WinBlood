@@ -1,0 +1,115 @@
+namespace photos
+
+fn State.slide_volume(mut s: State) needs { media.Media } {
+    let v = s.settings.slideshow
+    if s.movie is .Some(m) { m.engine.volume(v.volume, v.muted) }
+    if s.slide.soundtrack is .Some(e) { e.volume(v.volume, v.muted) }
+}
+
+fn State.slide_music(mut s: State, w: win.Window, choose: bool) needs { App } {
+    let path = s.slide.track.clone()
+    if choose || path == "" {
+        let label = s.slide_word("MusicToggle/Text", "Music", "Musik")
+        let pick = win.FileDialog { many: false, kinds: [(label, "*.mp3;*.m4a;*.aac;*.flac;*.wav;*.wma;*.ogg;*.opus")] }.show(w.hwnd) ?? { return }
+        path = pick.paths[0].clone()
+    }
+    s.slide.silence()
+    s.slide.error = true
+    let engine = media.Engine.new(w.hwnd) ?? { return }
+    engine.volume(s.settings.slideshow.volume, s.settings.slideshow.muted)
+    if engine.open(path) < 0 || !s.slide.clock.paused && engine.play() < 0 { engine.close(); return }
+    s.slide.soundtrack = .Some(move engine)
+    s.slide.track = move path
+    s.slide.music = true
+    s.slide.error = false
+}
+
+fn State.slide_command(mut s: State, mut p: pane.Pane<Spot>, w: win.Window, jobs: Jobs, id: Spot) needs { App } {
+    s.slide.last_move = win.now()
+    p.stale = true
+    match id {
+        .Back => s.end_show(mut p, w, jobs)
+        .Before | .After | .Restart => s.change_slide(mut p, w, jobs, if id == .Restart { 0 } else if id == .Before { -1 } else { 1 })
+        .Full => s.fullscreen(w)
+        .Play => s.pause_show()
+        .SlideOptions => {
+            s.slide.panel = .Options
+            p.focus = .Some(.SlideOption(.Animations))
+        }
+        .HidePanel => {
+            p.focus = .Some(if s.slide.panel == .Options { .SlideOptions } else { .Mute })
+            s.slide.panel = .None
+        }
+        .Mute | .ToggleMute => {
+            s.settings.slideshow.muted = !s.settings.slideshow.muted
+            if !s.settings.slideshow.muted && s.settings.slideshow.volume == 0 { s.settings.slideshow.volume = 50 }
+            s.slide_volume()
+            if !p.marks(.Mute) { s.slide.panel = .Sound }
+            let _ = s.settings.save(home())
+        }
+        .SlideOption(.Music) => if s.slide.music { s.slide.silence() } else { s.slide_music(w, false) }
+        .Track => s.slide_music(w, true)
+        .SlideOption(option) => {
+            let a = s.settings.slideshow
+            if option == .Animations { a.animations = !a.animations }
+            else if option == .Transitions { a.transitions = !a.transitions }
+            else { a.repeat = !a.repeat }
+            s.settings.slideshow = a
+            let _ = s.settings.save(home())
+        }
+        _ => {}
+    }
+}
+
+fn State.slide_event(mut s: State, mut p: pane.Pane<Spot>, w: win.Window, jobs: Jobs, event: win.Event, touch: Option<pane.Touch<Spot>>) -> bool needs { App } {
+    if event is .Given(_) { s.end_show(mut p, w, jobs); return false }
+    if event is .Changed && !w.focused() { s.slide.panel = .None }
+    if event is .Move { .. } | .Down { .. } | .Key { .. } {
+        if win.now() >= s.slide.last_move + 2600 { p.stale = true }
+        s.slide.last_move = win.now()
+    }
+    if s.slide.panel != .None {
+        if touch is .Some(a) && a.id == .HidePanel && a.kind is .Press | .Twice | .Right || event is .Key { code: 27, .. } {
+            s.slide_command(mut p, w, jobs, .HidePanel)
+            return true
+        }
+        if event is .Key { code, .. } && p.focus == .Some(.Volume) && code >= 33 && code <= 40 {
+            let v = s.settings.slideshow.volume.to_i32()
+            let n = match code { 36 => 0, 35 => 100, 33 => v + 10, 34 => v - 10, 37 | 40 => v - 1, _ => v + 1 }
+            s.settings.slideshow.volume = std.num.clamp(n, 0, 100).to_u32()
+            s.settings.slideshow.muted = n <= 0
+            s.slide_volume()
+            let _ = s.settings.save(home())
+            p.stale = true
+            return true
+        }
+    }
+    if event is .Key { code, keys } {
+        if code == 9 { p.step(keys.shift); return true }
+        let cmd: Option<Spot> = match code {
+            27 => .Some(if s.full.is_some() { .Full } else { .Back })
+            32 if touch.is_none() => .Some(.Play)
+            36 => .Some(.Restart)
+            37 => .Some(.Before)
+            39 => .Some(.After)
+            77 => .Some(.Mute)
+            122 => .Some(.Full)
+            _ => .None
+        }
+        if cmd is .Some(id) { s.slide_command(mut p, w, jobs, id); return true }
+        if touch.is_none() { return true }
+    }
+    let a = touch ?? { return event is .Wheel { .. } | .Char(_) }
+    if a.id is .Volume | .Loudness {
+        let value = s.settings.slideshow.volume.to_f32() / 100.0
+        let part = s.slide.slider.touch(a, .Loudness, 190.0, value)
+        s.settings.slideshow.volume = std.f32.round(100.0 * part).to_u32()
+        s.settings.slideshow.muted = s.settings.slideshow.volume == 0
+        s.slide_volume()
+        p.focus = .Some(.Volume)
+        if p.held.is_none() { let _ = s.settings.save(home()) }
+        p.stale = true
+    } else if a.kind == .Click { s.slide_command(mut p, w, jobs, a.id) }
+    else if a.id == .Picture && a.kind == .Twice { s.slide_command(mut p, w, jobs, .Full) }
+    true
+}

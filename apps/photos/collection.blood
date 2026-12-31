@@ -1,0 +1,133 @@
+namespace photos
+
+@derive(Copy, Eq, win.Json)
+enum Appearance { Dark, Light, System }
+
+/// Where the last window was: its edges in pixels while it wasn't maximized, and whether it was that or full screen.
+@derive(Eq, win.Json)
+struct Place { edges: Vec<i32> = [], zoomed: bool = false, full: bool = false }
+
+/// The place for the next window while `others` are open: each is as far from the one before as a title bar is high.
+fn Place.beside(p: Place, others: u64) -> win.Rect needs { win.Sys } {
+    let r = win.Rect.of(p.edges)
+    if r == win.NO_RECT { return r }
+    let dpi = win.Sys.system_dpi()
+    let step = others.to_i32() * (win.Sys.metric(4, dpi) + win.Sys.metric(33, dpi) + win.Sys.metric(92, dpi))
+    win.Rect { left: r.left + step, top: r.top + step, right: r.right + step, bottom: r.bottom + step }
+}
+
+@derive(Eq, win.Json)
+struct Settings {
+    former: u64 = 0
+    theme: Appearance = .Dark
+    confirm: bool = true
+    wheel_browses: bool = false
+    actual_size: bool = true
+    motion_muted: bool = false
+    place: Place = Place {}
+    docked: bool = true
+    square: bool = false
+    compact: bool = false
+    inline_dates: bool = false
+    picker_square: bool = false
+    picker_compact: bool = false
+    zoom: i32 = 100
+    sort: Order = .Newest
+    slideshow: SlideSettings = SlideSettings {}
+}
+
+@derive(win.Json)
+struct Album { title: str = "", paths: Vec<str> = [] }
+
+@derive(win.Json)
+struct Collection { folders: Vec<str> = [], favorites: Album = Album {}, albums: Vec<Album> = [], imports: Vec<ImportTime> = [] }
+
+fn home() -> str needs { std.sys.Env } { suite.app_folder("Photos") }
+
+fn Settings.load(folder: str) -> Settings needs { win.Sys } {
+    let source = win.file_text("$folder\\settings.json", 65536) ?? "{}"
+    let settings = win.from_json<Settings>(source) ?? Settings {}
+    settings.take_over(folder)
+    settings.zoom = std.num.clamp(settings.zoom, 40, 200)
+    settings.slideshow.volume = std.num.min(100u32, settings.slideshow.volume)
+    settings
+}
+
+fn Settings.take_over(mut s: Settings, home: str) needs { win.Sys } {
+    let saved = suite.new_settings(FAMILY, home, mut s.former) ?? { return }
+    defer saved.close()
+    s.theme = match saved.number("AppBackgroundRequestedTheme") ?? 2 { 0 => .System, 1 => .Light, _ => .Dark }
+    s.confirm = !saved.is_on("DeleteConfirmationDialogStatus", false)
+    s.wheel_browses = saved.is_on("MouseWheelControl", false)
+    s.actual_size = saved.is_on("SmallMediaDefaultZoomLevel", true)
+}
+
+fn Collection.load(folder: str) -> Collection needs { win.Sys } {
+    let source = win.file_text("$folder\\collection.json", std.u32.MAX) ?? ""
+    if win.from_json<Collection>(source) is .Some(c) { return c }
+    let pictures = win.known_folder([0x46764E1E33E28130, 0xBBC33B5C39985A83])
+    Collection { folders: if pictures == "" { [] } else { [pictures] } }
+}
+
+fn Settings.save(s: Settings, folder: str) -> bool needs { win.Sys, win.Ordinals } {
+    win.write_text("$folder\\settings.json", win.to_json(s))
+}
+
+fn Collection.save(c: Collection, folder: str) -> bool needs { win.Sys, win.Ordinals } {
+    win.write_text("$folder\\collection.json", win.to_json(c))
+}
+
+fn Album.index(a: Album, path: str) -> Option<u64> {
+    let key = path.lower()
+    for i in 0..a.paths.len() { if a.paths[i].lower() == key { return .Some(i) } }
+    .None
+}
+
+fn Album.include(mut a: Album, path: str, present: bool) {
+    if a.index(path) is .Some(i) {
+        if !present { let _ = a.paths.remove(i) ?? { return } }
+    } else if present { a.paths.push(path.clone()) }
+}
+
+fn Collection.available(c: Collection, title: str, editing: Option<u64> = .None) -> bool {
+    let key = title.trim().lower()
+    if key == "" { return false }
+    for i in 0..c.albums.len() {
+        if editing != .Some(i) && c.albums[i].title.lower() == key { return false }
+    }
+    true
+}
+
+fn Collection.create(mut c: Collection, title: str) -> Option<u64> {
+    if !c.available(title) { return .None }
+    let id = c.albums.len()
+    c.albums.push(Album { title: title.trim().clone() })
+    .Some(id)
+}
+
+fn Collection.renamed(mut c: Collection, path: str, to: str) -> bool {
+    let changed = false
+    if c.favorites.index(path) is .Some(i) { c.favorites.paths[i] = to.clone(); changed = true }
+    for i in 0..c.albums.len() {
+        if c.albums[i].index(path) is .Some(j) { c.albums[i].paths[j] = to.clone(); changed = true }
+    }
+    changed
+}
+
+fn Collection.visible(c: Collection, files: [Photo], order: [u64], filter: Filter) -> Vec<u64> {
+    let marked = win.Names.new()
+    if filter.favorites { for path in c.favorites.paths { marked.insert(path.lower()) } }
+    let included = win.Names.new()
+    if filter.album is .Some(i) {
+        if i >= c.albums.len() { return [] }
+        for path in c.albums[i].paths { included.insert(path.lower()) }
+    }
+    let out: Vec<u64> = []
+    for i in order {
+        if !filter.includes(files[i]) { continue }
+        if filter.favorites && !marked.contains(files[i].path.lower()) { continue }
+        if filter.album.is_some() && !included.contains(files[i].path.lower()) { continue }
+        out.push(i)
+    }
+    out
+}

@@ -1,0 +1,572 @@
+namespace photos
+
+fn State.viewport(s: State, p: pane.Pane<Spot>) -> Frame {
+    if s.slide.active() {
+        let y = if s.full.is_some() { 0.0f32 } else { TOP }
+        return Frame { area: pane.rect(0.0, y, p.w, p.h - y), w: s.file.w, h: s.file.h, dpi: p.scale, actual: false }
+    }
+    if s.cut.active() {
+        if s.entry == .Frame {
+            return Frame { area: pane.rect(0.0, 140.0, p.w, p.h - 315.0), w: s.file.w, h: s.file.h, dpi: p.scale, actual: false }
+        }
+        return Frame { area: pane.rect(16.0, 56.0, p.w - 32.0, p.h - 244.0), w: s.file.w, h: s.file.h, dpi: p.scale, actual: false }
+    }
+    if s.on_page() { return Frame { area: s.page_area(p), w: s.file.w, h: s.file.h, dpi: p.scale } }
+    let area = if s.full.is_some() { pane.rect(0.0, 0.0, p.w, p.h) } else { pane.rect(0.0, TOP, p.w - s.info.width, p.h - TOP - BOTTOM - s.strip.height) }
+    let f = Frame { area, w: s.file.w, h: s.file.h, dpi: p.scale, actual: s.settings.actual_size }
+    // Tiny pictures get as large as they fit.
+    f.most = std.num.max(f.most, f.fitted())
+    f
+}
+
+fn State.show(mut s: State, mut p: pane.Pane<Spot>, w: win.Window, jobs: Jobs) needs { App } {
+    if s.gallery.selection.temporary && !s.menus.is_open() && s.dialog.is_none() {
+        s.gallery.selection.reset(s.shown.len())
+    }
+    s.cache.frame += 1
+    if s.movie.is_some() && s.ready { s.poster(mut p) }
+    if s.editor.active() { s.prepare_edit(mut p) }
+    p.frame(w, s.theme.dark, { mut p =>
+        s.page(mut p, w, jobs)
+        if s.dropping { s.drop_hint(mut p) }
+        if s.web() { p.classic(pane.rect(0.0, 0.0, p.w, p.h)) }
+        // A dialog of the viewer leaves its buttons as they are, one of the web dims them.
+        if s.full.is_none() && !s.web() { s.buttons().draw(mut p) }
+    })
+    if s.movie.is_some() { s.place_movie(p) }
+    if s.motion.engine.is_some() { s.place_motion(p) }
+    s.cache.trim(mut p)
+    w.point_with(s.pointer(p))
+}
+
+/// Which of Windows' cursors the pointer is.
+priv fn State.pointer(s: State, p: pane.Pane<Spot>) -> u64 {
+    match p.held ?? p.hot ?? Spot.Toast {
+        .Fact(_) | .Name | .Note | .Query | .Percentage | .Dimension(_) | .Search | .Title | .Bound(_) => 32513
+        .Grip(0, _) => 32645
+        .Grip(_, 0) => 32644
+        .Grip(x, y) => if x == y { 32642 } else { 32643 }
+        .CropRegion if s.editor.erases() => 0
+        .CropRegion if s.editor.history.current.crop.area != s.editor.history.current.crop.bounds() || s.editor.lens.level > s.editor.frame(p.w, p.h, p.scale).fitted() => 32646
+        .Picture if s.editor.drawing.active() && !s.editor.drawing.popup => 32515
+        .Picture | .CropRegion | .Context | .Tools | .OutsideInk | .Dialog(_) | .HidePanel | .Rail | .FilterPane | .InfoPane | .Toast => 32512
+        .Grid | .GridBar(_) | .PickGrid | .PickStrip | .ImportBar(_) | .ToolsBar(_) | .StripBar(_) => 32512
+        .GridOptions if s.gallery.options => 32512
+        _ => if s.web() { 32649 } else { 32512 }
+    }
+}
+
+/// The pages that look like those of the web have their buttons, the viewer its own.
+fn State.buttons(s: State) -> fluent.Buttons {
+    let c = s.theme
+    let web = s.web()
+    let ink = c.pick(if web { 0xFF242424 } else if s.prefs.visible { 0xFF000000 } else { 0xFF1A1A1A }, 0xFFFFFFFF)
+    let over = c.pick(0x0F000000, 0x0FFFFFFF)
+    if web { fluent.Buttons { h: 56.0, top: 0.0, ink, idle: ink, over, over_ink: ink, down: over, down_ink: ink, close: 0xFFC50F1F, closing: 0xFFC50F1F, closing_ink: 0xFFFFFFFF } }
+    else { fluent.Buttons { w: 48.0, h: 48.0, top: 0.0, ink, idle: 0xFF767676, over, over_ink: ink, down: c.pick(0x0A000000, 0x0AFFFFFF), down_ink: ink, close: 0xFFE81123, closing: 0xFFF1707A, closing_ink: 0xFF000000 } }
+}
+
+fn State.page(mut s: State, mut p: pane.Pane<Spot>, w: win.Window, jobs: Jobs) needs { App } {
+    if s.slide.active() { s.slide_page(mut p, w); return }
+    p.flat = s.dialog.is_some() || s.prefs.visible && s.gallery.visible
+    if s.prefs.visible {
+        if s.gallery.visible {
+            s.gallery_page(mut p, w, jobs)
+            s.gallery_settings(mut p, w)
+        } else { s.settings_page(mut p, w) }
+        if s.menus.is_open() { s.draw_menu(mut p, w) }
+        return
+    }
+    if s.gallery.visible || s.editor.active() {
+        if s.gallery.visible { s.gallery_page(mut p, w, jobs) } else { s.editor_page(mut p, w) }
+        s.show_toast(mut p)
+        if s.dialog.is_some() { if !s.web() { w.layout(0, []) }; s.dialog_box(mut p, jobs) }
+        if s.menus.is_open() { s.draw_menu(mut p, w) }
+        else if s.gallery.visible && s.gallery.options { s.grid_options(mut p) }
+        else if s.gallery.visible && s.gallery.calendar is .Some(page) { s.date_picker(mut p, page) }
+        return
+    }
+    if s.cut.active() {
+        if s.entry == .Frame { s.frame_page(mut p, w) } else { s.trim_page(mut p, w) }
+        if s.dialog.is_some() || s.export.is_some() {
+            let f = s.viewport(p)
+            p.image(PHOTO, s.lens.view(f).rect(pane.Box.new(0, 0, f.w, f.h)))
+            w.layout(0, [])
+            if s.export.is_some() { s.movie_progress(mut p) } else { s.dialog_box(mut p, jobs) }
+        } else if s.menus.is_open() { s.draw_menu(mut p, w) } else { s.hint(mut p) }
+        return
+    }
+    if s.on_page() {
+        s.picture_page(mut p, w, jobs)
+        s.show_toast(mut p)
+        if s.dialog.is_some() { s.dialog_box(mut p, jobs) }
+        else if s.menus.is_open() { s.draw_menu(mut p, w) }
+        return
+    }
+    if s.file.path == "" && s.dialog is .Some(.Consent(_)) {
+        s.viewer_caption(mut p, w)
+        w.layout(0, [])
+        s.dialog_box(mut p, jobs)
+        return
+    }
+    let missing = s.file.issue == .Missing && s.full.is_none()
+    if s.file.path != "" && !missing {
+        let visible = s.strip.visible && s.full.is_none()
+        s.strip.height = STRIP * pane.ease(p.turned(.Strip, visible, 0.0, 0.0, s.theme.lasts(400.0)), 0.1, 0.9, 0.2, 1.0)
+        let info = s.info.visible && s.full.is_none() && s.comparison.is_empty()
+        s.info.width = INFO_WIDTH * pane.ease(p.turned(.InfoPane, info, 0.0, 0.0, s.theme.lasts(165.0)), 0.1, 0.9, 0.2, 1.0)
+    }
+    let f = s.viewport(p)
+    if s.full.is_some() { w.layout(0, []) }
+    if missing { s.viewer_caption(mut p, w); s.notice(mut p, pane.rect(0.0, TOP, p.w, p.h - TOP)) }
+    else if s.file.path == "" { s.empty_viewer(mut p, w) }
+    else if s.comparison.is_empty() {
+        s.canvas(mut p, f)
+        if s.full.is_none() { s.caption(mut p, w) }
+        s.picture(mut p, f)
+        s.arrows(mut p, f)
+    }
+    else { s.compare(mut p, w, jobs, f.area) }
+    if s.full.is_none() && !missing {
+        s.strip.width = p.w - s.info.width
+        if s.strip.height > 0.0 { p.within(pane.rect(0.0, 0.0, s.strip.width, p.h - BOTTOM), { mut p => s.filmstrip(mut p, jobs) }) }
+        s.status(mut p, f)
+        if s.info.width > 0.0 { s.info_panel(mut p, f) }
+    }
+    s.show_toast(mut p)
+    if s.dialog.is_some() { w.layout(0, []); s.dialog_box(mut p, jobs) }
+    if s.menus.is_open() { s.draw_menu(mut p, w) }
+    else if s.info.picker.is_some() { s.picker_box(mut p, w) }
+    else if s.dialog.is_none() { s.hint(mut p) }
+}
+
+/// Where the picture is, to whole pixels.
+fn State.photo(s: State, f: Frame) -> pane.Rect {
+    let at = s.lens.view(f).rect(pane.Box.new(0, 0, f.w, f.h))
+    pane.Rect { x: f.pixel(at.x), y: f.pixel(at.y), ..at }
+}
+
+/// Whether a picture that is larger than the room for it goes on under a bar or pane, which only happens with transparency effects. A pixel may come from rounding.
+fn State.under(s: State, p: pane.Pane<Spot>, f: Frame, at: pane.Rect) -> bool {
+    if s.file.w <= 0 || !s.comparison.is_empty() || !s.theme.effects { return false }
+    let seen = p.box(s.photo(f)).meet(p.box(at))
+    seen.w() > 1 && seen.h() > 1
+}
+
+/// What shows a picture through, over the plain colour of the window. It takes away as much colour as `dark` or `light` says.
+fn State.glass(s: State, solid: f32, dark: f32, light: f32) -> pane.Glass {
+    if s.theme.dark { pane.Glass { light: 32.0, solid, grey: dark, base: .Some(28.0) } } else { pane.Glass { light: 246.0, solid, grey: light, base: .Some(246.0) } }
+}
+
+/// Paints the picture and the bars it goes on under.
+priv fn State.canvas(s: State, mut p: pane.Pane<Spot>, f: Frame) {
+    if s.file.w <= 0 { return }
+    if s.full.is_some() { p.image(PHOTO, s.photo(f)); return }
+    let (above, below) = (pane.rect(0.0, 0.0, p.w, TOP), pane.rect(0.0, p.h - BOTTOM, p.w, BOTTOM))
+    let (first, last) = (s.under(p, f, above), s.under(p, f, below))
+    let top = if first { 0.0 } else { TOP }
+    p.within(pane.rect(0.0, top, p.w, p.h - top - if last { 0.0 } else { BOTTOM }), { mut p => p.image(PHOTO, s.photo(f)) })
+    let glass = s.glass(0.59, 0.43, 0.23)
+    if first { p.glass(above, 0.0, glass) }
+    if last { p.glass(below, 0.0, glass) }
+}
+
+fn State.picture(mut s: State, mut p: pane.Pane<Spot>, f: Frame) needs { App } {
+    let _ = p.spot(f.area, .Picture)
+    if p.reading { p.describe(.Picture, win.Control { role: .Image, automation_id: "D2DImageControl", name: win.file_name(s.file.path) }) }
+    p.wheel(f.area, .Picture)
+    p.grip(f.area, true)
+    if s.file.w > 0 {
+        if !s.reader.area.is_empty() { p.within(f.area, { mut p => s.detected(mut p, f) }) }
+    } else if s.file.issue == .Gone { if !s.told { s.gone(mut p, f.area) } }
+    else if s.file.issue != .None { p.within(f.area, { mut p => s.notice(mut p, f.area) }) }
+    if s.file.kind == .Video && s.dialog.is_none() { s.playback(mut p, f) }
+    if s.file.motion != 0 { s.motion_badge(mut p, f) }
+}
+
+/// How far a finger moves a picture that is seen as a whole to get to the next one.
+const SWIPE: f32 = 37.0
+
+priv fn State.arrows(s: State, mut p: pane.Pane<Spot>, f: Frame) needs { pane.Ink } {
+    if p.finger || s.lens.ratio(f) > f.fitted() || s.shown.len() <= 1 || s.dialog.is_some() { return }
+    let age = p.age(.Picture)
+    if age < 3000.0 { p.later((3000.0 - age).to_u32()) }
+    if s.position > 0 { s.arrow(mut p, f.area, false, age < 3000.0) }
+    if s.position + 1 < s.shown.len() { s.arrow(mut p, f.area, true, age < 3000.0) }
+}
+
+fn State.arrow(s: State, mut p: pane.Pane<Spot>, area: pane.Rect, forward: bool, initial: bool) needs { pane.Ink } {
+    let x = area.x + if forward { area.w - 94.0 } else { 0.0 }
+    let id = if forward { Spot.After } else { Spot.Before }
+    let hit = p.spot(pane.rect(x, area.y, 94.0, area.h), id)
+    let at = pane.rect(x + if forward { 66.0 } else { 8.0 }, area.y + area.h / 2.0 - 24.0, 20.0, 48.0)
+    let t = s.theme
+    p.repeat(id, 400, 140)
+    let visible = p.turned(id, hit.over || initial, 0.0, 0.0, t.lasts(190.0))
+    if visible <= 0.0 { return }
+    let surface = if hit.over { t.any(0xFFFAFAFA, 0xFF2D2D2D, { c => c.mark }) } else { t.flyout() }
+    let color = if hit.down { t.text_tertiary() } else if hit.over { t.text_secondary() } else { t.strong() }
+    p.float(at, { mut p =>
+        p.round(at, 4.0, fluent.fade(surface, visible))
+        p.ring(at, 4.0, fluent.fade(t.any(0, 0, { c => c.text }), visible), 1.0)
+        glyph(mut p, if forward { 0xEDDA } else { 0xEDD9 }, at, fluent.fade(color, visible), 12.0)
+    })
+}
+
+fn State.zoom(mut s: State, f: Frame, step: i32, x: f32, y: f32) {
+    if step == 0 { s.lens = Lens { fit: true } }
+    else if !(step is 1 | -1) { s.zoom_to(f, step.to_f32() / 100.0, x, y) }
+    else if s.on_page() { s.zoom_by(f, step.to_f32(), x, y) }
+    else { s.zoom_to(f, next_level(s.lens.ratio(f), step == 1), x, y) }
+}
+
+fn State.zoom_by(mut s: State, f: Frame, notches: f32, x: f32, y: f32) {
+    let old = s.lens.ratio(f)
+    if s.on_page() { s.zoom_to(f, old * std.f32.pow(1.15, notches), x, y); return }
+    let level = old * std.f32.pow(win.NOTCH, notches)
+    // A notch close to the actual size reaches it.
+    if std.f32.abs(notches) >= 1.0 && std.f32.abs(level - 1.0) < 0.05 && std.f32.abs(old - 1.0) >= 0.05 { level = 1.0 }
+    let least = std.num.min(1.0, f.fitted())
+    if level > least { s.zoom_to(f, level, x, y) }
+    else if notches > 0.0 || old > least { if least < 1.0 { s.lens = Lens { fit: true } } else { s.zoom_to(f, 1.0, x, y) } }
+}
+
+fn State.zoom_to(mut s: State, f: Frame, level: f32, x: f32, y: f32) {
+    if f.w <= 0 || f.h <= 0 { return }
+    // The page doesn't show a picture smaller than it fits.
+    let whole = Lens {}
+    if s.on_page() && level <= whole.ratio(f) { s.lens = whole } else { s.lens.zoom(f, level, x, y) }
+}
+
+fn State.fullscreen(mut s: State, w: win.Window) needs { win.Sys } {
+    if s.full.take() is .Some(frame) { w.uncover(frame) }
+    else { s.full = .Some(w.cover()) }
+}
+
+fn State.run(mut s: State, mut p: pane.Pane<Spot>, w: win.Window, jobs: Jobs, id: Spot) needs { App } {
+    if id is .Press(code) { return s.press(mut p, w, jobs, code) }
+    // These open a dialog of Windows, some of them from a menu.
+    if id is .Open | .Browse | .SaveAs | .AddFolder | .ImportFrom(.None) | .SaveElsewhere | .ImportText | .Track { p.come_to_rest({ mut p => s.show(mut p, w, jobs) }) }
+    if s.import_event(mut p, w, jobs, id) { return }
+    if !s.comparison.is_empty() && !comparison_action(id) { return }
+    if id == .GridBack { s.enter_gallery(mut p, w, jobs); return }
+    if s.on_page() && s.dialog.is_none() && s.page_action(mut p, w, jobs, id) { p.stale = true; return }
+    if s.gallery.visible && !s.prefs.visible && s.dialog.is_none() && s.gallery_action(mut p, w, jobs, id) { p.stale = true; return }
+    if !s.gallery.visible && !s.prefs.visible && s.dialog.is_none() {
+        if s.file.path == "" && !empty_action(id) { return }
+        if !s.file.allows(id) && !(id == .Full && s.full.is_some()) { return }
+    }
+    if s.movie.is_some() && s.movie_command(mut p, w, id) { p.stale = true; return }
+    if s.editor.active() && s.dialog.is_none() { s.editor_action(mut p, w, jobs, id); p.stale = true; return }
+    let f = s.viewport(p)
+    match id {
+        .Edit => s.start_editor(mut p, w)
+        .Motion => s.motion.play(s.file, w, s.settings.motion_muted)
+        .MotionSound => s.motion_sound()
+        .More | .OpenIn | .Zoom | .ZoomMenu | .Context => s.menu(mut p, id)
+        .Settings => s.preferences(mut p, w, true)
+        .Codec => s.file.issue.store()
+        .SettingsTab(tab) => s.select_settings(mut p, tab)
+        .Help => win.launch(suite.SITE)
+        .CopyInfo => win.copy(w.hwnd, s.prefs.about)
+        .Text | .SelectText | .CopyText | .SearchText => s.text_action(mut p, w, id)
+        .Preference(id) => s.pref_menu(mut p, w, id)
+        .Set(id, index) => s.set_preference(w, id, index)
+        .Answer(n) => s.answer(mut p, w, jobs, n)
+        .Resize => if s.ready && s.file.kind != .Video {
+            let d = Sizing.new(s.file)
+            s.ask(mut p, .Sizing(move d))
+            p.focus = .None
+        }
+        .NoWarning => s.no_warning = !s.no_warning
+        .Info | .CloseInfo | .Rename | .ClearName | .ClearNote | .Extra | .ClearQuery | .Date | .Day | .Time | .Channel => s.info_action(mut p, w, jobs, id)
+        .Open | .Browse => {
+            let picker = win.FileDialog { folder: win.folder_of(s.file.path) }
+            if picker.show(w.hwnd) is .Some(pick) {
+                s.open_files(mut p, w, jobs, pick.paths)
+            }
+        }
+        .Delete => if s.file.path != "" { s.confirm_delete(mut p, w, jobs) }
+        .DeleteOne(i) => if s.comparison.contains(i) { s.confirm_delete(mut p, w, jobs, .Some(i)) }
+        .Restore => s.restore(mut p, w, jobs)
+        .Rotate => if s.ready {
+            if s.file.current() && image.rotate(s.file.path, { => s.file.current() }) {
+                let path = s.file.path.clone()
+                s.open(mut p, w, jobs, move path)
+                s.neighbours(jobs)
+            } else {
+                s.fail(s.word("SaveResult_RotationFailed_NotificationMessage", "\"{0}\" rotation could not be saved.", "Die Drehung von „{0}“ konnte nicht gespeichert werden.").replace("{0}", win.file_name(s.file.path)))
+            }
+        }
+        .Reveal | .Location => if s.file.path != "" { suite.reveal(s.file.path) }
+        .VisualSearch => if s.file.kind != .Video && s.file.path != "" { let _ = jobs.searches.ask(.LookUp(s.file.path.clone())) }
+        .ChooseApp => if s.file.path != "" { choose_app(w.hwnd, s.file.path) }
+        .Copy | .SaveAs | .CopyPath | .Print | .Share | .Clipchamp | .Lock | .Background => if s.file.path != "" {
+            let ok = match id {
+                .Copy => s.copy_selection(p, w)
+                .CopyPath => win.try_copy(w.hwnd, s.file.path)
+                .SaveAs => s.save_as(p, w)
+                .Print => print(w.hwnd, s.file.path)
+                .Share | .Clipchamp | .Lock => s.transfer_file(w, id, s.file.path.clone())
+                .Background => s.set_background(s.file.path)
+                _ => false
+            }
+            let many = s.comparison.len()
+            match id {
+                .CopyPath => if ok { s.say(s.word("Copy_FilePath_Succeeded_NotificationMessage", "File path copied to clipboard", "Dateipfad in Zwischenablage kopiert")) }
+                    else { s.fail(s.word("Copy_FilePath_Failed_NotificationMessage", "The file path couldn't be copied to the clipboard", "Der Dateipfad konnte nicht in die Zwischenablage kopiert werden")) }
+                .Copy if ok => s.say(if many > 1 { s.word("Copy_Multiple_Succeeded_NotificationMessage", "{0} items copied to the clipboard", "{0} Elemente in die Zwischenablage kopiert").replace("{0}", "$many") }
+                    else { s.word("Copy_Succeeded_NotificationMessage", "Copied to clipboard.", "In Zwischenablage kopiert.") })
+                _ => if !ok { s.error(mut p, id) }
+            }
+        }
+        .Before | .After => s.next(mut p, w, jobs, id == .After)
+        .Strip => { s.strip.visible = !s.strip.visible; s.strip.centre = true }
+        .Item(k) | .Choose(k) => s.pick(mut p, w, jobs, k, id == .Choose(k) || win.Keys.now().ctrl)
+        .Back => if s.prefs.visible { s.preferences(mut p, w, false) }
+        else if !s.comparison.is_empty() {
+            s.pick_compared(mut p, w, jobs, s.comparison[s.comparison.len() - 1])
+        }
+        .Compare(i) | .Omit(i) => s.pick_compared(mut p, w, jobs, i, id == .Omit(i))
+        .Fit => s.lens = if s.lens.ratio(f) == f.fitted() { Lens { level: 1.0 } } else { Lens { fit: true } }
+        .ZoomBy(step) => s.zoom(f, step, f.area.x + f.area.w / 2.0, f.area.y + f.area.h / 2.0)
+        .CloseNotice => s.told = true
+        .Slide => s.present(mut p, w, jobs)
+        .Full => s.fullscreen(w)
+        _ => {}
+    }
+    p.stale = true
+}
+
+/// What a key with Alt or Ctrl does with the chosen file in the viewer and the gallery.
+fn file_key(code: u32, keys: win.Keys) -> Option<Spot> {
+    if keys.alt { return match code {
+        13 => .Some(.Info)
+        38 => .Some(.Share)
+        _ => .None
+    } }
+    match code {
+        66 => .Some(.Background)
+        67 => if keys.shift { .Some(.CopyPath) } else { .Some(.Copy) }
+        69 => .Some(.Edit)
+        73 => .Some(.Info)
+        76 => .Some(.Lock)
+        79 => .Some(.Open)
+        80 => .Some(.Print)
+        90 => .Some(.Restore)
+        _ => .None
+    }
+}
+
+fn State.event(mut s: State, mut p: pane.Pane<Spot>, w: win.Window, jobs: Jobs, event: win.Event) needs { App } {
+    let from = p.focus
+    let touch = p.on(event)
+    if event is .Held(point) {
+        let over = point.is_some() && s.dialog.is_none() && !s.editor.active() && !s.cut.active() && !s.gallery.bin.restoring
+        if over != s.dropping {
+            if over && s.toast.is_some() && !s.web() { s.end_toast(mut p) }
+            s.dropping = over
+            p.stale = true
+        }
+        return
+    }
+    if event is .Signal(k) && k == media.FRAME && s.motion.engine.is_some() {
+        s.motion.area = .None
+        p.stale = true
+        return
+    }
+    if s.gallery.bin.restoring {
+        if event is .Given(at) { let _ = win.given(at) }
+        if event is .Close | .End { s.over = true }
+        return
+    }
+    if s.slide.active() && s.slide_event(mut p, w, jobs, event, touch) { return }
+    // A press beside a menu or a panel of a page also counts for what lies under that, except for the button that opened it.
+    let panel = s.gallery.visible && s.dialog.is_none() && (s.gallery.options || s.gallery.calendar.is_some())
+    if event is .Down { button: .Left, .. } && touch is .Some(a) && (s.web() && s.menus.is_open() && a.id is .Menu(_, .Around) || panel && a.id == .HidePanel) {
+        let opener = if panel { let _ = s.gallery_event(mut p, w, jobs, event, touch); p.focus } else { s.menus.close(); from }
+        s.show(mut p, w, jobs)
+        if p.hot != opener || opener == .Some(.Grid) { s.event(mut p, w, jobs, event) }
+        return
+    }
+    if !s.menus.is_open() {
+        if touch is .Some(a) && a.kind == .Menu && s.field_menu(mut p, a.id) { return }
+        if event is .Key { code, keys } && (code == 93 || code == 121 && keys.shift) && p.focus is .Some(id) && s.field_menu(mut p, id, true) { return }
+        if s.dialog.is_none() && s.zoom_event(mut p, w, event, touch) { return }
+    }
+    if event is .Access { action, .. } && touch is .Some(a) {
+        if action is .Expand(open) && a.id is .Zoom | .Preference(.Theme) {
+            if open == (from == .Some(a.id) && s.menus.is_open()) { return }
+            if !open { s.menus.close(); p.stale = true; return }
+        }
+        if a.id is .Item(k) && k < s.shown.len() && action is .Select | .Add | .Remove {
+            let selected = if s.comparison.is_empty() { s.position == k } else { s.comparison.contains(s.shown[k]) }
+            if action == .Select || selected == (action == .Remove) { s.pick(mut p, w, jobs, k, action != .Select) }
+            return
+        }
+    }
+    if event is .Devices { if s.gallery.loaded { s.devices_changed(mut p, w, jobs) }; return }
+    if event is .Idle { s.cache.trim(mut p, true) }
+    if event is .Contents { s.refresh_at = win.now() + 450; return }
+    if s.dialog is .Some(.Album) && s.album_event(mut p, w, event, touch) { return }
+    if s.gallery.visible && !s.prefs.visible && s.dialog.is_none() && !s.menus.is_open() && s.gallery_event(mut p, w, jobs, event, touch) { return }
+    if s.on_page() && s.dialog.is_none() && !s.menus.is_open() && s.search_event(mut p, w, jobs, event, touch) { return }
+    if s.export.is_some() {
+        if event is .Close | .End { s.over = true }
+        if event is .Key { code: 27, .. } || touch is .Some(a) && a.id == .StopExport && a.kind == .Click {
+            s.discard_export()
+            p.focus = .Some(.SaveEdit)
+            p.stale = true
+        }
+        return
+    }
+    if s.editor.active() || s.cut.active() {
+        if event is .Close {
+            if s.dialog.is_none() { s.leave_editor(mut p, w, true) }
+            return
+        }
+        if event is .Given(at) { let _ = win.given(at); return }
+        if s.editor.active() && s.dialog.is_none() && !s.menus.is_open() && s.editor_event(mut p, w, jobs, event, touch) { return }
+    }
+    if s.movie.is_some() && s.movie_event(mut p, w, event, touch) { return }
+    if !s.menus.is_open() && s.dialog is .Some(.Sizing(_)) && s.dialog.take() is .Some(.Sizing(d)) {
+        let done = s.size_event(mut p, mut d, w, event, touch)
+        s.dialog = .Some(.Sizing(move d))
+        if done { return }
+    }
+    if s.dialog is .Some(.Pick(_)) && s.dialog.take() is .Some(.Pick(q)) {
+        let done = s.pick_event(mut p, mut q, w, event, touch)
+        s.dialog = .Some(.Pick(move q))
+        if done { return }
+    }
+    if s.prefs.visible && !s.menus.is_open() && s.pref_event(mut p, w, event, touch) { return }
+    if !s.prefs.visible && !s.on_page() && s.comparison.is_empty() && s.dialog.is_none() && !s.menus.is_open() && s.info_event(mut p, w, jobs, event, touch) { return }
+    if !s.prefs.visible && s.dialog.is_none() && !s.menus.is_open() && !s.reader.area.is_empty() && s.text_event(mut p, w, event, touch) { return }
+    match event {
+        .Close | .End => { s.over = true; return }
+        .Changed => if !w.focused() { s.menus.close() }
+        .Look => { s.theme = theme(s.settings.theme); w.dress(s.theme.dark); p.stale = true }
+        .Given(at) => {
+            let files = win.given(at)
+            if !files.is_empty() && s.dialog.is_none() {
+                s.dropping = false
+                p.stale = true
+                if s.prefs.visible { s.preferences(mut p, w, false) }
+                if files.len() == 1 { s.request_open(mut p, w, jobs, Launch { intent: .Drop, path: win.full_path(files[0]) }) }
+                else { s.fail(s.word("DragDropMultipleItemsNotSupported", "Only one file or folder can be dropped at a time.", "Es kann jeweils nur eine Datei oder ein Ordner abgelegt werden.")) }
+            }
+        }
+        .Key { code, keys } => {
+            if s.menus.is_open() {
+                if p.focus == .Some(.Zoom) && (code == 9 || fluent.Choices.toggle(code, keys)) {
+                    s.menus.close()
+                    p.lead()
+                    if code == 9 { p.focus = .Some(.Percentage) }
+                    p.stale = true
+                    return
+                }
+                let context = s.on_page() && p.focus.is_none()
+                let action = s.menus.key(code)
+                if !s.menus.is_open() { p.lead() }
+                // On the gallery's page Escape goes back through the picture's own menu.
+                if code == 27 && context && !s.menus.is_open() { action = .Some(.GridBack) }
+                if action is .Some(id) { s.run(mut p, w, jobs, id) }
+                p.stale = true
+                return
+            }
+            if s.dialog.is_some() {
+                if code == 27 { s.answer(mut p, w, jobs, 1); return }
+                if code == 9 || code == 37 || code == 39 { p.step(keys.shift || code == 37); return }
+                if code != 13 && code != 32 { return }
+                if code == 13 && !(p.focus is .Some(.Answer(_)) | .Some(.SaveTo) | .Some(.ImportTab(_))) {
+                    // Leaving the page's editor is the blue button's opposite.
+                    s.answer(mut p, w, jobs, if s.editor.web && s.dialog is .Some(.Leave(_)) { 1 } else { 0 })
+                    return
+                }
+            }
+            if code == 93 || code == 121 && keys.shift {
+                if !s.on_page() { s.menu(mut p, .Context, true) } else { let _ = s.page_action(mut p, w, jobs, .Context, true) }
+                p.stale = true
+                return
+            }
+            if s.on_page() && !keys.alt && !keys.ctrl && p.focus is .None | .Some(.Picture) { p.focus = .Some(.Picture); p.lead(); p.stale = true }
+            let command: Option<Spot> = if keys.alt { file_key(code, keys) } else if keys.ctrl { match code {
+                82 => .Some(.Rotate)
+                83 => .Some(.SaveAs)
+                48 | 96 => .Some(.ZoomBy(0))
+                49 | 97 => .Some(.ZoomBy(100))
+                107 | 187 => .Some(.ZoomBy(1))
+                109 | 189 => .Some(.ZoomBy(-1))
+                _ => file_key(code, keys)
+            } } else { match code {
+                9 => { p.step(keys.shift); return }
+                27 => {
+                    if s.full.is_some() { .Some(.Full) } else if !s.comparison.is_empty() { .Some(.Back) }
+                    else if s.info.visible { .Some(.CloseInfo) }
+                    else if s.gallery.loaded && !s.gallery.visible { p.lead(); .Some(.GridBack) }
+                    else { s.over = true; return }
+                }
+                37 => .Some(.Before)
+                39 => .Some(.After)
+                46 => .Some(.Delete)
+                70 => .Some(.Strip)
+                113 => .Some(.Rename)
+                116 => .Some(.Slide)
+                122 => .Some(.Full)
+                _ => .None
+            } }
+            if command is .Some(id) { return s.run(mut p, w, jobs, id) }
+        }
+        _ => {}
+    }
+    let a = touch ?? { return }
+    if a.id is .Menu(depth, part) {
+        if s.menus.touch(depth, part, a.kind, win.now()) is .Some(id) { s.run(mut p, w, jobs, id) }
+        p.stale = true
+        return
+    }
+    if s.dialog.is_none() && a.kind == .Menu {
+        // The buttons at the top have none, and that of a picture in the strip opens it first.
+        if s.full.is_none() && p.mouse().1 < TOP { return }
+        if s.comparison.is_empty() && a.id is .Item(k) | .Choose(k) && k != s.position { s.turn(mut p, w, jobs, k, true) } else { s.run(mut p, w, jobs, .Context) }
+        return
+    }
+    if a.id == .Context { return }
+    let f = s.viewport(p)
+    if a.id is .Before | .After | .ZoomBy(_) {
+        if a.kind is .Press | .Twice | .Step || a.kind == .Click && event is .Key { .. } { s.run(mut p, w, jobs, a.id) }
+    } else if a.id is .StripBar(part) { s.strip.touch(s.shown.len(), part, a.kind); p.stale = true }
+    else if a.id == .Roll { s.strip.touch(s.shown.len(), .Thumb, a.kind); p.stale = true }
+    else if a.id == .Picture {
+        match a.kind {
+            .Press => { s.drag = s.lens; s.swiped = false }
+            .Drag { .. } if s.swiped => {}
+            .Drag { dx, .. } if p.finger && !s.on_page() && s.lens.ratio(f) <= f.fitted() => if std.f32.abs(dx) >= SWIPE {
+                s.next(mut p, w, jobs, dx < 0.0)
+                s.swiped = true
+            }
+            .Drag { dx, dy } => { s.lens = s.drag; s.lens.pan(f, dx, dy) }
+            .Twice if s.on_page() => s.lens = Lens { fit: true }
+            .Twice => if !p.finger { s.fullscreen(w) }
+                else if s.lens.ratio(f) == f.fitted() { s.zoom_to(f, 1.0, f.area.x + a.x, f.area.y + a.y) }
+                else { s.lens = Lens { fit: true } }
+            .Wheel { dx, dy, finger: true, .. } => s.lens.pan(f, -dx, -dy)
+            // Two fingers don't stop at the whole picture.
+            .Wheel { dy, ctrl: true, .. } if p.finger => s.zoom_to(f, s.lens.ratio(f) * std.f32.pow(win.NOTCH, -dy), f.area.x + a.x, f.area.y + a.y)
+            .Wheel { dx, dy, ctrl, .. } => {
+                if !s.on_page() && (dx != 0.0 || s.settings.wheel_browses && !ctrl) { s.next(mut p, w, jobs, dx > 0.0 || dy > 0.0) }
+                else { s.zoom_by(f, -dy, f.area.x + a.x, f.area.y + a.y) }
+            }
+            _ => {}
+        }
+        p.stale = true
+    } else if a.id == .Scale || a.id == .Thumb {
+        if a.kind is .Press | .Twice | .Drag { .. } && p.place(.Scale) is .Some(bar) {
+            let old = (s.lens.ratio(f) - 0.01) / (f.most - 0.01)
+            let part = s.slider.touch(a, .Thumb, bar.w, old)
+            if part != old { s.set_zoom(p, (1.0 + std.f32.round(part * (f.most * 100.0 - 1.0))) / 100.0) }
+            p.focus = .Some(.Scale)
+            p.stale = true
+        }
+    } else if a.kind == .Click { s.run(mut p, w, jobs, a.id) }
+}

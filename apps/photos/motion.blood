@@ -1,0 +1,114 @@
+namespace photos
+
+/// Both versions describe an MP4 at the end of the JPEG. In a directory
+/// only the MotionPhoto item counts, regardless of earlier still images.
+fn motion_length(xml: str) -> u64 {
+    for camera in ["GCamera", "Camera"] {
+        if win.attribute(xml, "$camera:MicroVideo") == "1" {
+            return std.num.parse_u64(win.attribute(xml, "$camera:MicroVideoOffset")) ?? 0
+        }
+        if win.attribute(xml, "$camera:MotionPhoto") != "1" { continue }
+        for tag in xml.split("<") {
+            for item in ["Item", "GContainerItem"] {
+                if win.attribute(tag, "$item:Semantic") == "MotionPhoto" && win.attribute(tag, "$item:Mime") == "video/mp4" {
+                    return std.num.parse_u64(win.attribute(tag, "$item:Length")) ?? 0
+                }
+            }
+        }
+    }
+    0
+}
+
+/// A still exported from the original may retain its XMP without the movie.
+fn motion_size(path: str) -> u64 needs { win.Sys, win.Ordinals, Desktop } {
+    if !(extension(path) is ".jpg" | ".jpeg") { return 0 }
+    let head = win.file_bytes(path, 131072, true) ?? { return 0 }
+    let xmp = jpeg_section(head, XMP)
+    if xmp.len == 0 { return 0 }
+    let length = motion_length(std.text.from_utf8_slice(xmp) ?? "")
+    if length < 12 { return 0 }
+    let size = (win.Entry.at(path) ?? { return 0 }).size
+    if length >= size || size - length <= xmp.len { return 0 }
+    let stream = image.file_region(path, size - length, length) ?? { return 0 }
+    defer stream.release()
+    let bytes = [0u8; 8]
+    let used = 0u32
+    if Desktop.read(stream.method(3), stream.at, mut bytes, 8, mut used) != 0 || used != 8 { return 0 }
+    if bytes[4..8] == std.bytes.of_str("ftyp") { length } else { 0 }
+}
+
+struct Motion {
+    engine: Option<media.Engine> = .None
+    area: Option<pane.Box> = .None
+}
+
+fn Motion.close(mut m: Motion) needs { media.Media } {
+    if m.engine.take() is .Some(engine) { engine.close() }
+    m.area = .None
+}
+
+fn Motion.play(mut m: Motion, file: Photo, w: win.Window, muted: bool) needs { App } {
+    if m.engine.is_some() || file.motion == 0 || file.motion >= file.bytes || !file.current() { return }
+    let stream = image.file_region(file.path, file.bytes - file.motion, file.motion) ?? { return }
+    let engine = media.Engine.new(w.hwnd, video: true) ?? { stream.release(); return }
+    engine.volume(100, muted)
+    if engine.open_stream(stream, "Motion.mp4") < 0 || engine.play() < 0 { engine.close(); return }
+    m.engine = .Some(move engine)
+}
+
+fn State.motion_sound(mut s: State) needs { App } {
+    s.settings.motion_muted = !s.settings.motion_muted
+    if s.motion.engine is .Some(engine) { engine.volume(100, s.settings.motion_muted) }
+    let _ = s.settings.save(home())
+}
+
+fn State.place_motion(mut s: State, p: pane.Pane<Spot>) needs { media.Media } {
+    if s.dropping || p.place(.Motion).is_none() { s.motion.close(); return }
+    if s.motion.engine is .Some(engine) && engine.position().ready {
+        let area = p.box(s.photo(s.viewport(p)))
+        if s.motion.area != .Some(area) {
+            engine.place(area.pixels())
+            s.motion.area = .Some(area)
+        }
+    }
+}
+
+fn Motion.update(mut m: Motion, mut p: pane.Pane<Spot>) needs { media.Media } {
+    let pos = (m.engine ?? { return }).position()
+    if pos.ended || pos.error != 0 { m.close(); p.stale = true }
+    else if pos.ready && m.area.is_none() { p.stale = true }
+}
+
+priv fn motion_icon(mut p: pane.Pane<Spot>, x: f32, y: f32) {
+    p.ring(pane.rect(x - 4.0, y - 4.0, 8.0, 8.0), 4.0, 0xFFFFFFFF, 1.5)
+    for i in 0..8u32 {
+        let a = 0.7853982 * i.to_f32()
+        let arc = [(x + 7.5 * std.f32.cos(a + d), y + 7.5 * std.f32.sin(a + d)) for d in [-0.245f32, 0.0, 0.245]]
+        p.line(arc, 1.25, 0xFFFFFFFF)
+    }
+}
+
+fn State.motion_badge(mut s: State, mut p: pane.Pane<Spot>, f: Frame) needs { pane.Ink } {
+    if s.file.motion == 0 || s.lens.ratio(f) > f.fitted() || s.dialog.is_some() || !s.reader.area.is_empty() { return }
+    let label = s.labels.get("/Photos.Controls.Media/Resources/MotionPhotoBadge_PlayButton_Label", "MOTION", "BEWEGUNG")
+    let width = std.f32.ceil(p.width(label, fluent.BODY)) + 56.0
+    let x = std.num.min(111.0, f.area.w - width - 58.0)
+    if x < 0.0 { return }
+    let y = s.photo(f).y + 16.0
+    let box = pane.rect(x, y, width + 42.0, 42.0)
+    p.float(box, { mut p =>
+        p.round(box, 8.0, 0xFF2C2C2C)
+        for (id, rect) in [(Spot.Motion, pane.rect(x, y, width, 42.0)), (.MotionSound, pane.rect(x + width, y, 42.0, 42.0))] {
+            let hit = p.spot(rect, id)
+            if hit.over { p.round(rect, 8.0, if hit.down { 0xFF353535 } else { 0xFF3D3D3D }) }
+            s.theme.stop(mut p, rect, id, 8.0)
+        }
+        motion_icon(mut p, x + 21.0, y + 21.0)
+        p.text(label, fluent.BODY, 0xFFFFFFFF, pane.rect(x + 42.0, y + 11.0, width - 42.0, 20.0))
+        glyph(mut p, if s.settings.motion_muted { 0xE74F } else { 0xE995 }, pane.rect(x + width, y, 42.0, 42.0), 0xFFFFFFFF, 16.0)
+        if p.reading {
+            p.identify(.Motion, "PART_PlayButton", label)
+            p.describe(.MotionSound, win.Control { role: .Toggle, automation_id: "PART_MuteButton", selected: s.settings.motion_muted, name: s.word("MTC_Mute/AutomationProperties/Name", "Mute", "Stummschalten") })
+        }
+    })
+}

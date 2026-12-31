@@ -1,0 +1,142 @@
+namespace photos
+
+@derive(Copy, Eq)
+struct Adjust {
+    levels: [i32; 10] = [0; 10]
+    auto: Option<Enhance> = .None
+    preset: u64 = 0
+    strength: i32 = 100
+}
+
+/// Red, green, blue and nothing.
+@inline
+fn colors(r: f32, g: f32, b: f32) -> simd<f32, 4> { std.simd.f32x4.from_array([r, g, b, 0.0]) }
+
+@inline
+fn every(v: f32) -> simd<f32, 4> { std.simd.f32x4.splat(v) }
+
+/// The colours of a pixel, whatever its opacity.
+@inline
+fn straight(c: u32) -> simd<f32, 4> {
+    let a = c >> 24
+    let v = std.simd.i32x4.to_f32(std.simd.i32x4.from_array([(c >> 16 & 255).to_i32(), (c >> 8 & 255).to_i32(), (c & 255).to_i32(), 0]))
+    if a == 255 || a == 0 { v } else { v * every(255.0 / a.to_f32()) }
+}
+
+/// The nearest of 256 steps, times `factor`.
+@inline
+fn steps(v: simd<f32, 4>, factor: f32 = 1.0) -> [i32; 4] {
+    std.simd.i32x4.to_array(std.simd.f32x4.to_i32(std.simd.f32x4.clamp(v, 0.0, 255.0) * every(factor) + every(0.5)))
+}
+
+/// A pixel of other colours with the opacity it has.
+@inline
+fn packed(c: u32, v: simd<f32, 4>) -> u32 {
+    let n = steps(v, (c >> 24).to_f32() / 255.0)
+    c & 0xFF000000 | (n[0] << 16 | n[1] << 8 | n[2]).to_u32()
+}
+
+/// What a table has for each channel.
+@inline
+fn entries(table: [f32], n: [i32; 4]) -> simd<f32, 4> { colors(table[n[0].to_u64()], table[n[1].to_u64()], table[n[2].to_u64()]) }
+
+/// Keep opacity intact and ignore the colours of transparent neighbours.
+@overflow(wrap)
+priv fn sharpen(mut pic: win.Image, amount: f32) {
+    let w = pic.w.to_u64()
+    let last = pic.pixels.len() - w
+    let row = Vec.filled(w, 0u32)
+    let left = 0u32
+    for i in 0..pic.pixels.len() {
+        let c = pic.pixels[i]
+        let x = i % w
+        let up = if i < w { c } else { row[x] }
+        let down = if i >= last { c } else { pic.pixels[i + w] }
+        let right = if x + 1 == w { c } else { pic.pixels[i + 1] }
+        if x == 0 { left = c }
+        let v = straight(c)
+        let (a, red, green, blue) = (0u32, 0u32, 0u32, 0u32)
+        for near in [left, right, up, down] {
+            a += near >> 24
+            red += near >> 16 & 255
+            green += near >> 8 & 255
+            blue += near & 255
+        }
+        if a != 0 { pic.pixels[i] = packed(c, v + (v - colors(red.to_f32(), green.to_f32(), blue.to_f32()) * every(255.0 / a.to_f32())) * every(amount)) }
+        left = c
+        row[x] = c
+    }
+}
+
+priv fn squared(n: i32) -> f32 { n.to_f32() * std.f32.abs(n.to_f32()) / 10000.0 }
+
+/// A quadratic through neutral, half travel and the end stop, independently on each side.
+priv fn gain(n: i32, low: f32, cool: f32, warm: f32, high: f32) -> f32 {
+    let (mid, end) = if n < 0 { (cool, low) } else { (warm, high) }
+    let u = std.f32.abs(n.to_f32()) / 100.0
+    1.0 + u * (end - 1.0) + u * (1.0 - u) * (4.0 * mid - 2.0 * (end + 1.0))
+}
+
+@overflow(wrap)
+priv fn tones(mut pic: win.Image, p: [i32]) {
+    let brightness = gain(p[0], 0.232, 0.741, 1.516, 1.879) * (1.0 + squared(p[1]) * 0.5)
+    let contrast = p[2].to_f32() / 100.0
+    let highlights = squared(p[3]) * if p[3] < 0 { 0.212 } else { 0.5 }
+    let shadows = squared(p[4]) * 0.5
+    let vignette = p[5].to_f32() / 100.0
+    let saturation = p[6].to_f32() / 100.0
+    let red = gain(p[7], 0.705, 0.877, 1.116, 1.193) * gain(p[8], 0.784, 0.888, 1.12, 1.258)
+    let blue = gain(p[7], 1.77, 1.237, 0.832, 0.741) * gain(p[8], 0.835, 0.914, 1.094, 1.197)
+    let gains = colors(red, 1.0, blue)
+    let curve: [f32; 256] = [0.0; 256]
+    let light: [f32; 256] = [0.0; 256]
+    let ready: [u32; 768] = [0; 768]
+    for i in 0u64..256 {
+        let c = i.to_f32()
+        curve[i] = brightness * (c + contrast * std.num.min(c, 255.0 - c) * (c / 127.5 - 1.0))
+        if saturation != 0.0 { light[i] = std.f32.pow(c / 255.0, 2.2) }
+        let n = steps(every(curve[i]) * gains)
+        for k in 0u64..3 { ready[k * 256 + i] = n[k].to_u32() << 16 - 8 * k.to_u32() }
+    }
+    // Then what becomes of an opaque pixel's channels doesn't depend on more than each of them.
+    let alone = highlights == 0.0 && shadows == 0.0 && vignette == 0.0 && saturation == 0.0
+    let gamma: Vec<f32> = []
+    if saturation != 0.0 { gamma = [255.0f32 * std.f32.pow(i.to_f32() / 16384.0, 1.0 / 2.2) for i in 0..16385] }
+    let i = 0u64
+    for y in 0..pic.h {
+        let dy = (y * 2 + 1 - pic.h).to_f32() / pic.h.to_f32()
+        for x in 0..pic.w {
+            let c = pic.pixels[i]
+            i += 1
+            if alone && c >= 0xFF000000 {
+                pic.pixels[i - 1] = 0xFF000000 | ready[(c >> 16 & 255).to_u64()] | ready[256 + (c >> 8 & 255).to_u64()] | ready[512 + (c & 255).to_u64()]
+                continue
+            }
+            let v = straight(c)
+            let level = std.simd.f32x4.reduce_add(v * colors(0.2126, 0.7152, 0.0722))
+            let k = if level > 127.5 { highlights } else { shadows }
+            v = entries(curve, steps(v)) * every(1.0 + k * std.num.min(1.0, std.f32.abs(level - 127.5) / 84.5)) * gains
+            if saturation != 0.0 {
+                let u = entries(light, steps(v))
+                let gray = std.simd.f32x4.reduce_add(u * colors(0.29, 0.71, 0.0))
+                let full = std.simd.f32x4.clamp(u + (u - every(gray)) * every(saturation), 0.0, 1.0)
+                v = entries(gamma, std.simd.i32x4.to_array(std.simd.f32x4.to_i32(full * every(16384.0) + every(0.5))))
+            }
+            if vignette != 0.0 {
+                let dx = (x * 2 + 1 - pic.w).to_f32() / pic.w.to_f32()
+                let d = std.num.max(0.0, std.f32.sqrt(dx * dx + dy * dy) - 1.405 + 0.49 * std.f32.abs(vignette))
+                v = v + (every(if vignette > 0.0 { 0.0 } else { 255.0 }) - v) * every(d * d * (3.0 - d * 1.55))
+            }
+            pic.pixels[i - 1] = packed(c, v)
+        }
+    }
+}
+
+fn Adjust.apply(a: Adjust, mut pic: win.Image, tables: Vec<ColorTable> = []) {
+    if a.auto is .Some(auto) && auto.amount > 0 { auto.apply(mut pic) }
+    for i in 0u64..9 {
+        if a.levels[i] != 0 { tones(mut pic, a.levels); break }
+    }
+    if a.levels[9] != 0 { sharpen(mut pic, a.levels[9].to_f32() / 100.0) }
+    filter_picture(mut pic, a.preset, a.strength, tables)
+}

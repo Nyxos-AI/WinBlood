@@ -1,0 +1,298 @@
+namespace photos
+
+fn State.editor_action(mut s: State, mut p: pane.Pane<Spot>, w: win.Window, jobs: Jobs, id: Spot) needs { App } {
+    s.editor.notice = false
+    if id == .DismissSaveNotice { p.focus = .Some(.SaveOptions); return }
+    s.editor.commit()
+    if !(id is .Fit | .Zoom | .ZoomMenu | .ZoomBy(_)) { s.editor.stop_erasing(jobs) }
+    let about = s.editor.eraser.about
+    s.editor.eraser.about = false
+    let f = s.editor.frame(p.w, p.h, p.scale)
+    let saving = s.editor.saving
+    s.editor.saving = false
+    if id is .Tab(_) | .Ratio(_) | .Turn(_) | .Preset(_) | .MoreFilters | .Undo | .Redo { s.editor.tile = .None }
+    match id {
+        .Back => { s.leave_editor(mut p, w, false); return }
+        .Ink => { s.editor.begin_ink(); p.focus = .None; return }
+        .SaveEdit | .SaveAs | .Copy => { s.save_picture(mut p, w, jobs, id); return }
+        .SaveOptions if s.editor.web => {
+            s.editor.saving = !saving
+            p.focus = .Some(if saving { .SaveOptions } else if s.overwrites() { .SaveEdit } else { .SaveAs })
+            return
+        }
+        .SaveOptions | .EditMore => { s.edit_menu(mut p, id); return }
+        .OutsideInk => { p.focus = .Some(.SaveOptions); return }
+        .Ratios => {
+            s.editor.choosing = !s.editor.choosing
+            if s.editor.choosing { p.focus = .Some(.Ratio(s.editor.history.current.crop.aspect)); s.editor.seeking = p.focus }
+            return
+        }
+        .RatioPage(on) => { s.editor.across += (p.w - 64.0) * if on { 1.0 } else { -1.0 }; return }
+        .EraserInfo => { s.editor.eraser.about = !about; return }
+        .StopErasing => { p.focus = .Some(.EraserSize); return }
+        .Tab(tab) => {
+            s.editor.eraser.fresh = true
+            s.editor.scroll = fluent.Scroll {}
+            s.editor.tab = tab
+            s.editor.choosing = false
+            s.editor.lens = Lens {}
+            s.editor.hint_until = 0
+            return
+        }
+        .Auto | .Drawer(_) | .MoreFilters | .Preset(_) => { s.editor.adjust(p, id); return }
+        .Zoom | .ZoomMenu => { s.menu(mut p, id); return }
+        .Fit => {
+            let zoom = if s.editor.tab == .Crop { s.editor.minimum(f) } else { f.fitted() }
+            let level = if s.editor.lens.ratio(f) == zoom { 1.0f32 } else { zoom }
+            s.editor.zoom(f, level)
+        }
+        .ZoomBy(n) => {
+            if n == 1 || n == -1 { s.editor.step(f, n.to_f32(), if s.editor.web { .Nearest } else if n == 1 { .In } else { .Out }); return }
+            if n == 0 { s.editor.zoom(f, if s.editor.tab == .Crop { s.editor.minimum(f) } else { f.fitted() }) }
+            else { s.editor.zoom(f, n.to_f32() / 100.0) }
+        }
+        .Undo | .Redo => s.editor.history.undo(id == .Redo)
+        .Revert => { if s.editor.history.changed() { s.ask(mut p, .Revert) }; return }
+        .Turn(right) => s.editor.history.current.crop.rotate(right)
+        .Flip(horizontal) => s.editor.history.current.crop.flip(horizontal)
+        .Ratio(i) => {
+            if i == 0 { s.editor.history.current.crop.aspect = 0 }
+            else { s.editor.history.current.crop.fit(i, s.editor.history.current.crop.angle) }
+        }
+        _ => return
+    }
+    if !(id is .Fit | .ZoomBy(_)) { s.editor.changed(win.now()) }
+    s.editor.commit()
+}
+
+/// Around a point of the window, or the middle.
+fn Editor.zoom(mut e: Editor, f: Frame, level: f32, at: Option<(f32, f32)> = .None) {
+    if e.tab == .Crop {
+        let low = e.minimum(f)
+        let value = std.num.clamp(level, low, f.most)
+        let c = e.history.current.crop
+        c.area = e.zoom_from ?? c.area
+        let source = Frame { w: c.area.w(), h: c.area.h(), ..f }
+        let rounding = if value < e.lens.ratio(f) { Rounding.Out } else { Rounding.In }
+        let factor = if level <= low { c.extent().0 / c.area.w().to_f32() } else { source.fitted() / value }
+        e.history.current.crop.area = c.zoomed(factor, rounding)
+        e.changed(win.now())
+        e.zoom_from = .Some(c.area)
+        e.lens.level = if level == 1.0 { 1.0 } else if level <= low { 0.0 } else { value }
+    } else {
+        let (x, y) = at ?? (f.area.x + f.area.w / 2.0, f.area.y + f.area.h / 2.0)
+        e.lens.zoom(f, std.num.max(e.minimum(f), level), x, y)
+    }
+}
+
+fn Editor.step(mut e: Editor, f: Frame, notches: f32, rounding: Rounding = .Nearest, at: Option<(f32, f32)> = .None) {
+    if e.tab == .Crop {
+        if notches <= 0.0 || e.lens.ratio(f) < f.most { e.wheel(notches, win.now(), rounding) }
+    } else { e.zoom(f, e.lens.ratio(f) * notched(if e.web { 1.05 } else { 1.1 }, notches), at) }
+}
+
+fn Editor.straighten(mut e: Editor, angle: i32) {
+    let c = e.history.current.crop
+    if c.angle == angle { return }
+    c.fit(c.aspect, angle)
+    e.history.current.crop = c
+    e.changed(win.now())
+}
+
+fn Editor.region(mut e: Editor, f: Frame, a: pane.Touch<Spot>, sx: i32, sy: i32, mouse: (f32, f32)) {
+    match a.kind {
+        .Press | .Twice => e.grab(f)
+        .Drag { dx, dy } => {
+            if e.tab == .Crop { e.move_crop(sx, sy, dx, dy, win.now()) }
+            else if e.drag is .Some(d) { e.lens = d.lens; e.lens.pan(f, dx, dy) }
+        }
+        .Wheel { dy, .. } => e.step(f, -dy, .Nearest, .Some(mouse))
+        .Click | .Drop => e.commit()
+        _ => {}
+    }
+}
+
+fn Editor.slider_input(mut e: Editor, p: pane.Pane<Spot>, f: Frame, a: pane.Touch<Spot>) {
+    if a.kind is .Click | .Drop { e.commit(); return }
+    if a.kind is .Press | .Twice { e.grab(f) }
+    if !(a.kind is .Press | .Twice | .Drag { .. }) { return }
+    if e.web {
+        // The scale moves with the pointer.
+        if a.kind is .Drag { dx, .. } && e.drag is .Some(d) {
+            e.history.current.crop = d.crop
+            e.straighten(std.num.clamp(d.crop.angle - std.f32.round(dx / 1.2).to_i32(), -450, 450))
+        }
+    } else if a.id is .Angle | .AngleThumb {
+        let c = e.history.current.crop
+        // It snaps to half a degree.
+        let part = e.slider.touch(a, .AngleThumb, 280.0, (c.angle + 450).to_f32() / 900.0)
+        if e.drag is .Some(d) { e.history.current.crop = d.crop }
+        e.straighten(std.f32.round(part * 180.0).to_i32() * 5 - 450)
+    } else {
+        let low = std.num.min(e.minimum(f), e.lens.ratio(f))
+        if low >= 8.0 { return }
+        let bar = p.place(.Scale) ?? { return }
+        let level = (e.lens.ratio(f) - low) / (8.0 - low)
+        let part = e.slider.touch(a, .Thumb, bar.w, level)
+        if e.drag is .Some(d) { e.history.current.crop = d.crop; e.lens = d.lens }
+        e.zoom(e.frame(p.w, p.h, p.scale), low + (8.0 - low) * part)
+    }
+    if p.held.is_none() { e.commit() }
+}
+
+fn Editor.arrow(mut e: Editor, focus: Spot, code: u32, shift: bool, f: Frame) -> Option<Spot> {
+    let delta = if code == 37 || code == 38 { -1 } else { 1 }
+    match focus {
+        .Angle if e.tab == .Crop => {
+            let n = e.history.current.crop.angle
+            e.straighten(match code {
+                36 => -450, 35 => 450, 33 => n + 50, 34 => n - 50
+                _ => n + (if code == 37 || code == 40 { -1 } else { 1 }) * (if e.web { 1 } else { 5 }) * (if shift { 10 } else { 1 })
+            })
+            e.commit()
+        }
+        .Level(k) | .Knob(k) => {
+            let value = e.history.current.adjust.value(k)
+            let n = match code { 36 => k.low(), 35 => 100, 33 => value + 10, 34 => value - 10, 37 | 40 => value - 1, _ => value + 1 }
+            e.history.current.adjust.set(k, n)
+            e.commit()
+        }
+        .EraserSize => {
+            let ((low, high), n) = (ERASER, e.eraser.size)
+            e.eraser.size = std.num.clamp(match code { 36 => low, 35 => high, 33 => n + 10, 34 => n - 10, 37 | 40 => n - 1, _ => n + 1 }, low, high)
+        }
+        .Turn(_) | .Flip(_) if code == 37 || code == 39 => {
+            let group = [Spot.Turn(false), .Turn(true), .Flip(true), .Flip(false)]
+            for i in 0..group.len {
+                if group[i] == focus { return .Some(group[std.num.clamp(i.to_i32() + delta, 0, 3).to_u64()]) }
+            }
+        }
+        .Preset(i) | .Ratio(i) => {
+            let last = if focus is .Ratio(_) { if e.web { 14 } else { ASPECTS.len.to_i32() - 1 } } else if e.more || e.web { 15 } else { 7 }
+            let row = if !e.web { 4 } else if focus is .Ratio(_) { 1 } else { 3 }
+            let n = match code { 36 => 0, 35 => last, 38 | 40 => i.to_i32() + row * delta, _ => i.to_i32() + delta }
+            let at = std.num.clamp(n, 0, last).to_u64()
+            return .Some(if focus is .Ratio(_) { .Ratio(at) } else { .Preset(at) })
+        }
+        .Tab(tab) => {
+            let tabs = e.tabs()
+            let last = tabs.len().to_i32() - 1
+            let i = 0i32
+            for k in 0..tabs.len() { if tabs[k] == tab { i = k.to_i32() } }
+            let at = match code { 36 => 0, 35 => last, _ => std.num.clamp(i + delta, 0, last) }
+            return .Some(.Tab(tabs[at.to_u64()]))
+        }
+        .Grip(_, _) | .CropRegion if code >= 37 => {
+            let d = if shift { delta * 10 } else { delta }
+            let (dx, dy) = if code == 37 || code == 39 { (d, 0i32) } else { (0i32, d) }
+            if e.tab != .Crop {
+                e.lens.pan(f, dx.to_f32(), dy.to_f32())
+                return .None
+            }
+            let c = e.history.current.crop
+            if focus is .Grip(x, y) { c.area = c.drag(x, y, dx, dy) }
+            else { c.area = c.drag(0, 0, -dx, -dy) }
+            e.history.current.crop = c
+            e.commit()
+            e.changed(win.now())
+        }
+        _ => {}
+    }
+    .None
+}
+
+fn State.editor_event(mut s: State, mut p: pane.Pane<Spot>, w: win.Window, jobs: Jobs, event: win.Event, touch: Option<pane.Touch<Spot>>) -> bool needs { App } {
+    if s.editor.notice && (event is .Down { .. } && !(touch is .Some(a) && a.id == .DismissSaveNotice) || event is .Key { code: 27, .. }) {
+        s.editor.notice = false
+        p.stale = true
+        if event is .Key { .. } { return true }
+    }
+    if s.editor.drawing.active() { return s.editor.ink_event(mut p, w, event, touch) }
+    if touch is .Some(a) && a.id == .Original && event is .Key { .. } | .Access { .. } {
+        s.editor.original = !s.editor.original
+        p.stale = true
+        return true
+    }
+    if s.editor.original && event is .Key { .. } | .Down { .. } | .Access { .. } {
+        s.editor.original = false
+        p.stale = true
+        if event is .Key { code: 27, .. } { return true }
+    }
+    if s.editor.saving && event is .Key { code, .. } {
+        if code == 27 || code == 9 { s.run(mut p, w, jobs, .OutsideInk); return true }
+        if code == 38 || code == 40 { p.step(code == 38); return true }
+    }
+    if s.editor.eraser.about && (event is .Down { .. } && !(touch is .Some(a) && a.id == .EraserInfo) || event is .Key { code: 27, .. }) {
+        s.editor.eraser.about = false
+        p.stale = true
+        if event is .Key { .. } { return true }
+    }
+    if s.editor.eraser.busy && event is .Key { code: 27, .. } { s.run(mut p, w, jobs, .StopErasing); return true }
+    if event is .Move { .. } && s.editor.tab == .Repair { p.stale = true }
+    if event is .Key { code, keys } {
+        if code == 9 { p.step(keys.shift); s.editor.seeking = p.focus; return true }
+        let cmd: Option<Spot> = if keys.ctrl { match code {
+            90 => .Some(if keys.shift { .Redo } else { .Undo })
+            89 => .Some(.Redo)
+            83 => .Some(if keys.shift { .SaveAs } else { .SaveEdit })
+            67 => .Some(.Copy)
+            82 => .Some(.Turn(!keys.shift))
+            48 | 96 => .Some(.ZoomBy(0))
+            49 | 97 => .Some(.ZoomBy(100))
+            107 | 187 => .Some(.ZoomBy(1))
+            109 | 189 => .Some(.ZoomBy(-1))
+            _ => .None
+        } } else if code == 27 || keys.alt && code == 37 { .Some(.Back) }
+        else if code >= 33 && code <= 40 {
+            if p.focus is .Some(.Drawer(_)) | .Some(.Auto) | .Some(.MoreFilters) | .Some(.Flip(_)) | .Some(.Turn(_))
+                && s.editor.scroll.key(code, s.editor.room(p.h), s.editor.length, win.now()) {
+                p.stale = true
+                return true
+            }
+            let f = s.editor.frame(p.w, p.h, p.scale)
+            let action = s.editor.arrow(p.focus ?? .CropRegion, code, keys.shift, f)
+            if action.is_some() { p.focus = action }
+            s.editor.seeking = p.focus
+            p.stale = true
+            if action is .Some(.Ratio(i)) { s.editor.tile = .Some(i); return true }
+            if action is .Some(.Preset(i)) && code >= 37 { s.editor.tile = .Some(i); return true }
+            if action is .Some(.Turn(_)) | .Some(.Flip(_)) { return true }
+            action
+        } else if (code == 13 || code == 32) && p.focus is .Some(id) && id is .Ratio(_) | .Preset(_) | .Turn(_) | .Flip(_) {
+            p.focus
+        } else { .None }
+        if cmd is .Some(id) { s.run(mut p, w, jobs, id); return true }
+        if touch.is_none() { return true }
+    }
+    let a = touch ?? { return false }
+    let f = s.editor.frame(p.w, p.h, p.scale)
+    if a.kind is .Press | .Twice { p.focus = .Some(a.id) }
+    match a.id {
+        .Tools | .ToolsBar(_) => {
+            let part = if a.id is .ToolsBar(b) { b } else { fluent.BarPart.Thumb }
+            s.editor.scroll.touch(part, a.kind, s.editor.room(p.h), s.editor.length, win.now())
+        }
+        .Grip(x, y) => s.editor.region(f, a, x, y, p.mouse())
+        .CropRegion if s.editor.erases() && !(a.kind is .Wheel { .. }) => s.erase(mut p, jobs, f, a.kind)
+        .CropRegion => s.editor.region(f, a, 0, 0, p.mouse())
+        .EraserSize | .EraserThumb => {
+            let (low, high) = ERASER
+            let part = s.editor.slider.touch(a, .EraserThumb, 270.0, (s.editor.eraser.size - low).to_f32() / (high - low).to_f32())
+            s.editor.eraser.size = low + std.f32.round((high - low).to_f32() * part).to_i32()
+            p.focus = .Some(.EraserSize)
+        }
+        .ZoomBy(_) => if a.kind is .Press | .Twice | .Step || a.kind == .Click && event is .Key { .. } { s.run(mut p, w, jobs, a.id) }
+        .Level(k) | .Knob(k) => { s.editor.level_input(p, a, k); p.focus = .Some(.Level(k)) }
+        .Drawer(k) => {
+            if event is .Access { action: .Expand(open), .. } && open == s.editor.expanded(k) { return true }
+            if a.kind == .Click { s.run(mut p, w, jobs, a.id) }
+        }
+        .Angle | .AngleThumb | .Scale | .Thumb => {
+            s.editor.slider_input(p, f, a)
+            p.focus = .Some(if a.id is .Angle | .AngleThumb { .Angle } else { .Scale })
+        }
+        _ => if a.kind == .Click { s.run(mut p, w, jobs, a.id) }
+    }
+    p.stale = true
+    true
+}

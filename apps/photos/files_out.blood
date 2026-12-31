@@ -1,0 +1,126 @@
+namespace photos
+
+shareable extern service Desktop {
+    @indirect fn security(f: u64, provider: u64, mut out: u64, reserved: u32) -> i32;
+    @indirect fn zone(f: u64, manager: u64, @ptr path: [u16], mut zone: u32, flags: u32) -> i32;
+    @indirect fn read(f: u64, stream: u64, @ptr mut out: [u8], n: u32, mut done: u32) -> i32;
+    fn open_with(owner: u64, @ptr info: [u64]) -> i32 = "SHOpenWithDialog";
+    fn wallpaper(action: u32, length: u32, @ptr value: [u16], flags: u32) -> i32 = "SystemParametersInfoW";
+}
+
+fn Photo.version(f: Photo) -> win.FileStamp { win.FileStamp { created: f.created, modified: f.modified, size: f.bytes } }
+
+/// Refuse to replace an item that changed while the viewer had it open.
+fn Photo.current(f: Photo) -> bool needs { win.Sys } { f.version().current(f.path, true) }
+
+fn Photo.writable_format(f: Photo) -> bool { extension(f.path) is ".png" | ".jpg" | ".jpeg" | ".bmp" | ".tif" | ".tiff" | ".jxr" | ".hdp" | ".wdp" | ".webp" }
+
+/// Replacing the still alone would discard other pages or an embedded movie.
+fn Photo.replaceable(f: Photo) -> bool { f.frames == 1 && f.motion == 0 && f.writable_format() }
+
+/// The gallery's editor writes nothing but JPEG.
+fn State.overwrites(s: State) -> bool { s.file.replaceable() && (!s.editor.web || extension(s.file.path) is ".jpg" | ".jpeg") }
+
+fn Photo.save(f: Photo, to: str, pic: win.Image, before: Option<win.FileStamp> = .None, quality: u32 = 0) -> bool needs { image.Imaging } {
+    let same = f.path.lower() == to.lower()
+    if same && (!f.replaceable() || !f.current()) { return false }
+    let file = win.Pending.open(to) ?? { return false }
+    let ok = image.write(file.stream, to, pic, quality, f.path) && (!same || f.current())
+    file.finish(ok, same || win.can_replace(to, before))
+}
+
+fn copy_name(path: str, ext: str) -> str needs { win.Sys } {
+    let name = "${win.stem(path)}$ext"
+    win.file_name(win.unused_path(win.folder_of(path), name) ?? name)
+}
+
+/// The gallery puts a copy beside the original without asking, named after the Unix time in milliseconds.
+fn gallery_copy(path: str) -> str needs { Dates } {
+    "${win.folder_of(path)}${win.stem(path)}-${time() / 10000 - 11644473600000}.jpg"
+}
+
+/// Like the original, asks in the folder used last and for a file of one kind.
+fn save_picker(path: str, ext: str) -> win.FileDialog {
+    win.FileDialog { saves: true, many: false, name: "${win.stem(path)}$ext", extension: ext[1..ext.len()].clone(), kinds: [(ext.clone(), "*$ext")] }
+}
+
+fn State.save_as(s: State, p: pane.Pane<Spot>, w: win.Window) -> bool needs { App } {
+    let path = s.file.path
+    let own = extension(path)
+    let ext = if own.len() > 1 { own } else { FORMATS[Resize.new(path, s.file.w, s.file.h).format] }
+    let choice = save_picker(path, ext).show(w.hwnd) ?? { return true }
+    let to = choice.paths[0]
+    if to.lower() == path.lower() { return true }
+    if extension(to) == own { return win.copy_file(path, to, true) }
+    let pic = p.kept(PHOTO) ?? { return false }
+    s.ready && s.file.save(to, pic, win.FileStamp.at(to))
+}
+
+/// Opens Windows' own pages to print a picture.
+fn print(owner: u64, path: str) -> bool needs { win.Sys } {
+    let verb = win.wide("print")
+    defer win.keep(verb)
+    win.Sys.execute(owner, win.Sys.address(verb, 0, 0), win.wide(path), [0], 0, 1) > 32
+}
+
+fn choose_app(owner: u64, path: str) needs { Desktop, win.Sys } {
+    let wide = win.wide(path)
+    let _ = Desktop.open_with(owner, [win.Sys.address(wide, 0, 0), 0, 4])
+    wide.clear()
+}
+
+fn State.copy_selection(s: State, p: pane.Pane<Spot>, w: win.Window) -> bool needs { App } {
+    if !s.comparison.is_empty() {
+        return win.copy_files(w.hwnd, [s.catalog.files[i].path.clone() for i in s.comparison])
+    }
+    if s.ready && s.file.kind != .Video && p.kept(PHOTO) is .Some(pic) { return image.copy(w.hwnd, pic, s.file.path) }
+    win.copy_files(w.hwnd, [s.file.path.clone()])
+}
+
+fn State.cancel_transfer(mut s: State) needs { win.Sys, win.Ordinals } {
+    if s.transfer.take() is .Some((op, _, _)) { op.close() }
+}
+
+/// The gallery says so when it is done.
+fn State.set_background(mut s: State, path: str) -> bool needs { App } {
+    let ok = Desktop.wallpaper(20, 0, win.wide(path), 3) != 0
+    if ok && s.web() { s.say(s.said("statusDesktopBgSet", "Desktop background set", "Desktop-Hintergrundbild-Set")) }
+    ok
+}
+
+fn State.transfer_file(mut s: State, w: win.Window, action: Spot, move path: str) -> bool needs { App } {
+    s.cancel_transfer()
+    let op = winrt.file(path, w.hwnd) ?? { return false }
+    s.transfer = .Some((op, action, move path))
+    true
+}
+
+fn State.transferred(mut s: State, w: win.Window) -> bool needs { App } {
+    let (op, action, path) = s.transfer.take() ?? { return true }
+    if op.busy() { s.transfer = .Some((op, action, path)); return true }
+    defer op.close()
+    if action == .SetAs {
+        let ok = op.succeeded()
+        if ok && s.web() { s.say(s.said("statusLockScreenSet", "Lock screen set", "Sperrbildschirm eingestellt")) }
+        return ok
+    }
+    let file = op.result() ?? { return false }
+    defer file.release()
+    if action == .Lock {
+        let lock = winrt.factory("Windows.System.UserProfile.LockScreen", [0x40AEB6073EE9D3AD, 0x691282D9317626B4]) ?? { return false }
+        defer lock.release()
+        let at = 0u64
+        if lock.ask(8, file.at, mut at) != 0 { return false }
+        let job = winrt.Operation.take(at) ?? { return false }
+        s.transfer = .Some((job, .SetAs, path))
+        return true
+    }
+    if action == .Clipchamp {
+        let token = winrt.lend(file)
+        if token == "" { return false }
+        return win.try_launch("com.clipchamp.app:/activations/photos/${win.query_value(token)}")
+    }
+    if s.sharing.take() is .Some(old) { old.close() }
+    s.sharing = winrt.share_file(w.hwnd, file, win.file_name(path))
+    s.sharing.is_some()
+}

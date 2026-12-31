@@ -1,0 +1,437 @@
+/// Takes things out of a picture. What they covered is put together from patches of their surroundings, found first in a small copy of the picture and then in ever larger ones.
+namespace photos
+
+/// How many pixels a patch has on each side. It is known by its upper left one.
+const PATCH: i32 = 8
+const NOWHERE: u32 = 0xFFFFFFFF
+/// Beyond so many patches those of a smaller copy are only followed, not searched anew.
+const SEARCHED: u64 = 120000
+
+/// A part of a picture before and after something was taken out of it.
+struct Patch { at: pane.Box, before: Vec<u32>, after: Vec<u32> }
+
+/// What the brush went over, in pixels of the picture, and how far it reaches to each side. A line that ends where it began holds all that it goes around.
+struct Stroke { points: Vec<(f32, f32)>, reach: f32 }
+
+fn Stroke.closed(s: Stroke) -> bool {
+    if s.points.len() < 3 { return false }
+    let ((x, y), (u, v), far) = (s.points[0], s.points[s.points.len() - 1], 0.0f32)
+    for (a, b) in s.points { far = std.num.max(far, (a - x) * (a - x) + (b - y) * (b - y)) }
+    let gap = (u - x) * (u - x) + (v - y) * (v - y)
+    gap <= 9.0 * s.reach * s.reach && far > 9.0 * s.reach * s.reach && far > 4.0 * gap
+}
+
+/// The area of a picture it reaches.
+fn Stroke.bounds(s: Stroke, w: i32, h: i32) -> pane.Box {
+    let (l, t, r, b) = (1.0e9f32, 1.0e9f32, -1.0e9f32, -1.0e9f32)
+    for (x, y) in s.points { l = std.num.min(l, x); t = std.num.min(t, y); r = std.num.max(r, x); b = std.num.max(b, y) }
+    pane.Box { l: std.f32.floor(l - s.reach).to_i32(), t: std.f32.floor(t - s.reach).to_i32(), r: std.f32.ceil(r + s.reach).to_i32(), b: std.f32.ceil(b + s.reach).to_i32() }.meet(pane.Box.new(0, 0, w, h))
+}
+
+/// Which pixels of an area it covers or, once it is `done` and closed, goes around.
+fn Stroke.cover(s: Stroke, at: pane.Box, done: bool = true) -> Vec<bool> {
+    let w = at.w().to_u64()
+    let out = Vec.filled(w * at.h().to_u64(), false)
+    let last = s.points[0]
+    let around = done && s.closed()
+    for i in 0..if around { 0 } else { s.points.len() } {
+        let (x, y) = s.points[i]
+        let (dx, dy) = (x - last.0, y - last.1)
+        // Points close to each other would only cover the same pixels again.
+        if i != 0 && i + 1 != s.points.len() && dx * dx + dy * dy < s.reach * s.reach / 16.0 { continue }
+        let part = Stroke { points: [last, (x, y)], reach: s.reach }.bounds(at.r, at.b).meet(at)
+        let long = dx * dx + dy * dy
+        for v in part.t..part.b {
+            for u in part.l..part.r {
+                let (a, b) = (u.to_f32() + 0.5 - last.0, v.to_f32() + 0.5 - last.1)
+                let k = if long == 0.0 { 0.0 } else { std.num.clamp((a * dx + b * dy) / long, 0.0, 1.0) }
+                let (p, q) = (a - k * dx, b - k * dy)
+                if p * p + q * q <= s.reach * s.reach { out[(v - at.t).to_u64() * w + (u - at.l).to_u64()] = true }
+            }
+        }
+        last = (x, y)
+    }
+    if !around { return out }
+    for v in at.t..at.b {
+        let y = v.to_f32() + 0.5
+        let cuts: Vec<i32> = []
+        for i in 0..s.points.len() {
+            let ((a, b), (c, d)) = (s.points[i], s.points[(i + 1) % s.points.len()])
+            if b <= y != d <= y { cuts.push(std.f32.ceil(a + (y - b) * (c - a) / (d - b) - 0.5).to_i32()) }
+        }
+        let order = win.sorted(cuts.len(), { a, b => cuts[a].cmp(cuts[b]) })
+        for i in 0..order.len() / 2 {
+            for u in std.num.max(at.l, cuts[order[2 * i]])..std.num.min(at.r, cuts[order[2 * i + 1]]) { out[(v - at.t).to_u64() * w + (u - at.l).to_u64()] = true }
+        }
+    }
+    out
+}
+
+/// A part of a picture, and what of it is to be filled.
+struct Damage { at: pane.Box, around: pane.Box, pixels: Vec<u32>, hole: Vec<bool> }
+
+fn Damage.new(pic: win.Image, s: Stroke) -> Option<Damage> {
+    let at = s.bounds(pic.w, pic.h)
+    if at.is_empty() { return .None }
+    let around = at.grown(std.num.clamp(std.num.max(at.w(), at.h()) / 2, 64, 1024)).meet(pane.Box.new(0, 0, pic.w, pic.h))
+    let pixels: Vec<u32> = []
+    for y in around.t..around.b { for x in around.l..around.r { pixels.push(pic.pixels[(y * pic.w + x).to_u64()]) } }
+    .Some(Damage { at, around, pixels, hole: s.cover(around) })
+}
+
+/// Fills it as its surroundings are.
+fn Damage.mended(move d: Damage, stopped: () -> bool) -> Option<Patch> {
+    let Damage { at, around, pixels, hole } = move d
+    let colors: Vec<u8> = []
+    let w = around.w().to_u64()
+    for i in 0..pixels.len() {
+        for k in [0u32, 8, 16] { colors.push((pixels[i] >> k & 255).to_u8()) }
+        let rough = 0u32
+        if !hole[i] {
+            for next in [if i % w + 1 < w { i + 1 } else { i }, if i + w < pixels.len() { i + w } else { i }] {
+                let (a, b) = (pixels[i] >> 8 & 255, pixels[next] >> 8 & 255)
+                if !hole[next] { rough += std.num.max(a, b) - std.num.min(a, b) }
+            }
+        }
+        colors.push(std.num.min(rough * 2, 255).to_u8())
+    }
+    let g = Ground.new(around.w(), around.h(), move colors, move hole).filled(stopped) ?? { return .None }
+    let out = Patch { at, before: [], after: [] }
+    for y in at.t..at.b {
+        for x in at.l..at.r {
+            let i = ((y - around.t) * around.w() + x - around.l).to_u64()
+            out.before.push(pixels[i])
+            out.after.push(if g.hole[i] { 0xFF000000 | g.colors[i * 4 + 2].to_u32() << 16 | g.colors[i * 4 + 1].to_u32() << 8 | g.colors[i * 4].to_u32() } else { pixels[i] })
+        }
+    }
+    .Some(out)
+}
+
+/// Puts one side of it into the picture.
+fn Patch.put(p: Patch, mut pic: win.Image, after: bool) {
+    let i: u64 = 0
+    for y in p.at.t..p.at.b {
+        for x in p.at.l..p.at.r {
+            pic.pixels[(y * pic.w + x).to_u64()] = if after { p.after[i] } else { p.before[i] }
+            i += 1
+        }
+    }
+}
+
+/// A picture around a hole in one size.
+struct Ground {
+    w: i32
+    h: i32
+    /// Four bytes for each pixel: its colour, and how rough the picture is there. Without that a smooth area would fit everywhere.
+    colors: Vec<u8>
+    hole: Vec<bool>
+    /// The pixels of the hole.
+    lost: Vec<u32>
+    /// How far each of them is from the hole's edge.
+    depth: Vec<u8>
+    /// How much each byte counts when patches are compared: those that are known the most.
+    worth: Vec<i8>
+    /// Patches without a pixel of the hole, and all that have one.
+    whole: Vec<bool>
+    torn: Vec<u32>
+    /// Which whole patch each torn one resembles most, and how little.
+    match_of: Vec<u32>
+    cost: Vec<u32>
+}
+
+fn Ground.new(w: i32, h: i32, move colors: Vec<u8>, move hole: Vec<bool>) -> Ground {
+    let n = hole.len()
+    let g = Ground { w, h, colors, hole, lost: [], depth: Vec.filled(n, 0u8), worth: Vec.filled(4 * n, 4i8), whole: Vec.filled(n, false), torn: [], match_of: Vec.filled(n, NOWHERE), cost: Vec.filled(n, 0u32) }
+    for i in 0..n { if g.hole[i] { g.lost.push(i.to_u32()) } }
+    // The number of the hole's pixels above and left of each corner tells how many a patch has.
+    let wide = w.to_u64() + 1
+    let sums: Vec<u32> = Vec.filled(wide * (h.to_u64() + 1), 0u32)
+    for y in 0..h.to_u64() {
+        let row: u32 = 0
+        for x in 0..w.to_u64() {
+            if g.hole[y * w.to_u64() + x] { row += 1 }
+            sums[(y + 1) * wide + x + 1] = sums[y * wide + x + 1] + row
+        }
+    }
+    let side = PATCH.to_u64()
+    if w >= PATCH && h >= PATCH {
+        for y in 0..h.to_u64() - side + 1 {
+            for x in 0..w.to_u64() - side + 1 {
+                let (a, b) = (y * wide + x, (y + side) * wide + x)
+                let i = y * w.to_u64() + x
+                if sums[b + side] + sums[a] == sums[a + side] + sums[b] { g.whole[i] = true } else { g.torn.push(i.to_u32()) }
+            }
+        }
+    }
+    g.measure()
+    g
+}
+
+/// The edge of the picture doesn't count as one of the hole.
+priv fn Ground.measure(mut g: Ground) {
+    let w = g.w.to_u64()
+    for i in g.lost { g.depth[i.to_u64()] = 255 }
+    for back in [false, true] {
+        for k in 0..g.lost.len() {
+            let i = g.lost[if back { g.lost.len() - 1 - k } else { k }].to_u64()
+            let (x, y) = (i % w, i / w)
+            let least = g.depth[i]
+            let row = if back { i + w } else { i - std.num.min(i, w) }
+            if (if back { y + 1 < g.h.to_u64() } else { y > 0 }) {
+                least = std.num.min(least, g.depth[row])
+                if x > 0 { least = std.num.min(least, g.depth[row - 1]) }
+                if x + 1 < w { least = std.num.min(least, g.depth[row + 1]) }
+            }
+            if (if back { x + 1 < w } else { x > 0 }) { least = std.num.min(least, g.depth[if back { i + 1 } else { i - 1 }]) }
+            g.depth[i] = std.num.min(g.depth[i], least.saturating_add(1))
+        }
+    }
+    for i in g.lost { g.count(i.to_u64(), if g.depth[i.to_u64()] < 3 { 3i8 } else if g.depth[i.to_u64()] < 6 { 2 } else { 1 }, 1) }
+}
+
+/// Sets how much the colour and the roughness of a pixel count.
+priv fn Ground.count(mut g: Ground, i: u64, color: i8, rough: i8) {
+    for k in 0..3u64 { g.worth[4 * i + k] = color }
+    g.worth[4 * i + 3] = rough
+}
+
+/// Half as large. A pixel is known if one of the four it stands for is.
+fn Ground.half(g: Ground) -> Ground {
+    let (w, h) = ((g.w + 1) / 2, (g.h + 1) / 2)
+    let colors: Vec<u8> = []
+    let hole: Vec<bool> = []
+    for y in 0..h {
+        for x in 0..w {
+            let (sum, n): ([u32; 4], u32) = ([0, 0, 0, 0], 0)
+            for (dx, dy) in [(0i32, 0i32), (1, 0), (0, 1), (1, 1)] {
+                let (u, v) = (x * 2 + dx, y * 2 + dy)
+                if u >= g.w || v >= g.h { continue }
+                let i = (v * g.w + u).to_u64()
+                if g.hole[i] { continue }
+                for k in 0..4u64 { sum[k] += g.colors[i * 4 + k].to_u32() }
+                n += 1
+            }
+            for k in 0..4u64 { colors.push(if n == 0 { 0u8 } else { ((sum[k] + n / 2) / n).to_u8() }) }
+            hole.push(n == 0)
+        }
+    }
+    Ground.new(w, h, move colors, move hole)
+}
+
+/// Fills the hole for the first time, from its edge inwards. Of what isn't filled yet only the roughness is guessed, from around it.
+priv fn Ground.peel(mut g: Ground, mut seed: u32) {
+    let deepest: u8 = 0
+    for i in g.lost { deepest = std.num.max(deepest, g.depth[i.to_u64()]); g.count(i.to_u64(), 0, 3) }
+    for d in 1..deepest.to_u32() + 1 {
+        for i in g.lost {
+            let (x, y) = (i.to_i32() % g.w, i.to_i32() / g.w)
+            if g.depth[i.to_u64()].to_u32() != d { continue }
+            let (sum, n): (u32, u32) = (0, 0)
+            for v in std.num.max(0, y - 1)..std.num.min(g.h, y + 2) {
+                for u in std.num.max(0, x - 1)..std.num.min(g.w, x + 2) {
+                    let k = (v * g.w + u).to_u64()
+                    if g.depth[k].to_u32() < d { sum += g.colors[4 * k + 3].to_u32(); n += 1 }
+                }
+            }
+            if n != 0 { g.colors[4 * i.to_u64() + 3] = (sum / n).to_u8() }
+        }
+    }
+    for d in 1..deepest.to_u32() + 1 {
+        g.weigh()
+        for back in [false, true, false, true] { g.search(mut seed, std.num.max(g.w, g.h), back) }
+        g.paint(g.weights(d.to_u8()), d.to_u8())
+        for k in 0..g.lost.len() { if g.depth[g.lost[k].to_u64()].to_u32() == d { g.count(g.lost[k].to_u64(), 2, 2) } }
+    }
+    g.measure()
+}
+
+/// How much two patches differ, unless that is at least `most`.
+@overflow(wrap)
+priv fn Ground.differ(g: Ground, a: u64, b: u64, most: u32) -> u32 {
+    let row = g.w.to_u64() * 4
+    let (i, j) = (a * 4, b * 4)
+    let sum = std.simd.i32x8.splat(0)
+    for k in 0..PATCH.to_u64() {
+        let p = std.simd.u8x32.load_slice(g.colors, i + k * row)
+        let q = std.simd.u8x32.load_slice(g.colors, j + k * row)
+        sum = std.simd.u8x32.usdot(sum, std.simd.u8x32.sat_sub(p, q) | std.simd.u8x32.sat_sub(q, p), std.simd.i8x32.load_slice(g.worth, i + k * row))
+        if k == 3 && std.simd.i32x8.reduce_add(sum).to_u32() >= most { return most }
+    }
+    std.simd.i32x8.reduce_add(sum).to_u32()
+}
+
+priv fn Ground.offer(mut g: Ground, t: u64, from: u64) {
+    if from >= g.whole.len() || !g.whole[from] || g.match_of[t].to_u64() == from { return }
+    let cost = g.differ(t, from, g.cost[t])
+    if cost < g.cost[t] {
+        g.cost[t] = cost
+        g.match_of[t] = from.to_u32()
+    }
+}
+
+/// Lets each torn patch learn from its neighbours and try others at random, up to `reach` away from its match.
+@overflow(wrap)
+priv fn Ground.search(mut g: Ground, mut seed: u32, reach: i32, back: bool) {
+    let (w, n) = (g.w.to_u64(), g.torn.len())
+    for k in 0..n {
+        let t = g.torn[if back { n - 1 - k } else { k }].to_u64()
+        for step in [1u64, w] {
+            if back {
+                if t + step < g.match_of.len() && g.match_of[t + step] != NOWHERE && g.match_of[t + step].to_u64() >= step { g.offer(t, g.match_of[t + step].to_u64() - step) }
+            } else if t >= step && g.match_of[t - step] != NOWHERE { g.offer(t, g.match_of[t - step].to_u64() + step) }
+        }
+        if reach == 0 && g.match_of[t] != NOWHERE { continue }
+        let middle = if g.match_of[t] == NOWHERE { t } else { g.match_of[t].to_u64() }
+        let (x, y) = ((middle % w).to_i32(), (middle / w).to_i32())
+        let far = if g.match_of[t] == NOWHERE { std.num.max(g.w, g.h) } else { reach }
+        while far > 0 {
+            let u = std.num.clamp(x + chance(mut seed, far), 0, g.w - PATCH)
+            let v = std.num.clamp(y + chance(mut seed, far), 0, g.h - PATCH)
+            g.offer(t, (v * g.w + u).to_u64())
+            // A patch that found nothing yet keeps looking everywhere.
+            if g.match_of[t] == NOWHERE && seed % 64 != 0 { continue }
+            far /= 2
+        }
+    }
+}
+
+/// A number from -`reach` to `reach`.
+@overflow(wrap)
+priv fn chance(mut seed: u32, reach: i32) -> i32 {
+    seed = seed ^ seed << 13
+    seed = seed ^ seed >> 17
+    seed = seed ^ seed << 5
+    ((seed >> 4) % (2 * reach + 1).to_u32()).to_i32() - reach
+}
+
+/// The colours have changed, and so has what the matches are worth.
+priv fn Ground.weigh(mut g: Ground) {
+    for t in g.torn {
+        let t = t.to_u64()
+        g.cost[t] = if g.match_of[t] == NOWHERE { std.u32.MAX } else { g.differ(t, g.match_of[t].to_u64(), std.u32.MAX) }
+    }
+}
+
+/// How much each torn patch has a say: those near the hole's edge and those that fit best the most, and only those with their middle less than `depth` inside.
+@overflow(wrap)
+priv fn Ground.weights(g: Ground, depth: u8 = 255) -> Vec<f32> {
+    let (w, half) = (g.w.to_u64(), PATCH.to_u64() / 2)
+    let trust: Vec<f32> = [1.0]
+    for i in 1..256u64 { trust.push(std.num.max(1.0e-12f32, trust[i - 1] * 0.77)) }
+    let out: Vec<f32> = Vec.filled(g.hole.len(), 0.0)
+    for t in g.torn {
+        let t = t.to_u64()
+        let inside = g.depth[t + (w + 1) * half]
+        if g.match_of[t] == NOWHERE || inside >= depth { continue }
+        let d = g.cost[t].to_f32() / 512.0
+        out[t] = trust[inside.to_u64()] / ((d + 1.0) * (d + 1.0) * (d + 1.0))
+    }
+    out
+}
+
+/// What the matches of all patches over a pixel have in its place.
+@overflow(wrap)
+priv fn Ground.vote(g: Ground, i: u64, weights: [f32]) -> Option<[f32; 4]> {
+    let (w, side) = (g.w.to_u64(), PATCH.to_u64())
+    let (x, y) = (i % w, i / w)
+    let (sum, all): ([f32; 4], f32) = ([0.0, 0.0, 0.0, 0.0], 0.0)
+    for dy in 0..std.num.min(side, y + 1) {
+        for dx in 0..std.num.min(side, x + 1) {
+            let t = i - dy * w - dx
+            let part = weights[t]
+            if part == 0.0 { continue }
+            let from = (g.match_of[t].to_u64() + dy * w + dx) * 4
+            for k in 0..4u64 { sum[k] += part * g.colors[from + k].to_f32() }
+            all += part
+        }
+    }
+    if all == 0.0 { return .None }
+    .Some([sum[0] / all, sum[1] / all, sum[2] / all, sum[3] / all])
+}
+
+/// Gives each lost pixel, or only those at one `depth`, what the patches say.
+priv fn Ground.paint(mut g: Ground, weights: [f32], depth: u8 = 0) {
+    for i in g.lost {
+        let i = i.to_u64()
+        if depth != 0 && g.depth[i] != depth { continue }
+        if g.vote(i, weights) is .Some(c) { for k in 0..4u64 { g.colors[i * 4 + k] = (c[k] + 0.5).to_u8() } }
+    }
+}
+
+/// The patches would also give the pixels around the hole a slightly different colour. That difference runs out inside the hole like the shape of a soap film, so no edge remains.
+@overflow(wrap)
+priv fn Ground.blend(mut g: Ground, weights: [f32]) {
+    let w = g.w.to_u64()
+    let film: Vec<f32> = Vec.filled(4 * g.hole.len(), 0.0)
+    let sides: Vec<(u64, u64, u64, u64)> = []
+    for i in g.lost {
+        let i = i.to_u64()
+        let around = [if i % w > 0 { i - 1 } else { i }, if i % w + 1 < w { i + 1 } else { i }, if i >= w { i - w } else { i }, if i + w < g.hole.len() { i + w } else { i }]
+        for j in around {
+            if g.hole[j] || film[4 * j + 3] != 0.0 { continue }
+            film[4 * j + 3] = 1.0
+            if g.vote(j, weights) is .Some(c) { for k in 0..3u64 { film[4 * j + k] = std.num.clamp(g.colors[4 * j + k].to_f32() - c[k], -16.0, 16.0) } }
+        }
+        sides.push((around[0], around[1], around[2], around[3]))
+    }
+    for _ in 0..std.num.clamp(24000000 / g.lost.len(), 12, 200) {
+        for n in 0..sides.len() {
+            let (i, (a, b, c, d)) = (g.lost[n].to_u64(), sides[n])
+            for k in 0..3u64 { film[4 * i + k] += 1.9 * ((film[4 * a + k] + film[4 * b + k] + film[4 * c + k] + film[4 * d + k]) * 0.25 - film[4 * i + k]) }
+        }
+    }
+    for i in g.lost {
+        let i = 4 * i.to_u64()
+        for k in 0..3u64 { g.colors[i + k] = (std.num.clamp(g.colors[i + k].to_f32() + film[i + k], 0.0, 255.0) + 0.5).to_u8() }
+    }
+}
+
+/// Starts from the matches in the picture of half the size, and how good they are there.
+priv fn Ground.follow(mut g: Ground, small: Ground) {
+    let (w, sw) = (g.w.to_u64(), small.w.to_u64())
+    for t in g.torn {
+        let t = t.to_u64()
+        let (x, y) = (t % w, t / w)
+        let s = std.num.min(y / 2, (small.h - PATCH).to_u64()) * sw + std.num.min(x / 2, (small.w - PATCH).to_u64())
+        let from = small.match_of[s].to_u64()
+        if small.match_of[s] == NOWHERE { continue }
+        let to = (from / sw * 2 + (y & 1)) * w + from % sw * 2 + (x & 1)
+        if to < g.whole.len() && g.whole[to] {
+            g.match_of[t] = to.to_u32()
+            g.cost[t] = small.cost[s]
+        }
+    }
+}
+
+/// The same ground with its hole filled, unless that is `stopped`.
+fn Ground.filled(move g: Ground, stopped: () -> bool) -> Option<Ground> {
+    let (seed, thick): (u32, u8) = (0x9E3779B9, 0)
+    for i in g.lost { thick = std.num.max(thick, g.depth[i.to_u64()]) }
+    let sizes: Vec<Ground> = [move g]
+    while thick > 3 {
+        let next = sizes[sizes.len() - 1].half()
+        if std.num.min(next.w, next.h) < 5 * PATCH || next.lost.is_empty() || !next.whole.any({ x => x }) { break }
+        sizes.push(move next)
+        thick /= 2
+    }
+    let small: Option<Ground> = .None
+    while !sizes.is_empty() {
+        let g = sizes.pop() ?? { break }
+        let (rounds, reach): (u64, i32) = if small is .Some(s) {
+            g.follow(s)
+            g.paint(g.weights())
+            if g.torn.len() <= SEARCHED { (3 + sizes.len(), 32) } else { (0, 0) }
+        } else { g.peel(mut seed); (8, std.num.max(g.w, g.h)) }
+        if g.whole.any({ x => x }) {
+            for _ in 0..rounds {
+                if stopped() { return .None }
+                g.weigh()
+                for back in [false, true] { g.search(mut seed, reach, back) }
+                g.paint(g.weights())
+            }
+            if sizes.is_empty() { g.weigh(); g.blend(g.weights()) }
+        }
+        small = .Some(move g)
+    }
+    small
+}

@@ -1,0 +1,135 @@
+namespace photos
+
+@derive(Copy, Eq)
+struct Tile { x: i32, y: i32, w: i32, h: i32, date: bool = false }
+
+/// The page of a folder has the folders inside it on top, then a `row` with the date, then its pictures.
+struct Grid { tiles: Vec<Tile> = [], width: i32 = 0, height: i32 = 0, folders: Vec<Tile> = [], row: i32 = 0 }
+
+@derive(Copy)
+struct Layout {
+    width: i32
+    zoom: i32 = 100
+    square: bool = false
+    compact: bool = false
+    /// How wide it is while nothing beside it takes room.
+    base: i32 = 0
+}
+
+const ZOOM_STEPS: [i32; 5] = [50, 64, 80, 100, 128]
+
+fn Settings.zoom_step(s: Settings) -> i32 {
+    for i in 0..4 {
+        if s.zoom < (ZOOM_STEPS[i] + ZOOM_STEPS[i + 1]) / 2 { return i.to_i32() }
+    }
+    4
+}
+
+fn Settings.grid_zoom(mut s: Settings, step: i32) -> bool {
+    let value = ZOOM_STEPS[std.num.clamp(step, 0, 4).to_u64()]
+    if s.zoom == value { return false }
+    s.zoom = value
+    true
+}
+
+fn Photo.aspect(p: Photo) -> f64 {
+    if p.show_info { return 1.0 }
+    if p.w <= 0 || p.h <= 0 { return if p.kind == .Video { 16.0 / 9.0 } else { 1.0 } }
+    p.w.to_f64() / p.h.to_f64()
+}
+
+/// The original lays its rows out with only two decimals.
+fn Photo.shape(p: Photo) -> f64 { std.f64.round(p.aspect() * 100.0) / 100.0 }
+
+/// Pictures fill a row until the next one no longer fits at its height of 250. Don't strand a small picture on its own row in front of a panorama.
+priv fn row_end(files: [Photo], order: [u64], start: u64, limit: u64, width: f64, goal: f64, gap: f64, least: f64) -> u64 {
+    let used = 0.0f64
+    for i in start..limit {
+        let w = std.num.max(least, goal * files[order[i]].shape())
+        if i > start && used + w > width {
+            if i > start + 1 && w < width * 0.5 {
+                if i + 1 == limit { return if w == least { i - 1 } else { i } }
+                if goal * files[order[i + 1]].shape() < width { return i }
+                let prev = std.num.max(least, goal * files[order[i - 1]].shape())
+                if prev + gap + w <= width && used - gap - prev > w { return i - 1 }
+            }
+            return i
+        }
+        used += w + gap
+    }
+    limit
+}
+
+/// The original lays its rows out for the width beside the folded navigation, and shrinks the whole when
+/// something takes room from it. A full row grows by up to a tenth in height, then only in width. What a narrow
+/// picture needs beyond its shape comes from the room each neighbour has above its own minimum.
+fn Grid.layout(files: [Photo], order: [u64], layout: Layout, groups: [u64]) -> Grid {
+    let grid = Grid { width: layout.width }
+    if layout.width <= 0 || order.len == 0 { return grid }
+    let width = std.num.max(layout.width, layout.base).to_f64()
+    let part = layout.width.to_f64() / width
+    let zoom = std.num.clamp(layout.zoom, 40, 200).to_f64() / 100.0
+    let gap = if layout.compact { 4.0 / part } else { 20.0 }
+    let goal = 250.0 * zoom
+    let least = std.num.min(100.0 / part, width)
+    let slim = std.num.min(99.4 / part, width)
+    let across = std.num.max(1, std.f64.floor((width + gap) / (0.8 * goal + gap)).to_i32())
+    let side = (width + gap) / across.to_f64() - gap
+    let (start, group) = (0u64, 0u64)
+    let y = 0.0f64
+    while start < order.len {
+        let date = group < groups.len && groups[group] == start
+        if date { y += 36.0 / part; group += 1 }
+        let limit = if group < groups.len { groups[group] } else { order.len }
+        let end = if layout.square { std.num.min(start + across.to_u64(), limit) }
+            else { row_end(files, order, start, limit, width, goal, gap, least) }
+        let room = width - gap * (end - start - 1).to_f64()
+        let ratio = 0.0f64
+        for i in start..end { ratio += files[order[i]].shape() }
+        let fill = !layout.square && (end < limit || ratio * goal > room)
+        let unit = if fill { room / ratio } else { goal }
+        let h = if layout.square { side } else { std.f64.floor(std.num.clamp(unit, std.num.min(goal, least), 1.1 * goal)) }
+        let shrink = 1.0f64
+        if !layout.square {
+            let extra = 0.0f64
+            for i in start..end { extra += std.num.max(0.0, files[order[i]].shape() * unit - slim) }
+            if extra > 0.0 {
+                shrink = std.num.clamp((room - slim * (end - start).to_f64()) / extra, 0.0, 1.0)
+            }
+        }
+        let top = std.f64.floor(y * part).to_i32()
+        let bottom = top + std.f64.round(h * part).to_i32()
+        let x = 0.0f64
+        for i in start..end {
+            let ideal = if layout.square { side } else { slim + std.num.max(0.0, files[order[i]].shape() * unit - slim) * shrink }
+            let left = std.f64.round(x * part).to_i32()
+            x += ideal
+            let right = if fill && i + 1 == end { layout.width } else { std.num.min(layout.width, std.f64.round(x * part).to_i32()) }
+            grid.tiles.push(Tile { x: left, y: top, w: std.num.max(1, right - left), h: std.num.max(1, bottom - top), date: date && i == start })
+            x += gap
+        }
+        y += h + gap
+        start = end
+    }
+    grid.height = grid.tiles[order.len - 1].y + grid.tiles[order.len - 1].h
+    grid
+}
+
+/// First tile with any pixels below the top edge of the viewport.
+fn Grid.first(g: Grid, y: i32) -> u64 {
+    let (a, b) = (0u64, g.tiles.len())
+    while a != b {
+        let mid = a + (b - a) / 2
+        let tile = g.tiles[mid]
+        if tile.y + tile.h <= y { a = mid + 1 } else { b = mid }
+    }
+    a
+}
+
+fn Grid.near(g: Grid, x: i32, y: i32) -> u64 {
+    let i = g.first(y)
+    if i == g.tiles.len() { return if i == 0 { 0 } else { i - 1 } }
+    let top = g.tiles[i].y
+    while i + 1 < g.tiles.len() && g.tiles[i + 1].y == top && g.tiles[i].x + g.tiles[i].w + g.tiles[i + 1].x <= x * 2 { i += 1 }
+    i
+}

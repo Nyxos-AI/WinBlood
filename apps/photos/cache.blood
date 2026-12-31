@@ -1,0 +1,175 @@
+namespace photos
+
+const FIRST_TILE: u32 = 1024
+/// The number of a picture and one of these is another form of it: the large one above an album, and those in the grid and the strip where one picks pictures for an album.
+const COVERS: u64 = 2147483648
+const PICKS: u64 = 3221225472
+const CHOSEN: u64 = 3489660928
+/// From here on they are those of an import.
+const IMPORTS: u64 = 3758096384
+
+/// Where the forms of the picture with a number start.
+fn form(index: u64) -> u64 {
+    for from in [IMPORTS, CHOSEN, PICKS, COVERS] { if index >= from { return from } }
+    0
+}
+
+struct Slot {
+    index: u64
+    side: i32
+    cell: [i32; 2]
+    last: u64
+    busy: bool = true
+    opaque: bool = false
+    pixels: u64 = 0
+}
+
+struct Cache {
+    slots: Vec<Slot> = []
+    frame: u64 = 0
+    pixels: u64 = 0
+}
+
+fn Cache.clear(mut c: Cache, mut p: pane.Pane<Spot>, jobs: Jobs) {
+    jobs.thumbs.reset()
+    for slot in c.slots { let _ = p.take(FIRST_TILE + slot.index.to_u32()) }
+    c = Cache {}
+}
+
+/// After a timeline jump, start with the new viewport and retain finished thumbnails.
+fn Cache.redirect(mut c: Cache, jobs: Jobs) {
+    jobs.thumbs.reset()
+    for slot in mut c.slots {
+        if slot.busy { slot.busy = false; slot.side = 0 }
+    }
+}
+
+/// Take all the moved thumbnails out before putting any back. Two pictures
+/// can have exchanged places.
+fn Cache.remap(mut c: Cache, mut p: pane.Pane<Spot>, jobs: Jobs, next: [u64]) {
+    c.redirect(jobs)
+    let moved: Vec<(u32, win.Image)> = []
+    for slot in mut c.slots {
+        let old = slot.index
+        let from = form(old)
+        if from == IMPORTS { continue }
+        slot.index = next[old - from]
+        if slot.index != std.u64.MAX { slot.index += from }
+        if slot.index == old { continue }
+        if slot.index == std.u64.MAX { c.pixels -= slot.pixels }
+        if p.take(FIRST_TILE + old.to_u32()) is .Some(pic) && slot.index != std.u64.MAX {
+            moved.push((FIRST_TILE + slot.index.to_u32(), move pic))
+        }
+    }
+    c.slots.retain({ slot => slot.index != std.u64.MAX })
+    for (id, pic) in move moved { p.keep(id, move pic) }
+}
+
+/// Whether the picture already here hides its background while the next one loads.
+fn Cache.ask(mut c: Cache, jobs: Jobs, file: Photo, index: u64, side: i32, cell: [i32; 2]) -> bool {
+    for slot in mut c.slots {
+        if slot.index != index { continue }
+        slot.last = c.frame
+        let needed = slot.side < side || cell[0] != 0 && slot.cell != cell
+        if needed && !slot.busy && jobs.thumbs.ask(Request { path: file.path.clone(), index, side, cell }) {
+            slot.busy = true
+            slot.side = side
+            slot.cell = cell
+        }
+        return slot.opaque
+    }
+    if jobs.thumbs.ask(Request { path: file.path.clone(), index, side, cell }) { c.slots.push(Slot { index, side, cell, last: c.frame }) }
+    false
+}
+
+fn Cache.keep(mut c: Cache, mut p: pane.Pane<Spot>, mut files: Vec<Photo>, move got: Picture) {
+    let i = got.index - form(got.index)
+    let listed = got.index < IMPORTS
+    if listed && i >= files.len() { return }
+    for slot in mut c.slots {
+        if slot.index != got.index { continue }
+        slot.busy = false
+        p.stale = true
+        if listed { files[i].duration = got.duration }
+        if got.image is .Some(pic) {
+            if listed && !files[i].measured && (files[i].w == 0 || files[i].kind == .Video || got.side > 512) {
+                files[i].w = if got.w > 0 { got.w } else { pic.w }
+                files[i].h = if got.h > 0 { got.h } else { pic.h }
+            }
+            c.pixels -= slot.pixels
+            slot.opaque = got.opaque
+            slot.pixels = pic.pixels.len()
+            c.pixels += slot.pixels
+            p.keep(FIRST_TILE + got.index.to_u32(), move pic)
+        }
+        return
+    }
+}
+
+/// Keep the viewport, then the most recently seen pictures up to 24 MiB, or 8 while nothing happens.
+fn Cache.trim(mut c: Cache, mut p: pane.Pane<Spot>, idle: bool = false) {
+    while c.pixels > (if idle { 2 } else { 6 }) * 1024 * 1024 || c.slots.len() > 160 {
+        let (oldest, found) = (c.frame, c.slots.len())
+        for i in 0..c.slots.len() {
+            if !c.slots[i].busy && c.slots[i].last < oldest { oldest = c.slots[i].last; found = i }
+        }
+        let gone = c.slots.remove(found) ?? { break }
+        c.pixels -= gone.pixels
+        let _ = p.take(FIRST_TILE + gone.index.to_u32())
+    }
+}
+
+/// Lets go of the pictures from a number on.
+fn Cache.release(mut c: Cache, mut p: pane.Pane<Spot>, from: u64) {
+    for slot in c.slots {
+        if slot.index < from { continue }
+        c.pixels -= slot.pixels
+        let _ = p.take(FIRST_TILE + slot.index.to_u32())
+    }
+    c.slots.retain({ slot => slot.index < from })
+}
+
+/// Draws a small picture that fills its place, once it is there.
+fn Cache.draw(mut c: Cache, mut p: pane.Pane<Spot>, jobs: Jobs, file: Photo, index: u64, at: pane.Rect) -> bool {
+    let cell = cell_size(at, p.scale)
+    let _ = c.ask(jobs, file, index, 128, cell)
+    let id = FIRST_TILE + index.to_u32()
+    let image = p.kept(id) ?? { return false }
+    let area = fitted_tile(at, p.scale, cell, image.w, image.h, true)
+    p.within(at, { mut p => p.image(id, area) })
+    true
+}
+
+fn tile_size(at: pane.Rect, w: i32, h: i32, crop: bool) -> pane.Rect {
+    let x = at.w / w.to_f32()
+    let y = at.h / h.to_f32()
+    let zoom = if crop { std.num.max(x, y) } else { std.num.min(x, y) }
+    let (a, b) = (w.to_f32() * zoom, h.to_f32() * zoom)
+    pane.rect(at.x + (at.w - a) / 2.0, at.y + (at.h - b) / 2.0, a, b)
+}
+
+fn cell_size(at: pane.Rect, dpi: f32) -> [i32; 2] {
+    [std.f32.ceil(at.w * dpi).to_i32(), std.f32.ceil(at.h * dpi).to_i32()]
+}
+
+/// Snap both edges together. Rounding them separately can add a pixel when
+/// half a row has scrolled past the origin and force a second resampling.
+fn fitted_tile(at: pane.Rect, dpi: f32, cell: [i32; 2], w: i32, h: i32, crop: bool) -> pane.Rect {
+    if w >= cell[0] && h >= cell[1] && (w == cell[0] || h == cell[1]) {
+        let x = std.f32.floor(at.x * dpi + (at.w * dpi - w.to_f32()) / 2.0 + 0.5)
+        let y = std.f32.floor(at.y * dpi + (at.h * dpi - h.to_f32()) / 2.0 + 0.5)
+        return pane.rect(x / dpi, y / dpi, w.to_f32() / dpi, h.to_f32() / dpi)
+    }
+    tile_size(at, w, h, crop)
+}
+
+fn State.tile(mut s: State, mut p: pane.Pane<Spot>, jobs: Jobs, i: u64, at: pane.Rect, side: i32, crop: bool = false, back: Option<u32> = .None, radius: f32 = 0.0, form: u64 = 0) {
+    let detail = s.gallery.visible && s.gallery.details == .Some(i)
+    let cell: [i32; 2] = if crop && !detail { cell_size(at, p.scale) } else { [0, 0] }
+    let covered = s.cache.ask(jobs, s.catalog.files[i], form + i, if detail { 512 } else { side }, cell)
+    if !covered && back is .Some(color) { p.round(at, 12.0, color) }
+    let id = FIRST_TILE + (form + i).to_u32()
+    let image = p.kept(id) ?? { return }
+    let area = fitted_tile(at, p.scale, cell, image.w, image.h, crop)
+    p.within(at, { mut p => p.image(id, area, 255, radius) })
+}

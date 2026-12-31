@@ -1,0 +1,468 @@
+namespace photos
+
+const INFO_WIDTH: f32 = 362.0
+
+struct Info {
+    visible: bool = false
+    width: f32 = 0.0
+    loading: bool = false
+    details: Option<Details> = .None
+    histogram: Histogram = Histogram {}
+    channel: u64 = 0
+    scroll: fluent.Scroll = fluent.Scroll {}
+    length: f32 = 0.0
+    edit: Option<Spot> = .None
+    /// The name without its extension, and the description with how it was before.
+    field: pane.Field
+    note: pane.Field
+    noted: str = ""
+    /// The texts that can be selected, from top to bottom, and the one in which something is.
+    facts: Vec<str> = []
+    marked: u64 = 0
+    words: pane.Field
+    /// Whether the additional information is open, and what is searched in it.
+    extra: bool = false
+    query: pane.Field
+    picker: Option<fluent.Picker> = .None
+    twelve: bool = false
+}
+
+fn Info.new() -> Info { Info { field: pane.Field.new(), note: pane.Field.new(), words: pane.Field.new(), query: pane.Field.new() } }
+
+fn Info.reset(mut m: Info) {
+    m.details = .None
+    m.histogram = Histogram {}
+    m.scroll = fluent.Scroll {}
+    m.loading = false
+    m.edit = .None
+    m.picker = .None
+    m.words = pane.Field.new()
+}
+
+fn Info.when(m: Info, file: Photo) -> u64 {
+    if m.details is .Some(d) && d.taken != 0 { return d.taken }
+    if file.modified != 0 { file.modified } else { file.created }
+}
+
+/// Whether it is for the pane, which keeps the keyboard until it closes.
+fn Spot.in_info(id: Spot) -> bool { id is .CloseInfo | .Fact(_) | .Resize | .CopyPath | .VisualSearch | .Reveal | .Name | .ClearName | .Note | .ClearNote | .Extra | .Query | .ClearQuery | .Rename | .Location | .Date | .Day | .Time | .Channel }
+
+fn State.info_panel(mut s: State, mut p: pane.Pane<Spot>, f: Frame) needs { App } {
+    let t = s.theme
+    if p.focus is .Some(id) && id.in_info() { p.part() }
+    let x = p.w - s.info.width + 13.0
+    let at = pane.rect(x, TOP + 13.0, 336.0, p.h - TOP - BOTTOM - 26.0)
+    let top = pane.rect(x, at.y, at.w, 48.0)
+    if s.under(p, f, at) { p.glass(at, 6.0, s.glass(0.68, 0.52, 0.29)) }
+    else { p.round(at, 6.0, t.content()) }
+    p.within(top, { mut p => p.round(pane.Rect { h: 54.0, ..top }, 6.0, t.pick(0x06000000, 0x0AFFFFFF)) })
+    p.ring(at, 6.0, t.card_line())
+    p.text(s.word("", "Info", "Info"), pane.Font { face: 1, size: 18.0 }, t.text(), pane.rect(x + 21.0, at.y + 12.0, 274.0, 24.0))
+    s.button(mut p, pane.rect(x + 296.0, top.y + 8.0, 32.0, 32.0), .CloseInfo, 0xE711)
+    if p.reading { p.identify(.CloseInfo, "CloseButton", s.word("", "Close", "Schließen")) }
+    let body = pane.rect(x, at.y + 48.0, at.w, at.h - 48.0)
+    let offset = s.info.scroll.place(win.now())
+    p.wheel(body, .InfoPane)
+    p.viewer(body, win.Control { role: .Pane, class_name: "ScrollViewer", automation_id: "InfoPanel_ScrollViewer" }, { mut p =>
+        p.shift(body.x + 22.0, body.y - offset, { mut p => s.info_content(mut p) })
+        s.info.scroll.fit(body.h, s.info.length)
+        if offset != s.info.scroll.to { p.moves = true }
+        t.scroll_bar(mut p, body.within(1.0), s.info.length - 2.0, offset, { part => .InfoBar(part) }, .Right, .Long, true)
+    })
+}
+
+fn State.info_tools(mut s: State, mut p: pane.Pane<Spot>) needs { pane.Ink } {
+    let t = s.theme
+    let actions: [(Spot, u32, str, str, str); 4] = [
+        (.Resize, 0xE600, "Resize", "Resize image", "Bildgröße ändern")
+        (.CopyPath, 0xE62F, "CopyPath", "Copy as path", "Als Pfad kopieren")
+        (.VisualSearch, 0xE312, "VisualSearch", "Visual Search", "Visuelle Suche")
+        (.Reveal, 0xE8DA, "OpenLocation", "Open location", "Speicherort öffnen")
+    ]
+    let x = 0.0f32
+    for (id, icon, key, en, de) in actions {
+        let area = pane.rect(x, 8.0, 67.0, 72.0)
+        let usable = s.file.allows(id) && !(s.file.kind == .Video && id is .Resize | .VisualSearch)
+        let color = if usable {
+            let hit = p.spot(area, id)
+            t.subtle_button(mut p, area, hit)
+            t.text_of(hit)
+        } else { t.text_disabled() }
+        glyph(mut p, icon, pane.rect(x, 17.0, 67.0, 16.0), color)
+        let label = s.word("InfoPane_${key}Cta/Text", en, de)
+        if p.reading {
+            let name = "InfoPane_${key}Button"
+            if usable { p.identify(id, name, label) } else { p.describe_at(area, win.Control { role: .Button, automation_id: name, name: label.clone(), disabled: true }) }
+        }
+        let lines = p.lines(label, fluent.CAPTION, 55.0, 2)
+        for i in 0..lines.len() {
+            p.text(lines[i], fluent.CAPTION, color, pane.rect(x, 39.0 + 16.0 * i.to_f32(), 67.0, 16.0), .Middle)
+        }
+        if usable { t.stop(mut p, area, id) }
+        x += 75.0
+    }
+    p.fill(pane.rect(0.0, 88.0, 292.0, 1.0), t.divider())
+}
+
+fn State.heading(mut s: State, mut p: pane.Pane<Spot>, y: f32, key: str, en: str, de: str) needs { pane.Ink } {
+    let title = s.word("InfoPane_${key}Header/Text", en, de)
+    p.text(title, fluent.BODY_STRONG, s.theme.text(), pane.rect(0.0, y, 292.0, 19.0))
+}
+
+/// A text that can be selected and copied, and what it is.
+priv fn State.fact(mut s: State, mut p: pane.Pane<Spot>, text: str, at: pane.Rect, tip: str = "", name: str = "") needs { pane.Ink } {
+    let k = s.info.facts.len()
+    s.info.facts.push(text.clone())
+    let _ = p.spot(at, .Fact(k))
+    if p.reading { p.describe(.Fact(k), win.Control { role: .Text, name: text.clone(), automation_id: name.clone() }) }
+    if tip != "" && p.explains(.Fact(k)) is .Some(near) { s.theme.tip(mut p, .Fact(k), near, .Above, tip) }
+    let ink = s.theme.text_secondary()
+    let (from, to) = s.info.words.chosen()
+    if k == s.info.marked && s.info.words.text == text && from < to { s.info.words.draw(mut p, at, fluent.BODY, ink, true, s.theme.accents[3]) }
+    else { p.text(text, fluent.BODY, ink, at) }
+}
+
+/// What the camera says about itself and how the picture was taken, in as many rows as that needs, and where the next one would begin.
+priv fn State.device(mut s: State, mut p: pane.Pane<Spot>, d: Details, top: f32) -> f32 needs { pane.Ink } {
+    let row = p.line_height(fluent.BODY) + p.snap(4.0)
+    let space = p.width(" ", fluent.BODY)
+    let (x, y) = (0.0f32, top)
+    for (value, name, tip, en, de, key, form, german) in [
+        (d.device.clone(), "InfoPane_Device", "CameraModel", "Model", "Modell", "", "", "")
+        (d.focal.clone(), "shotField", "CameraFocalLength", "Focal length", "Brennweite", "FocalLength", "{0} mm", "{0} mm")
+        (d.aperture.clone(), "FStop", "CameraFStop", "F-stop", "Blendenzahl", "FStop", "ƒ/{0}", "ƒ/{0}")
+        (d.exposure.clone(), "ExposureTime", "CameraExposureTime", "Exposure time", "Belichtungszeit", "ExposureTime", "{0} sec", "{0} Sek.")
+        (d.iso.clone(), "isoField", "ISOSpeed", "ISO", "ISO", "ISOSpeed", "ISO {0}", "ISO {0}")
+        (d.bias.clone(), "", "ExposureBias", "Exposure bias", "Belichtungsverzerrung", "ExposureBias", "EXP {0}", "Belichtung {0}")
+        (d.flash.clone(), "", "FlashStatus", "Flash status", "Blitzstatus", "", "", "")
+    ] {
+        // What is missing leaves its space.
+        if value != "" {
+            let text = if key == "" { value } else { s.worded(key, form, german, value) }
+            let w = std.f32.ceil(p.width(text, fluent.BODY))
+            if x > 0.0 && x + w > 280.0 { x = 0.0; y += row }
+            s.fact(mut p, text, pane.rect(std.f32.round(x), y, w, 19.0), s.kind(tip, en, de), name)
+            x += w + 12.0
+        }
+        x += space
+    }
+    y + row
+}
+
+/// A value with its unit.
+priv fn State.worded(mut s: State, key: str, en: str, de: str, value: str) -> str needs { win.Sys } {
+    s.labels.get("/SharedServices/Resources/ItemProperties_${key}_FormatString", en, de).replace("{0}", value)
+}
+
+/// What the tooltip calls a value.
+priv fn State.kind(mut s: State, key: str, en: str, de: str) -> str needs { win.Sys } { s.word("ItemProperties_$key/ToolTipService/ToolTip", en, de) }
+
+/// Selects in another text from now on.
+fn Info.mark(mut m: Info, k: u64) {
+    if m.marked == k && m.words.text == m.facts[k] { return }
+    m.marked = k
+    m.words.set(m.facts[k])
+}
+
+fn State.info_content(mut s: State, mut p: pane.Pane<Spot>) needs { App } {
+    let t = s.theme
+    s.info.facts.clear()
+    // Rows of text and what is between them are whole pixels high.
+    let (row, near, gap, far) = (p.line_height(fluent.BODY), p.snap(2.0), p.snap(4.0), p.snap(16.0))
+    s.info_tools(mut p)
+    s.heading(mut p, 105.0, "FileNameAndDescription", "File name", "Dateiname")
+    let y = 105.0 + 2.0 * row + near + far
+    if s.info.edit == .Some(.Rename) {
+        let ending = win.extension(s.file.path)
+        let wide = std.f32.ceil(p.width(ending, fluent.BODY))
+        t.text_box(mut p, pane.rect(0.0, 128.0, 284.0 - wide, 32.0), mut s.info.field, "", .Name, .ClearName)
+        p.text(ending, fluent.BODY, t.text_secondary(), pane.rect(292.0 - wide, 135.0, wide, 19.0))
+        if p.reading { p.identify(.Name, "InfoPane_FileNameTextBox", s.word("InfoPane_FileNameAndDescriptionHeader/Text", "File name", "Dateiname")) }
+        y += 15.0
+        if s.file.allows(.Note) {
+            let hint = s.word("ItemProperties_Title/PlaceholderText", "Add a description", "Beschreibung hinzufügen")
+            t.text_box(mut p, pane.rect(0.0, 168.0, 292.0, 32.0), mut s.info.note, hint, .Note, .ClearNote)
+            y += 40.0
+        }
+    } else {
+        s.fact(mut p, win.file_name(s.file.path), pane.rect(0.0, 105.0 + row + near, 260.0, 19.0), "", "InfoPane_FileNameReadOnly")
+        if s.info.details is .Some(d) && d.description != "" {
+            for line in p.lines(d.description, fluent.BODY, 260.0, 100) {
+                s.fact(mut p, line, pane.rect(0.0, y - far + near, 260.0, 19.0), "", "InfoPane_DescriptionReadOnly")
+                y += row
+            }
+            y += near
+        }
+        s.button(mut p, pane.rect(260.0, std.f32.round((105.0 + y - far) / 2.0 + 0.5) - 16.0, 32.0, 32.0), .Rename, 0xE70F)
+        if p.reading { p.identify(.Rename, "InfoPane_EditFileNameButton", s.word("InfoPane_EditFileNameButton/AutomationProperties/Name", "Edit file name and description", "Dateinamen und Beschreibung bearbeiten")) }
+    }
+    s.heading(mut p, y, "DateTime", "Date and time", "Datum und Uhrzeit")
+    let stamp = s.info.when(s.file)
+    let time = if stamp == 0 { [0u16; 8] } else { win.calendar(stamp) }
+    let pattern = if win.language() & 1023 == 7 { "d. MMMM yyyy" } else { "MMMM d, yyyy" }
+    let date = win.date(time[0], time[1], time[3], pattern)
+    let edit = s.info.edit == .Some(.Date)
+    for (id, text) in [(Spot.Day, date), (.Time, win.clock(time))] {
+        let top = y + row + near + if id == .Day { 0.0 } else if edit { row + gap } else { row + near }
+        if edit {
+            let area = pane.rect(0.0, top, std.f32.ceil(p.width(text, fluent.BODY)), 21.0)
+            p.text(text, fluent.BODY, t.link(p.spot(area, id)), area)
+            t.stop(mut p, area, id)
+        } else { s.fact(mut p, text, pane.rect(0.0, top, 260.0, 19.0), "", if id == .Day { "InfoPane_DateTimeReadOnly" } else { "InfoPane_TimeReadOnly" }) }
+    }
+    if !edit { s.button(mut p, pane.rect(260.0, y + 15.0, 32.0, 32.0), .Date, 0xE70F) }
+    if p.reading { p.identify(.Date, "InfoPane_EditDateTimeButton", s.word("InfoPane_EditDateTimeButton/AutomationProperties/Name", "Edit date and time", "Datum und Uhrzeit bearbeiten")) }
+    y += 3.0 * row + 2.0 * near + far + if edit { 4.0 } else { 0.0 }
+    s.heading(mut p, y, "SizeInfo", "Size info", "Größeninfo")
+    s.fact(mut p, "${s.file.w} x ${s.file.h}", pane.rect(0.0, y + row + gap, 292.0, 19.0), s.kind("Dimensions", "Dimensions", "Abmessungen"), "InfoPane_Resolution")
+    let values: Vec<(str, str, str)> = [(file_size(s.file.bytes), s.kind("Size", "Size", "Größe"), "InfoPane_FileSize")]
+    if s.info.details is .Some(d) {
+        if d.dpi != 0 { values.push((s.worded("PixelDensity", "{0} dpi", "{0} DPI", "${d.dpi}"), s.kind("PixelDensity", "Pixel density", "Pixeldichte"), "")) }
+        if d.depth != 0 { values.push((s.worded("BitDepth", "{0} bit", "{0} Bit", "${d.depth}"), s.kind("BitDepth", "Bit depth", "Bittiefe"), "")) }
+        if d.rate != 0 { values.push((s.worded("FrameRate", "{0} frames/second", "{0} Einzelbilder/Sekunde", decimals("${d.rate.to_f64() / 1000.0}", 2)), s.kind("FrameRate", "Frame rate", "Bildfrequenz"), "InfoPane_FrameRate")) }
+    }
+    let x = 0.0f32
+    for (value, tip, name) in values {
+        let w = std.f32.ceil(p.width(value, fluent.BODY))
+        s.fact(mut p, value, pane.rect(x, y + 2.0 * (row + gap), w, 19.0), tip, name)
+        x += w + 12.0
+    }
+    y += 3.0 * row + 2.0 * gap + far
+    if s.info.details is .Some(d) && "${d.device}${d.focal}${d.aperture}${d.exposure}${d.iso}${d.bias}${d.flash}" != "" {
+        p.text(s.word("DeviceInfo_Header/Text", "Device info", "Geräteinfo"), fluent.BODY_STRONG, t.text(), pane.rect(0.0, y, 292.0, 19.0))
+        y = s.device(mut p, d, y + row + gap) + far - gap
+    }
+    s.heading(mut p, y, "SourceLocation", "Source and folder location", "Quell- und Ordnerspeicherort")
+    s.fact(mut p, s.word("", "This PC", "Dieser PC"), pane.rect(0.0, y + row + gap, 292.0, 19.0), "", "InfoPane_Source")
+    y += 2.0 * (row + gap)
+    let lines = p.lines(s.file.path, fluent.BODY, 292.0, 5)
+    let link = pane.rect(0.0, y, 292.0, lines.len().to_f32() * row)
+    let color = t.link(p.spot(link, .Location))
+    for line in lines { p.text(line, fluent.BODY, color, pane.rect(0.0, y, 292.0, 19.0)); y += row }
+    t.stop(mut p, link, .Location)
+    if p.reading {
+        let label = s.word("ItemProperties_FileLocation_Icon/ToolTipService/ToolTip", "File path", "Dateipfad")
+        p.describe(.Location, win.Control { role: .Link, automation_id: "InfoPane_FileLocationButton", name: "$label ${s.file.path}" })
+    }
+    y += far
+    if s.info.histogram.peak > 0 {
+        s.heading(mut p, y, "ColorHistogram", "Color histogram", "Farbhistogramm")
+        y += row + p.snap(8.0)
+        s.chart(mut p, pane.rect(0.0, y, 292.0, 120.0))
+        y += 120.0
+    }
+    if s.info.details is .Some(d) && d.extras.any({ e => !e.above }) { y = s.extra_info(mut p, d.extras, y + far) }
+    s.info.length = y + 22.0
+}
+
+fn State.chart(mut s: State, mut p: pane.Pane<Spot>, at: pane.Rect) needs { pane.Ink } {
+    let t = s.theme
+    let hit = p.spot(at, .Channel)
+    if p.reading {
+        let (en, de) = [("All", "Alle"), ("Red", "Rot"), ("Green", "Grün"), ("Blue", "Blau")][s.info.channel]
+        let channel = s.word("InfoPane_ColorHistogram_Filter$en/Content", en, de)
+        let label = s.word("InfoPane_ColorHistogram_ChannelFilter/AutomationProperties/Name", "Histogram channel filter", "Histogrammkanalfilter")
+        p.describe(.Channel, win.Control { automation_id: "ChannelFilter", name: "$label, $channel" })
+    }
+    let h = s.info.histogram
+    p.round(at, 6.0, t.card_fill())
+    // The brightness lies behind the colours.
+    let colors = [t.pick(0x24000000, 0x3EFFFFFF), t.pick(0xFFD11A1C, 0xFFF2554A), t.pick(0xFF167C33, 0xFF4AD058), t.pick(0xFF195ACF, 0xFF3D9BF5)]
+    let inner = at.within(1.0)
+    let edge = inner.y + inner.h
+    p.within(inner, { mut p => for c in 0..4 {
+        if s.info.channel != 0 && s.info.channel != c { continue }
+        let path = [(inner.x + inner.w * i.to_f32() / 255.0, edge - h.bins[c * 256 + i].to_f32() / h.peak.to_f32() * inner.h) for i in 0..256]
+        if c != 0 { p.stroke(path, 1.5, colors[c]) }
+        path.push((inner.x + inner.w, edge))
+        path.push((inner.x, edge))
+        p.shape(path, if c == 0 { colors[c] } else { colors[c] & 0x5EFFFFFF })
+    } })
+    if hit.over { glyph(mut p, 0xE71C, pane.rect(at.x + 6.0, at.y + 6.0, 24.0, 24.0), t.text(), 12.0) }
+    p.ring(at, 6.0, t.card_line())
+}
+
+fn State.info_action(mut s: State, mut p: pane.Pane<Spot>, w: win.Window, jobs: Jobs, id: Spot) needs { App } {
+    if s.file.path == "" { s.info.visible = false; return }
+    match id {
+        .Info | .CloseInfo => {
+            s.info.visible = id == .Info && !s.info.visible
+            s.info.edit = .None
+            if !s.web() { p.focus = .Some(if s.info.visible { .CloseInfo } else { .Edit }) }
+        }
+        .Rename => {
+            s.info.visible = true
+            s.info.edit = .Some(.Rename)
+            s.info.field.set(win.stem(s.file.path))
+            s.info.noted = (s.info.details.clone() ?? Details.read(s.file.path)).description
+            s.info.note.set(s.info.noted)
+            p.focus = .Some(.Name)
+        }
+        .ClearName => { s.info.field.replace_all(""); p.focus = .Some(.Name) }
+        .Extra => { s.info.extra = !s.info.extra; p.focus = .Some(.Extra) }
+        .ClearQuery => { s.info.query.replace_all(""); p.focus = .Some(.Query) }
+        .ClearNote => { s.info.note.replace_all(""); p.focus = .Some(.Note) }
+        .Channel => s.info.channel = (s.info.channel + 1) % 4
+        .Date => s.info.edit = .Some(.Date)
+        .Day | .Time => s.pick_date(mut p, id)
+        _ => {}
+    }
+}
+
+/// Leaves the name as it was for the description, which only some files have.
+fn State.leave_name(mut s: State, mut p: pane.Pane<Spot>) {
+    s.info.field.set(win.stem(s.file.path))
+    if s.file.allows(.Note) { p.focus = .Some(.Note) } else { s.info.edit = .None; p.focus = .None }
+}
+
+/// Takes on the description that was typed.
+fn State.describe(mut s: State, mut p: pane.Pane<Spot>, jobs: Jobs) needs { App } {
+    s.info.edit = .None
+    p.focus = .None
+    let note = s.info.note.text.trim().clone()
+    if note == s.info.noted { return }
+    let file = s.file.clone()
+    if image.set_text(file.path, DESCRIPTION, note, { => file.current() }) { s.reread(jobs) } else { s.error(mut p, .Note) }
+}
+
+/// Takes on the name that was typed.
+fn State.rename(mut s: State, mut p: pane.Pane<Spot>, w: win.Window, jobs: Jobs) needs { App } {
+    let name = s.info.field.text.trim().clone()
+    let next = "$name${win.extension(s.file.path)}"
+    if name == "" || next == win.file_name(s.file.path) { s.leave_name(mut p); return }
+    let old = s.file.path.clone()
+    let to = "${win.folder_of(old)}$next"
+    s.stop_animation()
+    if !s.file.current() || !rename_file(old, next) {
+        s.info.edit = .None
+        s.error(mut p, .Rename)
+        s.animate(mut p)
+        return
+    }
+    let library = Collection.load(home())
+    if library.renamed(old, to) { let _ = library.save(home()) }
+    if s.gallery.loaded { s.gallery.collection = move library; s.gallery.index_stars() }
+    if s.catalog.find(old) is .Some(i) { s.catalog.files[i].path = to.clone() }
+    s.open(mut p, w, jobs, move to)
+    s.neighbours(jobs)
+    s.info.edit = .Some(.Rename)
+    s.leave_name(mut p)
+}
+
+fn State.info_event(mut s: State, mut p: pane.Pane<Spot>, w: win.Window, jobs: Jobs, event: win.Event, touch: Option<pane.Touch<Spot>>) -> bool needs { App } {
+    if !s.info.visible || s.full.is_some() { return false }
+    if s.info.picker.is_some() { return s.picker_event(mut p, w, jobs, event, touch) }
+    if s.query_event(mut p, w, event, touch) { return true }
+    if s.info.edit.is_none() && event is .Key { code, keys } && !keys.ctrl && !keys.alt && p.focus is .Some(id) && (id == .Info || id.in_info()) &&
+        s.info.scroll.key(code, p.h - TOP - BOTTOM - 74.0, s.info.length, win.now()) {
+        p.stale = true
+        return true
+    }
+    if touch is .Some(a) {
+        if a.id is .InfoBar(_) | .InfoPane {
+            let part = if a.id is .InfoBar(value) { value } else { fluent.BarPart.Thumb }
+            s.info.scroll.touch(part, a.kind, p.h - TOP - BOTTOM - 74.0, s.info.length, win.now())
+            p.stale = true
+            return true
+        }
+        if a.id is .Name | .Note && a.kind is .Press | .Twice | .Drag { .. } {
+            if a.id == .Note && p.focus == .Some(.Name) { s.leave_name(mut p) }
+            if a.id == .Name { fluent.touch_text(mut s.info.field, mut p, a, win.Keys.now().shift) } else { fluent.touch_text(mut s.info.note, mut p, a, win.Keys.now().shift) }
+            return true
+        }
+        if a.kind == .Press && !(a.id is .Day | .Time | .ClearName | .ClearNote) { s.info.edit = .None }
+        if a.id is .Fact(k) && k < s.info.facts.len() && a.kind is .Press | .Twice | .Drag { .. } {
+            s.info.mark(k)
+            fluent.touch_text(mut s.info.words, mut p, a, win.Keys.now().shift, 0.0, fluent.BODY)
+            p.stale = true
+            return true
+        }
+    }
+    if event is .Key { code: 65, keys } && keys.ctrl && p.focus is .Some(.Fact(_)) { s.info.words.select_all(); p.stale = true; return true }
+    if s.info.edit.is_none() { return false }
+    if event is .Key { code, keys } {
+        let name = p.focus == .Some(.Name)
+        if !name && p.focus != .Some(.Note) && code != 27 { return false }
+        p.stale = true
+        match code {
+            13 => if name { s.rename(mut p, w, jobs) } else { s.describe(mut p, jobs) }
+            27 => if name { s.leave_name(mut p) } else { s.info.edit = .None; p.focus = .None }
+            9 => {
+                if name { s.info.field.set(win.stem(s.file.path)) }
+                p.step(keys.shift)
+                if !(p.focus is .Some(.Name) | .Some(.Note)) { s.info.edit = .None }
+            }
+            _ => { let _ = if name { s.info.field.press(code, keys, w.hwnd) } else { s.info.note.press(code, keys, w.hwnd) } }
+        }
+        return true
+    }
+    if event is .Char(unit) && p.focus is .Some(.Name) | .Some(.Note) {
+        // What no name can have can't be typed.
+        let _ = if p.focus == .Some(.Note) { s.info.note.type(unit) } else { !(unit is '"' | '*' | '/' | ':' | '<' | '>' | '?' | '\\' | '|') && s.info.field.type(unit) }
+        p.stale = true
+        return true
+    }
+    false
+}
+
+fn State.pick_date(mut s: State, mut p: pane.Pane<Spot>, id: Spot) needs { win.Sys, Dates } {
+    let stamp = s.info.when(s.file)
+    let time = if stamp == 0 { [0u16; 8] } else { win.calendar(stamp) }
+    let picker = if id == .Day { fluent.Picker.calendar(fluent.Date.from_time(time), win.locale(0x21)) }
+        else { fluent.Picker { time: time[4].to_i32() * 60 + time[5].to_i32() } }
+    s.info.twelve = win.locale(0x23) == "0"
+    s.info.picker = .Some(picker)
+    p.focus = .Some(id)
+}
+
+fn State.picker_box(mut s: State, mut p: pane.Pane<Spot>, w: win.Window) needs { pane.Ink } {
+    let pick = s.info.picker ?? { return }
+    let day = pick.date.is_some()
+    let id = if day { Spot.Day } else { Spot.Time }
+    let link = p.place(id) ?? { s.info.picker = .None; return }
+    let x = link.x + link.w + 4.0
+    let y = link.y - 19.0
+    let width = if day || s.info.twelve { 296.0 } else { 242.0 }
+    w.layout(0, [])
+    pick.draw(mut p, s.theme, pane.rect(x, y, width, 20.0), s.info.twelve, { part => .Pick(part) })
+}
+
+fn State.picker_event(mut s: State, mut p: pane.Pane<Spot>, w: win.Window, jobs: Jobs, event: win.Event, touch: Option<pane.Touch<Spot>>) -> bool needs { App } {
+    let picker = s.info.picker.take() ?? { return false }
+    let answer: Option<bool> = .None
+    if event is .Key { code, keys } { answer = picker.key(code, keys, s.info.twelve) }
+    else if touch is .Some(a) && a.id is .Pick(part) { answer = picker.touch(part, a.kind, s.info.twelve) }
+    else if event is .Changed && !w.focused() { answer = .Some(false) }
+    else {
+        s.info.picker = .Some(picker)
+        return false
+    }
+    p.stale = true
+    let choose = answer ?? { s.info.picker = .Some(picker); return true }
+    if event is .Key { .. } { p.lead() }
+    if !choose { return true }
+    let stamp = s.info.when(s.file)
+    let time = win.calendar(stamp)
+    if picker.date is .Some(date) {
+        time[0] = date.year.to_u16()
+        time[1] = date.month.to_u16()
+        time[3] = date.day.to_u16()
+    } else {
+        time[4] = (picker.time / 60).to_u16()
+        time[5] = (picker.time % 60).to_u16()
+    }
+    let next = timestamp(time) ?? { s.error(mut p, .Date); return true }
+    let original = if s.info.details is .Some(d) { d.taken } else { 0u64 }
+    if next != stamp && !change_date(s.file, original, next) { s.error(mut p, .Date); return true }
+    s.info.edit = .None
+    s.reread(jobs)
+    true
+}
+
+/// Takes note of what was written into the file.
+priv fn State.reread(mut s: State, jobs: Jobs) needs { App } {
+    s.file = Photo { w: s.file.w, h: s.file.h, frames: s.file.frames, motion: s.file.motion, ..Photo.from_file(s.file.path) }
+    s.info.details = .None
+    s.info.loading = false
+    s.neighbours(jobs)
+}

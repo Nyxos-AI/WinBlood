@@ -1,0 +1,101 @@
+namespace photos
+
+@derive(Copy, Eq)
+struct Edit {
+    crop: Crop
+    adjust: Adjust = Adjust {}
+    layer: u64 = 0
+    /// How many of [[History.patches]] are in the picture.
+    repairs: u64 = 0
+}
+
+/// A drag changes the preview continuously and adds just one step at release.
+struct History {
+    current: Edit
+    steps: Vec<Edit>
+    position: u64 = 0
+    layers: Vec<Vec<markup.Mark>> = []
+    patches: Vec<Patch> = []
+    /// How many of them the kept picture has at the moment.
+    applied: u64 = 0
+}
+
+fn History.new(w: i32, h: i32) -> History {
+    let current = Edit { crop: Crop.new(w, h) }
+    History { current, steps: [current] }
+}
+
+fn History.changed(e: History) -> bool { e.current != e.steps[0] }
+/// Whether more than the frame changed, so that there is something to compare.
+fn History.differs(e: History) -> bool { Edit { crop: e.steps[0].crop, ..e.current } != e.steps[0] }
+fn History.can_redo(e: History) -> bool { e.position + 1 < e.steps.len() }
+
+fn History.commit(mut e: History) {
+    if e.current == e.steps[e.position] { return }
+    e.steps.truncate(e.position + 1)
+    e.steps.push(e.current)
+    e.position += 1
+}
+
+fn History.undo(mut e: History, forward: bool = false) {
+    if forward {
+        if e.can_redo() { e.position += 1 }
+    } else if e.position != 0 { e.position -= 1 }
+    e.current = e.steps[e.position]
+}
+
+fn History.restore(mut e: History) {
+    e.current = e.steps[0]
+    e.steps.truncate(1)
+    e.layers.clear()
+    e.position = 0
+}
+
+fn History.repair(mut e: History, move patch: Patch) {
+    e.patches.truncate(e.current.repairs)
+    e.patches.push(move patch)
+    e.current.repairs += 1
+    e.commit()
+}
+
+/// Puts as many patches into the kept picture as it is to have.
+fn History.mend(mut e: History, mut p: pane.Pane<Spot>, count: u64) {
+    if e.applied == count { return }
+    let pic = p.take(PHOTO) ?? { return }
+    while e.applied < count { e.patches[e.applied].put(mut pic, true); e.applied += 1 }
+    while e.applied > count { e.applied -= 1; e.patches[e.applied].put(mut pic, false) }
+    p.keep(PHOTO, move pic)
+}
+
+/// Keep ink in the untouched image's axes, relative to its centre. The inverse of
+/// a rotation or reflection is its transpose. Cropping only changes the origin.
+priv fn project(m: markup.Mark, crop: Crop, part: pane.Box, to_source: bool) -> markup.Mark {
+    let t = crop.matrix()
+    let x = part.l.to_f32() - crop.w.to_f32() / 2.0
+    let y = part.t.to_f32() - crop.h.to_f32() / 2.0
+    let points: Vec<(f32, f32)> = []
+    for (u, v) in m.points {
+        if to_source { points.push((t.xx * (u + x) + t.xy * (v + y), t.yx * (u + x) + t.yy * (v + y))) }
+        else { points.push((t.xx * u + t.yx * v - x, t.xy * u + t.yy * v - y)) }
+    }
+    markup.Mark { tool: m.tool, size: m.size, color: m.color, points }
+}
+
+fn History.sheet(e: History, part: pane.Box) -> markup.Sheet {
+    let layer = e.current.layer
+    let marks = if layer == 0 { [] } else { [project(m, e.current.crop, part, false) for m in e.layers[layer - 1]] }
+    markup.Sheet.resume(part.w(), part.h(), move marks)
+}
+
+/// Done in ink mode makes the whole drawing one undoable edit.
+fn History.ink(mut e: History, sheet: markup.Sheet) {
+    if !sheet.changed() { return }
+    let used = 0u64
+    for i in 0..e.position + 1 { used = std.num.max(used, e.steps[i].layer) }
+    e.layers.truncate(used)
+    let c = e.current.crop
+    let marks = [project(sheet.marks[i], c, c.area, true) for i in 0..sheet.count if !sheet.marks[i].hidden]
+    e.current.layer = 0
+    if !marks.is_empty() { e.layers.push(move marks); e.current.layer = e.layers.len() }
+    e.commit()
+}

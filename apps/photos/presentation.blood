@@ -1,0 +1,194 @@
+namespace photos
+
+const PRIOR: u32 = 5
+const BACKDROP: u32 = 6
+
+fn State.present(mut s: State, mut p: pane.Pane<Spot>, w: win.Window, jobs: Jobs) needs { App } {
+    if s.slide.active() { return }
+    let show = Slideshow { gallery: s.gallery.visible }
+    if show.gallery {
+        if s.gallery.selection.count != 0 { show.selection = [i for i in 0..s.shown.len() if s.gallery.selection.has(i)] }
+        let at = show.local(s.gallery.selection.current(), s.shown, s.catalog.files, true) ?? {
+            s.fail(s.word("", "Open a photo to download it before starting the slideshow.", "Öffnen Sie ein Foto, um es vor der Diashow herunterzuladen."))
+            p.stale = true
+            return
+        }
+        s.gallery_open(mut p, w, jobs, at)
+    }
+    if s.file.path == "" { return }
+    show.origin = s.file.path.clone()
+    show.lens = s.lens
+    show.full = s.full.is_some()
+    show.last_move = win.now()
+    s.slide = move show
+    s.clear_text()
+    s.comparison.clear()
+    if s.full.is_none() { s.fullscreen(w) }
+    if s.movie is .Some(m) {
+        s.slide.resume = .Some((m.position, m.paused))
+        m.engine.volume(s.settings.slideshow.volume, s.settings.slideshow.muted)
+        m.engine.seek(0)
+        let _ = m.engine.play()
+    }
+    s.lens = Lens { fit: true }
+    p.focus = .None
+    p.stale = true
+}
+
+fn Slideshow.silence(mut d: Slideshow) needs { media.Media } {
+    if d.soundtrack.take() is .Some(engine) { engine.close() }
+    d.music = false
+}
+
+fn State.end_show(mut s: State, mut p: pane.Pane<Spot>, w: win.Window, jobs: Jobs) needs { App } {
+    s.slide.silence()
+    let _ = p.take(PRIOR)
+    let _ = p.take(BACKDROP)
+    let old = s.slide.origin.clone()
+    let (gallery, lens, resume) = (s.slide.gallery, s.slide.lens, s.slide.resume)
+    if s.slide.full != s.full.is_some() { s.fullscreen(w) }
+    s.slide = Slideshow {}
+    if gallery {
+        s.position = s.gallery.selection.cursor
+        s.enter_gallery(mut p, w, jobs)
+    } else {
+        if old != s.file.path || resume.is_some() {
+            s.open(mut p, w, jobs, move old)
+            s.locate()
+            if s.movie.take() is .Some(m) {
+                m.resume = resume
+                if resume is .Some((_, true)) { m.engine.pause() }
+                s.movie = .Some(move m)
+            }
+        }
+        s.lens = lens
+        p.focus = .None
+    }
+    p.stale = true
+}
+
+fn State.pause_show(mut s: State) needs { media.Media } {
+    s.slide.clock.pause(win.now())
+    if s.movie is .Some(m) {
+        if s.slide.clock.paused { m.engine.pause() } else { let _ = m.engine.play() }
+    }
+    if s.slide.soundtrack is .Some(e) {
+        if s.slide.clock.paused { e.pause() } else { let _ = e.play() }
+    }
+}
+
+fn State.change_slide(mut s: State, mut p: pane.Pane<Spot>, w: win.Window, jobs: Jobs, step: i32, automatic: bool = false) needs { App } {
+    let count = s.shown.len()
+    let repeat = s.settings.slideshow.repeat
+    let next = s.slide.item(s.position, count, step, repeat)
+    if automatic && next is .Some(i) { next = s.slide.local(i, s.shown, s.catalog.files, repeat) }
+    let at = next ?? {
+        if automatic { s.pause_show(); p.stale = true }
+        return
+    }
+    if step == 0 {
+        if s.slide.clock.paused { s.pause_show() }
+        if s.slide.soundtrack is .Some(engine) { engine.seek(0) }
+    }
+    if s.position == at && s.ready {
+        if s.movie is .Some(m) { m.engine.seek(0); let _ = m.engine.play() }
+        s.slide.clock = SlideClock { since: win.now(), paused: s.slide.clock.paused }
+        p.stale = true
+        return
+    }
+    if s.slide.clock.since != 0 && p.take(PHOTO) is .Some(pic) {
+        // It fades in the size that it has now.
+        let at = s.slide_rect(p)
+        let k = p.scale
+        let (w, h) = (win.px(at.x + at.w, k) - win.px(at.x, k), win.px(at.y + at.h, k) - win.px(at.y, k))
+        p.keep(PRIOR, move pic)
+        let faded = p.render(w, h, { mut p => p.image(PRIOR, pane.rect(0.0, 0.0, w.to_f32(), h.to_f32())) })
+        p.keep(PRIOR, move faded)
+        s.slide.prior = .Some(at)
+    }
+    s.slide.clock = SlideClock { paused: s.slide.clock.paused }
+    s.position = at
+    s.open(mut p, w, jobs, s.catalog.files[s.shown[at]].path.clone())
+}
+
+/// The blurred margins need only a few samples. The original stays at full resolution.
+fn State.slide_timer(mut s: State, mut p: pane.Pane<Spot>, w: win.Window, jobs: Jobs) needs { App } {
+    let tick = win.now()
+    if s.slide.soundtrack is .Some(e) {
+        let audio = e.position()
+        if audio.error != 0 { s.slide.silence(); s.slide.error = true; p.stale = true }
+        else if audio.ended && !s.slide.clock.paused { e.seek(0); let _ = e.play() }
+    }
+    if s.slide.clock.since == 0 {
+        if !s.ready && s.file.issue == .None { return }
+        s.slide.clock.since = tick
+        s.slide.entered = tick
+        let _ = p.take(BACKDROP)
+        if p.kept(PHOTO) is .Some(pic) {
+            s.slide.solid = s.animation.is_none() && pic.pixels.all({ c => c >> 24 == 255 })
+            let long = std.num.max(pic.w, pic.h)
+            if image.resize(pic, std.num.max(1, pic.w * 36 / long), std.num.max(1, pic.h * 36 / long)) is .Some(soft) {
+                p.keep(BACKDROP, move soft)
+            }
+        }
+        p.stale = true
+    }
+    if s.slide.prior.is_some() && (tick - s.slide.entered >= BLEND_TIME || !s.settings.slideshow.transitions || !s.theme.animated) {
+        let _ = p.take(PRIOR)
+        s.slide.prior = .None
+        p.stale = true
+    }
+    if s.slide.clock.paused { return }
+    let due = if s.movie is .Some(m) { m.ended } else { s.slide.clock.time(tick) >= SLIDE_TIME }
+    if due { s.change_slide(mut p, w, jobs, 1, true) }
+}
+
+fn State.slide_moves(s: State) -> bool { s.theme.animated && s.settings.slideshow.animations && s.movie.is_none() }
+
+fn State.slide_rect(s: State, p: pane.Pane<Spot>) -> pane.Rect {
+    let f = s.viewport(p)
+    slide_bounds(f.area, f.w, f.h, s.position, s.slide.clock.time(win.now()), s.slide_moves())
+}
+
+fn State.slide_page(mut s: State, mut p: pane.Pane<Spot>, w: win.Window) needs { App } {
+    let f = s.viewport(p)
+    let area = f.area
+    if s.full.is_some() { w.layout(0, []) } else { title_bar(p, w, []) }
+    let _ = p.spot(area, .Picture, false)
+    let tick = win.now()
+    let loaded = s.slide.clock.since != 0
+    let time = tick.saturating_sub(s.slide.entered)
+    let mix = if !loaded { 0.0f32 } else if s.slide.prior.is_none() { 1.0f32 } else { std.num.min(1.0, time.to_f32() / BLEND_TIME.to_f32()) }
+    p.within(area, { mut p =>
+        let covers = s.slide.solid && mix == 1.0 && f.w > 0 && s.file.issue == .None && s.movie.is_none()
+        let free: Vec<pane.Rect> = if covers { slide_margins(area, f.w, f.h, s.position, s.slide_moves()) } else { [area] }
+        for part in free {
+            p.within(part, { mut p =>
+                p.fill(area, 0xFF000000)
+                if p.kept(BACKDROP).is_some() && f.w != 0 { p.image(BACKDROP, tile_size(area, f.w, f.h, true), 128) }
+            })
+        }
+        if s.slide.prior is .Some(rect) {
+            p.image(PRIOR, rect, ((1.0 - mix) * 255.0).to_u32())
+            if loaded { p.later(16) }
+        }
+        if s.file.issue != .None {
+            let error = s.slide_word("Error-BadFormat", "This file format isn’t supported.", "Dieses Dateiformat wird nicht unterstützt.")
+            p.text(error, fluent.BODY, 0xFFFFFFFF, pane.rect(area.x, area.y + area.h / 2.0 - 10.0, area.w, 20.0), .Middle)
+        } else if f.w > 0 && s.movie.is_none() {
+            let at = s.slide_rect(p)
+            p.image(PHOTO, at, (mix * 255.0).to_u32())
+            if loaded && !s.slide.clock.paused && s.theme.animated && s.settings.slideshow.animations { p.later(40) }
+        }
+    })
+    if p.reading {
+        let index = s.slide.index(s.position) + 1
+        let count = std.num.max(1u64, s.slide.count(s.shown.len()))
+        let name = "Slide $index of $count: ${win.stem(s.file.path)}"
+        p.element(area, win.Control { role: .Group, automation_id: "SlideshowSurfaceRoot", name, live: true })
+    }
+    let hide = s.slide.last_move + 2600
+    if tick < hide { p.later((hide - tick).to_u32()) }
+    let visible = tick < hide || s.slide.clock.paused || s.slide.panel != .None || p.focus is .Some(id) && p.marks(id)
+    if visible { s.slide_controls(mut p, area) }
+}

@@ -1,0 +1,283 @@
+/// The small gallery in a dialog, in which one picks the pictures for an album.
+namespace photos
+
+struct Picker {
+    /// The album they are for, or none for a new one.
+    album: Option<u64>
+    shown: Vec<u64>
+    years: Vec<Year>
+    selection: Selection
+    grid: Grid = Grid {}
+    scroll: fluent.Scroll = fluent.Scroll {}
+    /// Where the pictures chosen so far are in `shown`, in the order they were chosen, and the strip that shows them.
+    chosen: Vec<u64> = []
+    strip: fluent.Scroll = fluent.Scroll {}
+    room: f32 = 1.0
+    current: u64 = 0
+}
+
+fn State.pick_photos(mut s: State, mut p: pane.Pane<Spot>, album: Option<u64>) needs { win.Sys } {
+    let shown = s.gallery.collection.visible(s.catalog.files, s.catalog.order, Filter {})
+    let selection = Selection {}
+    selection.reset(shown.len())
+    let spans = years(s.catalog.files, shown, s.settings.sort)
+    s.ask(mut p, .Pick(Picker { album, shown, years: spans, selection }))
+    p.focus = .Some(.PickGrid)
+}
+
+/// While it is drawn or used, its pictures take the place of those on the page behind it.
+priv fn Picker.trade(mut q: Picker, mut s: State) {
+    let shown = std.mem.replace(mut s.shown, std.mem.take(mut q.shown))
+    q.shown = move shown
+    let years = std.mem.replace(mut s.gallery.years, std.mem.take(mut q.years))
+    q.years = move years
+    let selection = std.mem.replace(mut s.gallery.selection, std.mem.replace(mut q.selection, Selection {}))
+    q.selection = move selection
+    let grid = std.mem.replace(mut s.gallery.grid, std.mem.replace(mut q.grid, Grid {}))
+    q.grid = move grid
+    let scroll = s.gallery.scroll
+    s.gallery.scroll = q.scroll
+    q.scroll = scroll
+}
+
+/// Keeps the order of what was chosen before.
+fn Picker.follow(mut q: Picker, selection: Selection) {
+    let known = Vec.filled(selection.marked.len(), false)
+    q.chosen.retain({ k => selection.has(k) })
+    for k in q.chosen { known[k] = true }
+    for k in 0..known.len() { if selection.marked[k] && !known[k] { q.chosen.push(k) } }
+    q.current = std.num.min(q.current, q.chosen.len().saturating_sub(1))
+}
+
+/// Shows a picture in the strip.
+priv fn Picker.reveal(mut q: Picker, j: u64) {
+    q.current = j
+    let (from, length) = (44.0 * j.to_f32(), 44.0 * q.chosen.len().to_f32() - 4.0)
+    if q.strip.to > from { q.strip.jump(from, q.room, length) }
+    else if q.strip.to < from + 40.0 - q.room { q.strip.jump(from + 40.0 - q.room, q.room, length) }
+}
+
+/// The place of the dialog and that of its pictures.
+priv fn Picker.places(q: Picker, p: pane.Pane<Spot>) -> (f32, f32, f32) {
+    let (wide, high) = (std.num.min(1128.0, std.f32.round(p.w * 0.9)), std.num.min(740.0, std.f32.round(p.h * 0.85)))
+    (wide, high, high - 130.0 - if q.chosen.is_empty() { 0.0 } else { 72.0 })
+}
+
+priv fn State.arrange_picker(mut s: State, mut p: pane.Pane<Spot>, width: i32, view: f32) {
+    let at = s.gallery.layout_at
+    if width == s.gallery.grid.width {
+        if at == 0 { return }
+        if win.now() < at { p.later(sooner(0, at)); return }
+    }
+    let grid = Grid.layout(s.catalog.files, s.shown, Layout { width, zoom: 48, square: s.settings.picker_square, compact: s.settings.picker_compact }, [])
+    let y = s.gallery.grid.reflow(grid, s.gallery.scroll.to.to_i32(), view.to_i32(), s.gallery.selection.cursor)
+    s.gallery.grid = move grid
+    s.gallery.jump(y.to_f32(), view + GRID_TOP)
+    s.gallery.layout_at = 0
+}
+
+fn State.pick_dialog(mut s: State, mut p: pane.Pane<Spot>, mut q: Picker, jobs: Jobs) needs { pane.Ink } {
+    let t = s.theme
+    let title = s.said("addPhotosTitle", "Select photos", "Fotos auswählen")
+    let (wide, high, view) = q.places(p)
+    let at = s.over_page(mut p, wide, high, title)
+    let box = at.within(1.0)
+    let area = pane.rect(box.x + 24.0, box.y + 128.0, box.w - 82.0, view)
+    q.trade(mut s)
+    s.arrange_picker(mut p, area.w.to_i32(), view)
+    s.gallery.scroll.fit(view, s.gallery.grid.height.to_f32())
+    let pos = s.gallery.scroll.place(win.now())
+    if pos != s.gallery.scroll.to { p.moves = true }
+    let top = std.f32.round(pos).to_i32()
+    let (options, close) = (s.said("gcOptions", "View options", "Ansichtsoptionen"), s.said("btnClose", "Close", "Schließen"))
+    p.shadow(at, 28.0, 24.0, 12.0, 0.44)
+    p.round(at, 28.0, base_ink(t))
+    p.ring(at, 28.0, t.pick(0x0D000000, 0x1AFFFFFF))
+    p.text(title, pane.Font { size: 24.0, ..fluent.WEB_STRONG }, t.web_strong(), pane.rect(area.x, box.y + 30.0, area.w - 100.0, 32.0))
+    s.pill(mut p, .PickOptions, pane.rect(box.x + box.w - 120.0, box.y + 24.0, 44.0, 44.0), 0xE9E9, options, false)
+    s.pill(mut p, .Answer(2), pane.rect(box.x + box.w - 68.0, box.y + 24.0, 44.0, 44.0), 0xE711, close, false)
+    let _ = p.spot(area, .PickGrid)
+    let _ = p.stop(.PickGrid)
+    p.wheel(area, .PickGrid)
+    if p.reading { p.describe(.PickGrid, win.Control { role: .List, name: title.clone() }) }
+    let first = s.gallery.grid.first(top)
+    let last = first
+    p.within(area, { mut p =>
+        for k in first..s.gallery.grid.tiles.len() {
+            let b = s.gallery.grid.tiles[k]
+            if b.y - top >= view.to_i32() { break }
+            last = k
+            s.pick_tile(mut p, jobs, k, pane.rect(area.x + b.x.to_f32(), area.y + (b.y - top).to_f32(), b.w.to_f32(), b.h.to_f32()))
+        }
+    })
+    if first < s.shown.len() {
+        p.text(s.span_label(first, last).0, pane.Font { size: 16.0, ..fluent.WEB }, t.web_text(), pane.rect(area.x, box.y + 87.0, area.w, 22.0))
+        s.timeline(mut p, pane.rect(box.x + box.w - 52.0, area.y, 52.0, view), view, pos, .PickGrid)
+    }
+    if !q.chosen.is_empty() { s.pick_strip(mut p, mut q, jobs, pane.rect(box.x, area.y + view, box.w, 72.0)) }
+    q.trade(mut s)
+}
+
+priv fn State.pick_tile(mut s: State, mut p: pane.Pane<Spot>, jobs: Jobs, k: u64, box: pane.Rect) needs { pane.Ink } {
+    let t = s.theme
+    let i = s.shown[k]
+    let selected = s.gallery.selection.has(k)
+    // The first choice starts at the circle. Further choices use the whole tile.
+    if s.gallery.selecting() { let _ = p.spot(box, .PickTile(k)) }
+    let back = if selected { t.pick(0xFFD3E7FF, 0xFF07244A) } else { t.pick(0xFFEAEAEA, 0xFF202020) }
+    if selected { p.round(box, 12.0, back) }
+    let inset = inset_of(box, selected)
+    s.fill_tile(mut p, jobs, i, box, inset, s.settings.picker_square, back, PICKS)
+    corners(mut p, box.within(inset), if selected { back } else { base_ink(t) }, if selected { 2.0 } else if s.settings.picker_compact { 4.0 } else { 12.0 })
+    if k == s.gallery.selection.cursor && p.marks(.PickGrid) { p.ring(box, 12.0, t.web_accent(), 3.0) }
+    s.check(mut p, .PickTile(k), box, selected)
+    if p.reading { p.describe(.PickTile(k), win.Control { role: .ListItem, name: s.card_name(i), selected }) }
+}
+
+/// What is chosen, how much that is, and the button that takes it.
+priv fn State.pick_strip(mut s: State, mut p: pane.Pane<Spot>, mut q: Picker, jobs: Jobs, at: pane.Rect) needs { pane.Ink } {
+    let t = s.theme
+    let count = q.chosen.len()
+    let action = if q.album.is_some() { s.said("ctxAddToAlbum", "Add to album", "Zu Album hinzufügen") } else { s.said("ataCreate", "Create", "Erstellen") }
+    let label = s.selected_label(count)
+    let right = at.x + at.w - 24.0
+    let wide = p.width(label, fluent.WEB_STRONG) + 50.0
+    let clear = pane.rect(std.f32.round(right - p.width(action, fluent.WEB_STRONG) - 36.0 - wide), at.y + 20.0, std.f32.round(wide), 32.0)
+    let y = at.y + 16.0
+    let list = pane.rect(at.x + 28.0, y, clear.x - at.x - 80.0, 40.0)
+    let length = 44.0 * count.to_f32() - 4.0
+    q.room = list.w
+    q.strip.fit(list.w, length)
+    let from = q.strip.place(win.now())
+    if from != q.strip.to { p.moves = true }
+    let name = s.said("btnFilmstripRemove", "Remove from selection", "Aus Auswahl entfernen")
+    p.wheel(pane.Rect { x: at.x, w: list.w + 56.0, ..list }, .PickStrip)
+    p.within(list, { mut p =>
+        for j in (from / 44.0).to_u64()..count {
+            let b = pane.rect(list.x + 44.0 * j.to_f32() - std.f32.round(from), y, 40.0, 40.0)
+            if b.x >= list.x + list.w { break }
+            let i = s.shown[q.chosen[j]]
+            let hit = p.spot(b, .Chosen(j))
+            p.round(b, 4.0, t.pick(0xFFEAEAEA, 0xFF202020))
+            if s.cache.draw(mut p, jobs, s.catalog.files[i], CHOSEN + i, b) { corners(mut p, b, base_ink(t), 4.0) }
+            let gone = pane.rect(b.x + 16.0, y + 4.0, 20.0, 20.0)
+            if hit.over || p.hot == .Some(.Unpick(j)) {
+                let _ = p.spot(gone, .Unpick(j))
+                p.round(gone, 4.0, t.pick(0xE6F3F3F3, 0xCC1F1F1F))
+                gallery_icon(mut p, 0xE711, gone, t.web_strong(), false, 12.0)
+                page_tip(mut p, .Unpick(j), name)
+            }
+            if j == q.current && p.stop(.PickStrip) { p.ring(b, 4.0, t.pick(0xFF000000, 0xFFFFFFFF), 2.0) }
+            if p.reading { p.describe(.Chosen(j), win.Control { role: .Button, name: name.clone() }) }
+        }
+    })
+    for (id, x, icon, on, key, en, de) in [
+        (Spot.PickScroll(false), at.x, 0xE76Bu32, from > 1.0, "btnScrollLeft", "Scroll left", "Nach links scrollen")
+        (.PickScroll(true), list.x + list.w + 4.0, 0xE76C, from + list.w < length - 1.0, "btnScrollRight", "Scroll right", "Nach rechts scrollen")
+    ] {
+        if !on { continue }
+        let b = pane.rect(x, y - 2.0, 24.0, 44.0)
+        let hit = p.spot(b, id)
+        t.web_hover(mut p, b, 4.0, hit)
+        gallery_icon(mut p, icon, b, t.web_strong(), hit.over, 16.0)
+        let label = s.said(key, en, de)
+        if p.reading { p.identify(id, "", label) }
+        page_tip(mut p, id, label)
+    }
+    let lit = p.spot(clear, .ClearSelection)
+    p.round(clear, 8.0, if t.dark { if lit.down { 0xCC000000 } else if lit.over { 0x80000000 } else { 0x0DFFFFFF } } else if lit.down { 0xCCFFFFFF } else if lit.over { 0x80FFFFFF } else { 0x0D000000 })
+    p.text(label, fluent.WEB_STRONG, t.web_text(), pane.rect(clear.x + 12.0, clear.y + 6.0, clear.w - 38.0, 20.0))
+    gallery_icon(mut p, 0xE711, pane.rect(clear.x + clear.w - 32.0, clear.y + 6.0, 20.0, 20.0), t.web_text(), false, 20.0)
+    t.web_stop(mut p, clear, .ClearSelection, 8.0)
+    if p.reading { p.describe(.ClearSelection, win.Control { name: s.said("btnClearSelection", "Clear selection", "Auswahl aufheben"), value: label }) }
+    web_answers(mut p, t, right, clear.y, [(.Answer(0), action, .Main)])
+}
+
+/// Whether it took an event. The answers end the dialog.
+fn State.pick_event(mut s: State, mut p: pane.Pane<Spot>, mut q: Picker, w: win.Window, event: win.Event, touch: Option<pane.Touch<Spot>>) -> bool needs { App } {
+    q.trade(mut s)
+    let taken = s.pick_input(mut p, mut q, w, event, touch)
+    if taken { q.follow(s.gallery.selection); p.stale = true }
+    if q.chosen.is_empty() && p.focus is .Some(.PickStrip | .ClearSelection | .Answer(0)) { p.focus = .Some(.PickGrid) }
+    q.trade(mut s)
+    taken
+}
+
+priv fn State.pick_input(mut s: State, mut p: pane.Pane<Spot>, mut q: Picker, w: win.Window, event: win.Event, touch: Option<pane.Touch<Spot>>) -> bool needs { App } {
+    if s.gallery.options { return s.options_event(mut p, w, event, touch, true) }
+    let view = q.places(p).2
+    let (height, length) = (s.gallery.grid.height.to_f32(), 44.0 * q.chosen.len().to_f32() - 4.0)
+    if event is .Key { code, keys } {
+        if p.focus == .Some(.PickStrip) && !q.chosen.is_empty() {
+            let last = q.chosen.len() - 1
+            match code {
+                35 => q.reveal(last)
+                36 => q.reveal(0)
+                37 | 38 => q.reveal(q.current.saturating_sub(1))
+                39 | 40 => q.reveal(std.num.min(q.current + 1, last))
+                13 | 32 => { s.gallery.selection.choose(q.chosen[q.current], false, true) }
+                _ => return false
+            }
+            return true
+        }
+        if code == 65 && keys.ctrl { s.gallery.selection.reset(s.shown.len(), true); return true }
+        if p.focus != .Some(.PickGrid) {
+            if (code == 13 || code == 32) && p.focus is .Some(id) { return s.pick_action(mut p, mut q, id, view) }
+            return false
+        }
+        if code >= 33 && code <= 40 {
+            let k = s.gallery.grid.step(s.gallery.selection.cursor, code, view.to_i32())
+            if keys.shift { s.gallery.selection.choose(k, true, false) } else { s.gallery.selection.cursor = k; s.gallery.selection.anchor = k }
+            s.gallery.reveal(k, view + GRID_TOP, false)
+            return true
+        }
+        if code == 13 || code == 32 { s.gallery.selection.choose(s.gallery.selection.cursor, false, true); return true }
+        if code == 9 && !keys.shift && !q.chosen.is_empty() { p.focus = .Some(.PickStrip); p.lead(); return true }
+        return false
+    }
+    if event is .Move { .. } && (p.hot == .Some(.Timeline) || p.hot is .Some(.Jump(_))) { p.stale = true }
+    let a = touch ?? { return false }
+    if a.kind is .Wheel { dy, ctrl, finger, .. } {
+        // Both move by 100 points with each notch.
+        let turn = pane.TouchKind.Wheel { dx: 0.0, dy: if finger { dy } else { dy * 100.0 / (0.15 * if a.id == .PickStrip { q.room } else { view }) }, ctrl, finger }
+        if a.id == .PickStrip { q.strip.touch(.Thumb, turn, q.room, length, win.now()) } else { s.gallery.scroll.touch(.Thumb, turn, view, height, win.now()) }
+        return true
+    }
+    if a.id == .Timeline && a.kind is .Press | .Drag { .. } | .Position(_) {
+        let ratio = if a.kind is .Position(v) { v } else { (a.y - 4.0) / (view - 116.0) }
+        s.gallery.jump(ratio * (height - view), view + GRID_TOP)
+        return true
+    }
+    if a.id is .PickTile(k) && a.kind == .Click {
+        let keys = win.Keys.now()
+        if event is .Access { action, .. } {
+            if action == .Select { s.gallery.selection.choose(k, false, false) }
+            else if !(action is .Add | .Remove) || s.gallery.selection.has(k) == (action == .Remove) { s.gallery.selection.choose(k, false, true) }
+        } else { s.gallery.selection.choose(k, keys.shift, keys.ctrl || !keys.shift) }
+        p.focus = .Some(.PickGrid)
+        return true
+    }
+    a.kind == .Click && s.pick_action(mut p, mut q, a.id, view)
+}
+
+priv fn State.pick_action(mut s: State, mut p: pane.Pane<Spot>, mut q: Picker, id: Spot, view: f32) -> bool {
+    match id {
+        .PickOptions => { s.gallery.options = true; p.focus = .Some(.LayoutChoice(.Square(s.settings.picker_square))) }
+        .Jump(k) => s.gallery.to_date(k, view + GRID_TOP, false)
+        .DateUp | .DateDown => s.gallery.scroll.touch(if id == .DateUp { .Before } else { .After }, .Press, view, s.gallery.grid.height.to_f32(), win.now())
+        .Chosen(j) => q.current = j
+        .Unpick(j) => s.gallery.selection.choose(q.chosen[j], false, true)
+        .PickScroll(on) => q.strip.glide(q.strip.to + if on { 44.0 } else { -44.0 }, q.room, 44.0 * q.chosen.len().to_f32() - 4.0, win.now())
+        .ClearSelection => { s.gallery.selection.reset(s.shown.len()); p.focus = .Some(.PickGrid) }
+        _ => return false
+    }
+    true
+}
+
+/// Puts what was picked into the album.
+fn State.fill_album(mut s: State, mut p: pane.Pane<Spot>, q: Picker) needs { App } {
+    let i = q.album ?? s.gallery.collection.create(s.gallery.title.text) ?? { return }
+    s.gallery.collection.albums[i].update([s.catalog.files[q.shown[k]].path.clone() for k in q.chosen], true)
+    if q.album.is_some() { s.say_added(i, q.chosen.len()) }
+    if s.store_collection(mut p) { s.gallery_section(mut p, .Album(i)) }
+}

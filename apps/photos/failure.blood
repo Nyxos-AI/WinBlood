@@ -1,0 +1,155 @@
+namespace photos
+
+@derive(Copy, Eq)
+enum Issue { None, Missing, Gone, Empty, Damaged, Unsupported, Heif, Hevc, HeifHevc, Av1, Av1Heif, Raw, Webp, Jxl }
+
+fn Issue.allows(i: Issue, id: Spot) -> bool {
+    if i == .None { return true }
+    if i == .Missing { return id is .Before | .After | .Item(_) | .Open | .Restore }
+    if i == .Gone { return !(id is .Edit | .Rotate | .Resize | .VisualSearch | .Text | .SetAs | .Lock | .Background) }
+    !(id is .Edit | .Rotate | .Resize | .VisualSearch | .Text | .Fit | .Zoom | .ZoomBy(_) | .SetAs | .Lock | .Background)
+}
+
+/// The name of a file already says what can't be done with it.
+fn Photo.allows(f: Photo, id: Spot) -> bool {
+    f.issue.allows(id) && match id {
+        .Edit => extension(f.path) != ".svg"
+        .Rotate => !f.read_only && f.motion == 0 && f.kind != .Raw && !(extension(f.path) is ".gif" | ".ico" | ".svg")
+        .Delete => !f.read_only
+        .Note => !f.read_only && extension(f.path) is ".jpg" | ".jpeg"
+        .Text => f.kind != .Video && extension(f.path) != ".gif"
+        _ => true
+    }
+}
+
+fn codecs(heif: bool, video: bool, av1: bool = false) -> Issue {
+    if heif && video { return .None }
+    if av1 && !video { return if heif { .Av1 } else { .Av1Heif } }
+    if video { .Heif } else if heif { .Hevc } else { .HeifHevc }
+}
+
+priv fn installed(name: str) -> bool needs { win.Sys } {
+    win.Package.find("Microsoft.${name}_8wekyb3d8bbwe").is_some()
+}
+
+fn heif_codec(av1: bool = false) -> Issue needs { win.Sys } {
+    let video = if av1 { installed("AV1VideoExtension") } else { installed("HEVCVideoExtension") || installed("HEVCVideoExtensions") }
+    codecs(installed("HEIFImageExtension"), video, av1)
+}
+
+/// Only look for optional extensions after all installed WIC decoders have had a chance.
+fn Photo.problem(f: Photo) -> Issue needs { win.Sys } {
+    if f.kind is .Video | .Other { return .Unsupported }
+    if f.kind == .Raw && !installed("RawImageExtension") { return .Raw }
+    let missing: Issue = match extension(f.path) {
+        ".heic" | ".heif" | ".hif" => heif_codec()
+        ".avif" => heif_codec(true)
+        ".webp" => if installed("WebpImageExtension") { .None } else { .Webp }
+        ".jxl" => if installed("JPEG-XLImageExtension") { .None } else { .Jxl }
+        _ => .None
+    }
+    if missing != .None { missing } else if f.bytes == 0 { .Empty } else { .Damaged }
+}
+
+fn Issue.store(i: Issue) needs { win.Sys } {
+    let name = match i {
+        .Heif => "HEIFImageExtension"
+        .Hevc => "HEVCVideoExtension"
+        .Av1 => "AV1VideoExtension"
+        .Webp => "WebpImageExtension"
+        .Raw => "RawImageExtension"
+        .HeifHevc => return win.launch("ms-windows-store://search/?query=HEIF%20HEVC")
+        .Av1Heif => return win.launch("ms-windows-store://search/?query=AV1%20HEIF")
+        .Jxl => return win.launch("ms-windows-store://search/?query=JPEG%20XL")
+        _ => return
+    }
+    win.launch("ms-windows-store://pdp/?PFN=Microsoft.${name}_8wekyb3d8bbwe")
+}
+
+priv fn State.reason(mut s: State) -> str needs { win.Sys } {
+    let (key, name) = match s.file.issue {
+        .None => return ""
+        .Missing | .Gone => return s.word("Network-Error-FileNotFound", "It looks like the file was moved or renamed.", "Anscheinend wurde die Datei verschoben oder umbenannt.")
+        .Empty => return s.word("File-Error-Generic", "Sorry, Photo Viewer can't open this file because the format is currently unsupported, or the file is corrupted",
+            "Der Foto-Viewer kann diese Datei leider nicht öffnen, da das Format derzeit nicht unterstützt wird oder die Datei beschädigt ist.")
+        .Damaged => return s.word("File-Error-Corrupted", "This image can't be displayed because it appears to be corrupted.",
+            "Dieses Bild kann nicht angezeigt werden, da es beschädigt zu sein scheint.")
+        .Unsupported => return s.word("Thumbnail-Error-BadFormat", "It looks like we don’t support this file format.", "Dieses Dateiformat wird wahrscheinlich nicht unterstützt.")
+        .Heif => ("HEIF", "HEIF")
+        .Hevc => ("HEVC", "HEVC")
+        .HeifHevc => ("HEIFAndHEVC", "HEIF + HEVC")
+        .Av1 => ("AVIF", "AV1")
+        .Av1Heif => ("AVIFHEIF", "AV1 + HEIF")
+        .Raw => ("RAW", "RAW")
+        .Webp => ("Webp", "WebP")
+        .Jxl => ("JXL", "JPEG XL")
+    }
+    s.word("Viewer_SourceNotSupportedWithout${key}ErrorText", "To view this file, install $name.", "Installieren Sie $name, um diese Datei anzuzeigen.")
+}
+
+fn State.viewer_caption(mut s: State, mut p: pane.Pane<Spot>, w: win.Window) needs { pane.Ink } {
+    title_bar(p, w, [])
+    let title = s.viewer_name()
+    let icon = pane.rect(12.0, 14.0, 20.0, 20.0)
+    let label = pane.rect(44.0, 16.0, std.f32.ceil(p.width(title, fluent.CAPTION)), 16.0)
+    p.image(LOGO, icon)
+    p.text(title, fluent.CAPTION, s.theme.text(), label)
+    if p.reading {
+        p.element(icon, win.Control { role: .Image, automation_id: "AppIcon" })
+        p.element(label, win.Control { role: .Text, automation_id: "AppTitle", name: title })
+    }
+}
+
+/// Tells that a file of the list is gone.
+fn State.gone(mut s: State, mut p: pane.Pane<Spot>, area: pane.Rect) needs { pane.Ink } {
+    let t = s.theme
+    let (name, message) = (win.file_name(s.file.path), s.reason())
+    let across = std.f32.ceil(p.width(name, fluent.BODY_STRONG))
+    let width = across + std.f32.ceil(p.width(message, fluent.BODY)) + 122.0
+    let at = pane.rect(area.x + std.f32.round((area.w - width) / 2.0), area.y + 41.0, width, 48.0)
+    let _ = p.spot(at, .Background, false)
+    p.round(at, t.round, t.status_fill(.Warning))
+    p.ring(at, t.round, t.pick(0x0F000000, 0x1A000000))
+    t.status_icon(mut p, pane.rect(at.x + 16.0, at.y + 16.0, 16.0, 16.0), .Warning)
+    p.text(name, fluent.BODY_STRONG, t.text(), pane.rect(at.x + 46.0, at.y + 14.0, across + 1.0, 20.0))
+    p.text(message, fluent.BODY, t.text(), pane.rect(at.x + 58.0 + across, at.y + 14.0, at.w - across - 104.0, 20.0))
+    s.button(mut p, pane.rect(at.x + at.w - 43.0, at.y + 5.0, 38.0, 38.0), .CloseNotice, 0xE711)
+}
+
+fn State.notice(mut s: State, mut p: pane.Pane<Spot>, area: pane.Rect) needs { pane.Ink } {
+    let t = s.theme
+    let x = area.x + area.w * 0.5
+    let y = std.f32.ceil(area.y + area.h * 0.5)
+    let width = std.num.max(48.0, area.w - 40.0)
+    let message = s.reason()
+    let lines = p.lines(message, fluent.BODY, width, 4)
+    let line = y + 56.0 - 9.5 * (lines.len().to_f32() - 1.0)
+    let icon = if s.file.issue == .Missing { x } else { x + 1.0 }
+    glyph(mut p, 0xE91B, pane.rect(icon - 40.0, line - 129.0, 80.0, 80.0), t.text_disabled(), 80.0)
+    let span = 0.0f32
+    for part in lines { span = std.num.max(span, std.f32.ceil(p.width(part, fluent.BODY))) }
+    let ink = t.pick(0x9E000000, 0x99FFFFFF)
+    let name = if s.file.issue == .Missing { "" } else { win.file_name(s.file.path) }
+    let n = std.num.min(width, std.num.max(span, std.f32.ceil(p.width(name, fluent.BODY))))
+    let at = pane.rect(std.f32.ceil(x - n / 2.0), line, n, 19.0 * lines.len().to_f32())
+    if name != "" {
+        let r = pane.rect(at.x, line - 19.0, n, 19.0)
+        p.text(name, fluent.BODY, ink, r, .Middle)
+        if p.reading { p.element(r, win.Control { role: .Text, name }) }
+    }
+    for part in lines {
+        p.text(part, fluent.BODY, ink, pane.rect(at.x, line, n, 19.0), .Middle)
+        line += 19.0
+    }
+    if p.reading { p.element(at, win.Control { role: .Text, automation_id: "NotificationMessage", name: message }) }
+    if s.file.issue is .Empty | .Damaged | .Missing | .Unsupported { return }
+    let link = if s.file.issue is .Av1Heif | .HeifHevc { s.word("Viewer_SourceNotSupportedWithoutCodecs_LaunchStoreText", "Download and install them now.", "Laden Sie sie jetzt herunter und installieren Sie sie.") }
+        else { s.word("Viewer_SourceNotSupportedWithoutCodec_LaunchStoreText", "Download and install it now.", "Jetzt herunterladen und installieren.") }
+    let n = std.num.min(width, std.f32.floor(p.width(link, fluent.BODY)))
+    let box = pane.rect(x - n / 2.0, line, n, 18.0)
+    let color = t.link(p.spot(box, .Codec))
+    p.text(link, fluent.BODY, color, pane.rect(box.x - 1.0, line, n + 2.0, 19.0), .Middle)
+    p.fill(pane.rect(box.x, line + 17.0, n, 1.0), color)
+    t.stop(mut p, box, .Codec)
+    if p.reading { p.describe(.Codec, win.Control { role: .Link, class_name: "Hyperlink", name: link }) }
+}

@@ -1,0 +1,66 @@
+namespace photos
+
+/// Each 17 × 17 square is a slice of the colour cube. Increasing blue runs
+/// across the two columns first, then down. Keep the unpacked table out of undo history.
+struct ColorTable { values: Vec<simd<f32, 4>> = [] }
+
+fn ColorTable.read(pic: win.Image) -> ColorTable {
+    if pic.w != 34 || pic.h != 289 { return ColorTable {} }
+    let table = ColorTable {}
+    for z in 0u64..34 {
+        for y in 0u64..17 {
+            let at = (17 * (z / 2) + y) * 34 + z % 2 * 17
+            for x in 0u64..17 {
+                let c = pic.pixels[at + x]
+                if c >> 24 != 255 { return ColorTable {} }
+                table.values.push(straight(c))
+            }
+        }
+    }
+    move table
+}
+
+fn color_tables(folder: str) -> Vec<ColorTable> needs { image.Imaging } {
+    let tables: Vec<ColorTable> = []
+    for i in 1u64..PRESETS.len {
+        let path = "$folder\\Photos.Controls.ImageEditing\\Assets\\Luts\\${PRESETS[i].0}_17_17_34.png"
+        if image.read(path, 289) is .Some(pic) { tables.push(ColorTable.read(pic)) }
+        else { tables.push(ColorTable {}) }
+    }
+    move tables
+}
+
+@inline
+priv fn mix(a: simd<f32, 4>, b: simd<f32, 4>, amount: f32) -> simd<f32, 4> {
+    a + (b - a) * every(amount)
+}
+
+@inline
+priv fn slice(colors: [simd<f32, 4>], i: u64, x: f32, y: f32) -> simd<f32, 4> {
+    mix(mix(colors[i], colors[i + 1], x), mix(colors[i + 17], colors[i + 18], x), y)
+}
+
+/// Interpolate the eight nearby colours in straight sRGB, then restore the original alpha.
+fn ColorTable.apply(t: ColorTable, mut pic: win.Image, strength: i32) {
+    let amount = strength.to_f32() / 100.0
+    for i in 0..pic.pixels.len() {
+        let c = pic.pixels[i]
+        if c >> 24 == 0 { continue }
+        let from = straight(c)
+        let at = std.simd.f32x4.to_array(from * colors(16.0 / 255.0, 16.0 / 255.0, 33.0 / 255.0))
+        let (x, y, z) = (at[0], at[1], at[2])
+        let (u, v, w) = (std.num.min(x.to_u64(), 15), std.num.min(y.to_u64(), 15), std.num.min(z.to_u64(), 32))
+        let (dx, dy) = (x - u.to_f32(), y - v.to_f32())
+        let at = u + v * 17 + w * 289
+        let a = slice(t.values, at, dx, dy)
+        let d = slice(t.values, at + 289, dx, dy)
+        pic.pixels[i] = packed(c, mix(from, mix(a, d, z - w.to_f32()), amount))
+    }
+}
+
+fn filter_picture(mut pic: win.Image, preset: u64, strength: i32, tables: [ColorTable]) {
+    if preset == 0 || strength == 0 { return }
+    let i = preset - 1
+    if i < tables.len && !tables[i].values.is_empty() { tables[i].apply(mut pic, strength) }
+    else { STYLES[i].apply(mut pic, strength) }
+}

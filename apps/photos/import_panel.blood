@@ -1,0 +1,119 @@
+namespace photos
+
+/// Whether OneDrive keeps a folder.
+fn clouded(path: str) -> bool needs { win.Sys } {
+    let root = win.known_folder([0x435FE9E1A52BBA46, 0xF6C048A6DA28D9B3])
+    root != "" && "${base(path).lower()}\\".starts_with("${base(root).lower()}\\")
+}
+
+/// Asks which pictures of a device to import, and where to.
+fn State.import_panel(mut s: State, mut p: pane.Pane<Spot>) needs { pane.Ink } {
+    let i = s.importing.take() ?? { return }
+    let t = s.theme
+    let title = pane.Font { size: 24.0, ..fluent.WEB_STRONG }
+    let wide = std.num.min(440.0, p.w - 32.0)
+    let inner = wide - 50.0
+    let name = s.said("importPanelTitle", "Import from %1!s!", "Aus %1!s! importieren").replace("%1!s!", i.name)
+    let heading = p.wrap(name, title, inner - 56.0)
+    let head = std.num.max(44.0, heading.len().to_f32() * 32.0 + 4.0)
+    let empty = i.photos is .Some(list) && list.is_empty()
+    let tabs = i.since != 0 && !empty
+    let about = if clouded(i.target) { s.said("importDescriptionCloudV3", "Keep your photos safe in OneDrive and available from any device.", "Bewahren Sie Ihre Fotos sicher in OneDrive auf, und greifen Sie von jedem Gerät darauf zu.") }
+        else { s.said("importDescriptionLocalV3", "Save copies to this PC and don't back up to OneDrive.", "Kopien auf diesem PC speichern und nicht auf OneDrive sichern.") }
+    let lines = p.wrap(if empty { s.said("importNoFilesFound", "No photos found on this device.", "Auf diesem Gerät wurden keine Fotos gefunden.") } else { about }, fluent.WEB, if empty { 280.0 } else { inner - 8.0 })
+    let text = lines.len().to_f32() * 20.0
+    let body = if empty { 208.0 + text } else { 82.0 + text }
+    let height = 130.0 + head + body + if tabs { 86.0 } else { 0.0 }
+    let at = s.over_page(mut p, wide, height, name)
+    let count = i.count()
+    let label = if count == 0 { s.said("importBtn", "Import", "Importieren") } else { s.counted("importBtnFirstTime", count, "Import %1!s! photos", "%1!s! Fotos importieren") }
+    let later = s.said("btnNotNow", "Not now", "Jetzt nicht")
+    let place = s.said("importSaveTo", "Save to", "Speichern unter")
+    t.web_panel(mut p, at, { mut p =>
+        let x = at.x + 25.0
+        let y = at.y + 25.0
+        for k in 0..heading.len() { p.text(heading[k], title, t.web_strong(), pane.rect(x, y + k.to_f32() * 32.0, inner - 56.0, 32.0)) }
+        s.close_dialog(mut p, pane.rect(x + inner - 44.0, y, 44.0, 44.0))
+        y += head + 24.0
+        if tabs {
+            for all in [false, true] { s.import_tab(mut p, i, all, pane.rect(x + if all { inner / 2.0 + 6.0 } else { 0.0 }, y, inner / 2.0 - 6.0, 62.0)) }
+            y += 86.0
+        }
+        if empty {
+            gallery_icon(mut p, 0xE7BA, pane.rect(x, y + 20.0, inner, 128.0), t.web_faint(), false, 96.0)
+            for k in 0..lines.len() { p.text(lines[k], fluent.WEB, t.web_text(), pane.rect(x, y + 164.0 + k.to_f32() * 20.0, inner, 20.0), .Middle) }
+        } else {
+            p.text(place, fluent.WEB_STRONG, t.web_strong(), pane.rect(x, y, inner, 20.0))
+            let button = pane.rect(x, y + 28.0, inner, 42.0)
+            let hit = p.spot(button, .SaveTo)
+            if hit.over { p.round(button, 8.0, if hit.down { t.pick(0xFFEBEBEB, 0xFF000000) } else { t.pick(0xFFF0F0F0, 0xFF0A0A0A) }) }
+            p.ring(button, 8.0, if hit.over { t.pick(0x33000000, 0x33FFFFFF) } else { t.pick(0x0D000000, 0x1AFFFFFF) })
+            gallery_icon(mut p, 0xE8B7, pane.rect(x + 9.0, button.y + 11.0, 20.0, 20.0), t.web_text())
+            p.text(folder_title(i.target), fluent.WEB, t.web_strong(), pane.rect(x + 37.0, button.y + 11.0, inner - 74.0, 20.0))
+            gallery_icon(mut p, 0xE70D, pane.rect(x + inner - 29.0, button.y + 11.0, 20.0, 20.0), t.web_faint(), false, 20.0)
+            // The menu takes over the mark of the keyboard.
+            if s.menus.is_open() { let _ = p.stop(.SaveTo) } else { t.web_stop(mut p, button, .SaveTo, 8.0) }
+            if p.reading { p.describe(.SaveTo, win.Control { role: .ComboBox, name: place.clone(), value: i.target.clone() }) }
+            for k in 0..lines.len() { p.text(lines[k], fluent.WEB, t.web_text(), pane.rect(x + 4.0, y + 82.0 + k.to_f32() * 20.0, inner - 8.0, 20.0)) }
+        }
+        let foot = at.y + height - 57.0
+        web_answers(mut p, t, x + p.width(later, fluent.WEB_STRONG) + 24.0, foot, [(.Answer(1), later.clone(), .Plain)])
+        web_answers(mut p, t, x + inner, foot, [(.Answer(0), label.clone(), if count == 0 { .Off } else { .Main })])
+    }, 28.0, true)
+    s.importing = .Some(move i)
+}
+
+priv fn State.import_tab(mut s: State, mut p: pane.Pane<Spot>, i: Import, all: bool, at: pane.Rect) needs { pane.Ink } {
+    let t = s.theme
+    let id = Spot.ImportTab(all)
+    let count = if all { i.found() } else { i.fresh }
+    let label = if i.photos.is_none() { if all { s.said("importTabAll", "All", "Alle") } else { s.said("importTabNew", "New", "Neu") } }
+        else if all { s.said("importTabAllCount", "All (%1!s!)", "Alle (%1!s!)").replace("%1!s!", "$count") }
+        else { s.said("importTabNewCount", "New (%1!s!)", "Neu (%1!s!)").replace("%1!s!", "$count") }
+    let since = s.said("importTabSubSinceLast", "Since last import", "Seit dem letzten Import")
+    let off = !all && i.photos.is_some() && count == 0
+    let active = i.photos.is_some() && i.all == all
+    p.faded(if off { 0.4 } else { 1.0 }, { mut p =>
+        let lit = if off { pane.Lit { over: false, down: false } } else { p.spot(at, id) }
+        if active { p.round(at, 8.0, t.pick(0xFFFAFAFA, 0xFF0A0A0A)) }
+        else if lit.over { p.round(at, 8.0, if lit.down { t.pick(0xCCFFFFFF, 0xCC000000) } else { t.pick(0x0D000000, 0x0DFFFFFF) }) }
+        p.ring(at, 8.0, if active || lit.over { t.web_accent() } else { t.pick(0xFFD1D1D1, 0xFF666666) }, if active { 2.0 } else { 1.0 })
+        let y = at.y + if all { 21.0 } else { 9.0 }
+        p.text(label, fluent.WEB_STRONG, if active || lit.over { t.web_strong() } else { t.web_faint() }, pane.rect(at.x, y, at.w, 20.0), .Middle)
+        if !all { p.text(since, fluent.WEB, if active { t.web_text() } else { t.web_faint() }, pane.rect(at.x, y + 24.0, at.w, 20.0), .Middle) }
+    })
+    if off { return }
+    t.web_stop(mut p, at, id, 8.0)
+    if p.reading { p.describe(id, win.Control { role: .Radio, name: if all { label } else { "$label, $since" }, selected: active }) }
+}
+
+/// Shows that pictures are being copied, at the bottom of the page.
+fn State.import_toast(mut s: State, mut p: pane.Pane<Spot>) needs { pane.Ink } {
+    let i = s.importing ?? { return }
+    if !i.copying { return }
+    let t = s.theme
+    let folder = folder_title(i.target)
+    let (total, name) = (i.total, i.name.clone())
+    let text = s.counted("importToastProgress", total, "Importing %1!s! photos to %2!s!. Keep %3!s! plugged in.", "%1!s! Fotos werden in %2!s! importiert. Lassen Sie %3!s! angeschlossen.").replace("%2!s!", folder).replace("%3!s!", name)
+    let stop = s.said("importStop", "Stop", "Beenden")
+    let details = s.said("progressPanelExpand", "Show details", "Details anzeigen")
+    let wide = p.width(stop, fluent.WEB_STRONG) + 24.0
+    let more = s.gallery.visible
+    let lines = p.wrap(text, fluent.WEB, toast_width(p.w) - 64.0 - wide - if more { 32.0 } else { 0.0 })
+    let at = toast_place(p, lines.len())
+    p.float(at, { mut p =>
+        toast_back(mut p, t, at)
+        spinner(mut p, pane.rect(at.x + 13.0, at.y + at.h / 2.0 - 11.0, 22.0, 22.0), t.pick(0xFFA7CAFF, 0xFF0042A5), t.web_accent())
+        for k in 0..lines.len() { p.text(lines[k], fluent.WEB, t.pick(0xFFFFFFFF, 0xFF242424), pane.rect(at.x + 46.0, at.y + (at.h - 20.0 * lines.len().to_f32()) / 2.0 + 20.0 * k.to_f32(), at.w - 64.0 - wide, 20.0)) }
+        let button = pane.rect(at.x + at.w - 10.0 - wide - if more { 32.0 } else { 0.0 }, at.y + at.h / 2.0 - 16.0, wide, 32.0)
+        let hit = p.spot(button, .StopImport(false))
+        let shade = if hit.down { 0x4D000000u32 } else if hit.over { 0x33000000 } else { 0x1A000000 }
+        p.round(button, 8.0, t.pick(shade | 0xFFFFFF, shade))
+        p.text(stop, fluent.WEB_STRONG, t.pick(0xFFFFFFFF, 0xFF242424), pane.rect(button.x, button.y + 6.0, wide, 20.0), .Middle)
+        t.web_stop(mut p, button, .StopImport(false), 8.0, 0.0)
+        if more {
+            s.toast_button(mut p, .ImportPane(true), pane.rect(at.x + at.w - 34.0, at.y + at.h / 2.0 - 12.0, 24.0, 24.0), 0xE8E5)
+            if p.reading { p.identify(.ImportPane(true), "", details) }
+        }
+    })
+}

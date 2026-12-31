@@ -1,0 +1,70 @@
+namespace photos
+
+struct VideoExport {
+    path: str
+    before: Option<win.FileStamp>
+    clip: record.Clip
+    writer: record.Writer
+    frames: u64 = 0
+}
+
+fn State.save_trim(mut s: State, mut p: pane.Pane<Spot>, w: win.Window) needs { App } {
+    if !s.trimmed() { return }
+    if s.movie is .Some(m) { m.engine.pause() }
+    let file = s.file.path
+    let picker = win.FileDialog {
+        many: false, saves: true, extension: "mp4", folder: win.folder_of(file)
+        kinds: [("MP4", "*.mp4")], name: copy_name(file, ".mp4")
+    }
+    let choice = picker.show(w.hwnd) ?? { return }
+    let path = choice.paths[0]
+    if path.lower() == file.lower() || extension(path) != ".mp4" { s.error(mut p, .SaveEdit); return }
+    let before = win.FileStamp.at(path)
+    let clip = s.cut.clip(file) ?? { s.error(mut p, .SaveEdit); return }
+    let writer = record.Writer.open(path, clip.video, clip.audio) ?? { clip.close(); s.error(mut p, .SaveEdit); return }
+    s.export = .Some(VideoExport { path: path.clone(), before, clip, writer })
+    p.focus = .Some(.StopExport)
+    p.stale = true
+}
+
+fn State.discard_export(mut s: State) needs { record.Recording } {
+    if s.export.take() is .Some(job) { job.clip.close(); job.writer.discard() }
+}
+
+/// Yield between batches so the progress dialog and Cancel keep working during a long export.
+fn State.write_movie(mut s: State, mut p: pane.Pane<Spot>, w: win.Window, jobs: Jobs) needs { App } {
+    let job = s.export.take() ?? { return }
+    p.stale = true
+    let end = win.now() + 12
+    while true {
+        let part = job.clip.read()
+        if part == .Done && job.frames > 0 {
+            job.clip.close()
+            let saved = job.writer.finish(win.can_replace(job.path, job.before)) ?? { s.error(mut p, .SaveEdit); return }
+            s.cut = record.Trim {}
+            s.open(mut p, w, jobs, saved.clone())
+            s.neighbours(jobs)
+            if job.path != saved {
+                let text = s.word("", "Your video was saved to", "Ihr Video wurde gespeichert unter")
+                s.ask(mut p, .Message(win.file_name(saved), "$text\n$saved", "OK"))
+            }
+            return
+        }
+        if !job.clip.send(part, job.writer) {
+            job.clip.close()
+            job.writer.discard()
+            s.error(mut p, .SaveEdit)
+            return
+        }
+        if part == .Frame { job.frames += 1 }
+        if win.now() >= end { s.export = .Some(move job); return }
+    }
+}
+
+fn State.movie_progress(mut s: State, mut p: pane.Pane<Spot>) needs { pane.Ink } {
+    let job = s.export ?? { return }
+    let value = job.clip.progress()
+    let title = s.word("", "Saving video", "Video wird gespeichert")
+    let cancel = s.word("VideoEditor_CancelButton/Content", "Cancel", "Abbrechen")
+    s.theme.progress_dialog(mut p, title, (cancel, .StopExport), value, { smoke => .Dialog(smoke) })
+}

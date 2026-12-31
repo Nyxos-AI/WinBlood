@@ -1,0 +1,63 @@
+namespace photos
+
+/// USB disks often report DRIVE_FIXED. Check the bus without requesting access to the contents.
+priv fn camera_drive(letter: str) -> bool needs { win.Sys, media.Api } {
+    let kind = win.Sys.drive_type(win.wide("$letter\\"))
+    if kind == 2 { return true }
+    if kind != 3 { return false }
+    let h = win.Sys.open_file(win.wide("\\\\.\\$letter"), 0, 3, 0, 3, 0, 0)
+    if h == std.u64.MAX { return false }
+    defer { let _ = win.Sys.close_handle(h) }
+    // IOCTL_STORAGE_QUERY_PROPERTY, STORAGE_DEVICE_DESCRIPTOR.BusType
+    let info: [u8; 1024] = [0; 1024]
+    let used = 0u32
+    if media.Api.device(h, 0x2D1400, [0, 0], 12, mut info, 1024, mut used, 0) == 0 || used < 32 { return false }
+    info[28] == 7 || info[28] == 12 || info[28] == 13
+}
+
+priv fn Gallery.find_devices(mut g: Gallery) needs { win.Sys, win.Ordinals, media.Api } {
+    g.devices.clear()
+    let drives = win.Drives.load()
+    for letter in drives.letters {
+        if !camera_drive(letter) { continue }
+        let path = "$letter\\"
+        let name = path.clone()
+        if win.shell_item(path) is .Some(item) {
+            let display = item.name(0)
+            item.release()
+            if display != "" { name = display }
+        }
+        g.devices.push((path, name))
+    }
+}
+
+/// A device that is plugged in offers its pictures. Taking it away ends the offer.
+fn State.devices_changed(mut s: State, mut p: pane.Pane<Spot>, w: win.Window, jobs: Jobs) needs { App } {
+    let before = s.gallery.drives
+    s.gallery.drives = win.Sys.drives()
+    if s.gallery.drives == before { return }
+    s.gallery.find_devices()
+    if s.dialog is .Some(.Import) {
+        let gone = s.importing is .Some(i) && win.Sys.attributes(win.wide(i.source)) == std.u32.MAX
+        if gone { s.menus.close(); s.answer(mut p, w, jobs, 1) }
+        return
+    }
+    if !s.gallery.visible || s.prefs.visible || s.dialog.is_some() { return }
+    for k in 0..s.gallery.devices.len() {
+        let bit = s.gallery.devices[k].0.byte(0).to_u32() - 65
+        if (before >> bit) & 1 == 0 { s.start_import(mut p, w, jobs, .Some(k)); return }
+    }
+}
+
+fn State.import_sources(mut s: State, mut list: Vec<fluent.Item<Spot>>) needs { win.Sys, win.Ordinals, media.Api } {
+    list.push(fluent.Item { text: s.said("importMenuItem", "Import photos", "Fotos importieren"), icon: 0xE8B5 })
+    s.gallery.find_devices()
+    for k in 0..s.gallery.devices.len() {
+        list.push(fluent.Item { text: s.gallery.devices[k].1.clone(), icon: 0xE88E, choice: .Some(.ImportFrom(.Some(k))), level: 1 })
+    }
+    if s.gallery.devices.is_empty() {
+        let prompt = s.said("importConnectExternalDrive", "Connect an external drive to import photos", "Verbinden eines externen Laufwerks zum Importieren von Fotos")
+        list.push(fluent.Item { text: prompt, choice: .Some(.ImportHint), usable: false, level: 1, high: 48.0 })
+    }
+    list.push(fluent.Item { text: s.word("", "Choose a folder", "Ordner auswählen"), icon: 0xE8B7, choice: .Some(.ImportFrom(.None)), level: 1 })
+}

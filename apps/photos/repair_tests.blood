@@ -1,0 +1,73 @@
+namespace photos
+
+priv fn striped(w: i32, h: i32) -> win.Image {
+    let pic = win.Image { w, h, pixels: [] }
+    for y in 0..h { for x in 0..w { pic.pixels.push(if (x + y) % 16 < 8 { 0xFF205080 } else { 0xFFE0C070 }) } }
+    pic
+}
+
+test "a hole in stripes is filled so that they go on" {
+    let pic = striped(160, 120)
+    let marked = pic.clone()
+    let stroke = Stroke { points: [(70.0, 60.0), (90.0, 62.0)], reach: 12.0 }
+    let bounds = stroke.bounds(160, 120)
+    let cover = stroke.cover(bounds)
+    let i: u64 = 0
+    for y in bounds.t..bounds.b { for x in bounds.l..bounds.r { if cover[i] { marked.pixels[(y * 160 + x).to_u64()] = 0xFFFF00FF }; i += 1 } }
+    let damage = Damage.new(marked, stroke) ?? Damage { at: bounds, around: bounds, pixels: [], hole: [] }
+    let patch = damage.mended({ => false }) ?? Patch { at: bounds, before: [], after: [] }
+    patch.put(mut marked, true)
+    let wrong: u64 = 0
+    for k in 0..pic.pixels.len() { if marked.pixels[k] != pic.pixels[k] { wrong += 1 } }
+    assert wrong * 20 < cover.len()
+    patch.put(mut marked, false)
+    assert marked.pixels[60 * 160 + 80] == 0xFFFF00FF && marked.pixels[0] == pic.pixels[0]
+}
+
+test "a stopped repair changes nothing" {
+    let damage = Damage.new(striped(80, 80), Stroke { points: [(40.0, 40.0)], reach: 6.0 }) ?? Damage { at: pane.Box.new(0, 0, 1, 1), around: pane.Box.new(0, 0, 1, 1), pixels: [], hole: [] }
+    assert damage.at == pane.Box.new(34, 34, 12, 12) && damage.mended({ => true }).is_none()
+    assert Damage.new(striped(80, 80), Stroke { points: [(-40.0, 40.0)], reach: 6.0 }).is_none()
+}
+
+test "a line covers what the brush went over, and one that closes what it goes around" {
+    let line = Stroke { points: [(10.0, 10.0), (40.0, 10.0)], reach: 4.0 }
+    let at = pane.Box.new(0, 0, 60, 60)
+    let cover = line.cover(at)
+    assert cover[10 * 60 + 25] && cover[7 * 60 + 25] && !cover[15 * 60 + 25] && !cover[10 * 60 + 46]
+    let ring = Stroke { points: [(10.0, 10.0), (50.0, 10.0), (50.0, 50.0), (10.0, 50.0), (10.0, 14.0)], reach: 4.0 }
+    let inside = ring.cover(at)
+    assert ring.closed() && !line.closed() && inside[30 * 60 + 30] && !inside[7 * 60 + 30]
+    let drawn = ring.cover(at, false)
+    assert !drawn[30 * 60 + 30] && drawn[7 * 60 + 30]
+}
+
+test "a stroke on a turned picture reaches the same place of the photograph" {
+    let crop = Crop.new(100, 60)
+    crop.rotate(true)
+    let b = crop.bounds()
+    let s = Stroke { points: [(b.r.to_f32(), b.t.to_f32())], reach: 3.0 }.on_photo(crop)
+    assert std.f32.abs(s.points[0].0) < 0.01 && std.f32.abs(s.points[0].1) < 0.01
+}
+
+test "undoing a repair keeps it for redo, and a new one takes its place" {
+    let e = History.new(8, 8)
+    let patch = Patch { at: pane.Box.new(0, 0, 1, 1), before: [1], after: [2] }
+    e.repair(patch.clone())
+    e.repair(patch.clone())
+    e.undo()
+    assert e.current.repairs == 1 && e.patches.len() == 2 && e.changed()
+    e.undo(true)
+    assert e.current.repairs == 2
+    e.undo()
+    e.repair(Patch { at: patch.at, before: [1], after: [3] })
+    assert e.current.repairs == 2 && e.patches.len() == 2 && e.patches[1].after == [3] && !e.can_redo()
+}
+
+test "what lies near an empty place isn't copied into it" {
+    let pic = win.Image { w: 200, h: 160, pixels: Vec.filled(32000, 0xFFFFFFFFu32) }
+    for y in 0..160u64 { for x in 0..200u64 { if (y < 45 || y >= 120) && (x / 3 + y / 5) % 2 == 0 { pic.pixels[y * 200 + x] = 0xFF000000 } } }
+    let damage = Damage.new(pic, Stroke { points: [(90.0, 82.0), (110.0, 82.0)], reach: 26.0 }) ?? Damage { at: pane.Box.new(0, 0, 1, 1), around: pane.Box.new(0, 0, 1, 1), pixels: [], hole: [] }
+    let patch = damage.mended({ => false }) ?? Patch { at: pane.Box.new(0, 0, 1, 1), before: [], after: [] }
+    assert !patch.after.is_empty() && patch.after == patch.before
+}

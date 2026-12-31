@@ -1,0 +1,200 @@
+namespace photos
+
+fn base_ink(t: fluent.Theme) -> u32 { t.pick(0xFFFAFAFA, 0xFF0A0A0A) }
+
+@derive(Copy, Eq)
+enum TileAction { Details, Delete, Share, Restore, ShowBin }
+
+fn State.gallery_page(mut s: State, mut p: pane.Pane<Spot>, w: win.Window, jobs: Jobs) needs { App } {
+    let t = s.theme
+    p.fill(pane.rect(0.0, 0.0, p.w, p.h), base_ink(t))
+    s.arrange_gallery(mut p)
+    let w_grid = s.gallery.grid.width.to_f32()
+    let area = pane.rect(s.gallery.rail, GRID_TOP, w_grid, p.h - GRID_TOP)
+    s.gallery.scroll.fit(area.h, s.gallery.grid.height.to_f32())
+    let pos = s.gallery.scroll.place(win.now())
+    if pos != s.gallery.scroll.to { p.moves = true }
+    let top = std.f32.round(pos).to_i32()
+    let groups = s.gallery.section.groups()
+    let bin = s.gallery.section == .Bin
+    let folder = s.gallery.section is .Folder(_)
+    let album: Option<u64> = if s.gallery.section is .Album(i) { .Some(i) } else { .None }
+    let start = s.gallery.viewport_top(top > 0)
+    let viewport = pane.rect(area.x, start, w_grid, p.h - start)
+    let first = s.gallery.grid.first(top - (area.y - viewport.y).to_i32())
+    let last = first
+    if album is .Some(i) { s.album_cover(mut p, jobs, i, top.to_f32()) }
+    s.gallery_header(mut p, w)
+    let _ = p.spot(viewport, .Grid)
+    if p.reading { p.describe(.Grid, win.Control { role: .List, automation_id: "GalleryGrid", name: s.section_name() }) }
+    let _ = p.stop(.Grid)
+    p.wheel(pane.rect(s.gallery.rail, 56.0, w_grid, p.h - 56.0), .Grid)
+    if s.gallery.grid.tiles.is_empty() && s.gallery.grid.folders.is_empty() { s.empty_gallery(mut p, area) }
+    else {
+        if std.f32.abs((top - s.gallery.last_top).to_f32()) > 2.0 * area.h { s.cache.redirect(jobs) }
+        s.gallery.last_top = top
+        p.within(viewport, { mut p =>
+            for k in first..s.gallery.grid.tiles.len() {
+                let b = s.gallery.grid.tiles[k]
+                let y = (b.y - top).to_f32()
+                if y >= area.h + 36.0 { break }
+                if y < area.h { last = k }
+                if b.date {
+                    let label = short_date(s.catalog.files[s.shown[k]].stamp())
+                    p.text(label, pane.Font { size: 12.0, ..fluent.WEB_STRONG }, t.web_faint(), pane.rect(area.x + 4.0, area.y + y - 28.0, area.w, 20.0))
+                }
+                let at = pane.rect(area.x + b.x.to_f32(), area.y + y + if bin { 4.0 } else { 0.0 }, b.w.to_f32(), b.h.to_f32())
+                if s.gallery.section == .Folders { s.folder_card(mut p, jobs, k, at) }
+                else if groups { s.album_card(mut p, jobs, k, at) }
+                else { s.picture_tile(mut p, jobs, k, at) }
+            }
+            for k in 0..s.gallery.grid.folders.len() {
+                let b = s.gallery.grid.folders[k]
+                let at = pane.rect(area.x + b.x.to_f32(), area.y + (b.y - top).to_f32(), b.w.to_f32(), b.h.to_f32())
+                if at.y < p.h && at.y + at.h > viewport.y { s.folder_card(mut p, jobs, k, at) }
+            }
+        })
+    }
+    if groups { s.group_title(mut p) }
+    else if album is .Some(i) { s.album_controls(mut p, i, first, last, top.to_f32()) }
+    else if folder && !s.gallery.selecting() {
+        p.within(viewport, { mut p =>
+            if top < 80 { s.trail(mut p, 58.0 - top.to_f32()) }
+            if !s.gallery.grid.tiles.is_empty() { s.folder_row(mut p, first, last, area.y + (s.gallery.grid.row - top).to_f32()) }
+        })
+    } else { s.gallery_title(mut p, first, last, start < GRID_TOP) }
+    if groups || folder || album.is_some() { t.web_bar(mut p, pane.rect(p.w - 16.0, 56.0, 16.0, p.h - 56.0), s.gallery.grid.height.to_f32() + 80.0, pos, { part => Spot.GridBar(part) }) }
+    else if !s.gallery.grid.tiles.is_empty() && (!bin || s.gallery.grid.height.to_f32() > area.h) { s.timeline(mut p, pane.rect(p.w - 52.0, 56.0, 52.0, p.h - 56.0), area.h, pos, .Grid) }
+    if s.gallery.filters { s.filter_pane(mut p) }
+    else if s.gallery.details is .Some(i) && i < s.catalog.files.len() {
+        let at = Gallery.panel(p)
+        s.gallery_details(mut p, jobs, i, at, true)
+    } else if s.gallery.progress { s.import_pane(mut p, jobs) }
+    if s.gallery.troubles { s.import_troubles(mut p, jobs) }
+    s.unfold_navigation(mut p)
+}
+
+/// Round the corners after the photograph has been cropped to its cell.
+fn corners(mut p: pane.Pane<Spot>, at: pane.Rect, color: u32, radius: f32 = 12.0) {
+    let b = p.whole(at)
+    for (x, y, dx, dy) in [(b.x, b.y, 1.0f32, 1.0f32), (b.x + b.w, b.y, -1.0, 1.0), (b.x, b.y + b.h, 1.0, -1.0), (b.x + b.w, b.y + b.h, -1.0, -1.0)] {
+        let (a, c) = (dx * radius, dy * radius)
+        p.shape([(x, y), (x + a, y), (x + a * 0.691, y + c * 0.049), (x + a * 0.412, y + c * 0.191),
+            (x + a * 0.191, y + c * 0.412), (x + a * 0.049, y + c * 0.691), (x, y + c)], color)
+    }
+}
+
+/// How much smaller a picture gets while it is selected.
+fn inset_of(box: pane.Rect, selected: bool) -> f32 { if selected { std.num.min(16.0, std.num.min(box.w, box.h) * 0.18) } else { 0.0 } }
+
+/// The picture itself. One that is much narrower than its tile stands in the middle of it.
+fn State.fill_tile(mut s: State, mut p: pane.Pane<Spot>, jobs: Jobs, i: u64, box: pane.Rect, inset: f32, square: bool, back: u32, form: u64 = 0) {
+    let at = box.within(inset)
+    let side = win.px(std.num.max(at.w, at.h), p.scale)
+    let cache = if side <= 128 { 128 } else if side <= 256 { 256 } else { 512 }
+    if !square && s.catalog.files[i].w > 0 && box.w > 2.0 * box.h * s.catalog.files[i].shape().to_f32() {
+        p.fill(at, 0xFF000000)
+        s.tile(mut p, jobs, i, pane.rect(at.x + at.w / 4.0, at.y, at.w / 2.0, at.h), cache, true, .None, 0.0, form)
+    } else { s.tile(mut p, jobs, i, at, cache, true, if inset > 0.0 { .None } else { .Some(back) }, 0.0, form) }
+}
+
+/// The circle that shows whether a picture is selected.
+fn State.check(mut s: State, mut p: pane.Pane<Spot>, id: Spot, box: pane.Rect, selected: bool) needs { pane.Ink } {
+    let at = pane.rect(box.x + box.w - 36.0, box.y + 8.0, 28.0, 28.0)
+    let lit = p.spot(at, id)
+    p.round(at, 14.0, if selected { 0xEE000000 } else { 0x66000000 })
+    if selected {
+        p.round(at.within(4.0), 10.0, s.theme.web_accent())
+        gallery_icon(mut p, 0xE73E, at, 0xFFFFFFFF, true, 14.0)
+    } else {
+        let color: u32 = if lit.over { 0xFFFFFFFF } else { 0xE3FFFFFF }
+        p.ring(at.within(4.0), 10.0, color)
+        p.ring(at.within(5.0), 9.0, fluent.fade(color, 0.5))
+    }
+}
+
+/// A finger that stays on a picture selects it, so that a tap adds others.
+priv fn State.hold_tile(mut s: State, mut p: pane.Pane<Spot>, k: u64) {
+    let since = if s.gallery.holding is .Some((of, at)) && of == k { at } else { win.now() }
+    s.gallery.holding = .Some((k, since))
+    let rest = (since + 500).saturating_sub(win.now())
+    if rest > 0 { p.later(rest.to_u32()) }
+    else if !s.gallery.selection.has(k) { s.gallery.selection.choose(k, false, true); p.stale = true }
+}
+
+fn State.picture_tile(mut s: State, mut p: pane.Pane<Spot>, jobs: Jobs, k: u64, box: pane.Rect, selecting: bool = false) needs { pane.Ink } {
+    let t = s.theme
+    let i = s.shown[k]
+    let id = Spot.Large(k)
+    let hit = p.spot(box, id)
+    if p.finger && hit.down { s.hold_tile(mut p, k) } else if s.gallery.holding is .Some((of, _)) && of == k { s.gallery.holding = .None }
+    let selected = s.gallery.selection.visible() && s.gallery.selection.has(k)
+    let bin = s.gallery.section == .Bin
+    let favorite = !bin && !s.gallery.stars.is_empty() && s.gallery.stars.contains(s.catalog.files[i].path.lower())
+    if p.reading {
+        p.describe(id, win.Control { role: .ListItem, name: s.card_name(i), selected })
+    }
+    let back = if selected { t.pick(0xFFD3E7FF, 0xFF07244A) } else { t.pick(0xFFEAEAEA, 0xFF202020) }
+    if selected { p.round(box, 12.0, back) }
+    let inset = inset_of(box, selected)
+    let at = box.within(inset)
+    let turned = bin && s.catalog.files[i].show_info
+    if turned { s.bin_details(mut p, i, at) }
+    else { s.fill_tile(mut p, jobs, i, box, inset, s.settings.square, back) }
+    let over = !p.finger && (hit.over || p.hot == .Some(.Mark(k)) || p.hot == .Some(.Favorite(k)) ||
+        p.hot is .Some(.Cell(hover, _)) && hover == k)
+    let actions = over && !selecting && !s.gallery.selecting() && s.gallery.selection.count == 0
+    if actions {
+        let height = std.num.min(at.h, 140.0)
+        let top = std.f32.round(height * 0.43)
+        let y = at.y + at.h - height
+        shade(mut p, pane.rect(at.x, y, at.w, top), 80, true)
+        shade(mut p, pane.rect(at.x, y + top, at.w, height - top), 128, true, 80)
+        let from = s.said("detailsSourceThisPc", "On this PC", "Auf diesem PC")
+        let font = pane.Font { size: 12.0, ..fluent.WEB_STRONG }
+        let width = std.f32.ceil(p.width(from, font)) + 2.0
+        // Beside the buttons or above them.
+        let fits = at.w > width + if bin { 142.0 } else { 174.0 }
+        if !turned && (fits || at.h >= 128.0 && at.w >= 116.0) {
+            let x = if fits { at.x + 34.0 } else { at.x + at.w - width - 9.0 }
+            let y = at.y + at.h - if fits { 33.0 } else { 63.0 }
+            p.text(from, font, 0xE6FFFFFF, pane.rect(x, y, width, 18.0))
+            gallery_icon(mut p, 0xE8B7, pane.rect(x - 22.0, y, 16.0, 18.0), 0xE6FFFFFF, true, 16.0, 0x48000000)
+        }
+    }
+    if selected { corners(mut p, at, back, 2.0) }
+    else { corners(mut p, at, base_ink(t), if s.settings.compact { 4.0 } else { 12.0 }) }
+    if s.gallery.under == .Some(k) && s.menus.is_open() { p.ring(box, 12.0, t.web_accent(), 2.0) }
+    if k == s.gallery.selection.cursor && p.marks(.Grid) { p.ring(box, 12.0, t.web_accent(), 3.0) }
+    if over || selecting || s.gallery.selecting() {
+        s.check(mut p, .Mark(k), box, selected)
+        if p.reading { p.describe(.Mark(k), win.Control { role: .CheckBox, name: s.card_name(i), selected }) }
+    }
+    if !actions && !favorite { return }
+    let x = box.x + box.w - 40.0
+    let buttons: Vec<(Spot, u32, str, str, str)> = if bin { [
+        (Spot.Cell(k, .ShowBin), 0xE8B7, "sourcesFolderOpenRecycleBin", "Open Recycle Bin", "Papierkorb öffnen")
+        (.Cell(k, .Restore), 0xE72C, "recycleRestore", "Restore", "Wiederherstellen")
+        (.Cell(k, .Details), 0xE946, "galleryDetailsBtn", "Details", "Details")
+    ] } else { [
+        (Spot.Favorite(k), if favorite { 0xE735u32 } else { 0xE734 }, "galleryFavoriteBtn", "Favorite", "Favorit")
+        (.Cell(k, .Share), 0xE72D, "menuShare", "Share", "Teilen")
+        (.Cell(k, .Delete), 0xE74D, "menuDelete", "Delete", "Löschen")
+        (.Cell(k, .Details), 0xE946, "galleryDetailsBtn", "Details", "Details")
+    ] }
+    for (action, icon, key, en, de) in buttons {
+        if x < box.x + 2.0 { break }
+        let button = pane.rect(x, box.y + box.h - 40.0, 32.0, 32.0)
+        let lit = p.spot(button, action)
+        let plate = lit.over || !actions
+        if plate { p.round(button, 16.0, 0x77000000) }
+        gallery_icon(mut p, icon, button, if plate { 0xFFFFFFFF } else { 0xE6FFFFFF }, lit.over || icon == 0xE735, if icon is 0xE72C | 0xE8B7 { 20.0 } else { 24.0 }, if plate { 0 } else { 0x8C000000 })
+        if p.reading || p.explains(action).is_some() {
+            let label = s.said(key, en, de)
+            if p.reading { p.describe(action, win.Control { role: if action == .Favorite(k) { .Toggle } else { .Button }, name: label, selected: favorite && action == .Favorite(k) }) }
+            else if p.explains(action).is_some() { page_tip(mut p, action, label) }
+        }
+        if !actions { break }
+        x -= 32.0
+    }
+}

@@ -1,0 +1,147 @@
+namespace photos
+
+/// A page shows the twelve months of one year, or twelve years ending with the newest.
+@derive(Copy)
+struct Calendar {
+    year: i32
+    block: i32 = 0
+    newest: i32
+    oldest: i32
+    cells: [Option<u64>; 12] = [.None; 12]
+}
+
+fn Calendar.show(spans: [Year], files: [Photo], order: [u64], year: i32, block: i32 = 0) -> Calendar needs { win.Sys } {
+    let a = spans[0].number.to_i32()
+    let b = spans[spans.len - 1].number.to_i32()
+    let c = Calendar { year, block, newest: std.num.max(a, b), oldest: std.num.min(a, b) }
+    for i in 0..spans.len {
+        let y = spans[i].number.to_i32()
+        if block == 0 && y == year { c.cells = months(files, order, spans, i); break }
+        if block != 0 && y <= block && y > block - 12 { c.cells[(block - y).to_u64()] = .Some(spans[i].start) }
+    }
+    c
+}
+
+fn Calendar.can_step(c: Calendar, by: i32) -> bool {
+    if c.block == 0 { return c.year + by >= c.oldest && c.year + by <= c.newest }
+    if by < 0 { c.block - 12 >= c.oldest } else { c.block < c.newest }
+}
+
+fn State.calendar_page(mut s: State, mut p: pane.Pane<Spot>, year: i32, block: i32 = 0, focus: Option<Spot> = .None) needs { win.Sys } {
+    if s.gallery.years.is_empty() { return }
+    let page = Calendar.show(s.gallery.years, s.catalog.files, s.shown, year, block)
+    s.gallery.calendar = .Some(page)
+    p.focus = focus
+    if focus is .Some(.ChangeYear(by)) && !page.can_step(by) { p.focus = .None }
+    if p.focus.is_none() {
+        if page.can_step(-1) { p.focus = .Some(.ChangeYear(-1)) }
+        else if page.can_step(1) { p.focus = .Some(.ChangeYear(1)) }
+        else {
+            for i in 0u64..12 { if page.cells[i].is_some() { p.focus = .Some(.DateCell(i)); break } }
+        }
+    }
+    if focus.is_none() && block == 0 && p.focus is .Some(.ChangeYear(_)) { p.lead() }
+    p.stale = true
+}
+
+priv fn State.date_action(mut s: State, mut p: pane.Pane<Spot>, c: Calendar, id: Spot) needs { win.Sys } {
+    if id == .YearRange && c.block == 0 {
+        s.calendar_page(mut p, c.year, c.newest - (c.newest - c.year) / 12 * 12)
+    } else if id is .ChangeYear(by) && c.can_step(by) {
+        if c.block == 0 { s.calendar_page(mut p, c.year + by, 0, .Some(id)) }
+        else { s.calendar_page(mut p, c.year, c.block + by * 12, .Some(id)) }
+    } else if id is .DateCell(i) && i < 12 && c.cells[i] is .Some(k) {
+        if c.block > 0 { s.calendar_page(mut p, c.block - i.to_i32()); return }
+        s.gallery.calendar = .None
+        s.gallery.to_date(k, p.h)
+        p.focus = .Some(.Grid)
+        p.stale = true
+    }
+}
+
+fn State.calendar_event(mut s: State, mut p: pane.Pane<Spot>, w: win.Window, c: Calendar, event: win.Event, touch: Option<pane.Touch<Spot>>) -> bool needs { App } {
+    if event is .Key { code: 27, .. } || event is .Changed && !w.focused() || event is .Given(_) ||
+        touch is .Some(a) && a.id == .HidePanel && a.kind is .Press | .Right | .Twice {
+        s.gallery.calendar = .None
+        p.focus = .Some(.DateLabel)
+        if event is .Key { .. } { p.lead() }
+        p.stale = true
+        return !(event is .Changed | .Given(_))
+    }
+    if event is .Key { code, keys } {
+        if code == 9 { p.step(keys.shift) }
+        else if code == 13 || code == 32 { if p.focus is .Some(id) { s.date_action(mut p, c, id) } }
+        else if code == 33 || code == 34 { s.date_action(mut p, c, .ChangeYear(if code == 33 { 1 } else { -1 })) }
+        else if code >= 37 && code <= 40 {
+            if keys.ctrl && code == 38 { s.date_action(mut p, c, .YearRange) }
+            else { p.step(code == 37 || code == 38) }
+        }
+        if s.gallery.calendar.is_none() { p.lead() }
+        return true
+    }
+    if touch is .Some(a) {
+        if a.kind == .Click { s.date_action(mut p, c, a.id) }
+        return true
+    }
+    event is .Wheel { .. } | .Char(_)
+}
+
+fn State.date_picker(mut s: State, mut p: pane.Pane<Spot>, c: Calendar) needs { pane.Ink } {
+    let b = p.place(.DateLabel) ?? { s.gallery.calendar = .None; return }
+    let x = std.num.min(b.x, p.w - 228.0)
+    let y = b.y + b.h + 6.0
+    let box = pane.rect(x, y, 220.0, 214.0)
+    let t = s.theme
+    p.cover()
+    let _ = p.spot(pane.rect(0.0, 0.0, p.w, p.h), .HidePanel, false)
+    p.float(box, { mut p =>
+        p.glass(box, 16.0, pane.Glass { light: if t.dark { 31.0 } else { 255.0 }, solid: 0.95, veil: .Some(30) })
+        let _ = p.spot(box, .DateLabel, false)
+        let title = if c.block == 0 { "${c.year}" } else { "${c.block} - ${c.block - 11}" }
+        let head = pane.rect(x + 13.0, y + 11.0, 124.0, 32.0)
+        if c.block == 0 {
+            let hit = p.spot(head, .YearRange)
+            t.web_hover(mut p, head, 6.0, hit)
+            t.web_stop(mut p, head, .YearRange, 6.0)
+            if p.reading { p.identify(.YearRange, "ChooseYear", title) }
+        }
+        p.text(title, fluent.WEB_STRONG, t.web_text(), pane.rect(x + 23.0, y + 17.0, 114.0, 20.0))
+        for (by, dx, icon, key, en, de) in [(-1i32, 149.0f32, 0xE74Bu32, "gcEarlier", "Earlier", "Früher"), (1, 178.0, 0xE74A, "gcLater", "Later", "Später")] {
+            let id = Spot.ChangeYear(by)
+            let on = c.can_step(by)
+            let at = pane.rect(x + dx, y + 13.0, 28.0, 28.0)
+            if on {
+                let hit = p.spot(at, id)
+                t.web_hover(mut p, at, 4.0, hit)
+                t.web_stop(mut p, at, id, 4.0)
+            }
+            gallery_icon(mut p, icon, at, if on { t.web_text() } else { t.web_disabled() }, false, 14.0)
+            if p.reading {
+                let info = win.Control { name: s.said(key, en, de), disabled: !on }
+                if on { p.describe(id, info) } else { p.element(at, info) }
+            }
+        }
+        for i in 0u64..12 {
+            let id = Spot.DateCell(i)
+            let on = c.cells[i].is_some()
+            let year = c.block - i.to_i32()
+            let label = if c.block != 0 { "$year" } else if i == 2 && win.language() & 1023 == 7 { "Mär" }
+                else { win.date(c.year.to_u16(), i.to_u16() + 1, 1, "MMM") }
+            let selected = year == c.year
+            let at = pane.rect(x + 13.0 + (i % 4).to_f32() * 51.3, y + 49.0 + (i / 4).to_f32() * 56.0, 40.0, 40.0)
+            if selected { p.round(at, 4.0, t.pick(0xFFE7F1FF, 0xFF24262A)); p.ring(at, 4.0, t.web_accent()) }
+            if on {
+                if p.spot(at, id).over { p.round(at, 4.0, t.pick(0xFFF5F5F5, 0xFF3D3D3D)); p.ring(at, 4.0, t.pick(0xFFE0E0E0, 0xFF525252)) }
+                t.web_stop(mut p, at, id, 4.0)
+            }
+            let font = if selected { pane.Font { size: 12.0, ..fluent.WEB_STRONG } } else { fluent.WEB_CAPTION }
+            let ink = if !on { t.web_disabled() } else if selected { t.web_strong() } else { t.web_text() }
+            p.text(label, font, ink, pane.Rect { y: at.y + 12.0, h: 18.0, ..at }, .Middle)
+            if p.reading {
+                let name = if c.block == 0 { win.date(c.year.to_u16(), i.to_u16() + 1, 1, "MMMM yyyy") } else { label.clone() }
+                let info = win.Control { name, disabled: !on, selected }
+                if on { p.describe(id, info) } else { p.element(at, info) }
+            }
+        }
+    })
+}

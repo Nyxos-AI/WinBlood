@@ -1,0 +1,244 @@
+namespace photos
+
+/// Pictures on their way from a device or a folder into a folder of the gallery.
+struct Import {
+    source: str
+    name: str
+    target: str
+    key: str
+    since: u64
+    begun: u64
+    /// Newest first, so the new ones lead.
+    photos: Option<Vec<Photo>> = .None
+    fresh: u64 = 0
+    all: bool = false
+    copying: bool = false
+    total: u64 = 0
+    /// What became of each so far, and how high its row in the pane is.
+    results: Vec<(Imported, f32)> = []
+    stopping: bool = false
+    /// How it ended, while a pane still shows that.
+    ended: str = ""
+    /// The list of its pictures: whether it is folded, and what of it is on view.
+    folded: bool = false
+    scroll: fluent.Scroll = fluent.Scroll {}
+    view: f32 = 1.0
+    length: f32 = 0.0
+}
+
+/// When pictures last came from a volume or a folder on it, in ticks.
+@derive(win.Json)
+struct ImportTime { source: str = "", time: u64 = 0 }
+
+fn Import.number(i: Import, result: Imported) -> u64 {
+    let n = 0u64
+    for (each, _) in i.results { if each == result { n += 1 } }
+    n
+}
+
+fn Import.found(i: Import) -> u64 { if i.photos is .Some(list) { list.len() } else { 0 } }
+
+/// How many the chosen tab brings.
+fn Import.count(i: Import) -> u64 { if i.all { i.found() } else { i.fresh } }
+
+fn Import.receive(mut i: Import, move photos: Vec<Photo>) {
+    let order = win.sorted(photos.len(), { a, b => photos[b].arrived().cmp(photos[a].arrived()) })
+    i.fresh = 0
+    for photo in photos { if photo.arrived() > i.since { i.fresh += 1 } }
+    i.all = i.since == 0 || i.fresh == 0
+    i.photos = .Some([photos[k].clone() for k in order])
+}
+
+/// A copy keeps the time of the picture but has its own for the file.
+priv fn Photo.arrived(f: Photo) -> u64 { std.num.max(f.created, f.modified) }
+
+fn time() -> u64 needs { Dates } {
+    let out: [u64; 1] = [0]
+    Dates.now(mut out)
+    out[0]
+}
+
+/// Another card may get the same letter.
+priv fn source_key(path: str) -> str needs { win.Sys } {
+    if path.len() > 2 && path.byte(1) == ':' && win.local_volume(path) is .Some(serial) {
+        return "$serial${path[2..path.len()]}".lower()
+    }
+    path.lower()
+}
+
+fn State.start_import(mut s: State, mut p: pane.Pane<Spot>, w: win.Window, jobs: Jobs, device: Option<u64>) needs { App } {
+    if s.importing is .Some(i) && i.copying { return }
+    if s.importing.is_some() { s.end_toast(mut p) }
+    let (source, name) = if device is .Some(k) {
+        if k >= s.gallery.devices.len() { return }
+        s.gallery.devices[k].clone()
+    } else {
+        let picker = win.FileDialog { many: false, folders: true, title: s.said("importMenuItem", "Import photos", "Fotos importieren") }
+        let pick = picker.show(w.hwnd) ?? { return }
+        (pick.paths[0].clone(), folder_title(pick.paths[0]))
+    }
+    let c = s.gallery.collection
+    let target = if c.folders.is_empty() { win.known_folder([0x46764E1E33E28130, 0xBBC33B5C39985A83]) } else { c.folders[0].clone() }
+    for folder in c.folders { if clouded(folder) { target = folder.clone(); break } }
+    let key = source_key(source)
+    let since = 0u64
+    for past in c.imports { if past.source == key { since = past.time } }
+    jobs.imports.reset()
+    let _ = jobs.imports.ask(.Scan(Listing { roots: [source.clone()], deep: true, sort: .Newest }))
+    s.importing = .Some(Import { source, name, target, key, since, begun: time() })
+    s.ask(mut p, .Import)
+    p.focus = .Some(.Answer(0))
+}
+
+/// Copies one file after another. Stopping finishes the current one and leaves every copy and every original in place.
+priv fn Import.next(mut i: Import, jobs: Jobs) {
+    let n = i.results.len()
+    if n < i.total && !i.stopping && i.photos is .Some(list) {
+        if jobs.imports.ask(.Import(list[n].clone(), i.target.clone())) { return }
+        for _ in n..i.total { i.results.push((.Failed, 56.0)) }
+    }
+    i.copying = false
+}
+
+/// The answer of the panel, or of the question whether to stop.
+fn State.import_answer(mut s: State, mut p: pane.Pane<Spot>, w: win.Window, jobs: Jobs, starts: bool) needs { App } {
+    let i = s.importing.take() ?? { return }
+    if i.copying {
+        if starts { i.stopping = true }
+        s.importing = .Some(move i)
+        return
+    }
+    if !starts { jobs.imports.reset(); return }
+    let key = base(i.target).lower()
+    if !s.gallery.collection.folders.any({ folder => base(folder).lower() == key }) {
+        s.gallery.collection.folders.push(i.target.clone())
+        if s.store_collection(mut p) { s.gallery.watch(w, jobs) }
+    }
+    i.total = i.count()
+    i.copying = true
+    i.next(jobs)
+    s.importing = .Some(move i)
+}
+
+/// Takes what the worker found or copied.
+fn State.import_reply(mut s: State, mut p: pane.Pane<Spot>, jobs: Jobs, move result: Found) needs { App } {
+    let i = s.importing.take() ?? { return }
+    p.stale = true
+    match move result {
+        .Files(catalog) => i.receive(catalog.files)
+        .Copied(result) => {
+            i.list(mut p, result)
+            i.next(jobs)
+            if !i.copying { s.end_import(mut p, move i); return }
+        }
+        _ => {}
+    }
+    s.importing = .Some(move i)
+}
+
+priv fn State.end_import(mut s: State, mut p: pane.Pane<Spot>, move i: Import) needs { App } {
+    if s.dialog is .Some(.StopImport) { s.dialog = .None; p.focus = s.focus }
+    let (failed, known) = (i.number(.Failed), i.number(.Duplicate))
+    let count = i.results.len() - failed
+    if !i.stopping && failed == 0 {
+        s.gallery.collection.imports.retain({ past => past.source != i.key })
+        s.gallery.collection.imports.push(ImportTime { source: i.key.clone(), time: i.begun })
+        let _ = s.store_collection(mut p)
+    }
+    let folder = folder_title(i.target)
+    let text = if i.stopping && i.results.len() < i.total {
+        s.counted("importToastStoppedV2", count, "Import stopped. %1!s! photos imported to %2!s!.", "Import gestoppt. %1!s! Fotos wurden in %2!s! importiert.").replace("%2!s!", folder)
+    } else if count == 0 {
+        s.counted("importToastAllFailed", failed, "Importing %1!s! photos to %2!s! failed. Please try again.", "Fehler beim Importieren %1!s! Fotos in %2!s!. Versuchen Sie es noch einmal.").replace("%2!s!", folder)
+    } else if failed > 0 {
+        s.counted("importToastSuccessPartial${if count == 1 { "One" } else { "Other" }}", failed, "Imported %2!s! photos to %3!s!. %1!s! photos failed import.", "%2!s! Fotos wurden in %3!s! importiert. %1!s! Fotos konnten nicht importiert werden.").replace("%2!s!", "$count").replace("%3!s!", folder)
+    } else {
+        s.counted("importToastSuccessV2", count, "Imported %1!s! photos to %2!s!.", "%1!s! Fotos in %2!s! importiert.").replace("%2!s!", folder)
+    }
+    if known > 0 {
+        text = "$text ${s.word("", "$known were already there.", "$known waren bereits vorhanden.")}"
+    }
+    i.ended = text.clone()
+    s.toast = .Some(Toast { text, link: folder, since: win.now(), until: win.now() + if failed == 0 { 5000 } else { 3600000 }, kind: if failed > 0 { .Error } else { .Success } })
+    // What failed is listed at once. The pane stays as long as the message.
+    s.gallery.troubles = failed > 0
+    if s.gallery.troubles { s.gallery.progress = false }
+    let shown = s.gallery.progress || s.gallery.troubles
+    s.importing = .Some(move i)
+    if !shown { s.end_import_pane(mut p) }
+}
+
+priv fn State.end_import_pane(mut s: State, mut p: pane.Pane<Spot>) {
+    s.importing = .None
+    s.gallery.progress = false
+    s.gallery.troubles = false
+    s.cache.release(mut p, IMPORTS)
+}
+
+/// Takes a message away, and with it the pane about the import it tells of.
+fn State.end_toast(mut s: State, mut p: pane.Pane<Spot>) {
+    s.toast = .None
+    p.stale = true
+    if s.importing is .Some(i) && i.ended != "" { s.end_import_pane(mut p) }
+}
+
+/// A text of the original with one form for a single thing and one for several.
+fn State.counted(mut s: State, key: str, n: u64, en: str, de: str) -> str needs { win.Sys } {
+    s.said("$key${if n == 1 { "One" } else { "Other" }}", en, de).replace("%1!s!", "$n")
+}
+
+/// The chosen tab, the folder to save in with its menu, and what the toast and the pane offer.
+fn State.import_event(mut s: State, mut p: pane.Pane<Spot>, w: win.Window, jobs: Jobs, id: Spot) -> bool needs { App } {
+    if id == .ImportedTo {
+        let name = if s.toast is .Some(toast) { toast.link.clone() } else if s.importing is .Some(i) { folder_title(i.target) } else { return true }
+        for k in 0..s.gallery.collection.folders.len() {
+            if folder_title(s.gallery.collection.folders[k]) != name { continue }
+            if !s.gallery.visible { s.enter_gallery(mut p, w, jobs) }
+            s.gallery_section(mut p, .Folder(k))
+            break
+        }
+        return true
+    }
+    let i = s.importing.take() ?? { return false }
+    let known = true
+    match id {
+        .ImportTab(all) => i.all = all
+        .SaveTo => {
+            let list: Vec<fluent.Item<Spot>> = []
+            for k in 0..s.gallery.collection.folders.len() {
+                let folder = s.gallery.collection.folders[k]
+                list.push(fluent.Item { text: folder_title(folder), icon: 0xE8B7, choice: .Some(.SaveIn(k)), mark: if folder == i.target { .Tick } else { .Off } })
+            }
+            if !s.gallery.collection.folders.contains(i.target) { list.push(fluent.Item { text: folder_title(i.target), icon: 0xE8B7, choice: .Some(.SaveTo), mark: .Tick }) }
+            list.push(fluent.Item { text: s.said("btnAddFolder", "Add folder", "Ordner hinzufügen"), icon: 0xE710, choice: .Some(.SaveElsewhere), mark: .Off })
+            if s.menus.is_open() { s.menus.close() }
+            else if p.place(.SaveTo) is .Some(b) {
+                let top = b.y
+                let marks = p.marks(.SaveTo)
+                p.focus = .Some(.SaveTo)
+                s.menus.show(move list, fluent.Anchor { x: b.x, below: top, above: top }, b.w, 0.0, marks, fluent.MenuOptions { style: .Web, radius: 8.0 })
+            }
+        }
+        .SaveIn(k) => if k < s.gallery.collection.folders.len() { i.target = s.gallery.collection.folders[k].clone() }
+        .SaveElsewhere => {
+            let picker = win.FileDialog { many: false, folders: true, title: s.said("btnAddFolder", "Add folder", "Ordner hinzufügen"), folder: i.target.clone() }
+            if picker.show(w.hwnd) is .Some(pick) { i.target = pick.paths[0].clone() }
+        }
+        .ImportList => i.folded = !i.folded
+        .StopImport(_) => if i.copying && !i.stopping { s.ask(mut p, .StopImport); p.focus = .Some(.Answer(1)) }
+        .ImportPane(open) if i.ended != "" => {
+            s.gallery.troubles = open && !s.gallery.troubles
+            s.gallery.progress = false
+        }
+        .ImportPane(open) => {
+            s.gallery.progress = open
+            s.gallery.details = .None
+            s.gallery.filters = false
+            p.focus = .Some(.ImportPane(!open))
+        }
+        _ => known = false
+    }
+    s.importing = .Some(move i)
+    if known { p.stale = true }
+    known
+}

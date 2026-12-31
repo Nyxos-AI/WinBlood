@@ -1,0 +1,221 @@
+namespace photos
+
+/// The cover of an album also lies beneath the title bar. After `DOCK` points the row below it stays in sight above the pictures.
+const COVER: f32 = 456.0
+const DOCK: f32 = 400.0
+/// An album leaves so much room on both sides, and none for the navigation.
+const MARGIN: f32 = 68.0
+const NAME: pane.Font = pane.Font { size: 80.0, ..fluent.WEB_BOLD }
+/// The lines are closer than the letters are high, which reach out of theirs on both sides.
+const NAME_LINE: f32 = 88.0
+const NAME_OUT: f32 = 9.0
+
+/// The first picture of an album that is still there.
+fn Album.cover(a: Album, files: [Photo], shown: [u64]) -> Option<u64> {
+    for path in a.paths {
+        let key = path.lower()
+        for i in shown { if files[i].path.lower() == key { return .Some(i) } }
+    }
+    .None
+}
+
+fn State.renaming(s: State, p: pane.Pane<Spot>) -> bool { p.focus == .Some(.Title) && s.dialog.is_none() }
+
+/// The first line of the name. An album without pictures has nothing below its name.
+priv fn State.name_top(s: State, rows: u64) -> f32 {
+    if s.shown.is_empty() { 156.0 } else { COVER - 60.0 - NAME_LINE * rows.to_f32() }
+}
+
+priv fn name_room(width: f32) -> f32 { 0.8 * (width - 2.0 * MARGIN) }
+
+/// The cover with the name, `top` points further up, and the ground of the title bar, which comes with that.
+fn State.album_cover(mut s: State, mut p: pane.Pane<Spot>, jobs: Jobs, album: u64, top: f32) needs { pane.Ink } {
+    let t = s.theme
+    let base = base_ink(t)
+    let at = pane.rect(0.0, -top, p.w, COVER)
+    if top < COVER {
+        p.fill(at, t.pick(0xFFEBEBEB, 0xFF000000))
+        if s.gallery.cover is .Some(i) {
+            let _ = s.cache.ask(jobs, s.catalog.files[i], COVERS + i, 2560, cell_size(at, p.scale))
+            let id = FIRST_TILE + (COVERS + i).to_u32()
+            if p.kept(id) is .Some(pic) {
+                let zoom = std.num.max(at.w / pic.w.to_f32(), at.h / pic.h.to_f32())
+                let area = pane.rect((at.w - zoom * pic.w.to_f32()) / 2.0, at.y, zoom * pic.w.to_f32(), zoom * pic.h.to_f32())
+                p.within(at, { mut p => p.image(id, area) })
+            }
+        }
+        p.fill(at, t.pick(0x99E9F2FF, 0x80000000))
+        shade(mut p, at, 255, true, 0, base & 0xFFFFFF)
+        if !s.renaming(p) {
+            let lines = s.name_lines(mut p, album)
+            for k in 0..lines.len() {
+                let line = pane.rect(MARGIN, s.name_top(lines.len()) + NAME_LINE * k.to_f32() - NAME_OUT - top, name_room(p.w) + 2.0, NAME_LINE + 2.0 * NAME_OUT)
+                // A shadow 12 wide and 3 further down.
+                for i in 0..22i32 {
+                    let turn = i.to_f32() * 2.4
+                    let far = 13.0 * std.f32.pow((i.to_f32() + 0.5) / 22.0, 0.75)
+                    p.text(lines[k], NAME, 0x05000000, pane.Rect { x: line.x + far * std.f32.cos(turn), y: line.y + 3.0 + far * std.f32.sin(turn), ..line })
+                }
+                p.text(lines[k], NAME, t.web_strong(), line)
+            }
+        }
+    }
+    p.fill(pane.rect(0.0, 0.0, p.w, 56.0), fluent.fade(base, std.num.clamp(top / DOCK, 0.0, 1.0)))
+}
+
+/// At most two lines, of which the second has the rest.
+priv fn State.name_lines(s: State, mut p: pane.Pane<Spot>, album: u64) -> Vec<str> needs { pane.Ink } {
+    let title = s.gallery.collection.albums[album].title
+    let lines = p.wrap(title, NAME, name_room(p.w))
+    if lines.len() <= 2 { return lines }
+    let first = lines[0].clone()
+    [first.clone(), title[first.len()..title.len()].trim().clone()]
+}
+
+/// The way back, the name to edit and the row with the album's buttons.
+fn State.album_controls(mut s: State, mut p: pane.Pane<Spot>, album: u64, first: u64, last: u64, top: f32) needs { pane.Ink } {
+    let t = s.theme
+    let docked = top >= DOCK
+    if !docked { s.album_name(mut p, album, top) }
+    let back = s.said("btnBack", "Back", "Zurück")
+    if !docked {
+        let at = pane.rect(MARGIN, 96.0, std.f32.ceil(p.width(back, fluent.WEB_STRONG)) + 52.0, 44.0)
+        p.float(at, { mut p =>
+            let hit = p.spot(at, .Back)
+            p.shadow(at, 22.0, 20.0, 4.0, 0.4)
+            p.round(at, 22.0, if hit.down { t.pick(0xFFDBDBDB, 0xFF141414) } else if hit.over { t.pick(0xFFEBEBEB, 0xFF333333) } else { t.pick(0xFFF0F0F0, 0xFF1F1F1F) })
+            p.ring(at, 22.0, 0x1FFFFFFF)
+            gallery_icon(mut p, 0xE72B, pane.rect(at.x, at.y, 44.0, 44.0), t.web_strong(), hit.over, 16.6)
+            p.text(back, fluent.WEB_STRONG, t.web_strong(), pane.rect(at.x + 38.0, at.y + 12.0, at.w - 48.0, 20.0))
+            t.web_stop(mut p, at, .Back, 22.0)
+        })
+        if p.reading { p.identify(.Back, "detailBackBtn", back) }
+    }
+    if s.shown.is_empty() { return }
+    let end = p.w - MARGIN
+    let y = if docked { 78.0f32 } else { COVER + 20.0 - top }
+    if s.gallery.selection.visible() {
+        p.shift(0.0, y - 74.0, { mut p => s.selection_bar(mut p, end + 18.0) })
+        return
+    }
+    let (label, order) = s.span_label(first, if docked { last } else { first })
+    let date = std.f32.ceil(p.width(label, DATE)) + 28.0
+    let buttons: [(Spot, u32, str); 2] = [
+        (.AddPhotos(album), 0xE82D, s.said("fabSelAddToAlbum", "Add to album", "Zu Album hinzufügen"))
+        (.DeleteAlbum(album), 0xE74D, s.said("albumsDeleteBtn", "Delete album", "Album löschen"))
+    ]
+    let options = s.said("gcOptions", "View options", "Ansichtsoptionen")
+    if !docked {
+        let x = MARGIN
+        date_pill(mut p, t, pane.rect(x, y, date, 44.0), label, order)
+        x += date + 8.0
+        for (id, icon, name) in buttons {
+            let width = pill_width(mut p, name)
+            s.pill(mut p, id, pane.rect(x, y, width, 44.0), icon, name, false)
+            x += width + 8.0
+        }
+        s.pill(mut p, .GridOptions, pane.rect(end - 44.0, y, 44.0, 44.0), 0xE9E9, options, false)
+        return
+    }
+    let wide = 57.0 + date
+    for (_, _, name) in buttons { wide += pill_width(mut p, name) }
+    let bar = pane.rect(MARGIN + 20.0, 72.0, wide, 56.0)
+    p.float(bar, { mut p =>
+        floating(mut p, t, bar, false)
+        s.pill(mut p, .Back, pane.rect(bar.x + 6.0, y, 44.0, 44.0), 0xE72B, back, false, true, true)
+        let x = bar.x + 50.0
+        let at = pane.rect(x, y, date, 44.0)
+        let hit = p.spot(at, .DateLabel)
+        if hit.over { p.round(at, 22.0, t.pick(0xFFEBEBEB, 0xFF333333)) }
+        p.text(label, DATE, t.web_strong(), pane.rect(x, y + 9.0, date, 25.0), .Middle)
+        t.web_stop(mut p, at, .DateLabel, 22.0)
+        x += date
+        p.fill(pane.rect(x, y + 10.0, 1.0, 24.0), t.pick(0xFFE0E0E0, 0xFF525252))
+        x += 1.0
+        for (id, icon, name) in buttons {
+            let width = pill_width(mut p, name)
+            s.pill(mut p, id, pane.rect(x, y, width, 44.0), icon, name, false, true, true)
+            x += width
+        }
+    })
+    let view = pane.rect(end - 76.0, 72.0, 56.0, 56.0)
+    p.float(view, { mut p =>
+        let hit = p.spot(view, .GridOptions)
+        floating(mut p, t, view, hit.over)
+        gallery_icon(mut p, 0xE9E9, view, t.web_strong(), hit.over)
+        t.web_stop(mut p, view, .GridOptions, 28.0)
+    })
+    if p.reading {
+        p.identify(.DateLabel, if order { "Sort" } else { "JumpToDate" }, label)
+        p.describe(.GridOptions, win.Control { name: options })
+    }
+}
+
+/// The name turns into a field with a click.
+priv fn State.album_name(mut s: State, mut p: pane.Pane<Spot>, album: u64, top: f32) needs { pane.Ink } {
+    let t = s.theme
+    let editing = s.renaming(p)
+    let rows = if editing { 1u64 } else { s.name_lines(mut p, album).len() }
+    let y = s.name_top(rows) - top
+    let wide = p.w - 2.0 * MARGIN
+    let high = NAME_LINE * rows.to_f32() + 24.0
+    p.within(pane.rect(0.0, 56.0, p.w, p.h - 56.0), { mut p =>
+        let hit = p.spot(pane.rect(MARGIN, y, name_room(p.w), high), .Title)
+        if editing {
+            let at = pane.rect(MARGIN, y - NAME_OUT, name_room(p.w), NAME_LINE + 2.0 * NAME_OUT)
+            s.gallery.title.fit(mut p, at.w, NAME)
+            s.gallery.title.draw(mut p, at, NAME, t.web_strong(), true, t.accents[3])
+            for i in 0..64i32 {
+                let part = (i.to_f32() + 0.5) / 64.0
+                let color = if part < 0.5 { pane.mix(0xFFFF2CBE, 0xFF994EF8, (part * 510.0).to_u32()) } else { pane.mix(0xFF994EF8, 0xFF0B6DFF, (part * 510.0 - 255.0).to_u32()) }
+                let (from, to) = (std.f32.round(wide * i.to_f32() / 64.0), std.f32.round(wide * (i + 1).to_f32() / 64.0))
+                p.fill(pane.rect(MARGIN + from, y + high - 2.0, to - from, 2.0), fluent.fade(color, 0.9))
+            }
+        } else if hit.over { p.fill(pane.rect(MARGIN, y + high - 2.0, wide, 2.0), t.pick(0xFFE0E0E0, 0xFF525252)) }
+        let _ = p.stop(.Title)
+    })
+    if p.reading {
+        let name = s.said("albumNameHint", "Album name", "Albumname")
+        p.describe(.Title, win.Control { role: .Edit, name, automation_id: "detailNameEdit", value: s.gallery.collection.albums[album].title.clone() })
+    }
+}
+
+fn State.edit_name(mut s: State, mut p: pane.Pane<Spot>, album: u64) {
+    s.gallery.title.set(s.gallery.collection.albums[album].title)
+    p.focus = .Some(.Title)
+    p.stale = true
+}
+
+/// Enter or a click elsewhere takes the name, Escape leaves the old one.
+fn State.name_event(mut s: State, mut p: pane.Pane<Spot>, w: win.Window, album: u64, event: win.Event, touch: Option<pane.Touch<Spot>>) -> bool needs { App } {
+    if touch is .Some(a) && a.id == .Title && !(event is .Key { .. }) {
+        if a.kind is .Press && !s.renaming(p) { s.edit_name(mut p, album) }
+        if a.kind is .Press | .Twice | .Drag { .. } { touch_field(mut s.gallery.title, mut p, a, 0.0, NAME) }
+        p.stale = true
+        return true
+    }
+    if !s.renaming(p) { return false }
+    if event is .Down { .. } || event is .Key { code: 9, .. } { s.rename_album(mut p, album); return false }
+    if event is .Char(unit) { let _ = s.gallery.title.type(unit); p.stale = true; return true }
+    if event is .Key { code, keys } {
+        if code == 13 { s.rename_album(mut p, album) }
+        else if code == 27 { p.focus = .Some(.Grid) }
+        else { let _ = s.gallery.title.press(code, keys, w.hwnd) }
+        p.stale = true
+        return true
+    }
+    false
+}
+
+priv fn State.rename_album(mut s: State, mut p: pane.Pane<Spot>, album: u64) needs { win.Sys, win.Ordinals, std.sys.Env } {
+    p.focus = .Some(.Grid)
+    p.stale = true
+    let title = s.gallery.title.text.trim().clone()
+    if title == "" || title == s.gallery.collection.albums[album].title { return }
+    if !s.gallery.collection.available(title, .Some(album)) {
+        s.say(s.said("albumsNameConflict", "An album with the same name already exists. Please choose a different name.", "Ein Album mit diesem Namen ist bereits vorhanden. Wählen Sie einen anderen Namen aus."))
+        return
+    }
+    s.gallery.collection.albums[album].title = move title
+    if s.store_collection(mut p) { s.say(s.said("albumsRenameSuccess", "Album renamed", "Album umbenannt")) }
+}

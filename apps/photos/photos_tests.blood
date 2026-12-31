@@ -1,0 +1,1248 @@
+namespace photos
+
+test "a search leaves the filters, holds its text through a draft and knows the section it began in" {
+    let g = Gallery.new()
+    g.filter.video = false
+    g.filters = true
+    g.section = .Album(2)
+    g.turn(.Gallery, "", "Bild 1")
+    assert g.results() && g.search.text == "Bild 1" && g.filter.video && !g.filters
+    g.search.set("Card")
+    assert g.filter.search == "Bild 1"
+    g.turn(.Gallery, "", "Card")
+    assert g.filter.search == "Card" && g.from == .Albums
+    let back = g.from
+    g.turn(back)
+    assert !g.results() && g.search.text == "" && g.section == .Albums
+}
+
+test "viewer activation preserves file names and accepts several selected neighbours" {
+    let link = launch(["MS-PHOTOS:viewer?fileName=C%3A%5CB%C3%BCro%5CX%26Y+1.jpg"])
+    assert link.intent == .View && link.path == "C:\\Büro\\X&Y+1.jpg"
+    assert launch(["ms-photos://edit?filename=D:/A.png"]).intent == .Edit
+    assert launch(["ms-photos:viewer?fileName=a&FileName=b"]).intent == .Invalid
+    assert launch(["ms-photos:viewer?fileName=https%3A//example.org"]).intent == .Invalid
+    let edit = launch(["/edit", "X.png", "Y.png"])
+    assert edit.intent == .Edit && edit.path == "X.png" && edit.others == ["Y.png"]
+    assert launch([]).intent == .Gallery
+    assert launch(["/slideshow"]).intent == .Invalid
+}
+
+test "Camera and shell edit links preserve the path and the requested video frame" {
+    let roll = launch(["ms-wcrv:?fl=C%3A%5CCamera%20Roll%5CBild%2006.png&ls=0&b=0"])
+    assert roll.intent == .View && roll.path == "C:\\Camera Roll\\Bild 06.png"
+    let crop = launch(["ms-photos:imageedit?FilePath=C%3A%5COne%23Two.png&InitialPivot=Crop"])
+    assert crop.intent == .Edit && crop.path == "C:\\One#Two.png"
+    let trim = launch(["ms-photos:videoedit?InputToken=Az%2Bb%2F&Action=Trim&StartTime=01%3A02%3A03"])
+    assert trim.intent == .Edit && trim.token == "Az+b/" && trim.path == "" && trim.time == 3723000
+    let frame = launch(["ms-photos:videoedit?FilePath=D:/Movie.mp4&Action=FrameExtraction&StartTime=00:00:02"])
+    assert frame.intent == .Frame && frame.time == 2000 && frame.path == "D:/Movie.mp4"
+    assert launch(["ms-photos:videoedit?FilePath=D:/Movie.mp4&Action=View"]).intent == .View
+    assert launch(["ms-photos:videoedit?InputToken=t&Action=Trim&StartTime=00:60:00"]).intent == .Invalid
+    assert launch(["ms-photos:videoedit?InputToken=t&Action=Trim&StartTime=00:00:60"]).intent == .Invalid
+    assert launch(["ms-photos:imageedit?FilePath=D:/x.png&InputToken=t"]).intent == .Invalid
+    assert launch(["ms-photos:videoedit?FilePath=D:/x.png&Action=Trim"]).intent == .Invalid
+}
+
+test "an activation URI cannot supply a device, stream, extra argument or remote path" {
+    for name in ["C:/COM1.jpg", "C:/x.png:meta", "//server/x.png", "C:/x%00.png"] {
+        assert launch(["ms-photos:viewer?filename=$name"]).intent == .Invalid
+        assert launch(["ms-wcrv:?fl=$name"]).intent == .Invalid
+    }
+    assert launch(["ms-wcrv:?fl=C:/a.png", "D:/b.png"]).intent == .Invalid
+    assert launch(["ms-wcrv:?fl=C:/a.png&fl=C:/b.png"]).intent == .Invalid
+}
+
+test "picture names stay in the same folder and cannot address streams or devices" {
+    for s in ["..", "a\\b", "s:one", "X. ", "nul.png", "cOn.jpg", "COM9", "lpt².png", "a.b/..", "X?"] { assert !win.valid_name(s) }
+    assert win.valid_name("COM10.png") && win.valid_name("Gärten (1).png")
+    assert win.folder_of("C:\\X.jpg") == "C:\\" && win.file_name("C:/Photos/X.jpg") == "X.jpg"
+    assert kind("A.JPG") == .Picture && kind("x.jpg.txt") == .Other && kind("A.png\\B") == .Other
+    assert kind("A.cr3") == .Raw && kind("video.mKv") == .Video
+}
+
+test "the viewer follows Explorer order and the gallery never visits a nested folder twice" {
+    provide { win.Sys, std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("photos")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let child = dir.join("More")?
+        std.sys.Fs.make_dir_all(child)?
+        for path in ["Bild 11.JPG", "Bild 2.jpg", "Bild 1.gif", "Notes.txt", "More\\Film.mp4"] {
+            std.sys.write_text(dir.join(path)?, "test")?
+        }
+        let (neighbours, _) = scan([dir.path()], false, { => false })
+        let rows = ordered(neighbours, .Name)
+        assert rows.len() == 3 && win.file_name(neighbours[rows[1]].path) == "Bild 2.jpg"
+        let (all, folders) = scan([dir.path(), child], true, { => false })
+        assert folders.len() == 2 && all.len() == 4 && all.any({ item => item.kind == .Video })
+        assert scan([dir.path()], true, { => true }).0.is_empty()
+        let picks = [dir.join("More\\Film.mp4")?, dir.join("Notes.txt")?, dir.join("Missing.gif")?, dir.join("Bild 11.JPG")?, dir.join("bild 11.jpg")?]
+        let chosen = Catalog.selected(picks, { => false })
+        assert chosen.order == [0u64, 1] && chosen.files[0].path == picks[0] && chosen.files[1].path == picks[3]
+        assert Catalog.selected(picks, { => true }).order.is_empty()
+        let next = dir.join("Bild 3.gif")?
+        assert !rename_file(dir.join("Bild 1.gif")?, "Bild 2.jpg")
+        assert rename_file(dir.join("Bild 1.gif")?, "Bild 3.gif") && std.sys.Fs.exists(next)?
+    }
+}
+
+test "a dropped folder opens at a supported file and ignores text and subfolders" {
+    provide { std.Unsafe } { provide { win.Sys, win.Ordinals, std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("drop")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let note = dir.join("Notes.txt")?
+        let picture = dir.join("Photo.jpg")?
+        assert win.write_text(note, "Notes") && win.make_folder(dir.join("Album.jpg")?)
+        assert dropped_picture(dir.path()).is_none() && dropped_picture(note).is_none()
+        assert win.write_bytes(picture, [1])
+        assert dropped_picture(dir.path()) == .Some(picture.clone()) && dropped_picture(picture) == .Some(picture)
+    } }
+}
+
+test "one file takes its neighbours from the directory when Explorer does not answer" {
+    provide { std.Unsafe } { provide { win.Sys, win.Ordinals, std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("beside")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let (a, b) = (dir.join("A.jpg")?, dir.join("B.jpg")?)
+        assert win.write_bytes(a, [1]) && win.write_bytes(b, [2])
+        let windows: win.Worker<str, Vec<str>> = win.Worker.new()
+        defer windows.close()
+        let fallback = Catalog.beside([b.clone()], windows, { => false })
+        assert fallback.order.len() == 2 && fallback.files[fallback.order[0]].path == a
+        scope {
+            let worker = fork { windows.run(0) { move file => [file, a.clone()] } }
+            let c = Catalog.beside([b.clone()], windows, { => false })
+            windows.stop()
+            std.tasks.Task.join_ok(move worker)
+            assert c.order.len() == 2 && c.files[c.order[0]].path == b
+        }
+    } }
+}
+
+test "the list of a folder keeps files that went, puts new ones last and brings back a restored one" {
+    provide { win.Sys } {
+        let file: fn(str, u64) -> Photo = { name, modified => Photo { path: "C:\\Photos\\$name", kind: .Picture, modified } }
+        let list = Catalog { files: [file("Seen.jpg", 1), file("Gone.jpg", 1), file("Hidden.jpg", 1), file("Back.jpg", 1)], order: [1, 0, 3] }
+        list.files[3].removed = true
+        let now = Catalog { files: [file("Back.jpg", 1), file("hidden.jpg", 1), file("New.jpg", 1), file("Seen.jpg", 2)], order: [0, 1, 2, 3] }
+        assert list.renew(now) == [std.u64.MAX, 1, 2, 3]
+        assert list.order == [1u64, 0, 3, 4] && win.file_name(list.files[4].path) == "New.jpg" && !list.files[3].removed && list.files[0].modified == 2
+    }
+}
+
+test "a folder lists those directly inside it by name, each with what lies below" {
+    provide { std.Unsafe } { provide { win.Sys } {
+        let list = Catalog {
+            files: [
+                Photo { path: "C:\\Photos\\Base.png", kind: .Picture }
+                Photo { path: "C:\\Photos\\Trip\\Inn\\One.mp4", kind: .Video, modified: 1 }
+                Photo { path: "C:\\Photos\\Trip\\Two.png", kind: .Picture, modified: 2 }
+            ]
+            order: [0, 1, 2]
+            folders: ["C:\\Photos\\", "C:\\Photos\\Trip\\", "C:\\Photos\\Day 10\\", "C:\\Photos\\Day 9\\", "C:\\Photos\\Trip\\Inn\\", "C:\\Photos2\\"]
+        }
+        let below = list.inside(.Folder(0), "C:\\photos\\")
+        assert below.map({ g => g.title.clone() }) == ["Day 9", "Day 10", "Trip"] && below[2].videos == 1 && below[2].cover == .Some(2) && below[0].cover.is_none()
+        let page = Grid.layout(list.files, [0], Layout { width: 1040, base: 1216 }, []).below(Grid.groups(1032, 2, 200), 6, 7, 1048)
+        assert page.folders[1] == Tile { x: 274, y: 12, w: 228, h: 182 } && page.row == 255 && page.tiles[0].x == 7 && page.tiles[0].y == 326
+    } }
+}
+
+test "orientation and size filters keep pending images until the decoder knows the dimensions" {
+    let pic = Photo { path: "C:\\Gallery\\Day\\Bild.jpg", kind: .Picture }
+    let f = Filter { folder: "c:\\gallery\\day\\", search: "bild", pixels: 2000000, aspect: .Landscape }
+    assert f.includes(pic)
+    pic.w = 1920
+    pic.h = 1080
+    assert f.includes(pic)
+    pic.w = 1200
+    assert !f.includes(pic)
+    pic.h = 2000
+    assert !f.includes(pic)
+    f.aspect = .Portrait
+    assert f.includes(pic)
+    f.folder = "c:\\gallery\\da\\"
+    assert !f.includes(pic)
+}
+
+test "each side of a custom resolution can be open or an inclusive limit" {
+    let filter = Filter { bounds: [1280, 1920, 0, 1080] }
+    let pic = Photo { path: "A", kind: .Picture }
+    assert filter.count() == 1 && filter.sized() && filter.includes(pic)
+    pic.measured = true
+    assert !filter.includes(pic)
+    pic.w = 1280
+    pic.h = 720
+    assert filter.includes(pic)
+    pic.w = 1920
+    pic.h = 1080
+    assert filter.includes(pic)
+    pic.h = 1081
+    assert !filter.includes(pic)
+    filter.bounds = [0, 0, 1081, 0]
+    assert filter.includes(pic)
+    filter.bounds = [0, 1919, 0, 0]
+    assert !filter.includes(pic)
+}
+
+test "justified rows reach both edges, including when a filter pane narrows the gallery" {
+    let files = [Photo { path: "", kind: .Picture, w, h } for (w, h) in [
+        (600i32, 800i32), (1920, 1080), (100, 70), (500, 2048), (2500, 320), (1800, 1024), (400, 400), (1024, 654), (640, 360)
+    ]]
+    let ids = [i for i in 0..files.len()]
+    let style = Layout { width: 1048, base: 1220 }
+    let g = Grid.layout(files, ids, style, [])
+    assert g.tiles[0].h == 236 && g.tiles[3].x + g.tiles[3].w == 1048 && g.tiles[4].y == 253
+    assert g.tiles[0].w == 173 && g.tiles[1].x == 190 && g.tiles[2].x == 608
+    assert g.tiles[1].w == 401 && g.tiles[2].w == 323 && g.tiles[3].x == 949
+    assert g.tiles[6].x == 429 && g.tiles[6].w == 234 && g.tiles[7].x == 680
+    assert g.tiles[4].w == 1048 && g.tiles[4].h == 134 && g.tiles[5].y == 404
+    assert g.first(235) == 0 && g.first(236) == 4 && g.first(g.height) == ids.len()
+    assert g.near(720, 140) == 2 && g.near(700, 317) == 4
+    let small = Grid.layout(files, ids, Layout { width: 710, base: 1220 }, [])
+    assert small.tiles[0].h == 160 && small.tiles[2].y == 171 && small.tiles[4].h == 100
+    let square = Grid.layout(files, ids, Layout { square: true, ..style }, [])
+    assert square.tiles[0].w == 196 && square.tiles[0].h == 196 && square.tiles[4].x + square.tiles[4].w == 1048
+    let compact = Grid.layout(files, ids, Layout { compact: true, ..style }, [0, 5])
+    assert compact.tiles[0].y == 36 && compact.tiles[4].y == 276 && compact.tiles[5].date
+    assert compact.offset(g.anchor(0), 500) == 0 && g.offset(compact.anchor(0), 500) == 0
+    assert compact.step(5, 38, 600) == 4 && compact.step(4, 40, 600) == 6
+    let pairs = Grid.layout(files, [6, 6, 2, 2, 4], style, [])
+    assert pairs.tiles[1].y == 0 && pairs.tiles[2].y == 253 && pairs.tiles[3].y == 253
+    assert pairs.tiles[4].y == 506
+}
+
+test "custom gallery bounds filter as they are typed and clear when returning to a preset" {
+    provide { std.Unsafe } { provide { win.Sys } {
+        let g = Gallery.new()
+        g.filter.pixels = 921600
+        g.change_bounds(true)
+        assert g.bounds.len() == 4 && g.filter.pixels == 0
+        for code in [54u16, 52, 48, 65] { g.bound_input(0, .Char(code), 0) }
+        assert g.filter.bounds == [640, 0, 0, 0] && g.filter.count() == 1
+        let keys = win.Keys { ctrl: false, alt: false, shift: false }
+        g.bound_input(0, .Key { code: 8, keys }, 0)
+        assert g.filter.bounds == [64, 0, 0, 0]
+        g.change_bounds(false)
+        assert g.bounds.is_empty() && !g.filter.sized()
+    } }
+}
+
+test "gallery zoom has one larger and three smaller steps, even after opening old settings" {
+    let s = Settings {}
+    assert s.zoom_step() == 3 && !s.grid_zoom(3)
+    assert s.grid_zoom(4) && s.zoom == 128 && !s.grid_zoom(5)
+    assert s.grid_zoom(2) && s.zoom == 80
+    assert s.grid_zoom(0) && s.zoom == 50 && !s.grid_zoom(-1)
+    s.zoom = 120
+    assert s.zoom_step() == 4
+}
+
+test "index a viewport at the end of fifty thousand pictures without stepping through earlier rows" {
+    let one = Photo { path: "", kind: .Picture, w: 600, h: 400 }
+    let photos = [one]
+    let grid = Grid.layout(photos, Vec.filled(50000, 0u64), Layout { width: 1000 }, [])
+    assert grid.first(grid.height - 600) > 49980 && grid.first(grid.height) == 50000
+    assert grid.tiles[49999].y + grid.tiles[49999].h == grid.height
+    for tile in grid.tiles { assert tile.x >= 0 && tile.w > 0 && tile.x + tile.w <= grid.width && tile.h > 0 }
+}
+
+test "extreme aspect ratios remain selectable at every gallery density" {
+    let files = [Photo { path: "", kind: .Picture, w: (i * 43) % 400 + 1, h: (i * 83) % 360 + 1 } for i in 0i32..120]
+    let order = [i for i in 0..files.len()]
+    for width in [86i32, 404, 710, 776, 1048, 1936] {
+        for zoom in [40i32, 80, 100, 128, 200] {
+            for compact in [true, false] {
+                let style = Layout { width, zoom, compact, base: width + 170 }
+                let grid = Grid.layout(files, order, style, [0, 7, 95])
+                for i in 0..order.len() {
+                    let cell = grid.tiles[i]
+                    assert cell.x >= 0 && cell.y >= 0 && cell.w > 0 && cell.h > 0 && cell.x + cell.w <= width
+                    assert grid.near(cell.x + cell.w / 2, cell.y + cell.h / 2) == i
+                }
+            }
+        }
+    }
+}
+
+test "renaming keeps pictures in local albums and favourites across restarts" {
+    provide { std.Unsafe } { provide { win.Sys, win.Ordinals, std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("albums")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let c = Collection { folders: ["C:\\Cards"] }
+        assert c.create(" Travel ") == .Some(0) && c.create("travel").is_none()
+        c.albums[0].include("C:\\Cards\\A.jpg", true)
+        c.albums[0].include("C:\\Cards\\B.jpg", true)
+        c.favorites.include("C:\\Cards\\a.jpg", true)
+        c.favorites.include("C:\\cards\\A.jpg", true)
+        assert c.save(dir.path())
+        assert c.renamed("C:\\Cards\\A.jpg", "C:\\Cards\\Z.jpg")
+        assert !c.renamed("C:\\Cards\\A.jpg", "C:\\Cards\\Y.jpg")
+        assert c.save(dir.path())
+        let restored = Collection.load(dir.path())
+        assert restored.favorites.paths == ["C:\\Cards\\Z.jpg"]
+        let files = [Photo { path: p.clone(), kind: .Picture } for p in restored.albums[0].paths]
+        let filter = Filter { album: .Some(0), favorites: true }
+        assert restored.visible(files, [1, 0], filter) == [0u64]
+        restored.favorites.include("C:\\Cards\\z.jpg", false)
+        assert restored.visible(files, [1, 0], filter).is_empty()
+        let settings = Settings { theme: .Light, zoom: 120, confirm: false }
+        assert settings.save(dir.path()) && Settings.load(dir.path()) == settings
+        assert std.sys.Fs.list(dir.path())?.len() == 2
+    } }
+}
+
+test "after the last image only opening files, settings and undo are available" {
+    for action in [Spot.Browse, .Open, .More, .Settings, .Restore] { assert empty_action(action) }
+    for action in [Spot.Edit, .Delete, .Print, .Rotate, .SaveAs, .Full, .Info, .Share, .Slide, .Strip, .Text] { assert !empty_action(action) }
+}
+
+test "a missing picture cannot be modified, a damaged file can still be managed" {
+    for action in [Spot.Edit, .Resize, .Rotate, .Text, .ZoomBy(1), .Lock, .Background] {
+        assert !Issue.Damaged.allows(action) && !Issue.Missing.allows(action)
+    }
+    for action in [Spot.Delete, .Share, .Copy, .Info, .Rename] {
+        assert Issue.Damaged.allows(action) && !Issue.Missing.allows(action)
+    }
+    assert Issue.Missing.allows(.Open) && Issue.Missing.allows(.Restore) && !Issue.Missing.allows(.Full)
+    let can: fn(str, Spot) -> bool = { path, id => Photo { path: path.clone(), kind: kind(path) }.allows(id) }
+    assert can("a.jpg", .Rotate) && !can("a.dng", .Rotate) && can("a.dng", .Edit) && !can("a.gif", .Text) && !can("a.svg", .Edit)
+    let locked = Photo { path: "a.jpg", kind: .Picture, read_only: true }
+    assert !locked.allows(.Rotate) && !locked.allows(.Delete) && locked.allows(.Edit)
+    assert codecs(true, true) == .None && codecs(false, true) == .Heif && codecs(true, false) == .Hevc
+    assert codecs(false, false) == .HeifHevc && codecs(false, false, true) == .Av1Heif && codecs(true, false, true) == .Av1
+}
+
+test "zoom is in physical pixels and stays anchored through panning" {
+    let f = Frame { area: pane.rect(0.0, 48.0, 800.0, 600.0), w: 2400, h: 1800, dpi: 1.5 }
+    let z = Lens {}
+    assert z.ratio(f) == 0.5
+    let point = z.view(f).pixel(600.0, 198.0)
+    z.zoom(f, 1.0, 600.0, 198.0)
+    assert z.view(f).pixel(600.0, 198.0) == point
+    z.pan(f, 9000.0, -9000.0)
+    assert z.view(f).x == 0.0 && z.view(f).y == -552.0
+    z.zoom(f, 0.2, 0.0, 0.0)
+    assert z.x == 0.0 && z.y == 0.0
+    let small = Frame { area: f.area, w: 400, h: 300, dpi: 1.5 }
+    assert Lens {}.ratio(small) == 1.0 && Lens { fit: true }.ratio(small) == 3.0
+}
+
+@derive(std.Json)
+priv struct ZoomReference { zoom: Vec<u64>, restore: u64 }
+
+@tag("zoom")
+test "zoom in and back from the original viewer scale" {
+    provide { std.sys.Host } {
+        let expected = std.json.decode<ZoomReference>(std.sys.Fs.read_text("tests/references/photos.json")?)?
+        assert expected.zoom.len() == 2
+        let up = next_level(expected.zoom[0].to_f32() / 100.0, true)
+        assert std.f32.round(up * 100.0).to_u64() == expected.zoom[1]
+        assert std.f32.round(next_level(up, false) * 100.0).to_u64() == expected.restore
+    }
+}
+
+test "keys and buttons zoom to round levels" {
+    let up = [0.66f32, 0.7, 1.9, 2.0, 5.75, 6.0]
+    let more = [0.7f32, 0.8, 2.0, 2.25, 6.0, 6.5]
+    for i in 0..6u64 { assert std.f32.abs(next_level(up[i], true) - more[i]) < 0.0001 }
+    let down = [8.23f32, 6.0, 5.5, 2.0, 1.75, 0.66]
+    let less = [8.0f32, 5.5, 5.25, 1.75, 1.7, 0.6]
+    for i in 0..6u64 { assert std.f32.abs(next_level(down[i], false) - less[i]) < 0.0001 }
+}
+
+test "comparison acts on the visible selection and never edits a hidden picture" {
+    for action in [Spot.Copy, .Context, .Omit(3), .DeleteOne(1), .Compare(2), .Back] { assert comparison_action(action) }
+    for action in [Spot.Edit, .Delete, .Print, .Rotate, .SaveAs, .Before, .After, .Rename, .Share] { assert !comparison_action(action) }
+}
+
+test "three compared pictures keep equal area and put the portrait in the centre" {
+    let files = [Photo { path: "", kind: .Picture, w: 640, h: 360 }, Photo { path: "", kind: .Picture, w: 600, h: 800 }]
+    let cells = compared(pane.rect(0.0, 48.5, 1118.0, 561.0), files, [0, 1, 0])
+    assert cells.len() == 3 && cells[0].w == cells[2].w && cells[1].h > cells[0].h
+    assert cells[0].x + cells[0].w < cells[1].x && cells[1].x + cells[1].w < cells[2].x
+    assert std.f32.abs(cells[1].x + cells[1].w / 2.0 - 559.0) < 1.0
+    assert std.f32.abs(cells[0].w * cells[0].h - cells[1].w * cells[1].h) < 1.0
+    let tall = Photo { path: "", kind: .Picture, w: 600, h: 1200 }
+    let pair = compared(pane.rect(0.0, 48.5, 998.0, 501.0), [tall], [0, 0])
+    assert pair.len() == 2 && pair[0].y == pair[1].y && pair[0].h == pair[1].h
+    assert std.f32.abs(pair[0].h - 429.0) < 1.0
+}
+
+test "comparison balances landscape and portrait rows without cropping panoramas" {
+    let sizes: [(i32, i32); 8] = [
+        (640, 360), (600, 800), (1920, 1080), (100, 70), (500, 2048), (2500, 320), (1800, 1024), (400, 400)
+    ]
+    let files = [Photo { path: "", kind: .Picture, w, h } for (w, h) in sizes]
+    let frame = pane.rect(0.0, 48.0, 1118.0, 561.0)
+    let four = compared(frame, files, [0, 1, 2, 3])
+    assert std.f32.abs(four[0].w - 300.0) < 2.0 && std.f32.abs(four[3].y - 384.0) < 2.0
+    let eight = compared(frame, files, [0, 1, 2, 3, 4, 5, 6, 7])
+    assert eight.len() == 8 && std.f32.abs(eight[5].w - 422.0) < 2.0
+    for i in 0..eight.len() {
+        let cell = eight[i]
+        assert cell.x >= frame.x && cell.x + cell.w <= frame.x + frame.w && cell.y >= frame.y && cell.y + cell.h <= frame.y + frame.h
+        assert std.f32.abs(cell.w / cell.h - files[i].aspect().to_f32()) < 0.001
+        assert std.f32.abs(cell.w * cell.h / (eight[0].w * eight[0].h) - 1.0) < 0.02
+    }
+}
+
+test "cropping, rotating and flipping retain the exact source pixels" {
+    let pic = win.Image { w: 3, h: 2, pixels: [1, 2, 3, 4, 5, 6] }
+    let c = Crop.new(3, 2)
+    c.rotate(true)
+    assert c.render(pic, c.area).pixels == [4u32, 1, 5, 2, 6, 3]
+    c.flip(true)
+    assert c.render(pic, c.area).pixels == [1u32, 4, 2, 5, 3, 6]
+    c.rotate(false)
+    assert c.render(pic, c.area).pixels == [4u32, 5, 6, 1, 2, 3]
+    c.flip(false)
+    c.area = pane.Box.new(1, 0, 2, 2)
+    assert c.render(pic, c.area).pixels == [2u32, 3, 5, 6]
+    c.rotate(false)
+    assert c.render(pic, c.area).pixels == [3u32, 6, 2, 5]
+    c.rotate(true)
+    assert c.area == pane.Box.new(1, 0, 2, 2)
+}
+
+test "a preset uses whole multiples of each side when the picture is large enough" {
+    let c = Crop.new(640, 360)
+    c.fit(3, 0)
+    assert c.area == pane.Box.new(221, 4, 198, 352)
+    c.fit(20, 0)
+    assert c.area == pane.Box.new(2, 127, 636, 106)
+    c.fit(21, 0)
+    assert c.area == pane.Box.new(33, 30, 573, 300)
+    let tiny = Crop.new(17, 7)
+    tiny.fit(21, 0)
+    assert tiny.area.w() > 0 && tiny.area.h() > 0 && tiny.contains(tiny.area)
+}
+
+test "straighten fits the requested aspect inside the actual pixels" {
+    let c = Crop.new(640, 360)
+    c.fit(1, 245)
+    assert c.area.w() == 388 && c.area.h() == 218 && c.contains(c.area)
+    let p = win.Image { w: 640, h: 360, pixels: Vec.filled(230400, 0xFF123456u32) }
+    assert c.render(p, c.area).pixels.all({ x => x == 0xFF123456 })
+    c.rotate(true)
+    assert c.area.w() == 218 && c.area.h() == 388
+    c.fit(2, 0)
+    assert c.area == pane.Box.new(0, 140, 360, 360)
+    c.area = c.drag(-1, -1, 80, 120)
+    assert c.area == pane.Box.new(120, 260, 240, 240)
+    let moved = c.drag(0, 0, 1000, 0)
+    assert moved.r == 360 && c.contains(moved)
+    for angle in [-450i32, -171, 0, 52, 450] {
+        for i in 1..ASPECTS.len() {
+            c.fit(i, angle)
+            assert c.contains(c.area)
+        }
+    }
+}
+
+test "tone sliders work on straight colours and keep alpha through filters" {
+    let pic = win.Image { w: 4, h: 1, pixels: [0xFF800000, 0x80000080, 0xFF808080, 0] }
+    let a = Adjust { preset: 2, strength: 0 }
+    a.apply(mut pic)
+    assert pic.pixels == [0xFF800000u32, 0x80000080, 0xFF808080, 0]
+    a.levels[6] = -100
+    a.apply(mut pic)
+    assert pic.pixels == [0xFF494949u32, 0x80000000, 0xFF808080, 0]
+    for style in 1..STYLES.len() + 1 {
+        let patch = win.Image { w: 3, h: 1, pixels: [0xFF808080, 0x80404040, 0] }
+        Adjust { preset: style }.apply(mut patch)
+        assert patch.pixels[2] == 0 && patch.pixels[1] >> 24 == 128
+        for shift in [0u32, 8, 16] {
+            let dark = patch.pixels[1] >> shift & 255
+            let full = patch.pixels[0] >> shift & 255
+            assert dark <= 128 && std.i32.abs(full.to_i32() - 2 * dark.to_i32()) <= 3
+        }
+    }
+}
+
+test "sharpening has no seams on a single row and cannot extend transparent colours" {
+    let pic = win.Image { w: 3, h: 1, pixels: [0xFF808080, 0xFFC0C0C0, 0] }
+    let a = Adjust {}
+    a.levels[9] = 100
+    a.apply(mut pic)
+    assert pic.pixels[0] == 0xFF707070 && pic.pixels[1] > 0xFFC0C0C0 && pic.pixels[2] == 0
+    a.levels[9] = -100
+    let flat = win.Image { w: 1, h: 3, pixels: [0x80008000, 0x80008000, 0x80008000] }
+    a.apply(mut flat)
+    assert flat.pixels == [0x80008000u32, 0x80008000, 0x80008000]
+}
+
+test "a large file that Windows keeps no copy of is decoded just once" {
+    provide { std.Unsafe } { provide { win.Sys, win.Ordinals, std.sys.Host, std.tasks.PoolTasks, image.Wic, Desktop } {
+        let apt = win.Apartment.new()
+        defer apt.close()
+        let dir = std.r#test.TempDir.with_prefix("viewer")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("Large.png")?
+        let source = win.Image { w: 2048, h: 1280, pixels: Vec.filled(2048 * 1280, 0xFF230061u32) }
+        assert image.save(path, source)
+        let listing = Listing { roots: [dir.path().clone()], deep: false, sort: .Name }.read({ => false })
+        assert listing.find(path.lower()) == .Some(0) && listing.order == [0u64]
+        let jobs: win.Worker<Request, Picture> = win.Worker.new()
+        defer win.Worker.close(move jobs)
+        assert jobs.ask(Request { path })
+        scope {
+            let run = fork { jobs.stream(0) { move request, batch => request.open(jobs, batch) } }
+            let first = jobs.ready.next_within(8_000_000_000)
+            jobs.stop()
+            std.tasks.Task.join_ok(move run)
+            assert first is .Some(a) && !a.value.preview && a.value.image is .Some(full) && full.pixels == source.pixels
+        }
+    } }
+}
+
+test "one gesture makes one undo step and ink follows the source through crop, turn and flip" {
+    let e = History.new(40, 20)
+    let sheet = e.sheet(e.current.crop.area)
+    for x in [7.0f32, 13.0] { sheet.edit([markup.Mark { tool: .Pen, points: [(x, 6.0)] }], []) }
+    e.ink(sheet)
+    e.current.crop.area = pane.Box.new(4, 2, 20, 12)
+    e.current.crop.rotate(true)
+    e.current.crop.flip(true)
+    e.commit()
+    assert e.position == 2 && e.changed()
+    let turned = e.sheet(e.current.crop.area)
+    assert turned.marks[0].points == [(4.0f32, 3.0f32)] && !turned.can_undo()
+    turned.edit([], [0])
+    e.ink(turned)
+    assert e.sheet(e.current.crop.area).count == 1
+    e.undo()
+    e.undo()
+    assert e.sheet(e.current.crop.area).marks[0].points == [(7.0f32, 6.0f32)]
+    e.undo(true)
+    assert e.sheet(e.current.crop.area).count == 2
+    e.current.adjust.levels[3] = 60
+    e.commit()
+    e.commit()
+    assert !e.can_redo() && e.position == 3
+    e.restore()
+    e.undo()
+    assert !e.changed() && !e.can_redo() && e.position == 0 && e.layers.is_empty()
+}
+
+test "linked resize avoids rounding drift, rejects oversized buffers and permits independent axes" {
+    let r = Resize.new("Card.png", 640, 359)
+    assert r.change(true, 320) && r.h == 180
+    assert r.change(true, 640) && r.h == 359
+    r.percent = true
+    assert r.change(false, 50) && r.w == 320 && r.value(false) == 50
+    r.linked = false
+    assert r.change(false, 150) && r.h == 539 && r.value(true) == 50
+    assert !r.change(true, 0) && !r.change(false, 2000000000) && r.w == 320 && r.h == 539
+}
+
+test "video zoom clips the native surface to the picture area at a fractional DPI" {
+    let f = Frame { area: pane.rect(0.0, 48.0, 600.0, 360.0), w: 600, h: 360, dpi: 1.5 }
+    let area = video_area(f, Lens { fit: true }) ?? { assert false; return }
+    assert area.frame == pane.Box.new(0, 72, 900, 540) && area.source().is_none()
+    let z = Lens { level: 3.0 }
+    let zoom = video_area(f, z) ?? { assert false; return }
+    assert zoom.clip == area.frame && zoom.source() == .Some([0.25, 0.25, 0.75, 0.75])
+    z.pan(f, -500.0, 600.0)
+    let corner = video_area(f, z) ?? { assert false; return }
+    assert corner.clip == area.frame && corner.source() == .Some([0.5, 0.0, 1.0, 0.5])
+}
+
+test "a resize cannot commit an invalid field or exceed WebP dimensions" {
+    let d = Sizing.new(Photo { path: "Card.png", kind: .Picture, w: 640, h: 360 })
+    d.values[0].set("0")
+    d.update(0)
+    assert !d.valid() && d.values[1].text == "360"
+    d.values[0].set("320")
+    d.update(0)
+    assert d.valid() && d.values[1].text == "180"
+    d.choose(1)
+    assert d.values[1].text == "50" && d.size.percent
+    d.list = .Format
+    d.choose(5)
+    assert d.size.format == 6 && FORMATS[d.size.format] == ".webp"
+    d.values[1].set("3000")
+    d.update(1)
+    assert !d.valid()
+    d.choose(1)
+    assert d.valid() && d.size.quality == 80
+}
+
+test "the histogram ignores empty pixels and counts a translucent colour at its real intensity" {
+    let hist = Histogram.read(win.Image { w: 3, h: 1, pixels: [0, 0x80804000, 0xFFFF007F] })
+    assert hist.peak == 2 && hist.bins[511] == 2 && hist.bins[640] == 1 && hist.bins[768] == 1 && hist.bins[91] == 1
+}
+
+test "only the original date of a JPEG puts it in a different year in the gallery" {
+    let b: Vec<u8> = [
+        255, 216, 255, 224, 0, 2, 255, 225, 0, 72, 69, 120, 105, 102, 0, 0
+        73, 73, 42, 0, 8, 0, 0, 0, 1, 0, 105, 135, 4, 0, 1, 0, 0, 0, 26, 0, 0, 0, 0, 0, 0, 0
+        1, 0, 3, 144, 2, 0, 20, 0, 0, 0, 44, 0, 0, 0, 0, 0, 0, 0
+    ]
+    b.append_copy(std.bytes.of_str("2009:06:15 12:34:56\0"))
+    let tag = "Exif\0\0"
+    assert exif_date(jpeg_section(b, tag)) == .Some([2009u16, 6, 0, 15, 12, 34, 56, 0])
+    for i in 0..b.len() { assert exif_date(jpeg_section(b[0..i], tag)).is_none() }
+    b[44] = 4
+    assert exif_date(jpeg_section(b, tag)).is_none()
+    b[44] = 3
+    b[52] = 254
+    assert exif_date(jpeg_section(b, tag)).is_none()
+    b[9] = 3
+    assert jpeg_section(b, tag).len == 0
+}
+
+test "a motion badge requires the declared movie at the end of the picture" {
+    let items = "<Item Item:Length='345' Item:Semantic='GainMap'/><Item Item:Length='123' Item:Mime='video/mp4' Item:Semantic='MotionPhoto'/>"
+    assert motion_length("<rdf GCamera:MotionPhoto='1'>$items") == 123
+    assert motion_length("<rdf Camera:MotionPhoto='0'>$items") == 0
+    assert motion_length("<rdf Camera:MicroVideo='1' Camera:MicroVideoOffset='-1'/>") == 0
+    provide { std.Unsafe } { provide { win.Sys, win.Ordinals, std.sys.Host, Desktop } {
+        let apt = win.Apartment.new()
+        defer apt.close()
+        let dir = std.r#test.TempDir.with_prefix("motion")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("Phone.jpg")?
+        let xml = "$XMP<rdf GCamera:MicroVideo=\"1\" GCamera:MicroVideoOffset=\"12\"/>"
+        let b: Vec<u8> = [255, 216, 255, 225, 0, (xml.len() + 2).to_u8()]
+        b.append_copy(std.bytes.of_str(xml))
+        b.push(255)
+        b.push(217)
+        assert win.write_bytes(path, b) && motion_size(path) == 0
+        b.append_copy([0, 0, 0, 12])
+        b.append_copy(std.bytes.of_str("ftypisom"))
+        assert win.overwrite(path, b) && motion_size(path) == 12
+        let photo = Photo { kind: kind(path), path, frames: 1, motion: 12 }
+        assert !photo.replaceable() && !photo.allows(.Rotate)
+    } }
+}
+
+test "a local date round trips through the Windows property handler without changing picture pixels" {
+    provide { std.Unsafe } { provide { win.Sys, win.Ordinals, std.sys.Host, Dates, image.Wic } {
+        let apt = win.Apartment.new()
+        defer apt.close()
+        let dir = std.r#test.TempDir.with_prefix("dates")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let when: [u16; 8] = [2024, 2, 0, 29, 13, 36, 0, 0]
+        let stamp = timestamp(when) ?? { assert false; return }
+        assert timestamp([2025, 2, 0, 29, 13, 36, 0, 0]).is_none()
+        let picture = win.Image { w: 20, h: 15, pixels: Vec.filled(300, 0xFF073150u32) }
+        for ext in ["jpg", "png"] {
+            let path = dir.join("Test.$ext")?
+            assert image.save(path, picture)
+            let original = image.read(path) ?? { assert false; return }
+            let file = Photo.from_file(path)
+            assert change_date(file, 0, stamp)
+            let info = Details.read(path)
+            let after = Photo.from_file(path)
+            assert info.depth != 0 && (info.taken == stamp || after.modified == stamp)
+            if after.allows(.Note) {
+                assert image.set_text(path, DESCRIPTION, "Köln im März", { => true }) && Details.read(path).description == "Köln im März"
+                assert image.set_text(path, DESCRIPTION, "", { => true }) && Details.read(path).description == "" && Details.read(path).taken == stamp
+            }
+            let result = image.read(path) ?? { assert false; return }
+            assert result.pixels == original.pixels
+        }
+        assert std.sys.Fs.list(dir.path())?.len() == 2
+    } }
+}
+
+test "the values of a camera have no more decimals than they need and an exposure time its smallest numbers" {
+    for (above, below, shown) in [(10u64, 600u64, "1/60"), (1, 250, "1/250"), (5, 2, "5/2"), (2, 1, "2"), (1, 0, "")] { assert exposure(above, below) == shown }
+    for (text, most, shown) in [("50", 2i32, "50"), ("5.76", 2, "5.76"), ("6,764999866", 2, "6.76"), ("2.8", 2, "2.8"), ("-0.333333333333333", 1, "-0.3"), ("0", 1, "0"), ("", 1, "")] {
+        assert decimals(text, most) == shown
+    }
+}
+
+test "Save as keeps the original bytes and names a copy after its original" {
+    provide { std.Unsafe } { provide { win.Sys, win.Ordinals, std.sys.Host, Dates, image.Wic } {
+        let apt = win.Apartment.new()
+        defer apt.close()
+        let dir = std.r#test.TempDir.with_prefix("turn")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let picture = win.Image { w: 3, h: 2, pixels: Vec.filled(6, 0xFF073150u32) }
+        for ext in ["png", "jpg"] {
+            let path = dir.join("Test.$ext")?
+            let copy = dir.join("Other.$ext")?
+            assert image.save(path, picture)
+            assert copy_name(path, extension(path)) == "${win.stem(path)} (2)${extension(path)}"
+            let start = "${win.folder_of(path)}${win.stem(path)}-"
+            let named = gallery_copy(path)
+            assert named.starts_with(start) && named.ends_with(".jpg") && named.len() == start.len() + 17
+            assert win.copy_file(path, copy, true)
+            assert std.sys.Fs.read(copy)? == std.sys.Fs.read(path)?
+        }
+        assert std.sys.Fs.list(dir.path())?.len() == 4
+    } }
+}
+
+test "selection extends in both directions and keeps the original anchor" {
+    let q = Selection {}
+    q.reset(8)
+    q.choose(4, false, false)
+    q.choose(6, true, false)
+    assert q.count == 3 && q.has(5)
+    q.choose(1, true, false)
+    assert q.count == 4 && !q.has(5)
+    q.choose(6, false, true)
+    q.choose(3, false, true)
+    assert q.indices([7, 6, 5, 4, 3, 2, 1, 0]) == [6, 5, 3, 1]
+    q.reset(50000, true)
+    q.choose(49000, false, true)
+    assert q.count == 49999 && !q.has(49000)
+    q.reset(0)
+    q.choose(0, true, true)
+    assert q.count == 0 && !q.has(0)
+}
+
+test "a context command on one picture leaves checkbox selection off but respects an existing group" {
+    let q = Selection {}
+    q.reset(4)
+    q.context(2)
+    assert q.count == 1 && q.has(2) && !q.visible()
+    q.reset(4)
+    q.choose(1, false, true)
+    q.choose(3, false, true)
+    q.context(1)
+    assert q.count == 2 && q.visible() && q.has(1) && q.has(3)
+    q.context(2)
+    assert q.count == 1 && q.visible() && q.has(2)
+}
+
+test "calendar pages keep empty years and jump to each month's first visible file in either order" {
+    provide { win.Sys, Dates } {
+        let files: Vec<Photo> = []
+        for (year, month) in [(2026u16, 12u16), (2026, 12), (2026, 3), (2026, 1), (2024, 10), (2012, 1)] {
+            let created = timestamp([year, month, 0, 15, 12, 0, 0, 0]) ?? { assert false; return }
+            files.push(Photo { path: "", kind: .Picture, created })
+        }
+        let down = [0u64, 1, 2, 3, 4, 5]
+        let spans = years(files, down, .Newest)
+        let page = Calendar.show(spans, files, down, 2026)
+        assert page.can_step(-1) && !page.can_step(1)
+        assert page.cells[0] == .Some(3) && page.cells[2] == .Some(2) && page.cells[11] == .Some(0)
+        let empty = Calendar.show(spans, files, down, 2025)
+        assert empty.can_step(-1) && empty.can_step(1)
+        for cell in empty.cells { assert cell.is_none() }
+        let block = Calendar.show(spans, files, down, 2024, 2026)
+        assert block.can_step(-1) && !block.can_step(1)
+        assert block.cells[0] == .Some(0) && block.cells[1].is_none() && block.cells[2] == .Some(4)
+        let old = Calendar.show(spans, files, down, 2024, 2014)
+        assert old.can_step(1) && !old.can_step(-1) && old.cells[2] == .Some(5)
+        let up = [5u64, 4, 3, 1, 0]
+        let last = Calendar.show(years(files, up, .Oldest), files, up, 2026)
+        assert last.cells[0] == .Some(2) && last.cells[2].is_none() && last.cells[11] == .Some(3)
+    }
+}
+
+test "the date label follows the visible range even in reverse order" {
+    provide { win.Sys, Dates } {
+        let jan = timestamp([2026, 1, 0, 3, 12, 0, 0, 0]) ?? { assert false; return }
+        let second = timestamp([2026, 1, 0, 4, 12, 0, 0, 0]) ?? { assert false; return }
+        let july = timestamp([2026, 7, 0, 3, 12, 0, 0, 0]) ?? { assert false; return }
+        assert date_span(jan, jan + 1) == short_date(jan)
+        assert date_span(july, jan) == date_span(jan, july)
+        assert date_span(jan, july).contains("–") && !date_span(jan, second).contains("–")
+        if win.language() & 1023 == 7 {
+            assert date_span(jan, second) == "Jan. 2026"
+            assert date_span(july, jan) == "Jan–Juli 2026"
+        }
+    }
+}
+
+test "automatic slides and replacements after deletion skip online-only pictures" {
+    provide { win.Sys, std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("photos-slide")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("here.jpg")?
+        std.sys.write_text(path, "here")?
+        let here = Photo.from_file(path)
+        let cloud = Photo { path: dir.join("online.jpg")?, kind: .Picture, online_only: true }
+        assert background_access(path) == .Some(.Local)
+        assert background_access(cloud.path).is_none()
+        assert background_access(win.folder_of(path)).is_none()
+        let files = [here.clone(), cloud.clone(), here, cloud]
+        let order = [1u64, 2, 0, 3]
+        assert after_removal(files, order, 0) == .Some(1)
+        assert after_removal(files, order, 2) == .Some(2)
+        assert after_removal(files, order, 4) == .Some(2)
+        assert after_removal(files, [], 0) == .None
+        let show = Slideshow {}
+        assert show.local(0, order, files, false) == .Some(1)
+        show.selection = [0, 2, 3]
+        assert show.local(0, order, files, false) == .Some(2)
+        assert show.local(3, order, files, false) == .None
+        assert show.local(3, order, files, true) == .Some(2)
+        assert show.item(2, 4, 1, true) == .Some(3)
+        assert win.Sys.set_attributes(win.wide(path), 0x1000) != 0
+        defer { let _ = win.Sys.set_attributes(win.wide(path), 128) }
+        assert background_access(path) == .Some(.Cached)
+        assert show.local(0, order, files, true) == .None
+        assert after_removal(files, order, 3) == .None
+    }
+}
+
+test "arrow keys count the folding gallery header and align to the visible edge" {
+    let g = Gallery.new()
+    g.grid = Grid { height: 1900, tiles: [Tile { x: 0, y, w: 160, h: 236 } for y in [0i32, 253, 506, 759]] }
+    g.reveal(2, 800.0)
+    assert g.scroll.to == 0.0
+    g.reveal(2, 796.0)
+    assert g.scroll.to == 82.0
+    g.reveal(3, 796.0)
+    assert g.scroll.to == 335.0
+    g.reveal(1, 796.0)
+    assert g.scroll.to == 333.0
+    g.reveal(0, 796.0)
+    assert g.scroll.to == 80.0
+    g.reveal(0, 796.0, false)
+    assert g.scroll.to == 0.0
+    g.to_date(1, 796.0, false)
+    assert g.scroll.to == 253.0
+    g.selection.reset(g.grid.tiles.len())
+    g.selection.choose(0, false, false)
+    g.reveal(0, 796.0)
+    assert g.scroll.to == 0.0
+}
+
+test "new thumbnail dimensions keep End at the bottom and a chosen month on its row" {
+    let before = Grid { height: 900, tiles: [Tile { x: 0, y, w: 200, h: 300 } for y in [0i32, 300, 300, 600]] }
+    let after = Grid { height: 1200, tiles: [Tile { x: 0, y, w: 200, h: 300 } for y in [0i32, 300, 600, 900]] }
+    assert before.reflow(after, 0, 400, 2) == 0
+    assert before.reflow(after, 360, 400, 2) == 660
+    assert before.reflow(after, 360, 400, 3) == 360
+    assert before.reflow(after, 500, 400, 3) == 800
+    assert after.reflow(before, 800, 400, 3) == 500
+}
+
+test "year boundaries and row anchors stay stable across 50000 filtered photos" {
+    provide { win.Sys, Dates } {
+        let dates: Vec<u64> = []
+        for y in [2026u16, 2025, 2024] {
+            dates.push(timestamp([y, 7, 0, 1, 12, 0, 0, 0]) ?? { assert false; return })
+        }
+        let files = [Photo { path: "", kind: .Picture, modified: dates[std.num.min(2u64, i / 18000)] } for i in 0u64..50000]
+        let order = [i for i in 0..files.len()]
+        let spans = years(files, order, .Newest)
+        assert spans == [Year { number: 2026, start: 0, count: 18000 }, Year { number: 2025, start: 18000, count: 18000 }, Year { number: 2024, start: 36000, count: 14000 }]
+        assert months(files, order, spans, 1)[6] == .Some(18000)
+        assert years(files, order, .Largest).is_empty()
+        assert days(files, order) == [0, 18000, 36000]
+        let first = Grid.layout(files, order, Layout { width: 1228 }, [])
+        let at = first.anchor(first.tiles[36000].y + 60)
+        let next = Grid.layout(files, order, Layout { width: 892, square: true }, [])
+        let y = next.offset(at, 700)
+        assert y == next.tiles[at.0].y + 60
+        assert first.step(0, 37, 700) == 0 && first.step(49999, 39, 700) == 49999
+        let below = first.step(102, 40, 700)
+        assert below > 102 && first.step(below, 38, 700) == 102
+        assert first.progress(0, 700) == 0.0 && first.progress(49999, 700) == 1.0
+    }
+}
+
+test "adding and removing a gallery selection preserves album order and ignores duplicate paths" {
+    let album = Album { paths: ["A.jpg", "B.png"] }
+    album.update(["b.PNG", "C.heic", "D.png", "C.HEIC"], true)
+    assert album.paths == ["A.jpg", "B.png", "C.heic", "D.png"]
+    album.update(["missing", "a.JPG", "c.HEIC"], false)
+    assert album.paths == ["B.png", "D.png"]
+}
+
+test "photo, raw and movie filters narrow the gallery and toggle off" {
+    let f = Filter {}
+    let raw = Photo { path: "A.orf", kind: .Raw }
+    let pic = Photo { path: "B.tif", kind: .Picture }
+    let movie = Photo { path: "C.mov", kind: .Video }
+    f.type(.Picture)
+    assert f.count() == 1 && f.includes(raw) && f.includes(pic) && !f.includes(movie)
+    f.type(.Raw)
+    assert f.includes(raw) && !f.includes(pic) && !f.includes(movie)
+    f.type(.Video)
+    assert f.includes(movie) && !f.includes(pic) && !f.includes(raw)
+    f.type(.Video)
+    assert f.count() == 0 && f.includes(raw) && f.includes(pic) && f.includes(movie)
+}
+
+test "the same picture stays selected while decoded image dimensions narrow a filter" {
+    let sel = Selection {}
+    sel.reset(6)
+    sel.choose(3, false, false)
+    sel.choose(4, false, true)
+    sel.retain([9, 8, 7, 6, 5, 4], [8, 5, 4])
+    assert sel.count == 1 && sel.cursor == 1 && sel.has(1) && sel.anchor == 1
+    let broken = Photo { path: "broken.jpg", kind: .Picture, measured: true }
+    assert Filter {}.includes(broken) && !Filter { aspect: .Portrait }.includes(broken)
+}
+
+test "a folder refresh follows unchanged pictures and drops replaced or removed selections" {
+    let a = Photo { path: "A.jpg", kind: .Picture, created: 1 }
+    let b = Photo { path: "B.jpg", kind: .Picture, modified: 2 }
+    let d = Photo { path: "D.mp4", kind: .Video }
+    let before = Catalog { files: [Photo { w: 40, h: 25, measured: true, ..a.clone() }, b.clone(), Photo { removed: true, ..d.clone() }, Photo { path: "C.png", kind: .Picture }] }
+    let after = Catalog { files: [d, Photo { modified: 3, ..b }, Photo { path: "C.png", kind: .Picture }, a] }
+    let next = after.match_files(before)
+    assert next == [3, std.u64.MAX, std.u64.MAX, 2]
+    assert after.files[3].measured && after.files[3].w == 40 && after.files[3].h == 25
+    let q = Selection {}
+    q.reset(4)
+    q.choose(0, false, false)
+    q.choose(3, true, false)
+    q.retain(next, [0, 3, 2, 1])
+    assert q.count == 2 && q.has(1) && q.has(2) && q.cursor == 2 && q.anchor == 1
+    q.choose(0, true, false)
+    assert q.count == 2 && q.has(0) && q.has(1)
+}
+
+test "gallery thumbnails cover every pixel and stay bounded for panoramas" {
+    assert cover(640, 360, [295, 220]) == (391, 220)
+    assert cover(78, 70, [218, 180]) == (218, 196)
+    assert cover(8192, 1, [224, 172]) == (8192, 1)
+    for dpi in [1.0f32, 1.25, 1.5, 1.75, 2.0] {
+        for y in -190i32..300 {
+            let at = pane.rect(271.0, y.to_f32(), 219.0, 186.0)
+            let cell = cell_size(at, dpi)
+            let (w, h) = cover(32, 40, cell)
+            let r = fitted_tile(at, dpi, cell, w, h, true)
+            assert win.px(r.x + r.w, dpi) - win.px(r.x, dpi) == w
+            assert win.px(r.y + r.h, dpi) - win.px(r.y, dpi) == h
+            assert win.px(r.y, dpi) <= win.px(at.y, dpi) && win.px(r.y + r.h, dpi) >= win.px(at.y + at.h, dpi)
+        }
+    }
+}
+
+test "the editor cannot replace a changed original or reduce a multi-page file to its first page" {
+    provide { std.Unsafe } { provide { win.Sys, win.Ordinals, std.sys.Host, image.Wic } {
+        let apt = win.Apartment.new()
+        defer apt.close()
+        let dir = std.r#test.TempDir.with_prefix("edit")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("test.png")?
+        let copy = dir.join("copy.png")?
+        let small = win.Image { w: 1, h: 1, pixels: [0xFF00AACC] }
+        let other = win.Image { w: 2, h: 1, pixels: [0xFF01ABCD, 0xFF3B4455] }
+        assert image.save(path, small)
+        let old = Photo.from_file(path)
+        old.frames = 2
+        assert !old.save(path, other)
+        assert old.save(copy, other)
+        let before = win.FileStamp.at(copy)
+        assert !old.save(copy, small)
+        assert old.save(copy, small, before)
+        assert !old.save(copy, other, before)
+        assert (image.read(copy) ?? { assert false; return }).pixels == small.pixels
+        old.frames = 1
+        assert old.save(path, other)
+        assert !old.save(path, small)
+        let restored = image.read(path) ?? { assert false; return }
+        assert restored.pixels == other.pixels
+    } }
+}
+
+test "colour tables interpolate all three axes and keep alpha at any filter strength" {
+    let grid = win.Image { w: 34, h: 289, pixels: Vec.filled(34 * 289, 0u32) }
+    for y in 0u64..289 {
+        for x in 0u64..34 {
+            let b = (y / 17 * 2 + x / 17).to_u32()
+            let r = (x % 17).to_u32()
+            let g = (y % 17).to_u32()
+            grid.pixels[y * 34 + x] = 0xFF000000 | ((b * 255 + 16) / 33) << 16 | ((r * 255 + 8) / 16) << 8 | (g * 255 + 8) / 16
+        }
+    }
+    let table = ColorTable.read(grid)
+    grid.pixels[4] = 0
+    assert ColorTable.read(grid).values.is_empty()
+    let pic = win.Image { w: 8, h: 1, pixels: [0, 0xFFFFFFFF, 0xFF000000, 0xFFFF0000, 0xFF00FF00, 0xFF0000FF, 0xFF204080, 0x80800000] }
+    assert ColorTable.read(pic).values.is_empty()
+    let edit = Edit { crop: Crop.new(pic.w, pic.h), adjust: Adjust { preset: 1 } }
+    let tables: Vec<ColorTable> = [move table]
+    let out = edit.render(pic, edit.crop.area, 1.0, tables)
+    assert out.pixels == [0, 0xFFFFFFFF, 0xFF000000, 0xFF00FF00, 0xFF0000FF, 0xFFFF0000, 0xFF802040, 0x80008000]
+    edit.adjust.strength = 50
+    let half = edit.render(pic, edit.crop.area, 1.0, tables)
+    assert half.pixels[3] == 0xFF808000 && half.pixels[7] == 0x80404000
+    assert edit.render(pic, edit.crop.area, 1.0, [ColorTable {}]).pixels == edit.render(pic, edit.crop.area).pixels
+    edit.adjust.strength = 0
+    assert edit.render(pic, edit.crop.area, 1.0, tables).pixels == pic.pixels
+}
+
+test "zoom completion leaves only the suggestion selected until the user accepts it" {
+    let f = pane.Field.new()
+    assert f.type('1')
+    complete_zoom(mut f)
+    assert f.text == "100 %" && f.chosen() == (1u64, 5u64)
+    assert f.type('4')
+    complete_zoom(mut f)
+    assert f.text == "14" && f.chosen() == (2u64, 2u64)
+    assert f.type('3')
+    assert zoom_number(f.text, false, false) == .Some(1.43)
+    assert zoom_number("1%", false, false) == .Some(0.01)
+    assert zoom_number("40.5", false, false) == .Some(0.41)
+    assert zoom_number("73,5", false, true) == .Some(0.73)
+    assert zoom_number("40.5", true, true) == .Some(4.05)
+    assert zoom_number("999", false, true).is_none()
+    assert zoom_number("999", true, true) == .Some(8.0)
+    assert zoom_number("bad", true, true).is_none()
+    assert zoom_number("", false, true).is_none()
+    assert zoom_number(",", false, true).is_none()
+    assert zoom_number("10%%", false, true).is_none()
+}
+
+test "a typed zoom keeps the crop centre and returns to the full photograph" {
+    let e = Editor.new(640, 360)
+    let f = e.frame(1118.0, 739.0, 1.0)
+    assert e.minimum(f) == 1.096875
+    e.zoom(f, 1.43)
+    assert e.history.current.crop.area == pane.Box.new(75, 42, 490, 276)
+    assert zoom_percent(e.lens.level) == 143.0
+    assert std.f32.abs(e.minimum(f) - 1.0983673) < 0.00001
+    e.zoom(e.frame(1118.0, 739.0, 1.0), 8.0)
+    assert e.history.current.crop.area == pane.Box.new(276, 155, 87, 49)
+    for level in [0.01f32, 2.0, 5.0, 8.0, 0.09] { e.zoom(e.frame(1118.0, 739.0, 1.0), level) }
+    assert e.history.current.crop.area == pane.Box.new(0, 0, 640, 360)
+    e.changed(0)
+    e.history.current.crop.area = pane.Box.new(0, 0, 532, 307)
+    e.zoom(e.frame(1118.0, 739.0, 1.0), 1.88)
+    let a = e.history.current.crop.area
+    assert a.w() == 373 && a.h() == 215
+    e.zoom(e.frame(1118.0, 739.0, 1.0), 0.01)
+    let b = e.history.current.crop.area
+    assert b.w() < 640 && b.h() == 360 && e.history.current.crop.contains(b)
+}
+
+test "editor keys navigate groups without changing the crop until the choice is applied" {
+    let e = Editor.new(640, 360)
+    let f = e.frame(869.0, 531.0, 1.0)
+    assert e.arrow(.Turn(false), 37, false, f) == .Some(.Turn(false))
+    assert e.arrow(.Turn(false), 39, false, f) == .Some(.Turn(true))
+    assert e.arrow(.Turn(true), 39, false, f) == .Some(.Flip(true))
+    assert e.arrow(.Ratio(0), 35, false, f) == .Some(.Ratio(21))
+    assert e.arrow(.Ratio(21), 38, false, f) == .Some(.Ratio(17))
+    assert e.arrow(.Ratio(17), 36, false, f) == .Some(.Ratio(0))
+    assert !e.history.changed()
+    e.history.current.crop.fit(2, 0)
+    e.commit()
+    let _ = e.arrow(.CropRegion, 39, false, f)
+    assert e.history.current.crop.area.l == 139
+    let old = e.history.current
+    let step = e.history.position
+    e.tab = .Enhance
+    e.lens.level = 2.0
+    let _ = e.arrow(.CropRegion, 39, true, e.frame(869.0, 531.0, 1.0))
+    assert e.lens.x == 10.0 && e.history.current == old && e.history.position == step
+}
+
+test "a short editor scrolls to the newly focused tool and leaves wheel scrolling alone" {
+    let e = Editor.new(640, 360)
+    e.length = 610.0
+    e.seeking = .Some(.Level(.Channel(4)))
+    e.reveal(.Level(.Channel(4)), pane.rect(25.0, 387.0, 270.0, 32.0), 531.0)
+    assert e.scroll.to == 128.0
+    let top = pane.rect(16.0, 8.0, 288.0, 32.0)
+    e.reveal(.Auto, top, 531.0)
+    assert e.scroll.to == 128.0
+    e.seeking = .Some(.Auto)
+    e.reveal(.Auto, top, 531.0)
+    assert e.scroll.to == 0.0
+}
+
+test "the editor zooms into the crop, combines wheel notches and follows a pan in picture coordinates" {
+    let e = Editor.new(640, 360)
+    let f = e.frame(1118.0, 739.0, 1.0)
+    let v = e.view(f)
+    assert v.x == 40.0 && std.f32.abs(v.y - 175.5) < 0.1
+    e.wheel(1.0, 10)
+    assert e.history.current.crop.area == pane.Box.new(16, 9, 608, 342)
+    e.wheel(1.0, 500)
+    e.wheel(1.0, 560)
+    e.commit()
+    assert e.history.current.crop.area == pane.Box.new(46, 26, 547, 308)
+    e.history.undo()
+    e.wheel(1.0, 900, .In)
+    e.commit()
+    assert e.history.current.crop.area == pane.Box.new(31, 18, 577, 324)
+    e.history.undo()
+    assert e.history.current.crop.area == pane.Box.new(16, 9, 608, 342)
+    e.history.current.crop.fit(2, 0)
+    e.grab(e.frame(1118.0, 739.0, 1.0))
+    e.move_crop(0, 0, 80.0, 0.0, 720)
+    e.commit()
+    assert e.history.current.crop.area == pane.Box.new(91, 0, 360, 360)
+    e.tab = .Enhance
+    let fit = e.frame(1118.0, 739.0, 1.0)
+    assert std.f32.round(e.lens.ratio(fit) * 100.0) == 176.0
+}
+
+test "an edit preview and full render agree for a lossless quarter turn with colour changes" {
+    let pic = win.Image { w: 2, h: 1, pixels: [0xFFAABBCC, 0xFF112233] }
+    let edit = Edit { crop: Crop.new(2, 1) }
+    edit.crop.rotate(true)
+    edit.crop.flip(false)
+    edit.adjust.levels[6] = -100
+    let proof = edit.render(pic, edit.crop.bounds())
+    let output = edit.render(pic, edit.crop.area)
+    assert proof.w == 1 && proof.h == 2 && proof.pixels == output.pixels
+    assert proof.pixels[0] != pic.pixels[1] && proof.pixels[0] < proof.pixels[1]
+}
+
+test "automatic enhancement stretches to the first and last percentiles and blends the clipped result" {
+    let source = win.Image { w: 500, h: 1, pixels: [0xFF000000u32 | (50 + (130 * i + 249) / 499).to_u32() * 0x010101 for i in 0u64..500] }
+    let auto = Enhance.read(source)
+    assert auto.black == 51 && auto.white == 179
+    let full = source.clone()
+    auto.apply(mut full)
+    assert full.pixels[0] == 0xFF202020 && full.pixels[250] == 0xFFA1A1A1 && full.pixels[499] == 0xFFFFFFFF
+    let half = source.clone()
+    Adjust { auto: .Some(Enhance { amount: 50, ..auto }) }.apply(mut half)
+    assert half.pixels[0] == 0xFF292929 && half.pixels[499] == 0xFFDADADA
+    let transparent = win.Image { w: 4, h: 1, pixels: [0, 0x80300000, 0x80808080, 0] }
+    let sampled = Enhance.read(transparent)
+    assert sampled.black == 96 && sampled.white == 255
+    sampled.apply(mut transparent)
+    assert transparent.pixels[0] == 0 && transparent.pixels[1] >> 24 == 128
+    let one = win.Image { w: 1, h: 1, pixels: [0xFF555555] }
+    Enhance.read(one).apply(mut one)
+    assert one.pixels[0] == 0xFF555555
+}
+
+test "straight arrows ignore the drag path and a sweep erases both kinds of ink in one step" {
+    let d = Drawing { sheet: markup.Sheet.new(60, 50), pen: Nib { style: 5 } }
+    d.stroke(.Press, 10.0, 10.0, 2.0)
+    d.stroke(.Drag { dx: 4.0, dy: 20.0 }, 12.0, 20.0, 2.0)
+    d.stroke(.Drop, 50.0, 10.0, 2.0)
+    let line = d.sheet.marks[0]
+    assert line.points.len() == 8 && line.size == 2.0 && line.color == PENS[7]
+    assert line.hit(15.0, 13.0, 0.1) && line.hit(45.0, 7.0, 0.1) && !line.hit(12.0, 20.0, 0.1)
+    d.brush = .Highlighter
+    d.stroke(.Press, 0.0, 30.0, 2.0)
+    d.stroke(.Drop, 72.0, 30.0, 2.0)
+    let marker = d.sheet.marks[1]
+    assert marker.size == 8.0 && marker.color == 0x80FFE600 && marker.points[1].0 == 60.0
+    d.brush = .Eraser
+    d.stroke(.Press, 20.0, 2.0, 2.0)
+    d.stroke(.Drop, 20.0, 45.0, 2.0)
+    assert d.sheet.marks[0].hidden && d.sheet.marks[1].hidden
+    d.sheet.undo()
+    assert !d.sheet.marks[0].hidden && !d.sheet.marks[1].hidden
+    d.sheet.undo()
+    assert d.sheet.count == 1
+    d.clear()
+    assert d.sheet.marks[0].hidden && !d.sheet.can_redo()
+}
+
+test "cancel drops just the new drawing and done preserves the previous crop and pen settings" {
+    let e = Editor.new(120, 60)
+    e.history.current.crop.area = pane.Box.new(10, 4, 60, 40)
+    e.begin_ink()
+    assert e.drawing.active()
+    e.drawing.pen.color = 16
+    e.drawing.stroke(.Press, 15.0, 24.0, 1.0)
+    e.drawing.stroke(.Click, 15.0, 24.0, 1.0)
+    e.finish_ink(true)
+    assert !e.drawing.active() && e.history.position == 2
+    e.begin_ink()
+    assert e.drawing.pen.color == 16 && !e.drawing.sheet.can_undo()
+    e.drawing.clear()
+    e.finish_ink(false)
+    assert e.history.sheet(e.history.current.crop.bounds()).marks[0].points == [(25.0f32, 28.0f32)]
+    e.history.undo()
+    assert e.history.current.layer == 0 && e.history.current.crop.area.w() == 60
+}
+
+test "the ink toolbar wraps without moving the strokes and keeps separate width and line choices" {
+    let e = Editor.new(640, 360)
+    e.begin_ink()
+    let large = e.ink_frame(1118.0, 739.0, 1.0)
+    let small = e.ink_frame(500.0, 509.0, 1.0)
+    assert large.area.y == 56.0 && small.area.y == 104.0 && std.f32.round(Lens {}.view(small).y) == 155.0
+    e.drawing.choose(.Brush(.Pen))
+    assert e.drawing.ink_arrow(.InkColor(7), 40) == .InkColor(13)
+    assert e.drawing.ink_arrow(.InkStyle(0), 35) == .InkStyle(5)
+    let _ = e.drawing.ink_arrow(.InkSize, 35)
+    assert e.drawing.pen.size == 12 && e.drawing.progress() == 1.0
+    e.drawing.choose(.Brush(.Highlighter))
+    let _ = e.drawing.ink_arrow(.InkSize, 34)
+    assert e.drawing.ink_arrow(.InkStyle(0), 39) == .InkStyle(3)
+    assert e.drawing.marker.size == 8 && e.drawing.pen.size == 12 && e.drawing.pen.color == 13 && e.drawing.pen.style == 5
+}
+
+test "a paused slideshow waits for the image, freezes motion and repeats only the selected slides" {
+    let show = Slideshow { origin: "A", selection: [3, 5, 7] }
+    show.clock.pause(100)
+    show.clock.since = 1500
+    assert show.clock.time(1600) == 0
+    show.clock.pause(2500)
+    show.clock.pause(2610)
+    assert show.clock.time(3900) == 110 && show.clock.paused
+    show.clock.pause(4000)
+    assert show.clock.time(4020) == 130
+    assert show.count(9) == 3 && show.item(5, 9, 1, false) == .Some(7)
+    assert show.item(3, 9, -1, false) == .None && show.item(3, 9, -1, true) == .Some(7)
+    assert show.item(7, 9, 1, false) == .None && show.item(7, 9, 1, true) == .Some(3)
+    assert show.item(5, 9, 0, true) == .Some(3) && show.item(5, 6, 1, true) == .None
+    let area = pane.rect(0.0, 48.0, 1920.0, 1080.0)
+    let rest = slide_bounds(area, 600, 800, 3, 0, false)
+    assert rest.x == 555.0 && rest.w == 810.0 && rest.y == 48.0
+    let a = slide_bounds(area, 600, 800, 3, 0, true)
+    let b = slide_bounds(area, 600, 800, 3, SLIDE_TIME, true)
+    assert a.x > rest.x && b.x < rest.x && a.y == b.y && a.w == b.w
+    // Each point is beside the picture's place at some time or in no margin.
+    for index in 0..4u64 {
+        let parts = slide_margins(area, 600, 800, index, true)
+        for time in [0u64, 900, SLIDE_TIME] {
+            let at = slide_bounds(area, 600, 800, index, time, true)
+            for x in [area.x, at.x - 1.0, at.x + at.w + 1.0] { assert parts.any({ r => r.contains(x, 500.0) }) }
+        }
+        assert !parts.any({ r => r.contains(960.0, 500.0) })
+    }
+}
+
+test "folder covers count pinned descendants once and album covers skip unavailable files" {
+    let list = Catalog {
+        files: [
+            Photo { path: "C:\\Photos\\Base.png", kind: .Picture }
+            Photo { path: "C:\\Photos\\Trip\\One.mp4", kind: .Video }
+            Photo { path: "C:\\Photos\\Trip\\Two.jpg", kind: .Picture, removed: true }
+            Photo { path: "C:\\Photos2\\Other.png", kind: .Picture }
+        ]
+        order: [1, 0, 3, 2]
+    }
+    let c = Collection { folders: ["C:\\photos", "C:\\Photos\\Trip\\", "C:\\Empty"] }
+    let groups = c.groups(list, .Folders)
+    assert groups.len() == 3 && groups[0].photos == 1 && groups[0].videos == 1 && groups[0].cover == .Some(1)
+    assert groups[1].photos == 0 && groups[1].videos == 1 && groups[2].cover.is_none()
+    assert c.create("Last week") == .Some(0) && c.create("Trip") == .Some(1)
+    assert !c.available(" tRIP ", .Some(0)) && c.available("TRIP", .Some(1))
+    c.albums[1].paths = ["C:\\missing.jpg", list.files[2].path.clone(), "c:\\photos\\base.png", list.files[1].path.clone()]
+    let albums = c.groups(list, .Albums)
+    assert albums.len() == 2 && albums[1].section == .Album(1)
+    assert albums[1].cover == .Some(0) && albums[1].photos == 1 && albums[1].videos == 1
+    assert c.albums[1].cover(list.files, [3, 1, 0]) == .Some(0) && c.albums[1].cover(list.files, [3]).is_none()
+    let cards = Grid.groups(1038, 7, 280)
+    assert cards.tiles[0].w == 319 && cards.tiles[0].h == 255 && cards.tiles[2].x == 718
+    assert cards.step(1, 40, 740) == 4 && cards.step(3, 38, 740) == 0
+}
+
+test "a page names the size of a file like the original" {
+    assert page_size(980) == "980 B"
+    assert page_size(54651) == "53.37 KB"
+    assert page_size(1572864) == "1.5 MB"
+    assert page_size(1101004) == "1.05 MB"
+    assert page_size(2097152) == "2 MB"
+}
+
+test "fine lines stay even in the preview of a large picture" {
+    let pic = win.Image { w: 5760, h: 3, pixels: [if i % 3 == 0 { 0xFFFFFFFFu32 } else { 0xFF000000 } for i in 0..17280u64] }
+    let small = Crop.new(5760, 3).render(pic, pane.Box { l: 0, t: 0, r: 5760, b: 3 }, 1.0 / 3.0)
+    assert small.w == 1920 && small.h == 1
+    assert small.pixels.all({ c => c == small.pixels[0] && c & 255 > 60 && c & 255 < 140 })
+}
+
+test "each further window opens a title bar's height beside the one before, as large as the last" {
+    provide { win.Sys } {
+        let last = Place { edges: [10, 20, 910, 660] }
+        assert last.beside(0) == win.Rect { left: 10, top: 20, right: 910, bottom: 660 }
+        let (one, two) = (last.beside(1), last.beside(2))
+        assert one.left - 10 >= 20 && one.top - 20 == one.left - 10 && two.left - one.left == one.left - 10 && two.right - two.left == 900
+        assert Place {}.beside(1) == win.NO_RECT
+    }
+}

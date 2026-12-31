@@ -1,0 +1,356 @@
+namespace photos
+
+const GRID_TOP: f32 = 136.0
+const DATES: f32 = 64.0
+const FILTERS: f32 = 338.0
+
+@derive(Copy, Eq)
+enum Section { Gallery, Favorites, Albums, Folders, Album(u64), Folder(u64), Bin }
+
+struct Gallery {
+    loaded: bool = false
+    visible: bool = false
+    outside: bool = false
+    loading: bool = false
+    measured: u64 = 0
+    measuring: bool = false
+    update_at: u64 = 0
+    collection: Collection = Collection {}
+    stars: win.Names
+    section: Section = .Gallery
+    from: Section = .Gallery
+    /// The picture above the open album.
+    cover: Option<u64> = .None
+    bin: Bin = Bin {}
+    groups: Vec<Group> = []
+    /// The folder on view: the one the section names, or one inside it.
+    place: str = ""
+    programs: Vec<str> = []
+    /// Devices with pictures by their folder and name, and a bit for each letter in use.
+    devices: Vec<(str, str)> = []
+    drives: u32 = 0
+    grid: Grid = Grid {}
+    /// Where the pictures start, beside the navigation or its icons, which unfold over them.
+    rail: f32 = 0.0
+    docked: bool = false
+    unfolded: bool = false
+    unfold_at: u64 = 0
+    selection: Selection = Selection {}
+    /// The picture whose menu is open.
+    under: Option<u64> = .None
+    /// The picture on which a finger stays, and since when.
+    holding: Option<(u64, u64)> = .None
+    scroll: fluent.Scroll = fluent.Scroll {}
+    years: Vec<Year> = []
+    calendar: Option<Calendar> = .None
+    days: Vec<u64> = []
+    options: bool = false
+    filters: bool = false
+    bounds: Vec<pane.Field> = []
+    raw: bool = false
+    details: Option<u64> = .None
+    /// Whether the pane that shows how far an import is stands open.
+    progress: bool = false
+    /// Whether the pictures are listed that an import couldn't bring.
+    troubles: bool = false
+    filter: Filter = Filter {}
+    search: pane.Field
+    bounds_at: u64 = 0
+    layout_at: u64 = 0
+    watches: Vec<u32> = []
+    last_top: i32 = 0
+    title: pane.Field
+    pages: Pages
+    date: u64 = 0
+    through: u64 = 0
+    label: str = ""
+}
+
+fn Gallery.new() -> Gallery { Gallery { search: pane.Field.new(), title: pane.Field.new(), pages: Pages { words: win.Words.new() }, stars: win.Names.new() } }
+
+/// Folds the navigation out beside the pictures if the user wants it there and a pane leaves enough room.
+fn State.dock(mut s: State, width: f32) {
+    let album = s.gallery.section is .Album(_)
+    let on = !album && s.settings.docked && (width >= 1200.0 || !s.gallery.filters && s.gallery.details.is_none())
+    let rail = if album { MARGIN } else if on { 246.0 } else { 74.0 }
+    if rail == s.gallery.rail { return }
+    s.gallery.docked = on
+    s.gallery.rail = rail
+    s.gallery.unfolded = false
+    s.gallery.grid.width = 0
+}
+
+/// The folders from the one the section names to the one on view.
+fn Gallery.path(g: Gallery) -> Vec<str> {
+    let i = if g.section is .Folder(i) { i } else { return [] }
+    let steps: Vec<str> = []
+    let from = base(g.collection.folders[i]).len()
+    for k in from..g.place.len() + 1 {
+        if g.place.byte(k - 1) == 92 || k == from { steps.push(g.place[0..k].clone()) }
+    }
+    steps
+}
+
+/// Whether a click on a picture selects it.
+fn Gallery.selecting(g: Gallery) -> bool { g.selection.visible() }
+
+/// Whether it shows what a search found. The text in the box can be a draft of the next one.
+fn Gallery.results(g: Gallery) -> bool { g.filter.search != "" }
+
+/// Goes to another section. A search goes through the whole library, whose section `from` it returns to.
+fn Gallery.turn(mut g: Gallery, section: Section, place: str = "", query: str = "") {
+    if query != "" && !g.results() { g.from = match g.section { .Album(_) => .Albums, .Folder(_) => .Folders, at => at } }
+    g.section = section
+    g.place = if section is .Folder(i) && place == "" { base(g.collection.folders[i]) } else { place.clone() }
+    g.details = .None
+    g.filters = false
+    g.filter = Filter { search: query.clone() }
+    g.bounds.clear()
+    g.search.set(query)
+}
+
+fn Gallery.index_stars(mut g: Gallery) {
+    g.selection.starred = .None
+    g.stars = win.Names.new()
+    for path in g.collection.favorites.paths { g.stars.insert(path.lower()) }
+}
+
+fn Gallery.stop(mut g: Gallery) needs { win.Sys } {
+    for watch in g.watches { let _ = win.Sys.stop_listening(watch) }
+    g.watches.clear()
+}
+
+/// Asks for word of changes in what is shown. The answer takes the place of the last one.
+fn Gallery.watch(g: Gallery, w: win.Window, jobs: Jobs) {
+    let _ = jobs.watches.ask(.Watch(w.hwnd, if g.section == .Bin { ["shell:RecycleBinFolder"] } else { g.collection.folders.clone() }, 0))
+}
+
+fn State.enter_gallery(mut s: State, mut p: pane.Pane<Spot>, w: win.Window, jobs: Jobs) needs { App } {
+    s.close_movie()
+    s.stop_animation()
+    s.clear_text()
+    s.info.reset()
+    s.info.visible = false
+    s.comparison.clear()
+    s.opened.clear()
+    if s.full.is_some() { s.fullscreen(w) }
+    s.menus.close()
+    s.on_open = .None
+    s.entry = .View
+    s.file = Photo { path: "", kind: .Other }
+    s.ready = false
+    s.stop_loading(jobs)
+    let _ = p.take(PHOTO)
+    s.gallery.visible = true
+    w.keep_above(1086.0, 643.0)
+    if !s.gallery.loaded {
+        s.gallery.loaded = true
+        s.gallery.pages.open()
+        s.gallery.collection = Collection.load(home())
+        s.gallery.index_stars()
+        s.gallery.watch(w, jobs)
+        s.gallery.drives = win.Sys.drives()
+        s.refresh_gallery(jobs)
+    } else if s.gallery.outside {
+        s.gallery.outside = false
+        s.gallery.watch(w, jobs)
+        s.catalog = Catalog {}
+        s.gallery.details = .None
+        s.filter_gallery(false)
+        s.cache.clear(mut p, jobs)
+        s.refresh_gallery(jobs)
+    } else {
+        s.gallery.selection.cursor = std.num.min(s.position, s.shown.len().saturating_sub(1))
+        s.gallery.reveal(s.position, p.h)
+        if s.gallery.section is .Favorites | .Album(_) || s.gallery.filter.favorites { s.filter_gallery(false, true) }
+    }
+    w.rename(s.word("", "Photos", "Fotos"))
+    p.stale = true
+    p.focus = .Some(.Grid)
+}
+
+fn State.refresh_gallery(mut s: State, jobs: Jobs) needs { std.sys.Env } {
+    jobs.folders.reset()
+    s.refresh_at = 0
+    s.gallery.measuring = false
+    let folders = s.gallery.collection.folders.clone()
+    let request = if s.gallery.section == .Bin { Browse.Bin(move folders, []) }
+        else { Browse.Library(move folders, s.settings.sort, "${home()}\\dates") }
+    s.gallery.loading = jobs.folders.ask(move request)
+}
+
+fn State.replace_gallery(mut s: State, mut p: pane.Pane<Spot>, jobs: Jobs, move catalog: Catalog) needs { win.Sys } {
+    let next = catalog.match_files(s.catalog)
+    s.cache.remap(mut p, jobs, next)
+    for k in 0..s.shown.len() { s.shown[k] = next[s.shown[k]] }
+    if s.gallery.details is .Some(i) {
+        s.gallery.details = if i < next.len() && next[i] != std.u64.MAX { .Some(next[i]) } else { .None }
+    }
+    s.catalog = move catalog
+    s.gallery.loading = false
+    s.gallery.raw = s.catalog.files.any({ file => file.kind == .Raw })
+    if s.gallery.section is .Folder(_) {
+        // Someone may have deleted the folder on view.
+        let path = s.gallery.path()
+        let known = [folder.lower() for folder in s.catalog.folders]
+        let k = path.len() - 1
+        while k > 0 && !known.any({ folder => folder == path[k].lower() }) { k -= 1 }
+        s.gallery.place = path[k].clone()
+    }
+    s.gallery.measured = 0
+    s.filter_gallery(false, !next.is_empty())
+}
+
+fn State.filter_gallery(mut s: State, top: bool, retain: bool = false) needs { win.Sys } {
+    let c = s.gallery.collection
+    let filter = s.gallery.filter.clone()
+    filter.search = filter.search.lower()
+    filter.folder = filter.folder.lower()
+    match s.gallery.section {
+        .Favorites => filter.favorites = true
+        .Folder(_) => filter.folder = s.gallery.place.lower()
+        .Album(i) => filter.album = .Some(i)
+        _ => {}
+    }
+    if s.gallery.section.groups() {
+        s.shown.clear()
+        s.gallery.groups = c.groups(s.catalog, s.gallery.section)
+        s.gallery.selection.reset(s.gallery.groups.len())
+    } else {
+        s.gallery.groups = if s.gallery.section is .Folder(_) { s.catalog.inside(s.gallery.section, s.gallery.place) } else { [] }
+        let shown = if s.gallery.section == .Bin { s.catalog.order.clone() }
+            else { c.visible(s.catalog.files, s.catalog.order, filter) }
+        if retain { s.gallery.selection.retain(s.shown, shown) } else { s.gallery.selection.reset(shown.len()) }
+        s.shown = move shown
+    }
+    s.gallery.cover = if s.gallery.section is .Album(i) { c.albums[i].cover(s.catalog.files, s.shown) } else { .None }
+    s.gallery.calendar = .None
+    s.gallery.years = if s.gallery.section == .Bin { [] } else { years(s.catalog.files, s.shown, s.settings.sort) }
+    s.gallery.days = if s.gallery.section != .Bin && s.settings.inline_dates && s.settings.sort is .Newest | .Oldest { days(s.catalog.files, s.shown) } else { [] }
+    s.gallery.bounds_at = 0
+    s.gallery.grid.width = 0
+    if top {
+        s.gallery.scroll = fluent.Scroll {}
+        s.gallery.selection.cursor = 0
+        s.gallery.selection.anchor = 0
+    }
+}
+
+fn State.gallery_section(mut s: State, mut p: pane.Pane<Spot>, section: Section, place: str = "", query: str = "") needs { win.Sys } {
+    s.gallery.turn(section, place, query)
+    s.filter_gallery(true)
+    p.focus = .Some(.Grid)
+    p.stale = true
+}
+
+fn Gallery.width(g: Gallery, width: f32) -> i32 {
+    let side = if g.section.groups() { 10.0f32 } else if g.filters || g.details.is_some() || g.progress { FILTERS + if g.docked { 0.0 } else { 2.0 } } else { 0.0f32 }
+    std.num.max(1, (width - g.rail - (if g.section is .Album(_) { MARGIN } else { DATES }) - side).to_i32())
+}
+
+fn Gallery.jump(mut g: Gallery, top: f32, height: f32) {
+    g.scroll.jump(top, height - GRID_TOP, g.grid.height.to_f32())
+}
+
+fn Gallery.viewport_top(g: Gallery, scrolled: bool) -> f32 {
+    if g.section is .Album(_) { return 56.0 }
+    if g.selecting() || g.section.groups() || g.section == .Bin { return GRID_TOP }
+    if scrolled || g.section is .Folder(_) { 56.0 } else { GRID_TOP }
+}
+
+fn Gallery.to_date(mut g: Gallery, k: u64, height: f32, folding: bool = true) {
+    if k >= g.grid.tiles.len() { return }
+    let y = g.grid.tiles[k].y
+    g.jump(if folding && y > 0 { y.to_f32() + GRID_TOP - 76.0 } else { y.to_f32() }, height)
+    g.selection.cursor = k
+    g.selection.anchor = k
+}
+
+fn Gallery.reveal(mut g: Gallery, index: u64, height: f32, folding: bool = true) {
+    if index >= g.grid.tiles.len() { return }
+    let item = g.grid.tiles[index]
+    let header = if folding { g.viewport_top(true) } else { GRID_TOP }
+    let top = item.y.to_f32() + GRID_TOP - header
+    let edge = (item.y + item.h).to_f32() - height + GRID_TOP
+    // At the top the gallery already counts the space the header will give up.
+    let limit = if g.scroll.to == 0.0 { GRID_TOP - header } else { g.scroll.to }
+    if g.scroll.to > top { g.jump(top, height) }
+    else if edge > limit { g.jump(edge, height) }
+}
+
+fn State.arrange_gallery(mut s: State, mut p: pane.Pane<Spot>) needs { win.Sys } {
+    s.dock(p.w)
+    let w = s.gallery.width(p.w)
+    let height = (p.h - GRID_TOP).to_i32()
+    let at = s.gallery.layout_at
+    if w == s.gallery.grid.width {
+        if at == 0 { return }
+        if win.now() < at { p.later(sooner(0, at)); return }
+        if s.gallery.scroll.place(win.now()) != s.gallery.scroll.to { p.later(60); return }
+    }
+    let style = Layout { width: w, zoom: s.settings.zoom, square: s.settings.square, compact: s.settings.compact, base: p.w.to_i32() - 138 }
+    if s.gallery.section == .Bin { style.zoom = style.zoom * 80 / 100 }
+    let grid = if s.gallery.section.groups() { Grid.groups(w, s.gallery.groups.len(), 280, s.gallery.section == .Albums) }
+        else if s.gallery.section is .Folder(_) {
+            let left = if s.gallery.docked { 6 } else { 0 }
+            let edge = if s.gallery.docked { 7 } else { 2 }
+            style.width = w - if s.gallery.docked { 8 } else { 4 }
+            style.base -= 4
+            Grid.layout(s.catalog.files, s.shown, style, s.gallery.days).below(Grid.groups(w - left - 10, s.gallery.groups.len(), 200), left, edge, w)
+        } else { Grid.layout(s.catalog.files, s.shown, style, s.gallery.days) }
+    if s.gallery.section is .Album(_) && !grid.tiles.is_empty() { grid.lower((COVER + 84.0 - GRID_TOP).to_i32()) }
+    let y = s.gallery.grid.reflow(grid, s.gallery.scroll.to.to_i32(), height, s.gallery.selection.cursor)
+    s.gallery.grid = move grid
+    s.gallery.jump(y.to_f32(), p.h)
+    s.gallery.layout_at = 0
+}
+
+fn State.gallery_timer(mut s: State, mut p: pane.Pane<Spot>, jobs: Jobs) needs { win.Sys } {
+    if s.dialog.is_none() && s.gallery.bounds_at != 0 && win.now() >= s.gallery.bounds_at { s.filter_gallery(true); p.stale = true }
+    if !s.gallery.measuring && !s.gallery.loading && s.gallery.filter.sized() && s.gallery.measured < s.catalog.files.len() {
+        while s.gallery.measured < s.catalog.files.len() && s.catalog.files[s.gallery.measured].measured { s.gallery.measured += 1 }
+        if s.gallery.measured == s.catalog.files.len() { return }
+        let end = std.num.min(s.gallery.measured + 128, s.catalog.files.len())
+        let files = [(i, s.catalog.files[i].path.clone()) for i in s.gallery.measured..end]
+        s.gallery.measuring = jobs.folders.ask(.Measure(move files))
+    }
+}
+
+/// Read headers in cancellable batches only when a filter needs the source dimensions.
+fn State.measured(mut s: State, mut p: pane.Pane<Spot>, sizes: [Dimensions]) needs { win.Sys } {
+    s.gallery.measuring = false
+    for size in sizes {
+        let i = size.index
+        if i >= s.catalog.files.len() { continue }
+        s.catalog.files[i].w = size.w
+        s.catalog.files[i].h = size.h
+        s.catalog.files[i].duration = size.duration
+        s.catalog.files[i].measured = true
+        if s.gallery.measured == i { s.gallery.measured += 1 }
+    }
+    if s.gallery.details.is_some() { p.stale = true }
+    if !s.gallery.filter.sized() { return }
+    if s.gallery.measured == s.catalog.files.len() || win.now() >= s.gallery.update_at {
+        s.filter_gallery(false, true)
+        if !s.gallery.visible { s.locate() }
+        s.gallery.update_at = win.now() + 350
+        p.stale = true
+    }
+}
+
+fn State.gallery_open(mut s: State, mut p: pane.Pane<Spot>, w: win.Window, jobs: Jobs, k: u64) needs { App } {
+    if k >= s.shown.len() { return }
+    if s.gallery.section == .Bin {
+        s.gallery.selection.choose(k, false, true)
+        p.focus = .Some(.Grid)
+        return
+    }
+    s.gallery.visible = false
+    w.keep_above(500.0, 508.0)
+    s.gallery.selection.cursor = k
+    s.position = k
+    let path = s.catalog.files[s.shown[k]].path.clone()
+    s.open(mut p, w, jobs, move path)
+    s.strip.centre = true
+    p.focus = .None
+}

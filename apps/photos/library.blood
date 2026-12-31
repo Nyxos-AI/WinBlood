@@ -1,0 +1,148 @@
+namespace photos
+
+struct Photo {
+    path: str
+    kind: Kind
+    created: u64 = 0
+    modified: u64 = 0
+    taken: u64 = 0
+    bytes: u64 = 0
+    w: i32 = 0
+    h: i32 = 0
+    duration: u64 = 0
+    read_only: bool = false
+    online_only: bool = false
+    measured: bool = false
+    issue: Issue = .None
+    frames: u64 = 0
+    motion: u64 = 0
+    removed: bool = false
+    show_info: bool = false
+}
+
+fn Photo.from_file(path: str) -> Photo needs { win.Sys } {
+    if path != "" && win.Entry.at(path) is .Some(entry) { return Photo.from_entry(path.clone(), kind(path), entry) }
+    Photo { path: path.clone(), kind: kind(path), issue: if path == "" { .None } else { .Missing } }
+}
+
+fn Photo.from_entry(move path: str, kind: Kind, entry: win.Entry) -> Photo {
+    Photo { path, kind, created: entry.created, modified: entry.modified, bytes: entry.size,
+        read_only: entry.attributes & 1 != 0, online_only: win.in_cloud(entry.attributes) }
+}
+
+/// Skip whole runs of placeholders without querying the disk. A local file may
+/// since have been freed by its provider, so check again before opening it.
+fn Photo.local(f: Photo) -> bool needs { win.Sys } { !f.removed && !f.online_only && background_access(f.path) == .Some(.Local) }
+
+/// Prefer the next picture after a deletion, then the closest earlier one.
+fn after_removal(files: [Photo], shown: [u64], position: u64) -> Option<u64> needs { win.Sys } {
+    let at = std.num.min(position, shown.len)
+    for k in at..shown.len { if files[shown[k]].local() { return .Some(k) } }
+    while at > 0 {
+        at -= 1
+        if files[shown[at]].local() { return .Some(at) }
+    }
+    .None
+}
+
+/// The gallery falls back to when a picture was added, even if it was edited later.
+fn Photo.stamp(p: Photo) -> u64 { if p.taken != 0 { p.taken } else if p.created != 0 { p.created } else { p.modified } }
+
+@derive(Copy, Eq, win.Json)
+enum Order { Newest, Oldest, Name, Largest }
+
+@derive(Copy, Eq)
+enum Aspect { Any, Landscape, Portrait, Square }
+
+@derive(Eq)
+struct Filter {
+    search: str = ""
+    /// The only folder to show, without those inside it.
+    folder: str = ""
+    favorites: bool = false
+    album: Option<u64> = .None
+    photos: bool = true
+    raw: bool = true
+    video: bool = true
+    aspect: Aspect = .Any
+    pixels: u64 = 0
+    /// Inclusive minimum and maximum for width, then height. Zero leaves the bound open.
+    bounds: [i32; 4] = [0; 4]
+}
+
+fn Filter.count(f: Filter) -> u32 {
+    let n = 0u32
+    if !f.photos || !f.video || !f.raw { n += 1 }
+    if f.favorites { n += 1 }
+    if f.aspect != .Any { n += 1 }
+    if f.pixels > 0 || f.bounds != [0; 4] { n += 1 }
+    n
+}
+
+fn Filter.sized(f: Filter) -> bool { f.aspect != .Any || f.pixels > 0 || f.bounds != [0; 4] }
+
+fn Filter.includes(f: Filter, pic: Photo) -> bool {
+    if pic.removed || !f.video && pic.kind == .Video || !f.raw && pic.kind == .Raw || !f.photos && pic.kind == .Picture { return false }
+    if f.search != "" && !pic.path.lower().contains(f.search) { return false }
+    if f.folder != "" && win.folder_of(pic.path).lower() != f.folder { return false }
+    if pic.w == 0 || pic.h == 0 { return !pic.measured || !f.sized() }
+    if pic.w.to_u64() * pic.h.to_u64() < f.pixels { return false }
+    if pic.w < f.bounds[0] || (f.bounds[1] > 0 && pic.w > f.bounds[1]) { return false }
+    if pic.h < f.bounds[2] || (f.bounds[3] > 0 && pic.h > f.bounds[3]) { return false }
+    match f.aspect {
+        .Any => true
+        .Landscape => pic.w > pic.h
+        .Portrait => pic.w < pic.h
+        .Square => pic.w == pic.h
+    }
+}
+
+fn base(folder: str) -> str {
+    if folder.ends_with("\\") || folder.ends_with("/") { folder.clone() } else { "$folder\\" }
+}
+
+/// The gallery follows folders, the viewer stays beside the picture it opened.
+/// The pictures in some folders, and which folders were read for them.
+fn scan(roots: [str], deep: bool, cancelled: () -> bool) -> (Vec<Photo>, Vec<str>) needs { win.Sys } {
+    let visited = win.Names.new()
+    let found: Vec<Photo> = []
+    let folders: Vec<str> = []
+    let pending = [base(root) for root in roots if root != ""]
+    while !pending.is_empty() {
+        let folder = pending.pop() ?? { break }
+        let key = folder.lower()
+        if visited.contains(key) { continue }
+        visited.insert(key)
+        let dir = win.Directory.open(folder) ?? { continue }
+        defer dir.close()
+        folders.push(folder.clone())
+        while dir.next() is .Some(entry) {
+            if cancelled() { return ([], []) }
+            // A junction can lead outside the library. A file link can hide a cloud-only target.
+            if entry.attributes & 0x406 != 0 { continue }
+            if entry.attributes & 16 != 0 {
+                if deep { pending.push("$folder${entry.name}\\") }
+                continue
+            }
+            let k = kind(entry.name)
+            if k == .Other { continue }
+            found.push(Photo.from_entry("$folder${entry.name}", k, entry))
+        }
+    }
+    (move found, move folders)
+}
+
+fn ordered(files: [Photo], order: Order) -> Vec<u64> needs { win.Sys } {
+    if order == .Name {
+        let keys = [win.sort_key(file.path[win.name_start(file.path)..file.path.len()], true) for file in files]
+        win.sorted(files.len, { a, b =>
+            if keys[a] == keys[b] { files[a].path.cmp(files[b].path) } else { keys[a].cmp(keys[b]) }
+        })
+    } else {
+        win.sorted(files.len, { a, b =>
+            let x = if order == .Largest { files[a].bytes } else { files[a].stamp() }
+            let y = if order == .Largest { files[b].bytes } else { files[b].stamp() }
+            if x == y { files[a].path.cmp(files[b].path) } else if order == .Oldest { x.cmp(y) } else { y.cmp(x) }
+        })
+    }
+}

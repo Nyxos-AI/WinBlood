@@ -1,0 +1,79 @@
+namespace photos
+
+@derive(Copy, Eq)
+enum Intent { Gallery, View, Edit, Frame, Slide, Settings, Drop, Invalid }
+
+struct Launch {
+    intent: Intent
+    path: str = ""
+    others: Vec<str> = []
+    token: str = ""
+    time: u64 = 0
+}
+
+fn Launch.pending(start: Launch) -> Option<(Intent, u64)> {
+    if start.intent is .Edit | .Frame || start.time != 0 { .Some((start.intent, start.time)) } else { .None }
+}
+
+fn linked_file(op: winrt.Operation) -> Option<str> needs { win.Sys, win.Ordinals, winrt.Runtime } {
+    let file = op.result()?
+    defer file.release()
+    link_path(winrt.path(file)?)
+}
+
+fn launch(args: [str]) -> Launch {
+    if args.len == 0 { return Launch { intent: .Gallery } }
+    let head = args[0].lower()
+    if head.starts_with("ms-photos:") || head.starts_with("ms-wcrv:") {
+        if args.len == 1 && link(args[0]) is .Some(start) { return start }
+        return Launch { intent: .Invalid }
+    }
+    let (intent, first) = match head {
+        "/edit" | "-edit" => (Intent.Edit, 1u64)
+        "/slideshow" => (Intent.Slide, 1u64)
+        "/settings" => { return Launch { intent: .Settings } }
+        _ => (Intent.View, 0u64)
+    }
+    if first >= args.len || args[first] == "" { return Launch { intent: .Invalid } }
+    Launch { intent, path: args[first].clone(), others: args[first + 1..args.len].to_vec() }
+}
+
+/// Explorer sends a path. A packaged caller can give the editor a one-use StorageFile token instead.
+priv fn link(uri: str) -> Option<Launch> {
+    let route = uri[0..uri.find("?") ?? uri.len()].lower()
+    if route == "ms-wcrv:" || route == "ms-wcrv://" {
+        return .Some(Launch { intent: .View, path: link_path(win.parameter(uri, "fl")?)? })
+    }
+    if !route.starts_with("ms-photos:") { return .None }
+    let action = route[if route.starts_with("ms-photos://") { 12 } else { 10 }..route.len()]
+    let intent = match action {
+        "" | "gallery" | "collection" => { return .Some(Launch { intent: .Gallery }) }
+        "settings" => { return .Some(Launch { intent: .Settings }) }
+        "viewer" => Intent.View
+        "edit" | "imageedit" => Intent.Edit
+        "slideshow" => Intent.Slide
+        "videoedit" => match (win.parameter(uri, "Action") ?? "").lower() {
+            "trim" => Intent.Edit
+            "frameextraction" => Intent.Frame
+            "view" | "" => Intent.View
+            _ => { return .None }
+        }
+        _ => { return .None }
+    }
+    if action != "imageedit" && action != "videoedit" {
+        return .Some(Launch { intent, path: link_path(win.parameter(uri, "fileName")?)? })
+    }
+    let time = if action == "videoedit" && win.parameter(uri, "StartTime") is .Some(clock) { media.start_time(clock)? } else { 0 }
+    match (win.parameter(uri, "FilePath"), win.parameter(uri, "InputToken")) {
+        (.Some(path), .None) => {
+            if (kind(path) == .Video) != (action == "videoedit") { return .None }
+            .Some(Launch { intent, path: link_path(path)?, time })
+        }
+        (.None, .Some(token)) => if token == "" { .None } else { .Some(Launch { intent, token, time }) }
+        _ => .None
+    }
+}
+
+priv fn link_path(move path: str) -> Option<str> {
+    if win.valid_local_path(path) { .Some(move path) } else { .None }
+}

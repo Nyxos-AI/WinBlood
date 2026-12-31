@@ -1,0 +1,296 @@
+namespace photos
+
+enum Dialog { Consent(Launch), Remove(Option<u64>), Message(str, str, str), Sizing(Sizing), Leave(bool), Revert, Album, DeleteAlbum(u64), Import, StopImport, Pick(Picker) }
+
+fn State.ask(mut s: State, mut p: pane.Pane<Spot>, move dialog: Dialog) {
+    s.menus.close()
+    s.no_warning = false
+    s.dialog = .Some(move dialog)
+    s.focus = p.focus
+    p.focus = if s.web() { .None } else if s.dialog is .Some(.Remove(_)) { .Some(.NoWarning) } else { .Some(.Answer(0)) }
+    p.stale = true
+}
+
+/// Tells that something didn't work, in a box of its own only where the original has one.
+fn State.error(mut s: State, mut p: pane.Pane<Spot>, id: Spot) needs { win.Sys } {
+    if s.web() {
+        s.fail(match id {
+            .Delete => s.said("deleteProgressItemFailed", "Couldn't delete", "Löschen nicht möglich")
+            .Restore | .RestoreBin => s.said("recycleToastBatchFailedGeneric", "Failed to restore items", "Fehler beim Wiederherstellen von Elementen.")
+            .Background | .Lock | .SetAs => s.said("statusWallpaperFailed", "Failed to set wallpaper", "Fehler beim Festlegen des Hintergrundbilds")
+            .OpenBin => s.said("recycleErrorHeading", "Couldn't load recycle bin", "Papierkorb konnte nicht geladen werden")
+            _ => s.said("couldntCompleteAction", "Couldn't complete that action. Try again.", "Diese Aktion konnte nicht abgeschlossen werden. Versuchen Sie es erneut.")
+        })
+        return
+    }
+    match id {
+        .Rename => {
+            let title = s.word("RenameFile_FailedDialog_Title", "Couldn't rename the file", "Die Datei konnte nicht umbenannt werden")
+            let text = s.word("RenameFile_FailedDialog_Content", "Couldn't rename the file. It might be open in another app, or the name isn't allowed.",
+                "Die Datei konnte nicht umbenannt werden. Möglicherweise ist sie in einer anderen App geöffnet, oder der Name ist nicht zulässig.")
+            s.ask(mut p, .Message(title, text.replace("{0}", "").trim().clone(), s.word("RenameFile_FailedDialog_CloseButtonText", "OK", "OK")))
+        }
+        .SaveAs | .SaveEdit => {
+            let title = s.word("Edit_ErrorSaveImageTitle", "Couldn't save", "Speichern nicht möglich")
+            let text = s.word("Edit_ErrorSaveImageMessage", "There was an error while saving. Please try again later.", "Fehler beim Speichern. Versuchen Sie es später noch mal.")
+            s.ask(mut p, .Message(title, text, s.word("Edit_ErrorSaveImageCloseButtonText", "Close", "Schließen")))
+        }
+        .Note => s.fail(s.word("SaveTitle_GeneralError", "Couldn't save the description.", "Die Beschreibung kann nicht gespeichert werden."))
+        .Date => s.fail(s.word("DateTakenChanged_ErrorMessage", "Couldn't change the date and time of the file.", "Datum und Uhrzeit der Datei können nicht geändert werden."))
+        .Resize => s.fail(s.word("ResizeImageContentDialog_ResizeErrorWarning", "Unexpected error. Please try again.", "Unerwarteter Fehler. Versuchen Sie es erneut."))
+        _ => s.fail(s.word("GenericError_NotificationMessage", "Something went wrong.", "Es ist ein Fehler aufgetreten."))
+    }
+}
+
+/// Around the panels that have the window's own colour.
+fn dialog_edge(t: fluent.Theme) -> u32 { t.pick(0x24000000, 0x5C000000) }
+
+fn State.dialog_box(mut s: State, mut p: pane.Pane<Spot>, jobs: Jobs) needs { pane.Ink, image.Imaging } {
+    if s.dialog is .Some(.Consent(request)) {
+        let path = request.path.clone()
+        s.consent_box(mut p, path)
+        return
+    }
+    if s.dialog is .Some(.Sizing(_)) && s.dialog.take() is .Some(.Sizing(d)) {
+        s.size_dialog(mut p, mut d, jobs)
+        s.dialog = .Some(.Sizing(move d))
+        return
+    }
+    if s.dialog is .Some(.Pick(_)) && s.dialog.take() is .Some(.Pick(q)) {
+        s.pick_dialog(mut p, mut q, jobs)
+        s.dialog = .Some(.Pick(move q))
+        return
+    }
+    if s.web() { s.gallery_question(mut p); return }
+    let removing = s.dialog is .Some(.Remove(_))
+    let reverting = s.dialog is .Some(.Revert)
+    let ask = match s.dialog ?? { return } {
+        .Consent(_) | .Sizing(_) | .Album | .DeleteAlbum(_) | .Import | .StopImport | .Pick(_) => return
+        .Revert => {
+            let yes = s.edit_word("ImageEditor_ResetConfirmation_PrimaryButtonText", "Revert", "Zurücksetzen")
+            let cancel = s.edit_word("ImageEditor_ResetConfirmation_CloseButtonText", "Cancel", "Abbrechen")
+            let title = s.edit_word("ImageEditor_ResetConfirmation_Title", "Revert to original?", "Auf Original zurücksetzen")
+            let text = s.edit_word("ImageEditor_ResetConfirmation_Content", "This will remove all edits made to this image.", "Dadurch werden alle an diesem Bild vorgenommenen Änderungen entfernt.")
+            fluent.Ask<Spot> { title, text, buttons: [(yes, .Answer(0)), (cancel, .Answer(1))] }
+        }
+        .Leave(_) => {
+            let yes = s.word("UnsavedChangesConfirmationDialog_PrimaryButtonText", "OK", "OK")
+            let cancel = s.word("UnsavedChangesConfirmationDialog_CloseButtonText", "Cancel", "Abbrechen")
+            let title = s.word("UnsavedChangesConfirmationDialog_Title", "Leave without saving?", "Ohne Speichern verlassen?")
+            let text = s.word("UnsavedChangesConfirmationDialog_Content", "Recent changes will be lost.", "Die aktuellen Änderungen gehen verloren.")
+            fluent.Ask<Spot> { title, text, buttons: [(yes, .Answer(0)), (cancel, .Answer(1))] }
+        }
+        .Remove(target) => {
+            let yes = s.word("DeleteDialog_Delete_Button/Content", "Delete", "Löschen")
+            let cancel = s.word("DeleteDialog_CancelButtonText", "Cancel", "Abbrechen")
+            let title = s.word("DeleteDialog_Title/Text", "Delete this file?", "Diese Datei löschen?")
+            let text = if target is .Some(i) { win.file_name(s.catalog.files[i].path) } else { s.word("DeleteDialog_Prompt/Text", "Are you sure you want to delete this file?", "Möchten Sie diese Datei löschen?") }
+            fluent.Ask<Spot> { title, text, buttons: [(yes, .Answer(0)), (cancel, .Answer(1))] }
+        }
+        .Message(title, text, close) => fluent.Ask<Spot> { title: title.clone(), text: text.clone(), buttons: [(close.clone(), .Answer(0))] }
+    }
+    // There is no band behind the buttons, which are closer together than in other dialogs, but not in the editor's.
+    let t = s.theme
+    let heading = pane.Font { face: if removing { 0 } else { fluent.SUBTITLE.face }, ..fluent.SUBTITLE }
+    let text = fluent.dialog_text(mut p, ask.title, ask.text, 0.0, 0.0, fluent.DIALOG_TEXT, "", heading)
+    text.automation_id = if removing { "DeleteDialog" } else { "GenericDialog" }
+    let high = text.lines.len().to_f32() * fluent.BODY_LINE
+    let (from, end) = if removing { (text.top + 9.0, std.f32.ceil(text.top + 9.0 + high)) } else { (text.paragraph - high + 0.5, text.paragraph) }
+    let y = end + if removing { 66.0 } else if reverting { 48.0 } else { 44.0 }
+    let w = text.width
+    let checkbox = s.word("DeleteDialog_Checkbox/Content", "Don't show this warning again", "Diese Warnung nicht mehr anzeigen")
+    t.dialog_frame(mut p, text, y + 57.0, .Some(from), { smoke => .Dialog(smoke) }, { mut p =>
+        if p.reading {
+            p.element(pane.rect(fluent.DIALOG_PAD, 25.0, w, 27.0), win.Control { role: .Text, name: ask.title.clone() })
+            p.element(pane.rect(fluent.DIALOG_PAD, from, w, end - from), win.Control { role: .Text, name: ask.text.clone() })
+        }
+        if removing {
+            let box = pane.rect(fluent.DIALOG_PAD, end + 10.0, 28.0 + std.f32.ceil(p.width(checkbox, fluent.BODY)), 32.0)
+            let hit = p.spot(box, .NoWarning)
+            t.tick(mut p, box.x, box.y + 6.0, hit, s.no_warning)
+            p.text(checkbox, fluent.BODY, t.text_of(hit), pane.rect(box.x + 28.0, box.y + 5.0, box.w - 28.0, 20.0))
+            t.stop(mut p, pane.Rect { x: box.x - 4.0, w: box.w + 8.0, ..box }, .NoWarning)
+        }
+        let half = std.f32.floor(w / 2.0)
+        let (before, after) = if reverting { (4.0f32, 4.0f32) } else { (3.0f32, 1.0f32) }
+        for i in 0..ask.buttons.len() {
+            let right = i == 1 || ask.buttons.len() == 1
+            let at = if right { pane.rect(fluent.DIALOG_PAD + half + after, y, w - half - after, 32.0) } else { pane.rect(fluent.DIALOG_PAD, y, half - before, 32.0) }
+            let (label, id) = ask.buttons[i]
+            t.button(mut p, at, label, id, if i == 0 && p.focus != .Some(.Answer(1)) { .Enter } else { .Plain })
+            if p.reading {
+                let automation_id = if removing { if i == 0 { "DeleteDialog_ConfirmButton" } else { "DeleteDialog_CancelButton" } } else if i == 0 { "PrimaryButton" } else { "SecondaryButton" }
+                p.describe_at(at, win.Control { automation_id })
+            }
+        }
+    }, 0.0, true, .Some(if reverting { 0x66757575 } else { dialog_edge(t) }))
+}
+
+/// The same in the gallery, in its words and look.
+fn State.gallery_question(mut s: State, mut p: pane.Pane<Spot>) needs { pane.Ink, image.Imaging } {
+    let own = s.theme
+    if !s.gallery.visible { s.theme.dark = true }
+    let q = s.dialog ?? { return }
+    let cancel = s.said("btnCancel", "Cancel", "Abbrechen")
+    let ask = match q {
+        .Album => WebAsk { title: s.said("albumsCreateTitle", "Create album", "Album erstellen"), yes: s.said("albumsCreate", "Create", "Erstellen"),
+            no: cancel, ready: s.gallery.collection.available(s.gallery.title.text), field: true }
+        .DeleteAlbum(i) => {
+            let title = s.said("albumsDeleteTitle", "Delete %1!s!?", "%1!s! löschen?").replace("%1!s!", s.gallery.collection.albums[i].title)
+            let text = s.word("", "The photos and videos will stay on this PC.", "Die Fotos und Videos bleiben auf diesem PC.")
+            WebAsk { title, text: [text], yes: s.said("albumsDeleteBtn", "Delete album", "Album löschen"), no: cancel, harmful: true }
+        }
+        .Remove(target) => {
+            let yes = s.said("menuDelete", "Delete", "Löschen")
+            let count = s.gallery.selection.count
+            if s.gallery.visible && target.is_none() && count > 1 {
+                let title = s.said("ctxDeleteTitleMulti", "Delete %1!d! photos?", "%1!d! Fotos löschen?").replace("%1!d!", "$count")
+                WebAsk { title, text: [s.said("ctxDeleteBodyMulti", "Are you sure you want to delete the selected photos?", "Sind Sie sicher, dass Sie die ausgewählten Fotos löschen möchten?")], yes, no: cancel, harmful: true }
+            } else {
+                let picked = s.gallery.selection.indices(s.shown)
+                let path = if target is .Some(i) { s.catalog.files[i].path.clone() } else if s.gallery.visible && !picked.is_empty() { s.catalog.files[picked[0]].path.clone() } else { s.file.path.clone() }
+                let first = s.said("oneUpDeleteBody", "Are you sure you want to delete %1!s!?", "Möchten Sie %1!s! wirklich löschen?").replace("%1!s!", win.file_name(path))
+                let second = s.said("sourcesCtxDeleteBody", "This photo is stored on this PC only and will be moved to the Recycle Bin on this PC", "Dieses Foto ist nur auf diesem PC gespeichert und wird auf diesem PC in den Papierkorb verschoben.")
+                WebAsk { title: s.said("oneUpDeleteTitle", "Delete photo?", "Foto löschen?"), text: [first, second], yes, no: cancel, harmful: true }
+            }
+        }
+        .Revert => { s.reset_question(mut p); s.theme = own; return }
+        .Leave(_) => { s.leave_question(mut p); s.theme = own; return }
+        .Import => { s.import_panel(mut p); s.theme = own; return }
+        .StopImport => {
+            let folder = if s.importing is .Some(i) { folder_title(i.target) } else { "" }
+            let text = s.said("importCancelDialogBodyV2", "Imported photos remain in %1!s!. The remaining photos won't be imported.", "Importierte Fotos verbleiben in %1!s!. Die restlichen Fotos werden nicht importiert.").replace("%1!s!", folder)
+            WebAsk { title: s.said("importCancelDialogTitle", "Stop importing?", "Import beenden?"), text: [text], yes: s.said("importCancelDialogYes", "Stop", "Beenden"), no: s.said("importCancelDialogNo", "Keep importing", "Import fortsetzen"), harmful: true }
+        }
+        .Consent(_) | .Message(_, _, _) | .Sizing(_) | .Pick(_) => return
+    }
+    s.web_dialog(mut p, ask)
+    s.theme = own
+}
+
+fn State.answer(mut s: State, mut p: pane.Pane<Spot>, w: win.Window, jobs: Jobs, index: u32) needs { App } {
+    if index == 0 && s.dialog is .Some(.Sizing(d)) && !d.valid() { return }
+    if index == 0 && s.dialog is .Some(.Album) && !s.gallery.collection.available(s.gallery.title.text) { return }
+    if index == 0 && s.dialog is .Some(.Import) && s.importing is .Some(i) && i.count() == 0 { return }
+    if index == 0 && s.dialog is .Some(.Pick(d)) && d.chosen.is_empty() { return }
+    let q = s.dialog.take() ?? { return }
+    p.focus = if s.focus.is_some() || s.web() { s.focus } else { .Some(.Edit) }
+    p.stale = true
+    if q is .Import | .StopImport { s.import_answer(mut p, w, jobs, index == 0); return }
+    if q is .Consent(request) {
+        if index == 0 { s.accept_open(mut p, w, jobs, request) }
+        else if s.file.path == "" && !s.gallery.visible { s.over = true }
+        return
+    }
+    if q is .Pick(_) { s.gallery.grid.width = 0 }
+    if index != 0 { return }
+    match move q {
+        .Pick(d) => s.fill_album(mut p, d)
+        .Album => s.create_album(mut p)
+        .DeleteAlbum(i) => {
+            let _ = s.gallery.collection.albums.remove(i) ?? { return }
+            if s.store_collection(mut p) { s.gallery_section(mut p, .Albums) }
+        }
+        .Sizing(d) => s.resize_copy(mut p, w, jobs, move d)
+        .Revert => { s.editor.history.restore(); s.editor.tile = .None; s.editor.zoom_from = .None; s.editor.lens = Lens {}; s.editor.hint_until = 0 }
+        .Leave(close) => s.end_edit(mut p, w, close)
+        .Remove(target) => {
+            if s.no_warning { s.settings.confirm = false; let _ = s.settings.save(home()) }
+            s.remove(mut p, w, jobs, target)
+        }
+        .Consent(_) | .Message(_, _, _) | .Import | .StopImport => {}
+    }
+}
+
+fn State.confirm_delete(mut s: State, mut p: pane.Pane<Spot>, w: win.Window, jobs: Jobs, target: Option<u64> = .None) needs { App } {
+    if s.settings.confirm || s.web() { s.ask(mut p, .Remove(target)) } else { s.remove(mut p, w, jobs, target) }
+}
+
+/// Only the gallery and its pages say so.
+priv fn State.say_deleted(mut s: State) needs { win.Sys } {
+    if s.web() { s.say(s.said("statusMovedToRecycleBin", "Moved to recycle bin", "In Papierkorb verschoben")) }
+}
+
+fn State.remove(mut s: State, mut p: pane.Pane<Spot>, w: win.Window, jobs: Jobs, target: Option<u64>) needs { App } {
+    if s.gallery.visible || target.is_some() {
+        let selected: Vec<u64> = if target is .Some(i) { [i] } else { s.gallery.selection.indices(s.shown) }
+        let count = 0u64
+        for i in selected {
+            if !s.catalog.files[i].current() { continue }
+            if win.recycle(s.catalog.files[i].path) is .Some(item) {
+                s.removed.push(move item)
+                s.catalog.files[i].removed = true
+                count += 1
+            }
+        }
+        if count > 0 {
+            s.groups.push(count)
+            s.say_deleted()
+            s.gallery.details = .None
+            if target is .Some(i) {
+                s.comparison.retain({ j => j != i })
+                if s.gallery.loaded && !s.gallery.outside { s.filter_gallery(false, true) }
+                else { s.shown.retain({ j => j != i }) }
+                if s.comparison.len() == 1 { s.pick_compared(mut p, w, jobs, s.comparison[0]) }
+            } else { s.filter_gallery(false) }
+        }
+        if count != selected.len() { s.error(mut p, .Delete) }
+        return
+    }
+    if !s.file.current() { s.error(mut p, .Delete); return }
+    s.clear_text()
+    s.close_movie()
+    s.stop_animation()
+    let item = win.recycle(s.file.path) ?? {
+        s.open(mut p, w, jobs, s.file.path.clone())
+        s.error(mut p, .Delete)
+        return
+    }
+    s.removed.push(move item)
+    s.groups.push(1)
+    s.say_deleted()
+    if s.position < s.shown.len() {
+        s.catalog.files[s.shown[s.position]].removed = true
+        if s.gallery.loaded && !s.gallery.outside { s.filter_gallery(false, true) }
+        else { let _ = s.shown.remove(s.position) ?? 0 }
+    }
+    if after_removal(s.catalog.files, s.shown, s.position) is .Some(k) {
+        s.position = k
+        let path = s.catalog.files[s.shown[k]].path.clone()
+        s.open(mut p, w, jobs, move path)
+    } else if s.gallery.loaded && !s.gallery.outside { s.enter_gallery(mut p, w, jobs) }
+    else {
+        if s.full.is_some() { s.fullscreen(w) }
+        s.info.reset()
+        s.info.visible = false
+        s.info.width = 0.0
+        s.strip = Strip {}
+        s.stop_loading(jobs)
+        s.file = Photo { path: "", kind: .Other }
+        s.ready = false
+        let _ = p.take(PHOTO)
+        w.rename(s.viewer_name())
+    }
+}
+
+fn State.restore(mut s: State, mut p: pane.Pane<Spot>, w: win.Window, jobs: Jobs) needs { App } {
+    let count = s.groups.pop() ?? { return }
+    let path = ""
+    while count > 0 {
+        let item = s.removed.pop() ?? { break }
+        if !item.restore(w.hwnd) {
+            s.groups.push(count)
+            s.removed.push(move item)
+            s.error(mut p, .Restore)
+            break
+        }
+        item.close()
+        path = item.path.clone()
+        count -= 1
+    }
+    if path == "" { return }
+    s.end_toast(mut p)
+    if s.gallery.visible { s.refresh_gallery(jobs); return }
+    s.open(mut p, w, jobs, move path)
+    s.neighbours(jobs)
+}

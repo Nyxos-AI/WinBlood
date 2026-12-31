@@ -1,0 +1,305 @@
+namespace photos
+
+const TYPES: [str; 7] = ["JPEG", "PNG", "BMP", "TIFF", "GIF", "JPEG XR", "WebP"]
+
+struct Sizing {
+    size: Resize
+    values: Vec<pane.Field>
+    numbers: [bool; 2] = [true, true]
+    choices: fluent.Choices
+    list: Spot = .Unit
+    slider: fluent.Slider = fluent.Slider {}
+    due: u64 = 0
+    bytes: u64 = 0
+}
+
+fn Sizing.new(file: Photo) -> Sizing {
+    let size = Resize.new(file.path, file.w, file.h)
+    if size.format == 4 { size.format = 1 }
+    if size.lossy() { size.quality = 80 }
+    let d = Sizing { size, values: [pane.Field.new(), pane.Field.new()], choices: fluent.Choices.new(), bytes: file.bytes }
+    d.update_fields()
+    if extension(file.path) != FORMATS[size.format] || size.lossy() { d.measure() }
+    move d
+}
+
+fn Sizing.valid(d: Sizing) -> bool { d.numbers[0] && d.numbers[1] && d.size.fits() }
+
+fn Sizing.update_fields(mut d: Sizing) {
+    for i in 0..2 {
+        d.values[i].set("${d.size.value(i == 0)}")
+        d.numbers[i] = true
+    }
+}
+
+fn Sizing.update(mut d: Sizing, i: u64) {
+    let n = std.num.parse_u32(d.values[i].text.trim()) ?? 0
+    d.numbers[i] = n <= 0x7FFFFFFF && d.size.change(i == 0, n.to_i32())
+    if d.numbers[i] && d.size.linked {
+        d.values[1 - i].set("${d.size.value(i == 1)}")
+        d.numbers[1 - i] = true
+    }
+    d.measure()
+}
+
+fn Sizing.measure(mut d: Sizing) {
+    d.bytes = 0
+    d.due = win.now() + 180
+}
+
+fn Resize.unchanged(r: Resize, source: str, target: str) -> bool {
+    r.w == r.original_w && r.h == r.original_h && extension(source) == extension(target) && !r.lossy()
+}
+
+fn Sizing.estimate(mut d: Sizing, mut p: pane.Pane<Spot>, file: Photo, jobs: Jobs) {
+    if !d.valid() || d.due == 0 { return }
+    if d.size.unchanged(file.path, FORMATS[d.size.format]) { d.bytes = file.bytes; d.due = 0; return }
+    // A very large enlargement should allocate its output only when the user saves.
+    if d.size.w.to_u64() * d.size.h.to_u64() > 64_000_000 { d.due = 0; return }
+    let tick = win.now()
+    if tick < d.due { p.later((d.due - tick).to_u32()); return }
+    if jobs.picture.ask(Request { path: file.path.clone(), estimate: .Some(d.size) }) { d.due = 0 }
+    else { p.later(50) }
+}
+
+fn State.resize_word(mut s: State, key: str, en: str, de: str) -> str needs { win.Sys } {
+    s.word("ResizeImageContentDialog_$key", en, de)
+}
+
+fn State.units(mut s: State, percent: bool) -> str needs { win.Sys } {
+    if percent { s.resize_word("PercentRadioButton/Content", "Percentage", "Prozentsatz") }
+    else { s.resize_word("PixelsRadioButton/Content", "Pixels", "Pixel") }
+}
+
+fn State.size_dialog(mut s: State, mut p: pane.Pane<Spot>, mut d: Sizing, jobs: Jobs) needs { pane.Ink } {
+    d.estimate(mut p, s.file, jobs)
+    let t = s.theme
+    let title = s.resize_word("Title/Text", "Resize", "Größe ändern")
+    let text = fluent.dialog_text(mut p, title, "", 372.0, 0.0, fluent.DIALOG_TEXT, "", pane.Font { face: 0, size: 20.0 })
+    let valid = d.valid()
+    let extra = if valid { 0.0f32 } else { std.num.clamp(p.h - 494.0, 0.0, 44.0) }
+    t.dialog_frame(mut p, text, 415.0 + extra, .None, { smoke => .Dialog(smoke) }, { mut p => p.shift(1.0, 1.0, { mut p =>
+        let r = d.size
+        let unit = s.resize_word("UnitComboBox_Header/Text", "Unit", "Einheit")
+        p.text(unit, fluent.BODY_STRONG, t.text(), pane.rect(24.0, 82.0, 132.0, 19.0))
+        t.choice(mut p, pane.rect(161.0, 75.0, 145.0, 32.0), .Unit, s.units(r.percent))
+        if p.reading { p.identify(.Unit, "UnitsComboBox", unit) }
+        for i in 0..2 {
+            let y = 123.0 + 48.0 * i.to_f32()
+            let label = if i == 0 { s.resize_word("CustomWidthLabel/Text", "Width", "Breite") } else { s.resize_word("CustomHeightLabel/Text", "Height", "Höhe") }
+            let suffix = if r.percent { "(%)" } else { "(px)" }
+            p.text("$label  $suffix", fluent.BODY, t.text(), pane.rect(24.0, y + 7.0, 132.0, 19.0))
+            t.text_box(mut p, pane.rect(161.0, y, 145.0, 32.0), mut d.values[i], "", .Dimension(i), .ClearDimension(i))
+            if p.reading { p.identify(.Dimension(i), if i == 0 { "TargetWidthTextBox" } else { "TargetHeightTextBox" }, label) }
+        }
+        let link = pane.rect(374.0, 152.0, 22.0, 22.0)
+        let hit = p.spot(link, .Link)
+        if r.linked {
+            for y in [139.0f32, 186.0] { p.fill(pane.rect(330.0, y, 20.0, 1.0), t.strong()) }
+            p.fill(pane.rect(349.0, 140.0, 1.0, 46.0), t.strong())
+            t.accent_control(mut p, link, hit)
+        } else { t.control(mut p, link, hit) }
+        p.text("\u{E71B}", fluent.glyphs(12.0), if r.linked { t.text_on_accent(hit.down) } else { t.text_of(hit) }, pane.rect(374.0, 157.0, 22.0, 12.0), .Middle)
+        t.stop(mut p, link, .Link)
+        if p.reading {
+            p.describe(.Link, win.Control { role: .Toggle, automation_id: "MaintainAspectRatioToggle", selected: r.linked,
+                name: s.word("", "Maintain aspect ratio", "Seitenverhältnis beibehalten") })
+        }
+        let ext = s.resize_word("TargetFileExtComboBox_Header/Text", "File extension", "Dateierweiterung")
+        p.text(ext, fluent.BODY_STRONG, t.text(), pane.rect(24.0, 227.0, 146.0, 19.0))
+        t.choice(mut p, pane.rect(24.0, 254.0, 128.0, 32.0), .Format, TYPES[r.format])
+        s.quality(mut p, r)
+        if p.reading {
+            p.identify(.Format, "TargetFileTypeComboBox", s.resize_word("TargetFileExtComboBox/AutomationProperties/Name", "File type", "Dateityp"))
+            p.identify(.Quality, "QualitySlider", s.resize_word("QualitySlider/AutomationProperties/Name", "Quality", "Qualität"))
+        }
+        s.comparison_card(mut p, d)
+        if !valid {
+            let color = t.pick(0xFFC42B1C, 0xFFFF99A4)
+            let warning = s.resize_word("InvalidInputWarning1", "Invalid number value.", "Ungültiger Zahlenwert.")
+            p.text("\u{E783}", fluent.glyphs(16.0), color, pane.rect(24.0, 416.0, 16.0, 16.0))
+            p.text(warning, fluent.BODY_STRONG, color, pane.rect(49.0, 414.0, 347.0, 19.0))
+        }
+        let save = s.resize_word("CustomSizeConfirmationButton/Content", "Save", "Speichern")
+        let cancel = s.resize_word("CloseButton/Content", "Cancel", "Abbrechen")
+        t.button(mut p, pane.rect(24.0, 438.0 + extra, 174.0, 32.0), save, .Answer(0), if valid { .Enter } else { .Disabled })
+        t.button(mut p, pane.rect(222.0, 438.0 + extra, 174.0, 32.0), cancel, .Answer(1))
+    }) }, 81.0, true, .Some(dialog_edge(t)))
+    if d.choices.is_open() {
+        let owner = p.owner(d.list)
+        p.part()
+        d.choices.draw(mut p, t, owner, { part => .Choice(part) })
+        if p.reading && d.list == .Unit {
+            p.identify(.Choice(.Row(0)), "", s.resize_word("PixelsRadioButton/AutomationProperties/Name",
+                "Width and height are in pixel units", "Breite und Höhe sind in Pixeleinheiten angegeben."))
+            p.identify(.Choice(.Row(1)), "", s.resize_word("PercentRadioButton/AutomationProperties/Name",
+                "Width and height are in percentage units", "Breite und Höhe sind in Prozenteinheiten angegeben."))
+        }
+    }
+}
+
+fn State.quality(mut s: State, mut p: pane.Pane<Spot>, r: Resize) needs { pane.Ink } {
+    let t = s.theme
+    let label = s.resize_word("QualitySlider/AutomationProperties/Name", "Quality", "Qualität")
+    let grade = if r.quality >= 75 { s.resize_word("QualityDescriptiveNameHighText", "High", "Hoch") }
+        else if r.quality >= 50 { s.resize_word("QualityDescriptiveNameMediumText", "Medium", "Mittel") }
+        else { s.resize_word("QualityDescriptiveNameLowText", "Low", "Niedrig") }
+    let detail = s.resize_word("QualityDescriptiveNameFormat", "{0}% ({1})", "{0} % ({1})").replace("{0}", "${r.quality}").replace("{1}", grade)
+    let width = std.f32.ceil(p.width(label, fluent.BODY_STRONG))
+    p.text(label, fluent.BODY_STRONG, t.text(), pane.rect(176.0, 227.0, width + 1.0, 19.0))
+    p.text(detail, fluent.BODY, t.text(), pane.rect(184.0 + width, 227.0, 212.0 - width, 19.0))
+    t.slider(mut p, pane.rect(176.0, 254.0, 220.0, 32.0), (r.quality - 10).to_f32() / 90.0, .Quality, .QualityThumb, "", usable: r.lossy())
+}
+
+fn State.comparison_card(mut s: State, mut p: pane.Pane<Spot>, d: Sizing) needs { pane.Ink } {
+    let t = s.theme
+    let r = d.size
+    let at = pane.rect(24.0, 310.0, 372.0, 80.0)
+    p.round(at, 8.0, t.card_fill())
+    p.ring(at, 8.0, t.card_line())
+    let suffix = extension(s.file.path)
+    let ext = FORMATS[r.format]
+    let col = 362.0 - std.num.max(p.width(suffix, fluent.BODY), p.width(ext, fluent.BODY))
+    for fresh in [false, true] {
+        let y = if fresh { 354.0f32 } else { 327.0 }
+        let title = if fresh { s.resize_word("NewDetails_Header/Text", "New", "Neu") } else { s.resize_word("CurrentDetails_Header/Text", "Current", "Aktuell") }
+        let (w, h) = if fresh { (r.w, r.h) } else { (r.original_w, r.original_h) }
+        let dims = s.resize_word("ImageDimensions/Text", "{0} x {1} pixels", "{0} x {1} Pixel").replace("{0}", "$w").replace("{1}", "$h")
+        let bytes = if fresh { d.bytes } else { s.file.bytes }
+        let label = if bytes > 0 { file_size(bytes) } else if d.valid() { "…" } else { "" }
+        p.text(title, fluent.BODY_STRONG, t.text(), pane.rect(41.0, y, 98.0, 19.0))
+        p.text(dims, fluent.BODY, t.text(), pane.rect(147.0, y, col - 206.0, 19.0))
+        p.text(label, fluent.BODY, t.text(), pane.rect(col - if fresh { 63.5 } else { 67.5 }, y, 63.0, 19.0), .Right)
+        p.text(if fresh { ext } else { suffix }, fluent.BODY, t.text(), pane.rect(col + 13.0, y, 365.0 - col, 19.0), .Right)
+    }
+}
+
+fn State.choose_size(mut s: State, p: pane.Pane<Spot>, mut d: Sizing, id: Spot, code: u32 = 0) needs { win.Sys } {
+    let at = p.place(id) ?? { return }
+    let labels: Vec<str> = []
+    let index = 0u64
+    d.list = id
+    if id == .Unit {
+        labels = [s.units(false), s.units(true)]
+        if d.size.percent { index = 1 }
+    } else {
+        for k in ENCODERS {
+            if k == d.size.format { index = labels.len() }
+            labels.push(TYPES[k].clone())
+        }
+    }
+    if fluent.choice_step(code, index, labels.len()) is .Some(i) {
+        if i != index { d.choose(i) }
+    } else { d.choices.show(move labels, .Some(index), at, at.w) }
+}
+
+fn Sizing.choose(mut d: Sizing, index: u64) {
+    d.choices.close()
+    if d.list == .Unit {
+        d.size.percent = index == 1
+        d.update_fields()
+    } else {
+        d.size.format = ENCODERS[index]
+        d.size.quality = if d.size.lossy() { 80 } else { 100 }
+    }
+    d.measure()
+}
+
+fn State.size_event(mut s: State, mut p: pane.Pane<Spot>, mut d: Sizing, w: win.Window, event: win.Event, touch: Option<pane.Touch<Spot>>) -> bool needs { pane.Ink } {
+    if d.choices.is_open() {
+        p.focus = .Some(d.list)
+        if event is .Key { code, keys } {
+            if code == 27 || d.choices.active.is_some() { p.lead() }
+            match d.choices.key(code, keys) {
+                .Take(i) => d.choose(i)
+                .Cancel => d.choices.close()
+                .Stay => {}
+            }
+        } else if touch is .Some(a) && a.id is .Choice(part) {
+            if part == .Around && a.kind == .Press { d.choices.close() }
+            if d.choices.touch(part, a.kind, win.now()) is .Some(i) { d.choose(i) }
+        } else if event is .Changed && !w.focused() { d.choices.close() }
+        else { return false }
+        p.stale = true
+        if !(event is .Key { code: 9, .. }) { return true }
+    }
+    if event is .Key { code, keys } {
+        if code == 9 {
+            p.step(keys.shift)
+            if p.focus is .Some(.Dimension(i)) { d.values[i].select_all() }
+            p.stale = true
+            return true
+        }
+        if code == 27 { return false }
+        if p.focus is .Some(.Dimension(i)) && code != 13 {
+            let _ = d.values[i].press(code, keys, w.hwnd)
+            d.update(i)
+            p.stale = true
+            return true
+        }
+        if p.focus == .Some(.Quality) && d.size.lossy() && code >= 33 && code <= 40 {
+            let q = d.size.quality.to_i32()
+            d.size.quality = std.num.clamp(match code {
+                36 => 10, 35 => 100, 33 => q + 10, 34 => q - 10, 37 | 40 => q - 1, _ => q + 1
+            }, 10, 100).to_u32()
+            d.measure()
+            p.stale = true
+            return true
+        }
+        if p.focus is .Some(id) && id is .Unit | .Format && code is 35 | 36 | 38 | 40 | 115 {
+            s.choose_size(p, mut d, id, if fluent.Choices.toggle(code, keys) { 0 } else { code })
+            p.stale = true
+            return true
+        }
+    }
+    if event is .Char(unit) && p.focus is .Some(.Dimension(i)) {
+        if unit >= 48 && unit <= 57 && d.values[i].type(unit) { d.update(i); p.stale = true }
+        return true
+    }
+    let a = touch ?? { return false }
+    match a.id {
+        .Dimension(i) if a.kind is .Press | .Twice | .Drag { .. } => fluent.touch_text(mut d.values[i], mut p, a, win.Keys.now().shift)
+        .ClearDimension(i) if a.kind == .Click => {
+            d.values[i].replace_all("")
+            d.update(i)
+            p.focus = .Some(.Dimension(i))
+        }
+        .Link if a.kind == .Click => {
+            d.size.linked = !d.size.linked
+            if d.size.linked { d.update(0) }
+        }
+        .Unit | .Format if a.kind == .Click => s.choose_size(p, mut d, a.id)
+        .Quality | .QualityThumb if a.kind is .Press | .Twice | .Drag { .. } => {
+            let scale = d.slider.touch(a, .QualityThumb, 220.0, (d.size.quality - 10).to_f32() / 90.0)
+            let q = 10 + std.f32.round(90.0 * scale).to_u32()
+            if d.size.quality != q { d.size.quality = q; d.measure() }
+            p.focus = .Some(.Quality)
+        }
+        _ => return false
+    }
+    p.stale = true
+    true
+}
+
+fn State.resize_copy(mut s: State, mut p: pane.Pane<Spot>, w: win.Window, jobs: Jobs, move d: Sizing) needs { App } {
+    let r = d.size
+    let choice = save_picker(s.file.path, FORMATS[r.format]).show(w.hwnd) ?? {
+        s.ask(mut p, .Sizing(move d))
+        return
+    }
+    let target = choice.paths[0]
+    let same = target.lower() == s.file.path.lower()
+    let identical = r.unchanged(s.file.path, target)
+    let ok = false
+    if identical { ok = win.copy_file(s.file.path, target, true) }
+    else if p.kept(PHOTO) is .Some(pic) {
+        let before = win.FileStamp.at(target)
+        if pic.w == r.w && pic.h == r.h { ok = s.file.save(target, pic, before, r.quality) }
+        else if image.resize(pic, r.w, r.h) is .Some(scaled) {
+            ok = s.file.save(target, scaled, before, r.quality)
+        }
+    }
+    if !ok { s.error(mut p, .Resize); return }
+    if same { s.open(mut p, w, jobs, target.clone()) }
+    s.neighbours(jobs)
+}

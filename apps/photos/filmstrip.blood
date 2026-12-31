@@ -1,0 +1,185 @@
+namespace photos
+
+const STRIP: f32 = 98.0
+
+struct Strip {
+    visible: bool = false
+    centre: bool = true
+    height: f32 = 0.0
+    /// It ends where the info pane begins.
+    width: f32 = 0.0
+    scroll: fluent.Scroll = fluent.Scroll {}
+}
+
+fn Strip.length(n: u64) -> f32 { n.to_f32() * 100.0 }
+
+fn Strip.follow(mut r: Strip, index: u64, n: u64) {
+    let width = r.width
+    let length = Strip.length(n)
+    let x = index.to_f32() * 100.0 + 2.0
+    if r.centre { r.scroll.jump(x + 48.0 - width / 2.0, width, length) } else { r.scroll.show(x, 96.0, width, length) }
+    r.centre = false
+}
+
+fn Strip.touch(mut r: Strip, n: u64, part: fluent.BarPart, kind: pane.TouchKind) {
+    let event: pane.TouchKind = match kind {
+        .Wheel { dx, dy, ctrl, finger } => .Wheel { dx: if dx != 0.0 || finger { dx } else { dy }, dy: 0.0, ctrl, finger }
+        _ => kind
+    }
+    r.scroll.touch(part, event, r.width, Strip.length(n), win.now(), .Bottom)
+}
+
+fn State.filmstrip(mut s: State, mut p: pane.Pane<Spot>, jobs: Jobs) needs { App } {
+    let n = s.shown.len()
+    if s.strip.centre { s.strip.follow(s.position, n) }
+    let t = s.theme
+    let length = Strip.length(n)
+    s.strip.scroll.fit(s.strip.width, length)
+    let pos = s.strip.scroll.place(win.now())
+    if pos != s.strip.scroll.to { p.moves = true }
+    let y = p.h - BOTTOM - s.strip.height + 6.0
+    let at = pane.rect(0.0, y, s.strip.width, STRIP - 8.0)
+    p.wheel(at, .Roll)
+    let _ = p.spot(at, .Context)
+    p.viewer(at, win.Control { role: .List, class_name: "GridView", automation_id: "MultiSelectGridView" }, { mut p =>
+        let first = (pos / 100.0).to_u64()
+        let last = std.num.min(n, ((pos + s.strip.width) / 100.0).to_u64() + 1)
+        let many = !s.comparison.is_empty()
+        let side = win.px(96.0, p.scale)
+        // A few pictures lie in the middle.
+        let start = 2.0 - pos + std.num.max(0.0, std.f32.round((s.strip.width - length) / 2.0))
+        for k in first..last {
+            let i = s.shown[k]
+            let x = k.to_f32() * 100.0 + start
+            let box = pane.rect(x, y, 96.0, 72.0)
+            let selected = if many { s.comparison.contains(i) } else { k == s.position }
+            let lit = p.spot(box, .Item(k))
+            if p.reading { p.describe(.Item(k), win.Control { role: .ListItem, class_name: "GridViewItem", name: win.file_name(s.catalog.files[i].path), selected }) }
+            let over = lit.over || p.hot == .Some(.Choose(k))
+            p.round(box, 4.0, t.pick(0x09000000, 0x0FFFFFFF))
+            if selected { p.round(box, 4.0, t.pressed()) } else if over { p.round(box, 4.0, t.hover()) }
+            s.tile(mut p, jobs, i, box, side)
+            let seconds = s.catalog.files[i].duration / 1000
+            if seconds != 0 {
+                let time = "${seconds / 60}:${seconds % 60 / 10}${seconds % 10}"
+                let width = std.f32.ceil(p.width(time, fluent.CAPTION)) + 10.0
+                let label = pane.rect(x + 94.0 - width, y + 50.0, width, 18.0)
+                p.round(pane.Rect { y: label.y - 1.0, h: 19.0, ..label }, 4.0, t.flyout())
+                p.text(time, fluent.CAPTION, t.text(), label, .Middle)
+            }
+            let accent = t.accent_of(pane.Lit { over, down: false })
+            if selected {
+                p.ring(box, 5.0, accent, 2.0)
+                p.ring(box.within(2.0), 3.0, t.pick(0xFFFFFFFF, 0xFF454545), 1.0)
+            } else if over { p.ring(box, 4.0, 0x37000000, 1.0) }
+            if many || over && !selected {
+                let check = pane.rect(x + 72.0, y + 4.0, 20.0, 20.0)
+                let _ = p.spot(check, .Choose(k))
+                if selected {
+                    p.round(check, 4.0, accent)
+                    glyph(mut p, 0xE73E, check, t.text_on_accent(false), 12.0)
+                } else {
+                    p.round(check.within(1.0), 3.0, if !many { 0x19000000 } else if over { t.pick(0xFFF3F3F3, 0xFF1A1A1A) } else { t.pick(0xC9FFFFFF, 0xB31C1C1C) })
+                    p.ring(check, 4.0, if many { t.strong() } else { 0x8BFFFFFF }, 1.0)
+                }
+                if p.reading { p.describe(.Choose(k), win.Control { role: .CheckBox, name: win.file_name(s.catalog.files[i].path), selected }) }
+            }
+        }
+        t.scroll_bar(mut p, at.within(1.0), length - 2.0, pos, { part => .StripBar(part) }, .Bottom, .Open, true)
+    })
+}
+
+fn State.pick(mut s: State, mut p: pane.Pane<Spot>, w: win.Window, jobs: Jobs, k: u64, check: bool) needs { App } {
+    if k >= s.shown.len() { return }
+    let i = s.shown[k]
+    let target = k
+    if check && (s.position < s.shown.len() || !s.comparison.is_empty()) {
+        if s.comparison.is_empty() { s.comparison.push(s.shown[s.position]) }
+        if s.comparison.contains(i) { s.comparison.retain({ x => x != i }) } else { s.comparison.push(i) }
+        if s.comparison.len() > 1 {
+            s.close_movie()
+            s.clear_text()
+            s.stop_animation()
+            s.stop_loading(jobs)
+            p.stale = true
+            return
+        }
+        if s.comparison.len() == 1 {
+            for j in 0..s.shown.len() { if s.shown[j] == s.comparison[0] { target = j; break } }
+        }
+    }
+    s.turn(mut p, w, jobs, target)
+}
+
+fn State.pick_compared(mut s: State, mut p: pane.Pane<Spot>, w: win.Window, jobs: Jobs, i: u64, omit: bool = false) needs { App } {
+    if !s.comparison.contains(i) { return }
+    for k in 0..s.shown.len() {
+        if s.shown[k] != i { continue }
+        s.pick(mut p, w, jobs, k, omit)
+        // The original leaves a comparison with the picture at the right end of the strip.
+        if s.comparison.is_empty() { s.strip.scroll.jump(k.to_f32() * 100.0 + 98.0 - s.strip.width, s.strip.width, Strip.length(s.shown.len())) }
+        return
+    }
+}
+
+/// During comparison the file in the viewer can be absent from the selection.
+fn comparison_action(id: Spot) -> bool {
+    id is .Copy | .Strip | .Context | .Open | .Full | .Back | .Restore | .Item(_) | .Choose(_) |
+        .Compare(_) | .Omit(_) | .DeleteOne(_) | .Answer(_) | .NoWarning
+}
+
+fn State.compare(mut s: State, mut p: pane.Pane<Spot>, w: win.Window, jobs: Jobs, area: pane.Rect) needs { App } {
+    if s.full.is_none() {
+        s.button(mut p, pane.rect(4.0, 6.0, 40.0, 36.0), .Back, 0xE72B, 12.0)
+        let label = s.word("TitleBar_SelectedItems", "{0} items selected", "{0} Elemente ausgewählt").replace("{0}", "${s.comparison.len()}")
+        if p.reading { p.identify(.Back, "BackButton", s.word("", "Back", "Zurück")) }
+        p.text(label, fluent.CAPTION, s.theme.text(), pane.rect(0.0, 16.0, p.w, 16.0), .Middle)
+        title_bar(p, w, [(0.0, 48.0)])
+    }
+    let cells = compared(area, s.catalog.files, s.comparison)
+    // Its menu opens beside the pictures, too.
+    let _ = p.spot(area, .Picture)
+    for k in 0..cells.len() {
+        let i = s.comparison[k]
+        let cell = cells[k]
+        if p.reading { p.element(cell, win.Control { role: .Group, automation_id: "MultiGridItem", name: win.file_name(s.catalog.files[i].path) }) }
+        let hit = p.spot(cell, .Compare(i))
+        if p.reading {
+            p.identify(.Compare(i), "MultiGridItemButton", s.word("MultiGridItemButton/AutomationProperties/Name", "Multigrid item", "Mehrrasterelement"))
+            p.element(cell, win.Control { role: .Image, automation_id: "MultiGridImage" })
+        }
+        if s.ready && s.file.kind != .Video && s.catalog.files[i].path == s.file.path {
+            p.image(PHOTO, tile_size(cell, s.file.w, s.file.h, false), 255, 3.0)
+        } else {
+            let limit = std.num.clamp(win.px(std.num.max(cell.w, cell.h), p.scale * 1.5), 513, 2048)
+            s.tile(mut p, jobs, i, cell, limit, false, .None, 3.0)
+        }
+        s.theme.stop(mut p, cell, .Compare(i))
+        if hit.over || p.hot == .Some(.DeleteOne(i)) || p.hot == .Some(.Omit(i)) ||
+            p.marks(.Compare(i)) || p.marks(.DeleteOne(i)) || p.marks(.Omit(i)) {
+            s.compare_controls(mut p, cell, i)
+        }
+    }
+}
+
+fn State.compare_controls(mut s: State, mut p: pane.Pane<Spot>, cell: pane.Rect, i: u64) needs { pane.Ink } {
+    let t = s.theme
+    let light = fluent.Theme { dark: false, ..t }
+    p.ring(cell, 4.0, light.accent(), 2.0)
+    if cell.h >= 56.0 && cell.w >= 56.0 {
+        let button = pane.rect(cell.x + 8.0, cell.y + cell.h - 48.0, 40.0, 40.0)
+        let hit = p.spot(button, .DeleteOne(i))
+        p.round(button, 4.0, t.flyout())
+        t.subtle_button(mut p, button, hit)
+        glyph(mut p, 0xE74D, button, t.text_of(hit), 14.0)
+        t.stop(mut p, button, .DeleteOne(i))
+        if p.reading { p.identify(.DeleteOne(i), "DeleteButton", s.word("EditToolbar_DeleteButton/Label", "Delete", "Löschen")) }
+    }
+    if cell.w >= 32.0 && cell.h >= 32.0 {
+        let check = pane.rect(cell.x + cell.w - 26.0, cell.y + 5.0, 20.0, 20.0)
+        let hit = p.spot(check, .Omit(i))
+        light.tick(mut p, check.x, check.y, hit, true)
+        t.stop(mut p, check, .Omit(i))
+        if p.reading { p.identify(.Omit(i), "CheckboxButton", s.word("MultiGrid_Checkbox/AutomationProperties/Name", "Remove", "Entfernen")) }
+    }
+}

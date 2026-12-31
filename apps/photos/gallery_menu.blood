@@ -1,0 +1,168 @@
+namespace photos
+
+const PROGRAM_ICON: u32 = 0x80000000
+
+priv fn option(id: Spot, move text: str, icon: u32 = 0, selected: bool = false, apart: bool = false) -> fluent.Item<Spot> {
+    fluent.Item { text, icon, choice: .Some(id), mark: if selected { .Tick } else { .None }, apart }
+}
+
+fn State.sort_label(mut s: State, order: Order) -> str needs { win.Sys } {
+    match order {
+        .Newest => s.word("", "Newest first", "Neueste zuerst")
+        .Oldest => s.word("", "Oldest first", "Älteste zuerst")
+        .Name => s.word("", "Name", "Name")
+        .Largest => s.word("", "Largest first", "Größte zuerst")
+    }
+}
+
+fn State.gallery_menu(mut s: State, mut p: pane.Pane<Spot>, id: Spot, keyed: bool = false) needs { pane.Ink, win.Ordinals, media.Api } {
+    let list: Vec<fluent.Item<Spot>> = []
+    let (x, y) = if keyed { (p.w / 2.0, p.h / 2.0) } else { p.mouse() }
+    let at = fluent.Anchor { x, below: y, above: y }
+    if id != .Context && p.place(id) is .Some(b) {
+        at = fluent.beside(b, 5.0)
+        if id is .Add | .More | .GroupMenu(_) && b.x > p.w / 2.0 {
+            at.side = .Right
+            at.x = b.x + b.w
+        }
+        p.focus = .Some(id)
+    }
+    let count = s.gallery.selection.count
+    match id {
+        .DateLabel => {
+            for sort in [Order.Newest, .Oldest, .Name, .Largest] {
+                list.push(option(.Sort(sort), s.sort_label(sort), 0, s.settings.sort == sort))
+            }
+        }
+        .Crumb(_) => {
+            at.below += 7.0
+            let path = s.gallery.path()
+            for k in 1..path.len() { list.push(option(.Crumb(k), folder_title(path[k - 1]))) }
+        }
+        .GroupMenu(k) => if k < s.gallery.groups.len() {
+            let section = s.gallery.groups[k].section
+            list.push(option(.Section(section), s.said("menuOpen", "Open", "Öffnen"), 0xE8E5))
+            s.group_commands(mut list, section)
+        }
+        .Add => {
+            if count == 0 {
+                list.push(option(.Open, s.word("", "Open file", "Datei öffnen"), 0xE8E5))
+                list.push(option(.AddFolder, s.said("btnAddFolder", "Add folder", "Ordner hinzufügen"), 0xE8F4))
+                s.group_commands(mut list, s.gallery.section)
+            } else {
+                for i in 0..s.gallery.collection.albums.len() {
+                    list.push(option(.AddTo(i), s.gallery.collection.albums[i].title.clone(), 0xE7B8, s.gallery.section == .Album(i)))
+                }
+                if s.gallery.section is .Album(_) {
+                    list.push(option(.Unlist, s.said("menuRemoveFromAlbum", "Remove from album", "Aus Album entfernen"), 0xE738))
+                }
+            }
+            list.push(option(.CreateAlbum, s.said("btnNewAlbum", "New album", "Neues Album"), 0xE82D, false, count > 0 && !list.is_empty()))
+            if count == 0 { s.import_sources(mut list) }
+        }
+        .More | .Context => {
+            if count == 1 && s.gallery.selection.current() < s.shown.len() {
+                {
+                let k = s.gallery.selection.current()
+                s.picture_commands(mut p, mut list, k, id == .More)
+            }
+            } else if count > 1 {
+                list.push(option(.ViewSelection, s.said("menuOpen", "Open", "Öffnen"), 0xE8E5))
+                list.push(s.command(.Slide))
+                list.push(s.favorite_option())
+                list.push(option(.Add, s.said("menuAddToAlbum", "Add to album", "Zu Album hinzufügen"), 0xE710))
+                if s.gallery.section is .Album(_) { list.push(option(.Unlist, s.said("menuRemoveFromAlbum", "Remove from album", "Aus Album entfernen"), 0xE738)) }
+                list.push(s.command(.Copy))
+                list.push(s.command(.CopyPath))
+                list.push(s.command(.Delete))
+            } else {
+                list.push(option(.AddFolder, s.said("btnAddFolder", "Add folder", "Ordner hinzufügen"), 0xE8F4))
+                list.push(option(.CreateAlbum, s.said("btnNewAlbum", "New album", "Neues Album"), 0xE82D))
+                list.push(s.command(.Settings))
+            }
+        }
+        _ => return
+    }
+    if list.is_empty() { return }
+    for item in mut list { item.keys = "" }
+    let single = id == .Context && count == 1
+    s.gallery.under = if single { .Some(s.gallery.selection.current()) } else { .None }
+    let width = if id is .Crumb(_) { 160.0f32 } else if id == .DateLabel { 210.0 } else if id is .GroupMenu(_) | .Add { 236.0f32 } else if single { 248.0f32 } else { 295.0f32 }
+    s.menus.show(move list, at, width, 0.0, keyed || p.marks(id), fluent.MenuOptions { style: .Web, radius: 16.0, estimate: 38.34 })
+}
+
+priv fn State.favorite_option(mut s: State) -> fluent.Item<Spot> needs { win.Sys } {
+    if if s.gallery.visible { s.all_favorites() } else { s.gallery.stars.contains(s.file.path.lower()) } { option(.ToggleFavorite, s.said("menuUnfavorite", "Remove from favorites", "Aus Favoriten entfernen"), 0xE735) }
+    else { option(.ToggleFavorite, s.said("menuFavorite", "Add to favorites", "Zu Favoriten hinzufügen"), 0xE734) }
+}
+
+/// The apps that open a picture, as a menu or as part of one.
+fn State.program_items(mut s: State, mut p: pane.Pane<Spot>, mut list: Vec<fluent.Item<Spot>>, path: str, level: u32) needs { win.Sys, win.Ordinals } {
+    for i in 0..s.gallery.programs.len() { let _ = p.take(PROGRAM_ICON + i.to_u32()) }
+    s.gallery.programs.clear()
+    let apps = win.programs(win.extension(path), std.f32.round(20.0 * p.scale).to_i32())
+    for i in win.sorted(apps.len(), { a, b => apps[a].label.cmp(apps[b].label) }) {
+        let label = apps[i].label.clone()
+        if label == "" { continue }
+        let n = s.gallery.programs.len()
+        if apps[i].icon.take() is .Some(pic) { p.keep(PROGRAM_ICON + n.to_u32(), move pic) }
+        s.gallery.programs.push(apps[i].name.clone())
+        list.push(fluent.Item { text: label, level, choice: .Some(.Program(n)), icon: 0xE71D, app: true })
+    }
+    if s.gallery.programs.is_empty() {
+        let other = s.command(.ChooseApp)
+        other.level = level
+        other.apart = false
+        list.push(move other)
+    }
+}
+
+/// What the button for more on a picture's page offers.
+fn State.page_commands(mut s: State, mut list: Vec<fluent.Item<Spot>>) needs { win.Sys } {
+    list.push(option(.Copy, s.said("ouCopy", "Copy", "Kopieren"), 0xE8C8))
+    list.push(option(.Reveal, s.said("btnOpenExplorer", "Open in File Explorer", "Im Datei-Explorer öffnen"), 0xE8B7))
+    if s.file.kind == .Video { return }
+    list.push(option(.Print, s.said("ouPrint", "Print", "Drucken"), 0xE749))
+    list.push(fluent.Item { text: s.said("ouSetAs", "Set as", "Festlegen als"), icon: 0xE8B5 })
+    for (id, icon, key, en, de) in [(Spot.Background, 0xE771u32, "ouSetAsBackground", "Background", "Hintergrund"), (.Lock, 0xE72E, "ouSetAsLockScreen", "Lock screen", "Sperrbildschirm")] {
+        let item = option(id, s.said(key, en, de), icon)
+        item.level = 1
+        list.push(move item)
+    }
+}
+
+fn State.picture_commands(mut s: State, mut p: pane.Pane<Spot>, mut list: Vec<fluent.Item<Spot>>, k: u64, more: bool) needs { win.Sys, win.Ordinals } {
+    let file = s.catalog.files[s.shown[k]]
+    let video = file.kind == .Video
+    let path = file.path.clone()
+    if video { list.push(option(.Edit, s.word("EditToolbar_VideoTrimButton/Label", "Trim", "Trimmen"), 0xE78A)) }
+    else { list.push(option(.Edit, s.word("EditToolbar_ImageEditButton/Label", "Edit", "Bearbeiten"), 0xEF77)) }
+    if s.gallery.visible { list.push(option(.ViewSelection, s.said("menuOpen", "Open", "Öffnen"), 0xE91B)) }
+    list.push(s.command(.OpenIn))
+    s.program_items(mut p, mut list, path, 1)
+    list.push(option(.Share, s.word("EditToolbar_ShareButton/Label", "Share", "Teilen"), 0xE72D, false, true))
+    list.push(s.favorite_option())
+    list.push(option(.Copy, s.word("Viewer_ContextMenuItem_Copy/Text", "Copy", "Kopieren"), 0xE8C8))
+    if more { list.push(s.command(.CopyPath)) }
+    if s.gallery.section is .Album(_) {
+        list.push(option(.Unlist, s.said("menuRemoveFromAlbum", "Remove from album", "Aus Album entfernen"), 0xE738))
+        list.push(option(.SetCover, s.said("menuSetAlbumCover", "Set cover", "Deckblatt festlegen"), 0xE91B))
+    }
+    list.push(option(.Delete, s.word("EditToolbar_DeleteButton/Label", "Delete", "Löschen"), 0xE74D, false, true))
+    list.push(option(.Info, s.said("galleryDetailsBtn", "Details", "Details"), 0xE946, false, true))
+    if !video { list.push(option(.Print, s.word("EditToolbar_PrintButton/Label", "Print", "Drucken"), 0xE749)) }
+    list.push(option(.Reveal, s.said("btnOpenExplorer", "Open in File Explorer", "Im Datei-Explorer öffnen"), 0xE8B7))
+    if !video {
+        list.push(option(.Lock, s.said("menuSetAsLockScreen", "Set as lock screen", "Als Sperrbildschirm festlegen"), 0xE72E))
+        list.push(option(.Background, s.said("menuSetAsBackground", "Set as background", "Als Hintergrund festlegen"), 0xE771))
+    }
+}
+
+priv fn State.group_commands(mut s: State, mut list: Vec<fluent.Item<Spot>>, section: Section) needs { win.Sys } {
+    if section is .Folder(i) {
+        list.push(option(.RemoveFolder(i), s.said("sourcesRemoveGallery", "Remove from gallery", "Aus Katalog entfernen"), 0xE738))
+    } else if section is .Album(i) {
+        list.push(option(.RenameAlbum(i), s.word("", "Rename album", "Album umbenennen"), 0xE8AC))
+        list.push(option(.DeleteAlbum(i), s.said("albumsDeleteBtn", "Delete album", "Album löschen"), 0xE74D))
+    }
+}

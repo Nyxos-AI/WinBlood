@@ -1,0 +1,119 @@
+namespace photos
+
+@derive(Copy, Eq)
+enum Brush { Pen, Highlighter, Eraser }
+
+const PENS: [u32; 30] = [
+    0xFF000000, 0xFFFFFFFF, 0xFFD1D3D4, 0xFFA7A9AC, 0xFF808285, 0xFF58595B
+    0xFFB31564, 0xFFE61B1B, 0xFFFF8413, 0xFFFFAA00, 0xFFFFCE00, 0xFFFFE600
+    0xFFA2E61B, 0xFF26E600, 0xFF008055, 0xFF00AACC, 0xFF004DE6, 0xFF6600CC
+    0xFF8000CC, 0xFF600080, 0xFFF7D7C4, 0xFFBB9167, 0xFF8E562E, 0xFF613D30
+    0xFFFC99FC, 0xFFFFC680, 0xFFFFFF80, 0xFF17CEA2, 0xFF80D6FF, 0xFFBCB3FF
+]
+const MARKERS: [u32; 6] = [0xFFFFE600, 0xFF26E600, 0xFF44C8F5, 0xFFEC008C, 0xFFFF5500, 0xFF6600CC]
+
+@derive(Copy)
+struct Nib {
+    color: u64 = 7
+    size: i32 = 4
+    /// Freehand or straight, each with zero, one or two arrowheads.
+    style: u64 = 0
+}
+
+struct Drawing {
+    sheet: markup.Sheet
+    brush: Brush = .Pen
+    pen: Nib = Nib {}
+    marker: Nib = Nib { color: 0, size: 16 }
+    draft: Option<markup.Mark> = .None
+    erase: Vec<u64> = []
+    last: Option<(f32, f32)> = .None
+    popup: bool = false
+}
+
+fn Drawing.active(d: Drawing) -> bool { d.sheet.bounds.w() > 0 }
+fn Drawing.nib(d: Drawing) -> Nib { if d.brush == .Pen { d.pen } else { d.marker } }
+fn Drawing.set(mut d: Drawing, nib: Nib) { if d.brush == .Pen { d.pen = nib } else { d.marker = nib } }
+fn Drawing.range(d: Drawing) -> (i32, i32) { if d.brush == .Pen { (1, 12) } else { (8, 32) } }
+
+fn Editor.begin_ink(mut e: Editor) {
+    e.commit()
+    e.original = false
+    e.drawing.sheet = e.history.sheet(e.history.current.crop.area)
+}
+
+fn Editor.finish_ink(mut e: Editor, apply: bool) {
+    if apply { e.history.ink(e.drawing.sheet) }
+    e.drawing = Drawing { sheet: markup.Sheet.new(0, 0), pen: e.drawing.pen, marker: e.drawing.marker }
+}
+
+/// Use a short stretch of the curve for the tangent. The very last pointer movement
+/// may be only a fraction of a pixel, or even go back on itself as the pen lifts.
+priv fn arrowhead(mut path: Vec<(f32, f32)>, length: f32) {
+    let i = path.len() - 1
+    let (x, y) = path[i]
+    let (u, v, distance) = (0.0f32, 0.0f32, 0.0f32)
+    while i > 0 && distance < length {
+        i -= 1
+        let (a, b) = path[i]
+        u = x - a; v = y - b
+        distance = std.f32.sqrt(u * u + v * v)
+    }
+    if distance == 0.0 { return }
+    let factor = std.num.min(1.0, length / distance)
+    u *= factor; v *= factor
+    path.push((x - u * 0.8660254 + v * 0.5, y - v * 0.8660254 - u * 0.5))
+    path.push((x, y))
+    path.push((x - u * 0.8660254 - v * 0.5, y - v * 0.8660254 + u * 0.5))
+}
+
+fn Drawing.clear(mut d: Drawing) {
+    let remove = [i for i in 0..d.sheet.count if !d.sheet.marks[i].hidden]
+    d.sheet.edit([], remove)
+}
+
+/// Ink widths are in screen points. Store them once in image pixels so the saved
+/// drawing stays aligned even when the picture is resized or another crop is made.
+fn Drawing.stroke(mut d: Drawing, kind: pane.TouchKind, x: f32, y: f32, scale: f32) {
+    if !(kind is .Press | .Twice | .Drag { .. } | .Drop | .Click) || scale <= 0.0 { return }
+    let point = (std.num.clamp(x, 0.0, d.sheet.bounds.w().to_f32()), std.num.clamp(y, 0.0, d.sheet.bounds.h().to_f32()))
+    let nib = d.nib()
+    let done = kind is .Drop | .Click
+    if kind is .Press | .Twice {
+        d.last = .None
+        d.erase.clear()
+        if d.brush != .Eraser {
+            let color = if d.brush == .Pen { PENS[nib.color] } else { 0x80000000 | MARKERS[nib.color] & 0xFFFFFF }
+            let tool: markup.Tool = if d.brush == .Pen { markup.Tool.Pen } else { .Highlighter }
+            d.draft = .Some(markup.Mark { tool, color, size: nib.size.to_f32() / scale, points: [point] })
+        }
+    }
+    if d.brush == .Eraser {
+        let (a, b) = d.last ?? point
+        let (dx, dy) = (point.0 - a, point.1 - b)
+        let reach = 6.0 / scale
+        let steps = 1 + (std.f32.sqrt(dx * dx + dy * dy) / reach).to_u64()
+        for i in 0..d.sheet.count {
+            if d.sheet.marks[i].hidden || d.erase.contains(i) { continue }
+            for j in 1..steps + 1 {
+                let t = j.to_f32() / steps.to_f32()
+                if d.sheet.marks[i].hit(a + t * dx, b + t * dy, reach) { d.erase.push(i); break }
+            }
+        }
+        d.last = .Some(point)
+        if done { d.sheet.edit([], d.erase); d.erase.clear(); d.last = .None }
+        return
+    }
+    let mark = d.draft.take() ?? { return }
+    if nib.style >= 3 { mark.points.truncate(1) }
+    if mark.points[mark.points.len() - 1] != point { mark.points.push(point) }
+    if !done { d.draft = .Some(move mark); return }
+    let arrows = nib.style % 3
+    if arrows == 2 {
+        mark.points.reverse()
+        arrowhead(mut mark.points, 3.0 * mark.size)
+        mark.points.reverse()
+    }
+    if arrows != 0 { arrowhead(mut mark.points, 3.0 * mark.size) }
+    d.sheet.edit([move mark], [])
+}
