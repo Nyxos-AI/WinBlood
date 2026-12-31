@@ -1,0 +1,112 @@
+namespace trim
+
+@derive(Copy)
+pub struct Bar<S> { track: S, head: S, left: S, right: S }
+
+/// How far a position lies inside of the middle of the handle that cuts there.
+const INSET: f32 = 8.0
+/// How many milliseconds an arrow key moves, and ten times as many with Shift.
+const STEP: i64 = 100
+
+/// Positions are milliseconds, for which `clock` gives the text. The playhead stays visible between the two handles.
+pub fn Bar.draw<S: std.Copy + std.Eq + std.Storable>(b: Bar<S>, mut p: pane.Pane<S>, t: fluent.Theme, x: f32, y: f32, width: f32, cut: record.Trim, elapsed: u64, clock: (u64) -> str, thin: bool = false) needs { pane.Ink } {
+    if !cut.active() || width <= 0.0 { return }
+    let scale = (width - 2.0 * INSET) / cut.duration.to_f32()
+    let left = x + cut.left.to_f32() * scale
+    let right = x + 2.0 * INSET + cut.right.to_f32() * scale
+    let active = t.accent()
+    let (h, end) = if thin { (1.0f32, INSET) } else { (2.0f32, 5.0f32) }
+    p.round(pane.rect(x + end, y - h, width - 2.0 * end, h * 2.0), h, t.strong())
+    p.round(pane.rect(left, y - h, right - left, h * 2.0), h, active)
+    let track = pane.rect(x, y - 48.0, width, 54.0)
+    let _ = p.spot(track, b.track)
+    for id in if thin { [b.track, b.left, b.right] } else { [b.left, b.track, b.right] } { let _ = p.stop(id) }
+    let shown = std.num.clamp(elapsed, cut.left, cut.right)
+    let point = x + INSET + shown.to_f32() * scale
+    let r = pane.rect(point - 10.0, y - if thin { 46.0 } else { 48.0 }, 20.0, 20.0)
+    let hit = p.spot(pane.Rect { h: y - r.y, ..r }, b.head)
+    if p.reading {
+        p.describe(b.track, win.Control { role: .Slider, range: win.Range { value: shown.to_f64(), min: cut.left.to_f64(), max: cut.right.to_f64(), small: STEP.to_f64(), large: 1000.0 } })
+        p.describe(b.head, win.Control { role: .Thumb, automation_id: "ScrubHead" })
+    }
+    p.fill(pane.rect(point - 1.0, r.y + 10.0, 2.0, y - r.y - 10.0), active)
+    p.round(r, 10.0, t.pick(0xFFFFFFFF, 0xFF454545))
+    t.edge(mut p, r, pane.Lit { over: false, down: false }, 10.0)
+    p.round(r.within(if hit.over { 3.0 } else if thin { 5.0 } else { 4.0 }), 7.0, active)
+    b.mark(mut p, t, b.track, pane.rect(point - 4.0, r.y, 8.0, 48.0), clock(shown))
+    for (id, centre) in [(b.left, left), (b.right, right)] {
+        let handle = pane.rect(centre - 7.0, y - 10.0, 14.0, 20.0)
+        let hit = p.spot(handle, id)
+        let (value, low, high) = if id == b.left { (cut.left, 0u64, cut.right) } else { (cut.right, cut.left, cut.duration) }
+        if p.reading {
+            p.describe(id, win.Control { role: .Slider, range: win.Range { value: value.to_f64(), min: low.to_f64(), max: high.to_f64(), small: STEP.to_f64(), large: 1000.0 } })
+        }
+        p.round(handle, 5.0, active)
+        p.round(pane.rect(centre - 1.0, y - 6.0, 2.0, 12.0), 1.0, if hit.down { t.pick(0x69FFFFFF, 0x69000000) } else { t.pick(0xD3FFFFFF, 0xD3000000) })
+        b.mark(mut p, t, id, handle, clock(value))
+    }
+}
+
+/// Shows where a handle stands while it is dragged or has the keyboard.
+priv fn Bar.mark<S: std.Copy + std.Eq + std.Storable>(b: Bar<S>, mut p: pane.Pane<S>, t: fluent.Theme, id: S, at: pane.Rect, time: str) needs { pane.Ink } {
+    if p.marks(id) { t.focus(mut p, pane.rect(at.x - 4.0, at.y + 3.0, at.w + 8.0, at.h - 6.0), fluent.SQUARE) }
+    else if p.held != .Some(id) && !(id == b.track && p.held == .Some(b.head)) { return }
+    let w = std.f32.round(p.width(time, fluent.VALUE)) + 18.0
+    let tip = pane.rect(std.f32.floor(at.x + (at.w - w) / 2.0), at.y - if p.held.is_some() { 50.0 } else { 42.0 }, w, 30.0)
+    t.thumb_tip(mut p, tip, tip, time)
+}
+
+/// Returns where the current time, the slash and the length are.
+pub fn time<S: std.Copy + std.Eq + std.Storable>(mut p: pane.Pane<S>, t: fluent.Theme, y: f32, current: str, length: str, gap: f32 = 12.0) -> [pane.Rect; 3] needs { pane.Ink } {
+    let font = pane.Font { size: 18.0, ..fluent.BODY }
+    let bold = pane.Font { size: 20.0, ..fluent.BODY_STRONG }
+    let (a, b) = (p.width(current, font), p.width(length, bold))
+    let label = std.f32.round((p.w - a - b - gap) / 2.0)
+    let places = [pane.rect(label, y - 12.0, a + 1.0, 24.0), pane.rect(label + a, y - 12.0, gap, 24.0), pane.rect(label + a + gap, y - 14.0, b + 1.0, 28.0)]
+    p.text(current, font, t.text(), places[0])
+    p.text("/", font, t.text(), places[1], .Middle)
+    p.text(length, bold, t.text(), places[2])
+    places
+}
+
+priv fn Bar.move_to<S: std.Copy + std.Eq>(b: Bar<S>, mut cut: record.Trim, id: S, value: i64) -> u64 {
+    if id == b.left || id == b.right { cut.adjust(id == b.right, value) }
+    else { std.num.clamp(value, cut.left.to_i64(), cut.right.to_i64()).to_u64() }
+}
+
+/// Return where to seek after keyboard or pointer input. Dragging is relative to the initial press.
+pub fn Bar.input<S: std.Copy + std.Eq>(b: Bar<S>, mut cut: record.Trim, elapsed: u64, width: f32, mut focus: Option<S>, event: win.Event, touch: Option<pane.Touch<S>>) -> Option<u64> {
+    if !cut.active() || width <= 0.0 { return .None }
+    if event is .Key { code, keys } && !keys.ctrl && !keys.alt {
+        let id = focus ?? { return .None }
+        if id != b.left && id != b.right && id != b.track { return .None }
+        let step = if keys.shift || code == 38 || code == 40 { STEP * 10 } else { STEP }
+        let offset = match code {
+            36u32 => -cut.duration.to_i64()
+            35u32 => cut.duration.to_i64()
+            37u32 | 40u32 => -step
+            38u32 | 39u32 => step
+            _ => return .None
+        }
+        let start = if id == b.right { cut.right } else if id == b.left { cut.left } else { elapsed }
+        return .Some(b.move_to(mut cut, id, start.to_i64() + offset))
+    }
+    let a = touch ?? { return .None }
+    let edge = a.id == b.left || a.id == b.right
+    if !edge && a.id != b.head && a.id != b.track { return .None }
+    if event is .Access { action: .Position(value), .. } {
+        return .Some(b.move_to(mut cut, a.id, std.f64.round(value).to_i64()))
+    }
+    let per_unit = cut.duration.to_f32() / (width - 2.0 * INSET)
+    if a.kind is .Press | .Twice {
+        if edge { cut.anchor = if a.id == b.right { cut.right } else { cut.left } }
+        else { cut.anchor = if a.id == b.head { elapsed } else { std.num.clamp((a.x - INSET) * per_unit, cut.left.to_f32(), cut.right.to_f32()).to_u64() } }
+        focus = .Some(if edge { a.id } else { b.track })
+        return .Some(cut.anchor)
+    }
+    if a.kind is .Drag { dx, .. } {
+        let value = cut.anchor.to_i64() + std.f32.round(dx * per_unit).to_i64()
+        return .Some(b.move_to(mut cut, a.id, value))
+    }
+    .None
+}
