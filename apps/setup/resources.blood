@@ -1,0 +1,83 @@
+/// Build the installer once. The apps are installed byte for byte as built.
+namespace setup
+
+shareable extern service Resources {
+    fn begin(@ptr path: [u16], erase: i32) -> u64 = "BeginUpdateResourceW";
+    fn put(update: u64, kind: u64, id: u64, language: u16, @ptr data: [u8], bytes: u32) -> i32 = "UpdateResourceW";
+    fn end(update: u64, discard: i32) -> i32 = "EndUpdateResourceW";
+    fn find(module: u64, id: u64, kind: u64) -> u64 = "FindResourceW";
+    fn size(module: u64, resource: u64) -> u32 = "SizeofResource";
+    fn load(module: u64, resource: u64) -> u64 = "LoadResource";
+    fn lock(memory: u64) -> u64 = "LockResource";
+    fn read(@ptr mut to: [u8], from: u64, bytes: u64) -> u64 = "memmove";
+}
+
+const RT_RCDATA: u64 = 10
+const BUILD: u64 = 1
+const ARCHIVE: u64 = 2
+const PREVIEW: u64 = 10
+
+fn resource(module: u64, kind: u64, id: u64) -> Vec<u8> needs { Resources } {
+    let found = Resources.find(module, id, kind)
+    if found == 0 { return [] }
+    let bytes = Resources.size(module, found).to_u64()
+    let source = Resources.lock(Resources.load(module, found))
+    if source == 0 || bytes == 0 || bytes > 1 << 28 { return [] }
+    let out = Vec.filled(bytes, 0u8)
+    let _ = Resources.read(mut out, source, bytes)
+    out
+}
+
+fn own_version() -> str needs { win.Sys } { win.version_text(win.program(), "FileVersion") }
+
+fn build() -> str needs { Resources } {
+    let value = resource(0, RT_RCDATA, BUILD)
+    if value.len() == 8 { "${std.bytes.load_u64_le(value, 0)}" } else { "" }
+}
+
+/// One frame of each app's own icon keeps the list independent of installed
+/// Store packages and avoids decompressing the apps when opening setup.
+priv fn preview(path: str) -> Vec<u8> needs { Resources, win.Sys } {
+    let module = win.Resources.open(win.full_path(path)).module
+    if module == 0 { return [] }
+    defer { let _ = win.Sys.unload(module) }
+    let group = resource(module, 14, 1)
+    let i = 6u64
+    while i + 14 <= group.len() {
+        if group[i] == 64 && group[i + 1] == 64 {
+            return resource(module, 3, std.bytes.load_u16_le(group, i + 12).to_u64())
+        }
+        i += 14
+    }
+    []
+}
+
+priv fn put_data(update: u64, id: u64, data: [u8]) -> bool needs { Resources } {
+    !data.is_empty() && Resources.put(update, RT_RCDATA, id, 0, data, data.len.to_u32()) != 0
+}
+
+/// Makes the program that is given to people: setup with its apps and previews.
+fn pack_programs(target: str, paths: [str]) -> bool needs { Packer, Resources, win.Sys, win.Ordinals, std.sys.Clock } {
+    let files: Vec<File> = []
+    for path in paths { files.push(File { name: win.name_on_disk(path), bytes: win.file_bytes(path, std.u32.MAX) ?? { return false } }) }
+    if !complete(files) { return false }
+    let archive = pack(files) ?? { return false }
+    let exe = win.file_bytes(win.program(), std.u32.MAX) ?? { return false }
+    trust_windows_only(mut exe)
+    let temp = "$target.${win.Sys.pid()}.${std.perf.now_ns()}.tmp"
+    if !win.write_bytes(temp, exe) { return false }
+    defer { let _ = win.Sys.delete_file(win.wide(temp)) }
+    let update = Resources.begin(win.wide(temp), 0)
+    if update == 0 { return false }
+    let stamp = std.bytes.Bytes.new()
+    stamp.push_u64_le(std.sys.Clock.wall().ns.to_u64())
+    let ok = put_data(update, BUILD, stamp.view_of()) && put_data(update, ARCHIVE, archive)
+    let all = apps()
+    for i in 0..all.len() {
+        let path = ""
+        for j in 0..files.len() { if files[j].name == "${all[i].exe}.exe" { path = paths[j].clone(); break } }
+        ok = ok && put_data(update, PREVIEW + i, preview(path))
+    }
+    if Resources.end(update, if ok { 0 } else { 1 }) == 0 || !ok { return false }
+    win.Sys.move_file(win.wide(temp), win.wide(target), 9) != 0
+}

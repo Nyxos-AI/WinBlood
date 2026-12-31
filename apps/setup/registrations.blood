@@ -1,0 +1,210 @@
+/// Remember only values setup writes. A later choice by the user or Windows wins,
+/// including a deletion. A missing value differs from an empty string.
+namespace setup
+
+struct Registrations {
+    root: u64 = win.USER
+    home: str = suite.CHOSEN
+    app: str
+    legacy: bool = false
+    ok: bool = true
+}
+
+fn Registrations.entries(r: Registrations) -> str { "${r.home}\\${r.app}\\Values" }
+
+/// None means unreadable. Otherwise the value starts with its native type, or
+/// has no bytes at all if it doesn't exist. Keep environment variables unexpanded.
+fn raw(root: u64, key: str, name: str) -> Option<Vec<u8>> needs { Files, win.Sys } {
+    let handle = 0u64
+    let code = win.Sys.reg_open(root, win.wide(key), 0, 1, mut handle)
+    if code is 2 | 3 { return .Some([]) }
+    if code != 0 { return .None }
+    defer { let _ = win.Sys.reg_close(handle) }
+    let (kind, size) = (0u32, 512u32)
+    let data = Vec.filled(size.to_u64(), 0u8)
+    let status = Files.query(handle, win.wide(name), 0, mut kind, mut data, mut size)
+    if status == 2 { return .Some([]) }
+    if status == 234 && size <= 1048576 {
+        data = Vec.filled(size.to_u64(), 0u8)
+        status = Files.query(handle, win.wide(name), 0, mut kind, mut data, mut size)
+    }
+    if status != 0 { return .None }
+    let value = std.bytes.Bytes.new()
+    value.push_u32_le(kind)
+    value.push_bytes(data[0..size.to_u64()])
+    .Some(std.bytes.Bytes.into_vec(move value))
+}
+
+fn erase(root: u64, key: str, name: str) -> bool needs { win.Sys } { win.Sys.reg_erase(root, win.wide(key), win.wide(name)) is 0 | 2 | 3 }
+
+priv fn put(root: u64, key: str, name: str, value: [u8]) -> bool needs { win.Sys } {
+    if value.len == 0 { return erase(root, key, name) }
+    value.len >= 4 && win.Sys.reg_set_bytes(root, win.wide(key), win.wide(name), std.bytes.load_u32_le(value, 0), value[4..value.len], (value.len - 4).to_u32()) == 0
+}
+
+/// RegDeleteKey refuses subkeys, but would silently delete values.
+fn remove_empty(root: u64, key: str) -> bool needs { Files, win.Sys } {
+    let handle = 0u64
+    let code = win.Sys.reg_open(root, win.wide(key), 0, 1, mut handle)
+    if code is 2 | 3 { return true }
+    if code != 0 { return false }
+    let (name, n) = ([0u16; 2], 2u32)
+    let first = win.Sys.reg_name(handle, 0, mut name, mut n, 0, 0, 0, 0)
+    let _ = win.Sys.reg_close(handle)
+    first == 259 && Files.delete_key(root, win.wide(key)) is 0 | 2 | 3
+}
+
+fn Registrations.text(mut r: Registrations, key: str, name: str, text: str) needs { Files, win.Sys } {
+    if !r.ok { return }
+    let value = std.bytes.Bytes.new()
+    value.push_u32_le(1)
+    for unit in win.wide(text) { value.push_u16_le(unit) }
+    r.ok = r.change(key, name, value.view_of())
+}
+
+/// Several apps may share a newly created key such as .jpg\OpenWithProgids.
+priv fn Registrations.remember_keys(r: Registrations, key: str) -> bool needs { win.Sys } {
+    let path = key.clone()
+    while path != "" {
+        if r.legacy {
+            if !path.starts_with("$CLASSES\\") && !path.starts_with("$PATHS\\") && !path.starts_with("$PROGRAMS\\") { break }
+        } else {
+            let handle = 0u64
+            let code = win.Sys.reg_open(r.root, win.wide(path), 0, 1, mut handle)
+            if code == 0 { let _ = win.Sys.reg_close(handle); break }
+            if !(code is 2 | 3) { return false }
+        }
+        if !win.write_registry_number(r.home, "+$path", 1, r.root) { return false }
+        let parent = win.folder_of(path)
+        if parent == "" { break }
+        path = parent[0..parent.len() - 1].clone()
+    }
+    true
+}
+
+/// Store both the original and our most recent value in a single write.
+fn Registrations.change(r: Registrations, key: str, name: str, after: [u8]) -> bool needs { Files, win.Sys } {
+    if key.contains("|") || after.len < 4 { return false }
+    let (at, id) = (r.entries(), "$key|$name")
+    let before = raw(r.root, key, name) ?? { return false }
+    let last = raw(r.root, at, id) ?? { return false }
+    if !last.is_empty() {
+        let split = boundary(last) ?? { return false }
+        if before != last[8..split] || before == after { return true }
+        before = last[split..last.len()].to_vec()
+    } else if r.legacy {
+        // Old installations have no saved originals. Adopt only an exact match.
+        if before == after {
+            if !r.remember_keys(key) { return false }
+            before = []
+        }
+    } else if before.is_empty() && !r.remember_keys(key) { return false }
+    // Leave room for both native types and the length on the next read.
+    if 4 + after.len + before.len() > 1048576 { return false }
+    let record = std.bytes.Bytes.new()
+    record.push_u32_le(after.len.to_u32())
+    record.push_bytes(after)
+    record.push_bytes(before)
+    if !win.write_registry_bytes(at, id, record.view_of(), r.root) { return false }
+    if r.legacy || put(r.root, key, name, after) { return true }
+    let _ = put(r.root, at, id, last)
+    false
+}
+
+priv fn boundary(record: [u8]) -> Option<u64> {
+    if record.len < 12 || std.bytes.load_u32_le(record, 0) != 3 { return .None }
+    let n = 8 + std.bytes.load_u32_le(record, 4).to_u64()
+    if n < 12 || n > record.len || n != record.len && n + 4 > record.len { .None } else { .Some(n) }
+}
+
+fn Registrations.restore(r: Registrations) -> bool needs { Files, win.Sys } {
+    let at = r.entries()
+    for id in win.registry_values(at, r.root) {
+        let pos = id.find("|") ?? { return false }
+        let key = id[0..pos]
+        let name = id[pos + 1..id.len()]
+        let record = raw(r.root, at, id) ?? { return false }
+        let split = boundary(record) ?? { return false }
+        let current = raw(r.root, key, name) ?? { return false }
+        if current == record[8..split] && !put(r.root, key, name, record[split..record.len()]) { return false }
+        if !erase(r.root, at, id) { return false }
+        let path = key.clone()
+        while path != "" && win.registry_number(r.home, "+$path", r.root) == 1 {
+            if !remove_empty(r.root, path) { break }
+            if !erase(r.root, r.home, "+$path") { return false }
+            let parent = win.folder_of(path)
+            if parent == "" { break }
+            path = parent[0..parent.len() - 1].clone()
+        }
+    }
+    remove_empty(r.root, at)
+}
+
+test "updates remember the first value, including its type, and respect later edits and deletions" {
+    provide { Files, win.Sys } {
+        let home = "Software\\WinBlood.Test.${win.Sys.pid()}.${std.perf.now_ns()}"
+        defer win.delete_registry_key(home)
+        let r = Registrations { home: home.clone(), app: "one" }
+        let key = "$home\\Other"
+        let original: Vec<u8> = [2, 0, 0, 0]
+        for unit in win.wide("%TEMP%\\Original") { original.append_copy([unit.to_u8(), 0]) }
+        assert put(win.USER, key, "", original)
+        assert win.write_registry_number(key, "flag", 99)
+        assert win.write_registry_text(key, "name", "")
+        for name in ["", "flag", "name", "edited", "deleted"] { r.text(key, name, "first") }
+        assert r.ok && win.registry_text(key, "", win.USER) == "first"
+        assert win.write_registry_text(key, "edited", "mine") && erase(win.USER, key, "deleted")
+        for name in ["", "flag", "name", "edited", "deleted"] { r.text(key, name, "second") }
+        assert r.ok && win.registry_text(key, "", win.USER) == "second" && r.restore() && r.restore()
+        assert raw(win.USER, key, "") == .Some(original)
+        assert win.registry_number(key, "flag", win.USER) == 99
+        assert win.registry_text(key, "edited", win.USER) == "mine" && !win.registry_values(key, win.USER).contains("deleted")
+        assert win.registry_values(key, win.USER).contains("name") && win.registry_text(key, "name", win.USER) == ""
+    }
+}
+
+test "only new empty keys disappear when the last app releases a shared file type" {
+    provide { Files, win.Sys } {
+        let home = "Software\\WinBlood.Test.${win.Sys.pid()}.${std.perf.now_ns()}"
+        defer win.delete_registry_key(home)
+        let a = Registrations { home: home.clone(), app: "one" }
+        let b = Registrations { home: home.clone(), app: "two" }
+        let key = "$home\\Types\\.pic\\OpenWithProgids"
+        assert win.write_registry_text("$home\\Types", "", "") && erase(win.USER, "$home\\Types", "")
+        a.text(key, "A", "")
+        b.text(key, "B", "")
+        assert a.ok && b.ok && a.restore() && win.registry_values(key, win.USER) == ["B"]
+        assert b.restore() && win.registry_keys("$home\\Types", win.USER).is_empty()
+        assert win.registry_keys(home, win.USER).contains("Types")
+    }
+}
+
+test "an unreadable backup never authorizes a registry change" {
+    provide { Files, win.Sys } {
+        let home = "Software\\WinBlood.Test.${win.Sys.pid()}.${std.perf.now_ns()}"
+        defer win.delete_registry_key(home)
+        let r = Registrations { home: home.clone(), app: "one" }
+        let key = "$home\\Other"
+        assert win.write_registry_text(key, "name", "unchanged")
+        assert win.write_registry_bytes(r.entries(), "$key|name", [255, 255, 255, 255, 1, 0, 0, 0])
+        r.text(key, "name", "changed")
+        assert !r.ok && !r.restore() && win.registry_text(key, "name", win.USER) == "unchanged"
+        assert !r.change(key, "", Vec.filled(1048576, 0u8))
+    }
+}
+
+test "migrating an older install only claims unchanged WinBlood values" {
+    provide { Files, win.Sys } {
+        let home = "Software\\WinBlood.Test.${win.Sys.pid()}.${std.perf.now_ns()}"
+        defer win.delete_registry_key(home)
+        let key = "$home\\Types"
+        assert win.write_registry_text(key, "mine", "another program")
+        assert win.write_registry_text(key, "ours", "first")
+        let r = Registrations { home: home.clone(), app: "one", legacy: true }
+        for name in ["mine", "ours", "deleted"] { r.text(key, name, "first") }
+        r.legacy = false
+        for name in ["mine", "ours", "deleted"] { r.text(key, name, "second") }
+        assert r.ok && win.registry_text(key, "ours", win.USER) == "second" && r.restore()
+        assert win.registry_values(key, win.USER) == ["mine"] && win.registry_text(key, "mine", win.USER) == "another program"
+    }
+}

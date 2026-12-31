@@ -1,0 +1,223 @@
+/// Machine-wide programs and registrations serve the union of all users' selections.
+namespace setup
+
+shareable extern service Files {
+    fn drop_later(@ptr path: [u16], target: u64, flags: u32) -> i32 = "MoveFileExW";
+    fn tell_shell(event: i32, flags: u32, a: u64, b: u64) = "SHChangeNotify";
+    fn query(key: u64, @ptr name: [u16], reserved: u64, mut kind: u32, @ptr mut out: [u8], mut bytes: u32) -> i32 = "RegQueryValueExW";
+    fn delete_key(root: u64, @ptr key: [u16]) -> i32 = "RegDeleteKeyW";
+    fn open_event(access: u32, inherit: i32, @ptr name: [u16]) -> u64 = "OpenEventW";
+    fn wait(count: u32, @ptr handles: [u64], all: i32, ms: u32) -> u32 = "WaitForMultipleObjects";
+}
+
+const UNINSTALL: str = "SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\WinBlood"
+const PROGRAMS: str = "SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\Image File Execution Options"
+const PATHS: str = "SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\App Paths"
+const PROFILES: str = "SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\ProfileList"
+
+/// Alarms that come back are only planned some days ahead. The task renews them for whoever is logged on, also when the clock or the time zone has changed.
+const REFRESH: str = "WinBlood Clock"
+const TASK: str = r#"<Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
+<Triggers>
+<LogonTrigger/>
+<CalendarTrigger><StartBoundary>2026-01-01T04:00:00</StartBoundary><ScheduleByDay><DaysInterval>1</DaysInterval></ScheduleByDay></CalendarTrigger>
+<EventTrigger><Subscription>&lt;QueryList&gt;&lt;Query&gt;&lt;Select Path="System"&gt;*[System[Provider[@Name='Microsoft-Windows-Kernel-General'] and (EventID=1 or EventID=22)]]&lt;/Select&gt;&lt;/Query&gt;&lt;/QueryList&gt;</Subscription></EventTrigger>
+</Triggers>
+<Principals><Principal><GroupId>S-1-5-32-545</GroupId></Principal></Principals>
+<Settings><DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries><StopIfGoingOnBatteries>false</StopIfGoingOnBatteries><StartWhenAvailable>true</StartWhenAvailable></Settings>
+<Actions><Exec><Command>PROGRAM</Command><Arguments>--refresh</Arguments></Exec></Actions>
+</Task>"#
+
+/// Nothing starts this task by itself. Whoever is signed in may start it, but only for administrators it does something, and only they can change it.
+const TRUST: str = r#"<Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
+<RegistrationInfo><SecurityDescriptor>D:(A;;FA;;;BA)(A;;FA;;;SY)(A;;GRGX;;;IU)</SecurityDescriptor></RegistrationInfo>
+<Principals><Principal><GroupId>S-1-5-32-544</GroupId><RunLevel>HighestAvailable</RunLevel></Principal></Principals>
+<Settings><MultipleInstancesPolicy>Parallel</MultipleInstancesPolicy><DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries><StopIfGoingOnBatteries>false</StopIfGoingOnBatteries><ExecutionTimeLimit>PT0S</ExecutionTimeLimit><Priority>4</Priority></Settings>
+<Actions><Exec><Command>PROGRAM</Command><Arguments>/trusted $(Arg0)</Arguments></Exec></Actions>
+</Task>"#
+
+fn program_path(exe: str) -> str needs { win.Sys } { "${suite.ours()}\\$exe.exe" }
+fn program(exe: str) -> str needs { win.Sys } { "\"${program_path(exe)}\"" }
+
+const USERS: str = "$UNINSTALL\\Users"
+const SERVICE: str = "SYSTEM\\CurrentControlSet\\Services\\${suite.INDEX}"
+
+fn uses_index(names: [str]) -> bool { names.any({ name => name is "search" | "explorer" }) }
+
+/// A second user might be signed out or use a different local app data path.
+/// An older setup only left a directory, so keep its components until that user upgrades.
+priv fn shared(user: str, wanted: [str]) -> Option<Vec<str>> needs { win.Sys } {
+    let profiles = win.registry_keys(PROFILES)
+    if user == "" || !profiles.contains(user) { return .None }
+    let names = wanted.to_vec()
+    let selections = win.registry_values(USERS)
+    for sid in profiles {
+        if sid == user { continue }
+        if selections.contains(sid) {
+            let other = win.registry_text(USERS, sid)
+            if other == "" { return .None }
+            for exe in other.split(" ") { if !names.contains(exe) { names.push(exe.clone()) } }
+        } else {
+            let profile = win.registry_text("$PROFILES\\$sid", "ProfileImagePath")
+            if profile != "" && win.Entry.at(Places.of(profile).originals()).is_some() {
+                return .Some([a.exe.clone() for a in apps()])
+            }
+        }
+    }
+    .Some(names)
+}
+
+fn set_machine(user: str, wanted: Vec<str>, originals: Vec<str>) -> bool needs { Packer, Resources, Files, Packages, std.sys.Clock, win.Sys, win.Ordinals, winrt.Runtime } {
+    let lock = win.Sys.mutex(0, 0, win.wide("Global\\WinBlood.Setup"))
+    if lock == 0 { return false }
+    defer { let _ = win.Sys.close_handle(lock) }
+    if !(win.Sys.wait(lock, 30000) is 0 | 128) { return false }
+    defer { let _ = win.Sys.release_mutex(lock) }
+    let all = apps()
+    if originals.any({ name => !wanted.contains(name) }) || wanted.any({ name => !all.any({ a => a.exe == name }) }) { return false }
+    let active = shared(user, wanted) ?? { return false }
+    let previous = win.registry_text(UNINSTALL, "Build")
+    let legacy = previous != "" && win.registry_number(UNINSTALL, "Managed") == 0
+    let ours = win.registry_text(UNINSTALL, "InstallLocation")
+    if ours != "" && ours.lower() != suite.ours().lower() { return false }
+    if win.plain_folder(suite.ours()).is_none() { return false }
+    // Recovery may have to replace the very installer Windows just started.
+    let installer = win.file_bytes(win.program(), std.u32.MAX) ?? { return false }
+    let build = build()
+    // On an interrupted first install the tasks and service may already exist,
+    // but no files have been committed. Undo them while their programs still exist.
+    if win.registry_text(UNINSTALL, "Staging") != "" && installed_files().is_empty() && !configure([], [], false) { return false }
+    if !recover_programs() { return false }
+    let existing = installed_files()
+    if existing.is_empty() && wanted.is_empty() { return true }
+    if !wanted.is_empty() && build == "" { return false }
+    let keep = required(active)
+    if existing.any({ name => !keep.contains(name) && !removable(name) }) { return false }
+    let update = !wanted.is_empty() && previous != build
+    let changed = [name.clone() for name in keep if update || !existing.contains(name) || !ready(name)]
+    if owns_index() && !keep.contains("indexer.exe") && !ready("indexer.exe") { changed.push("indexer.exe") }
+    let contents = existing.clone()
+    for name in changed {
+        if contents.contains(name) { continue }
+        // Never take over an unrelated file with the same name.
+        if win.Sys.attributes(win.wide("${suite.ours()}\\$name")) != std.u32.MAX || !(win.Sys.last_error() is 2 | 3) { return false }
+        contents.push(name.clone())
+    }
+    // Even a same-build repair needs a distinct commit record.
+    let record = "${std.perf.now_ns()} ${std.text.join(contents, " ")}"
+    if !changed.is_empty() && !write_programs(changed, record, move installer) {
+        let _ = recover_programs()
+        return false
+    }
+    if !configure(active, originals, legacy) || !changed.is_empty() && !win.write_registry_text(UNINSTALL, "Files", record, win.MACHINE) {
+        if !legacy {
+            let before = shared(user, names(win.registry_text(USERS, user))) ?? { return false }
+            if !configure(before, [], false) { return false }
+        }
+        let _ = recover_programs()
+        return false
+    }
+    if !recover_programs() || !discard(contents, keep) { return false }
+    if keep.is_empty() { return true }
+    if !describe(keep) { return false }
+    if wanted.is_empty() {
+        if !erase(win.MACHINE, USERS, user) { return false }
+    } else if !win.write_registry_text(USERS, user, std.text.join(wanted, " "), win.MACHINE) { return false }
+    win.write_registry_number(UNINSTALL, "Managed", 1, win.MACHINE)
+        && (wanted.is_empty() || win.write_registry_text(UNINSTALL, "Build", build, win.MACHINE))
+}
+
+priv fn configure(active: Vec<str>, originals: Vec<str>, legacy: bool) -> bool needs { Files, win.Sys, win.Ordinals, winrt.Runtime, std.sys.Clock } {
+    if !keep_files(active, originals) { return false }
+    for app in apps() {
+        if app.alias != "" || (app.exe is "notepad" | "taskmgr") {
+            if !app.routes(active.contains(app.exe), legacy) { return false }
+        }
+    }
+    task(REFRESH, TASK, "clock", active.contains("clock"))
+        && task(suite.TRUSTED, TRUST, "taskmgr", active.contains("taskmgr"))
+        && index_service(uses_index(active))
+}
+
+priv fn describe(files: [str]) -> bool needs { win.Sys } {
+    let size = 0u64
+    for name in files {
+        let file = win.Entry.at("${suite.ours()}\\$name") ?? { return false }
+        size += file.size
+    }
+    let setup = program("setup")
+    let values = [
+        ("DisplayName", "WinBlood"), ("DisplayVersion", own_version()), ("Publisher", suite.PUBLISHER), ("InstallLocation", suite.ours())
+        ("URLInfoAbout", suite.SITE), ("HelpLink", suite.FEEDBACK)
+        ("DisplayIcon", "${suite.ours()}\\setup.exe"), ("ModifyPath", setup.clone()), ("UninstallString", "$setup --remove")
+    ]
+    for (name, value) in values { if !win.write_registry_text(UNINSTALL, name, value, win.MACHINE) { return false } }
+    win.write_registry_number(UNINSTALL, "NoRepair", 1, win.MACHINE) && win.write_registry_number(UNINSTALL, "EstimatedSize", (size / 1024).to_u32(), win.MACHINE)
+}
+
+priv fn App.routes(app: App, on: bool, legacy: bool) -> bool needs { Files, win.Sys } {
+    let r = Registrations { root: win.MACHINE, home: UNINSTALL, app: app.exe.clone(), legacy }
+    if on || legacy {
+        if app.alias != "" { r.text("$PATHS\\${app.alias}", "", "${suite.ours()}\\${app.exe}.exe") }
+        if (app.exe is "notepad" | "taskmgr") { r.routes(app.exe) }
+    }
+    r.ok && (on || r.restore() && remove_empty(win.MACHINE, "$UNINSTALL\\${app.exe}"))
+}
+
+/// Leave filters for other programs alone, even if they have the same file name.
+priv fn Registrations.routes(mut r: Registrations, exe: str) needs { Files, win.Sys } {
+    let key = "$PROGRAMS\\$exe.exe"
+    let filters = win.registry_keys(key)
+    let windows = win.windows()
+    if filters.is_empty() || r.legacy && filters.contains("WinBlood0") {
+        if !r.change(key, "UseFilter", [4, 0, 0, 0, 1, 0, 0, 0]) { r.ok = false; return }
+        let folders = ["System32", "SysWOW64"]
+        for i in 0..folders.len() {
+            let filter = "WinBlood$i"
+            r.text("$key\\$filter", "FilterFullPath", "$windows\\${folders[i]}\\$exe.exe")
+            if !filters.contains(filter) { filters.push(filter) }
+        }
+    }
+    for filter in filters {
+        let path = win.registry_text("$key\\$filter", "FilterFullPath").lower()
+        if path == "$windows\\System32\\$exe.exe".lower() || path == "$windows\\SysWOW64\\$exe.exe".lower() || path == "$windows\\$exe.exe".lower() || r.legacy {
+            r.text("$key\\$filter", "Debugger", "${program(exe)} ${suite.INSTEAD}")
+        }
+    }
+}
+
+fn owns_index() -> bool needs { win.Sys } { win.registry_text(SERVICE, "ImagePath").lower() == program("indexer").lower() }
+
+priv fn index_service(on: bool) -> bool needs { win.Sys } {
+    let owned = owns_index()
+    if !owned && win.registry_text(SERVICE, "ImagePath") != "" { return !on }
+    if !on && !owned && (!installed_files().contains("indexer.exe") || !ready("indexer.exe") || win.plain_folder("${suite.ours()}\\Index") != .Some(true)) { return true }
+    win.run("${suite.ours()}\\indexer.exe", if on { "--install" } else { "--remove" }) == .Some(0)
+}
+
+priv fn task(name: str, xml: str, exe: str, on: bool) -> bool needs { win.Sys, win.Ordinals } {
+    let path = "${win.windows()}\\System32\\Tasks\\$name"
+    let planner = "${win.windows()}\\System32\\schtasks.exe"
+    if win.Sys.attributes(win.wide(path)) != std.u32.MAX {
+        let bytes = win.file_bytes(path, 1048576) ?? { return false }
+        if !win.utf16(bytes).contains("<Command>${program(exe)}</Command>") { return !on }
+        return on || win.run(planner, "/delete /tn \"$name\" /f") == .Some(0)
+    }
+    if !(win.Sys.last_error() is 2 | 3) { return false }
+    if !on { return true }
+    let file = if win.registry_text(UNINSTALL, "Staging") != "" { "${suite.ours()}\\Update\\Task.xml" } else { "${suite.ours()}\\Task.${std.perf.now_ns()}.xml" }
+    defer { let _ = win.Sys.delete_file(win.wide(file)) }
+    if !win.overwrite(file, std.bytes.of_str(xml.replace("PROGRAM", program(exe)))) { return false }
+    win.run(planner, "/create /tn \"$name\" /xml \"$file\"") == .Some(0)
+}
+
+priv fn discard(contents: Vec<str>, keep: Vec<str>) -> bool needs { Files, win.Sys } {
+    // Setup goes last so that removal can be retried. Other files are the user's.
+    let dir = suite.ours()
+    for name in program_names() {
+        if contents.contains(name) && !keep.contains(name) && !set_aside("$dir\\$name", win.stem(name)) { return false }
+    }
+    if !keep.is_empty() { return win.write_registry_text(UNINSTALL, "Files", std.text.join(keep, " "), win.MACHINE) }
+    let _ = win.Sys.remove_folder(win.wide(dir))
+    win.Sys.reg_remove(win.MACHINE, win.wide(UNINSTALL)) is 0 | 2 | 3
+}

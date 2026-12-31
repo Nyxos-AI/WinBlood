@@ -1,0 +1,280 @@
+/// The part that every user has for himself: which apps are his, what opens with them, and what is left of the originals.
+namespace setup
+
+bundle User = { Files, Packages, Resources, winrt.Runtime, win.Sys, win.Ordinals, std.sys.Clock }
+
+const CLASSES: str = "Software\\Classes"
+/// What Explorer is asked to open: folders, archives and searches by any program, and a new window by Win+E and the taskbar.
+const FOLDERS: [(str, str); 6] = [
+    ("Folder\\shell\\open\\command", " \"%1\""), ("Folder\\shell\\explore\\command", " \"%1\"")
+    ("CompressedFolder\\shell\\open\\command", " \"%1\""), ("ArchiveFolder\\shell\\open\\command", " \"%1\"")
+    ("search-ms\\shell\\open\\command", " \"%1\"")
+    ("CLSID\\{52205FD8-5DFB-447D-801A-D0B52F2E83E1}\\shell\\opennewwindow\\command", "")
+]
+
+/// Use the same order as the switches, regardless of registry enumeration order.
+fn installed() -> Vec<str> needs { win.Sys } {
+    let keys = win.registry_keys(suite.CHOSEN, win.USER)
+    [a.exe.clone() for a in apps() if keys.contains(a.exe)]
+}
+
+/// The user's folders for programs' data.
+struct Places { local: str, programs: str = "" }
+
+fn Places.load() -> Places needs { std.sys.Env, win.Sys } {
+    // FOLDERID_Programs also follows a redirected Start menu.
+    Places { local: std.sys.Env.var("LOCALAPPDATA") ?? "", programs: win.known_folder([0x44C32E2BA77F5D77, 0x514A0501A6ABA2A6]) }
+}
+
+fn Places.of(user: str) -> Places { Places { local: "$user\\AppData\\Local" } }
+
+/// What is kept of the originals. It exists as long as the user has one of the apps.
+fn Places.originals(at: Places) -> str { "${at.local}\\WinBlood\\Originals" }
+
+fn App.state(app: App) -> str { "${suite.CHOSEN}\\${app.exe}" }
+
+priv fn App.legacy(app: App) -> bool needs { win.Sys } {
+    suite.prefers(app.exe) && win.registry_flag(app.state(), "Managed") == .Some(.None)
+}
+
+/// Windows or the Store may bring the original back between two updates.
+fn App.install(app: App, at: Places) -> bool needs { User } {
+    let (title, old, legacy) = (app.title(), app.backup(at) ?? { return false }, app.legacy())
+    let original = app.original() ?? { return false }
+    if !win.ensure_plain_folder(at.originals()) { return false }
+    let kept = old.clone()
+    if original is .Some(package) {
+        if app.exe == "notepad" { app.end() }
+        if !app.close() { return false }
+        kept = "${at.originals()}\\${package.name}"
+        if !save_data(at.data(app.family), kept, old) { return false }
+        if !app.windows().is_empty() || !winrt.unregister(package.name) || win.Package.find(app.family).is_some() { return false }
+    }
+    let ours = app.state()
+    if !legacy && !win.write_registry_number(ours, "Managed", 1) { return false }
+    if kept != "" && !win.write_registry_number(ours, "Original", 1) { return false }
+    let r = Registrations { app: app.exe.clone(), legacy }
+    app.offer(kept, title, mut r)
+    if !r.ok { return false }
+    if app.family != "" && (!app.shortcut(at, ours, title, .Some(program_path(app.exe)), legacy) || !win.write_registry_text(ours, "Shortcut", title)) { return false }
+    if app.exe == "photos" && !at.remove_gallery(app) { return false }
+    if legacy && !win.write_registry_number(ours, "Managed", 1) { return false }
+    if app.exe == "search" && RESUMING[2].windows().is_empty() { win.launch("${suite.ours()}\\search.exe", "--startup") }
+    true
+}
+
+/// Whether the original Notepad is set to go on with the tabs of the last time.
+priv fn resumes(kept: str) -> bool needs { win.Sys } {
+    let settings = win.AppSettings.open("$kept\\Data") ?? { return true }
+    defer settings.close()
+    settings.is_on("GhostFile", true)
+}
+
+/// Gives the original its place back. What else the user did in ours in the meantime stays with ours.
+fn App.remove(app: App, at: Places, keep_index: bool = false) -> bool needs { User } {
+    let kept = app.backup(at) ?? { return false }
+    let ours = app.state()
+    let registered = suite.prefers(app.exe)
+    let r = Registrations { app: app.exe.clone(), legacy: app.legacy() }
+    let title = app.title()
+    if r.legacy {
+        app.offer(kept, title, mut r)
+        if !r.ok { return false }
+    }
+    let gallery = win.registry_text(ours, FOLDER, win.USER)
+    if app.exe == "search" {
+        RESUMING[2].end()
+        if !RESUMING[2].windows().is_empty() { return false }
+    }
+    // Notepad ends without a question if the original goes on with its tabs.
+    let goes_on = app.exe == "notepad" && kept != "" && registered && win.plain_folder("$kept\\Data") == .Some(true) && resumes(kept)
+    if goes_on {
+        let current = build()
+        if current == "" || win.registry_text(UNINSTALL, "Build") != current { return false }
+        RESUMING[0].end()
+    }
+    if !app.close() { return false }
+    let last = app.exe == "search" && !suite.prefers("explorer") || app.exe == "explorer" && !suite.prefers("search")
+    if last && !keep_index && !at.clear_index() { return false }
+    if app.exe == "photos" && !at.restore_gallery(gallery) { return false }
+    if kept == "" && win.registry_number(ours, "Original", win.USER) == 1 && !app.bring_back() { return false }
+    if kept != "" {
+        let done = restore_data(kept, at.data(app.family), { => app.bring_back() }, { =>
+            !goes_on || win.run("${suite.ours()}\\${app.exe}.exe", "/giveback") == .Some(0)
+        })
+        if !done { return false }
+    }
+    if !r.restore() { return false }
+    if registered && app.family != "" && !app.shortcut(at, ours, title, .None, r.legacy) { return false }
+    if registered && !(win.Sys.reg_remove(win.USER, win.wide(ours)) is 0 | 2 | 3) { return false }
+    // The clock takes back its reminders after its selection is gone.
+    if app.exe == "clock" && registered { let _ = win.run("${suite.ours()}\\clock.exe", "--refresh") }
+    if installed().is_empty() { let _ = win.Sys.remove_folder(win.wide(at.originals())) }
+    true
+}
+
+// Both clients use this cache. Remove only our database and its SQLite sidecars.
+fn Places.clear_index(at: Places) -> bool needs { win.Sys, std.sys.Clock } {
+    let dir = suite.document_folder(at.local)
+    if dir == "" || win.plain_folder("${at.local}\\WinBlood") != .Some(true) || win.plain_folder(dir) != .Some(true) { return true }
+    for _ in 0..100 {
+        if win.Sys.attributes(win.wide("$dir\\writer")) == std.u32.MAX { break }
+        std.time.sleep(std.time.millis(25))
+    }
+    if win.Sys.attributes(win.wide("$dir\\writer")) != std.u32.MAX || !(win.Sys.last_error() is 2 | 3) { return false }
+    for suffix in ["", "-wal", "-shm", "-journal"] {
+        if win.Sys.delete_file(win.wide("$dir\\documents.db$suffix")) == 0 && !(win.Sys.last_error() is 2 | 3) { return false }
+    }
+    win.Sys.remove_folder(win.wide(dir)) != 0 || win.Sys.last_error() == 145
+}
+
+priv fn App.bring_back(app: App) -> bool needs { User } {
+    if win.Package.find(app.family).is_some() || register(app.family) && win.Package.find(app.family).is_some() { return true }
+    // Without the Store Windows would ask who opens this, and wait.
+    if win.Package.find("Microsoft.WindowsStore_8wekyb3d8bbwe").is_some() { win.launch("ms-windows-store://pdp/?PFN=${app.family}") }
+    false
+}
+
+/// Read local translations in place. The backup belongs to the user's data.
+priv fn App.word(app: App, labels: str, name: str) -> str needs { win.Sys, win.Ordinals } {
+    if labels == "" || name == "" { return "" }
+    win.resource(labels, "ms-resource://${app.family[0..app.family.find("_") ?? 0]}/$name")
+}
+
+/// Earlier versions registered icons beside the backup. Only migrate values
+/// we still own, using the same ledger as all other registrations.
+priv fn Registrations.icon(mut r: Registrations, key: str, name: str, icon: str, backup: (str, str)) needs { Files, win.Sys } {
+    let (kept, former) = backup
+    let legacy = r.legacy && kept != ""
+    if legacy {
+        r.text(key, name, "$kept\\$former")
+        r.legacy = false
+    }
+    r.text(key, name, icon)
+    if legacy { r.legacy = true }
+}
+
+priv fn Registrations.verb(mut r: Registrations, key: str, label: str, action: str) needs { Files, win.Sys } {
+    if label != "" { r.text(key, "", label) }
+    r.text("$key\\command", "", action)
+}
+
+priv fn Menu.caption(menu: Menu) -> str needs { win.Sys } {
+    match menu.name {
+        "OpenInNotepad" => say("Edit with Notepad", "Im Editor bearbeiten")
+        "AShellEdit" => say("Edit with Photos", "Mit Fotoanzeige bearbeiten")
+        "Play" => say("Play with Media Player", "Mit Medienwiedergabe abspielen")
+        "Enqueue" => say("Add to Media Player play queue", "Zur Medienwiedergabe-Warteschlange hinzufügen")
+        _ => ""
+    }
+}
+
+priv fn Menu.keys(menu: Menu) -> Vec<str> {
+    let verb = "shell\\WinBlood.${menu.name}"
+    if menu.types == "" { ["$CLASSES\\*\\$verb"] }
+    else { ["$CLASSES\\SystemFileAssociations\\$type\\$verb" for type in menu.types.split(" ")] }
+}
+
+/// Capabilities live entirely inside setup's own selection.
+priv fn Registrations.local(mut r: Registrations, key: str, name: str, value: str) needs { win.Sys } {
+    if !r.legacy && r.ok { r.ok = win.write_registry_text(key, name, value) }
+}
+
+/// Tells Windows what the app can open.
+priv fn App.offer(app: App, kept: str, title: str, mut r: Registrations) needs { User } {
+    let command = program(app.exe)
+    let icon = program_path(app.exe)
+    let labels = if kept != "" && !app.kinds.is_empty() && win.Package.staged(win.file_name(kept)) is .Some(package) { package.labels() } else { "" }
+    let ours = "${suite.CHOSEN}\\${app.exe}"
+    let own = "$ours\\Capabilities"
+    for (name, value) in [("ApplicationName", title.clone()), ("ApplicationDescription", title.clone()), ("ApplicationIcon", icon.clone())] {
+        r.local(own, name, value)
+    }
+    for kind in app.kinds {
+        let id = "WinBlood.${app.exe}.${kind.name}"
+        let class = "$CLASSES\\$id"
+        let label = app.word(labels, kind.label)
+        if label != "" { r.text(class, "", label) }
+        // Without this, files of an app with an id of its own don't get into the menu of its taskbar button.
+        if app.id != "" { r.text(class, "AppUserModelID", app.id) }
+        r.icon("$class\\DefaultIcon", "", icon, (kept.clone(), "${kind.name}.ico"))
+        let shell = "$class\\shell"
+        r.verb("$shell\\open", "", "$command \"%1\"")
+        if kind.many { r.text("$shell\\open", "MultiSelectModel", "Player") }
+        if kind.prints {
+            let print = app.word(labels, "Resources/ShellContextMenuPrint")
+            r.verb("$shell\\Edit", app.word(labels, "Resources/ShellContextMenuEdit"), "$command \"%1\"")
+            r.verb("$shell\\Print", print, "$command /p \"%1\"")
+            r.verb("$shell\\PrintTo", print, "$command /pt \"%1\" \"%2\" \"%3\" \"%4\"")
+        }
+        for type in kind.types.split(" ") {
+            r.local("$own\\FileAssociations", type, id)
+            r.text("$CLASSES\\$type\\OpenWithProgids", id, "")
+        }
+    }
+    for menu in app.menus {
+        let text = app.word(labels, menu.label)
+        if text == "" { text = menu.caption() }
+        for key in menu.keys() {
+            r.verb(key, text, "$command ${menu.arguments}\"%1\"")
+            r.text(key, "MultiSelectModel", menu.model)
+            r.text(key, "NeverDefault", "")
+            if menu.former_icon != "" { r.icon(key, "Icon", icon, (kept.clone(), menu.former_icon.clone())) }
+            // Archives, too, are folders to Explorer.
+            if menu.types == "" { r.text(key, "AppliesTo", "System.Kind:<>System.Kind#folder") }
+        }
+    }
+    // Windows asks who should open a link as soon as an app offers to. Without an offer it just does.
+    for link in app.links { r.link(link, title, command) }
+    for link in app.shared_links {
+        let id = "WinBlood.$link"
+        r.link(id, title, command)
+        r.local("$own\\UrlAssociations", link, id)
+    }
+    if app.family != "" { r.text("Software\\RegisteredApplications", "WinBlood ${app.english}", own) }
+    if app.exe == "explorer" {
+        for (key, arguments) in FOLDERS {
+            r.text("$CLASSES\\$key", "", "$command$arguments")
+            // Without this Windows would ask its own Explorer first.
+            r.text("$CLASSES\\$key", "DelegateExecute", "")
+        }
+    }
+    if app.exe == "search" {
+        r.text(RUN, "WinBlood Search", "$command --startup")
+    }
+}
+
+/// Registers the class of a link.
+priv fn Registrations.link(mut r: Registrations, class: str, title: str, command: str) needs { Files, win.Sys } {
+    r.text("$CLASSES\\$class", "", title)
+    r.text("$CLASSES\\$class", "URL Protocol", "")
+    r.text("$CLASSES\\$class\\shell\\open\\command", "", "$command \"%1\"")
+}
+
+const RUN: str = "Software\\Microsoft\\Windows\\CurrentVersion\\Run"
+
+test "file menus still have a name when the original is unavailable" {
+    provide { win.Sys } {
+        for app in apps() { for menu in app.menus { assert menu.caption() != "" } }
+    }
+}
+
+test "icon migration keeps changes and restores the pre-install value" {
+    provide { Files, win.Sys } {
+        let home = "Software\\WinBlood.Test.${win.Sys.pid()}.${std.perf.now_ns()}"
+        defer win.delete_registry_key(home)
+        let key = "$home\\Icons"
+        let r = Registrations { app: "demo", home: home.clone() }
+        assert win.write_registry_text(key, "file", "before")
+        for name in ["file", "menu"] { r.text(key, name, "backup\\app.ico") }
+        assert win.write_registry_text(key, "menu", "chosen")
+        for name in ["file", "menu"] { r.icon(key, name, "program.exe", ("backup", "app.ico")) }
+        assert r.ok && win.registry_text(key, "file", win.USER) == "program.exe"
+        assert win.registry_text(key, "menu", win.USER) == "chosen" && r.restore()
+        assert win.registry_text(key, "file", win.USER) == "before" && win.registry_text(key, "menu", win.USER) == "chosen"
+        r.legacy = true
+        assert win.write_registry_text(key, "old", "backup\\app.ico")
+        r.icon(key, "old", "program.exe", ("backup", "app.ico"))
+        assert r.ok && r.legacy && win.registry_text(key, "old", win.USER) == "program.exe"
+    }
+}

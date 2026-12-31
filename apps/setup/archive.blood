@@ -1,0 +1,147 @@
+/// Compress all apps together so common code only costs space once.
+namespace setup
+
+shareable extern service Packer {
+    fn compressor(algorithm: u32, memory: u64, mut handle: u64) -> i32 = "CreateCompressor";
+    fn set(handle: u64, what: i32, mut value: u32, bytes: u64) -> i32 = "SetCompressorInformation";
+    fn compress(handle: u64, @ptr data: [u8], size: u64, @ptr mut out: [u8], room: u64, mut used: u64) -> i32 = "Compress";
+    fn end_compressor(handle: u64) -> i32 = "CloseCompressor";
+    fn decompressor(algorithm: u32, memory: u64, mut handle: u64) -> i32 = "CreateDecompressor";
+    fn decompress(handle: u64, @ptr data: [u8], size: u64, @ptr mut out: [u8], room: u64, mut used: u64) -> i32 = "Decompress";
+    fn end_decompressor(handle: u64) -> i32 = "CloseDecompressor";
+}
+
+/// COMPRESS_ALGORITHM_LZMS.
+const LZMS: u32 = 5
+struct File { name: str, bytes: Vec<u8> }
+
+fn programs() -> Vec<str> {
+    let names = ["${app.exe}.exe" for app in apps()]
+    names.push("indexer.exe")
+    names
+}
+
+/// A truncated program can still have an intact DOS header. Check that the PE
+/// section table and all the file-backed sections fit before using it.
+fn executable(header: [u8], size: u64) -> bool {
+    if header.len < 64 || header[0] != 77 || header[1] != 90 { return false }
+    let pe = number(header, 60)
+    if pe < 64 || pe + 24 > header.len || number(header, pe) != 0x4550 { return false }
+    let count = number(header, pe + 6) & 0xFFFF
+    let first = pe + 24 + (number(header, pe + 20) & 0xFFFF)
+    if count == 0 || first + 40 * count > header.len { return false }
+    for i in 0..count {
+        let section = first + 40 * i
+        if number(header, section + 20) + number(header, section + 16) > size { return false }
+    }
+    true
+}
+
+/// Never replace working files with a partial installer, duplicate or arbitrary path.
+fn complete(files: [File]) -> bool {
+    let expected = programs()
+    files.len == expected.len() && expected.all({ name => files.any({ f => f.name == name && executable(f.bytes, f.bytes.len()) }) })
+}
+
+fn pack(files: [File]) -> Option<Vec<u8>> needs { Packer } {
+    let raw = std.bytes.Bytes.new()
+    for f in files {
+        raw.push_u32_le(f.name.len().to_u32())
+        raw.push_u32_le(f.bytes.len().to_u32())
+        raw.push_str(f.name)
+        raw.push_bytes(f.bytes)
+    }
+    let handle = 0u64
+    if Packer.compressor(LZMS, 0, mut handle) == 0 { return .None }
+    defer { let _ = Packer.end_compressor(handle) }
+    // One block for everything, or nothing is shared between the apps.
+    let block = 1u32 << 26
+    let _ = Packer.set(handle, 1, mut block, 4)
+    let room = raw.len() + 65536
+    let out = Vec.filled(room, 0u8)
+    let used = 0u64
+    if Packer.compress(handle, raw.view_of(), raw.len(), mut out, room, mut used) == 0 { return .None }
+    let packed = std.bytes.Bytes.new()
+    packed.push_u64_le(raw.len())
+    packed.push_bytes(out[0..used])
+    .Some(std.bytes.Bytes.into_vec(move packed))
+}
+
+/// Resolve imports from System32 even when setup runs in Downloads.
+fn trust_windows_only(mut program: Vec<u8>) {
+    let header = number(program, 60)
+    let (sections, first) = (number(program, header + 6) & 0xFFFF, header + 24 + (number(program, header + 20) & 0xFFFF))
+    // The load configuration, and in it DependentLoadFlags with LOAD_LIBRARY_SEARCH_SYSTEM32.
+    let place = number(program, header + 24 + 192)
+    for i in 0..sections {
+        let section = first + 40 * i
+        let start = number(program, section + 12)
+        if place >= start && place < start + number(program, section + 16) { program[place - start + number(program, section + 20) + 79] = 8 }
+    }
+}
+
+priv fn number(bytes: [u8], at: u64) -> u64 { std.bytes.load_u32_le(bytes, at).to_u64() }
+
+fn unpack(data: [u8]) -> Vec<File> needs { Packer } {
+    if data.len <= 8 { return [] }
+    let size = std.bytes.load_u64_le(data, 0)
+    if size == 0 || size > 1 << 28 { return [] }
+    let handle = 0u64
+    if Packer.decompressor(LZMS, 0, mut handle) == 0 { return [] }
+    defer { let _ = Packer.end_decompressor(handle) }
+    let raw = Vec.filled(size, 0u8)
+    let used = 0u64
+    if Packer.decompress(handle, data[8..data.len], data.len - 8, mut raw, size, mut used) == 0 || used != size { return [] }
+    entries(raw)
+}
+
+priv fn entries(raw: [u8]) -> Vec<File> {
+    let files: Vec<File> = []
+    let i = 0u64
+    while i < raw.len {
+        if raw.len - i < 8 { return [] }
+        let name = i + 8 + std.bytes.load_u32_le(raw, i).to_u64()
+        let next = name + std.bytes.load_u32_le(raw, i + 4).to_u64()
+        if next > raw.len { return [] }
+        files.push(File { name: std.text.from_utf8(raw[i + 8..name].to_vec()) ?? { return [] }, bytes: raw[name..next].to_vec() })
+        i = next
+    }
+    files
+}
+
+test "a truncated or incomplete update cannot replace the installed programs" {
+    assert entries([1, 0, 0, 0]).is_empty()
+    assert entries([1, 0, 0, 0, 255, 255, 255, 255, 120]).is_empty()
+    let bytes = Vec.filled(129, 0u8)
+    bytes[0] = 77
+    bytes[1] = 90
+    assert !executable(bytes, bytes.len())
+    bytes[60] = 64
+    bytes[64] = 80
+    bytes[65] = 69
+    bytes[70] = 1
+    bytes[104] = 1
+    bytes[108] = 128
+    assert !executable(bytes[0..128], 128)
+    let files = [File { name: name.clone(), bytes: bytes.clone() } for name in programs()]
+    assert complete(files) && !complete(files[1..files.len()])
+    files[0].name = "indexer.exe"
+    assert !complete(files)
+    files[0].name = "..\\other.exe"
+    assert !complete(files)
+}
+
+test "files come out of a program as they went in" {
+    provide { Packer } {
+        let long = Vec.filled(300000, 7u8)
+        for i in 0..long.len() { long[i] = (i * i >> 7 & 255).to_u8() }
+        assert unpack([77, 90, 0]).is_empty()
+        let program = pack([File { name: "ä.exe", bytes: long.clone() }, File { name: "empty", bytes: [] }]) ?? []
+        assert !program.is_empty() && unpack(program[0..program.len() / 2]).is_empty()
+        assert program.len() < 300000
+        let files = unpack(program)
+        assert files.len() == 2
+        assert files[0].name == "ä.exe" && files[0].bytes == long
+        assert files[1].name == "empty" && files[1].bytes.is_empty()
+    }
+}

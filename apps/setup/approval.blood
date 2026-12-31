@@ -1,0 +1,51 @@
+/// On removal the two processes need each other. The user must approve the
+/// machine change first, but the originals must be back before files go away.
+/// Neither process waits past the other's exit.
+namespace setup
+
+priv fn signal_name(pid: u32, step: str) -> str { "Local\\WinBlood.Setup.$pid.$step" }
+
+priv fn signal(step: str) -> u64 needs { win.Sys } {
+    let name = win.wide(signal_name(win.Sys.pid(), step))
+    defer win.keep(name)
+    let handle = win.Sys.event(0, 1, 0, win.Sys.address(name, 0, 0))
+    if handle != 0 && win.Sys.last_error() == 183 { let _ = win.Sys.close_handle(handle); return 0 }
+    handle
+}
+
+fn after_approval(hwnd: u64, arguments: str, restore: () -> bool) -> bool needs { Files, win.Sys } {
+    let ready = signal("Ready")
+    let proceed = signal("Proceed")
+    let cancel = signal("Cancel")
+    defer { for h in [ready, proceed, cancel] { if h != 0 { let _ = win.Sys.close_handle(h) } } }
+    if ready == 0 || proceed == 0 || cancel == 0 { return false }
+    win.run_with_process(win.program(), "$arguments ${win.Sys.pid()}", true, hwnd, { process =>
+        if Files.wait(2, [process, ready], 0, std.u32.MAX) != 1 || !restore() || win.Sys.signal(proceed) == 0 {
+            let _ = win.Sys.signal(cancel)
+        }
+    }) == .Some(0)
+}
+
+fn restored(parent: str) -> bool needs { Files, win.Sys } {
+    let pid = std.num.parse_u32(parent) ?? { return false }
+    let process = win.Sys.open_process(0x100000, 0, pid)
+    let ready = Files.open_event(2, 0, win.wide(signal_name(pid, "Ready")))
+    let proceed = Files.open_event(0x100000, 0, win.wide(signal_name(pid, "Proceed")))
+    let cancel = Files.open_event(0x100000, 0, win.wide(signal_name(pid, "Cancel")))
+    defer { for h in [process, ready, proceed, cancel] { if h != 0 { let _ = win.Sys.close_handle(h) } } }
+    process != 0 && ready != 0 && proceed != 0 && cancel != 0 && win.Sys.signal(ready) != 0
+        && Files.wait(3, [process, cancel, proceed], 0, std.u32.MAX) == 2
+}
+
+test "only a successful user restore releases the machine change" {
+    provide { Files, win.Sys } {
+        let pid = "${win.Sys.pid()}"
+        let ready = signal("Ready")
+        let proceed = signal("Proceed")
+        let cancel = signal("Cancel")
+        defer { for h in [ready, proceed, cancel] { let _ = win.Sys.close_handle(h) } }
+        assert win.Sys.signal(cancel) != 0 && !restored(pid) && win.Sys.wait(ready, 0) == 0
+        assert win.Sys.signal(proceed) != 0 && !restored(pid)
+        assert win.Sys.reset(cancel) != 0 && restored(pid)
+    }
+}

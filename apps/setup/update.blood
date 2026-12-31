@@ -1,0 +1,169 @@
+/// Stage an entire release on the destination volume before closing any app.
+/// Keep the old programs until the machine configuration succeeds too.
+namespace setup
+
+const NOTICES: str = "Notices.txt"
+
+/// Keep the compressed installer so the user can add or repair an app offline.
+fn required(active: Vec<str>) -> Vec<str> {
+    if active.is_empty() { return [] }
+    let names = ["${app.exe}.exe" for app in apps() if active.contains(app.exe)]
+    if uses_index(active) { names.push("indexer.exe") }
+    names.push(NOTICES.clone())
+    names.push("setup.exe")
+    names
+}
+
+fn program_names() -> Vec<str> {
+    let names = programs()
+    names.push(NOTICES.clone())
+    names.push("setup.exe")
+    names
+}
+
+fn installed_files() -> Vec<str> needs { win.Sys } {
+    let saved = names(win.registry_text(UNINSTALL, "Files"))
+    if saved.is_empty() && win.registry_text(UNINSTALL, "Build") != "" { return [name.clone() for name in program_names() if name != NOTICES] }
+    [name.clone() for name in program_names() if saved.contains(name)]
+}
+
+fn ready(name: str) -> bool needs { win.Sys } {
+    let path = "${suite.ours()}\\$name"
+    let file = win.Entry.at(path) ?? { return false }
+    if file.attributes & 0x410 != 0 || file.size < 64 { return false }
+    if name == NOTICES { return win.file_text(path, 65536) == .Some(suite.NOTICES) }
+    let start = win.file_bytes(path, 4096, true) ?? { return false }
+    executable(start, file.size)
+}
+
+/// Check obsolete files before changing the release or its registrations.
+/// A reader that denies deletion also prevents a rename.
+fn removable(name: str) -> bool needs { win.Sys } {
+    let path = win.wide("${suite.ours()}\\$name")
+    let flags = win.Sys.attributes(path)
+    if flags == std.u32.MAX { return win.Sys.last_error() is 2 | 3 }
+    if flags & 0x411 != 0 { return false }
+    let handle = win.Sys.open_file(path, 0x10000, 7, 0, 3, 0x00200000, 0)
+    if handle == std.u64.MAX { return false }
+    win.Sys.close_handle(handle) != 0
+}
+
+fn write_programs(changed: Vec<str>, record: str, move bytes: Vec<u8>) -> bool needs { Packer, Resources, Files, Packages, win.Sys, win.Ordinals } {
+    let files = unpack(resource(0, RT_RCDATA, ARCHIVE))
+    if !complete(files) { return false }
+    files.push(File { name: NOTICES, bytes: std.bytes.of_str(suite.NOTICES) })
+    files.push(File { name: "setup.exe", bytes })
+    let dir = suite.ours()
+    let stage = "$dir\\Update"
+    if !win.ensure_plain_folder(dir) || win.plain_folder(stage) != .Some(false) { return false }
+    if !win.write_registry_text(UNINSTALL, "Staging", record, win.MACHINE) || !win.ensure_plain_folder(stage) { return false }
+    for file in files { if changed.contains(file.name) && !win.overwrite("$stage\\${file.name}", file.bytes) { return false } }
+    for app in RESUMING {
+        if !changed.contains("${app.exe}.exe") { continue }
+        app.end()
+        if !app.windows().is_empty() { return false }
+    }
+    // Search could otherwise start the service again.
+    if changed.contains("indexer.exe") && owns_index() { let _ = win.run("${win.windows()}\\System32\\net.exe", "stop ${suite.INDEX}") }
+    publish(dir, stage, changed)
+}
+
+priv fn publish(dir: str, stage: str, names: [str]) -> bool needs { win.Sys, win.Ordinals } {
+    for name in names {
+        let path = win.wide("$dir\\$name")
+        let attributes = win.Sys.attributes(path)
+        if attributes == std.u32.MAX {
+            if !(win.Sys.last_error() is 2 | 3) || !win.overwrite("$stage\\$name.added", []) { return false }
+        } else if attributes & 0x411 != 0 || win.Sys.move_file(path, win.wide("$stage\\$name.old"), 8) == 0 { return false }
+        if win.Sys.move_file(win.wide("$stage\\$name"), path, 8) == 0 { return false }
+    }
+    true
+}
+
+fn recover_programs() -> bool needs { win.Sys, Files } {
+    let build = win.registry_text(UNINSTALL, "Staging")
+    if build == "" { return true }
+    let dir = suite.ours()
+    let stage = "$dir\\Update"
+    if win.plain_folder(dir).is_none() { return false }
+    if win.plain_folder(stage) ?? { return false } {
+        if !finish(dir, stage, program_names(), win.registry_text(UNINSTALL, "Files") == build) { return false }
+    }
+    if !erase(win.MACHINE, UNINSTALL, "Staging") { return false }
+    if installed_files().is_empty() {
+        let _ = win.Sys.remove_folder(win.wide(dir))
+        let _ = remove_empty(win.MACHINE, UNINSTALL)
+    }
+    true
+}
+
+priv fn finish(dir: str, stage: str, names: [str], committed: bool) -> bool needs { win.Sys, Files } {
+    for name in names {
+        let previous = "$stage\\$name.old"
+        if win.Entry.at(previous).is_some() {
+            if committed {
+                if !set_aside(previous, win.stem(name)) { return false }
+            } else if win.Sys.move_file(win.wide(previous), win.wide("$dir\\$name"), 9) == 0 {
+                // A running image can be renamed, but cannot be replaced in place.
+                if !(win.Sys.last_error() is 5 | 32) || !set_aside("$dir\\$name", win.stem(name)) || win.Sys.move_file(win.wide(previous), win.wide("$dir\\$name"), 8) == 0 { return false }
+            }
+        }
+        let added = "$stage\\$name.added"
+        if win.Entry.at(added).is_some() {
+            if !committed && win.Entry.at("$stage\\$name").is_none() && !set_aside("$dir\\$name", win.stem(name)) { return false }
+            let _ = win.Sys.delete_file(win.wide(added))
+        }
+        let _ = win.Sys.delete_file(win.wide("$stage\\$name"))
+    }
+    let _ = win.Sys.delete_file(win.wide("$stage\\Task.xml"))
+    win.Sys.remove_folder(win.wide(stage)) != 0
+}
+
+/// Running programs can be renamed, but Windows may keep the file until reboot.
+fn aside(exe: str) -> str needs { win.Sys } { "${win.windows()}\\Temp\\WinBlood.$exe." }
+
+fn set_aside(path: str, exe: str) -> bool needs { Files, win.Sys } {
+    let name = win.wide(path)
+    let flags = win.Sys.attributes(name)
+    if flags == std.u32.MAX { return win.Sys.last_error() is 2 | 3 }
+    if flags & 0x410 != 0 { return false }
+    if win.Sys.delete_file(name) != 0 || win.Sys.last_error() is 2 | 3 { return true }
+    let old = win.wide("${aside(exe)}${std.perf.now_ns()}.tmp")
+    if win.Sys.move_file(name, old, 0) == 0 { return false }
+    if Files.drop_later(old, 0, 4) != 0 { return true }
+    let _ = win.Sys.move_file(old, name, 0)
+    false
+}
+
+test "a blocked exchange restores the old files and rolls back a new app" {
+    provide { std.Unsafe } { provide { Files, win.Sys, win.Ordinals, std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("setup")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let stage = dir.join("Update")?
+        let names = ["a.exe", "new.exe", "b.exe", "setup.exe"]
+        std.sys.Fs.make_dir_all(stage)?
+        for name in names { if name != "new.exe" { std.sys.write_text(dir.join(name)?, "working")? } }
+        std.sys.write_text("$stage\\a.exe", "new")?
+        std.sys.write_text("$stage\\new.exe", "new")?
+        std.sys.write_text("$stage\\setup.exe", "new")?
+        std.sys.write_text("$stage\\Task.xml", "interrupted")?
+        assert !publish(dir.path(), stage, names)
+        assert finish(dir.path(), stage, names, false)
+        for name in names { assert win.file_text(dir.join(name)?, 10) == if name == "new.exe" { .None } else { .Some("working") } }
+        assert win.plain_folder(stage) == .Some(false)
+
+        std.sys.Fs.make_dir_all(stage)?
+        for name in names { std.sys.write_text("$stage\\$name", "replacement")? }
+        assert publish(dir.path(), stage, names) && finish(dir.path(), stage, names, true)
+        for name in names { assert win.file_text(dir.join(name)?, 16) == .Some("replacement") }
+        assert win.plain_folder(stage) == .Some(false)
+    } }
+}
+
+test "every nonempty selection includes the license notices and setup" {
+    assert required([]).is_empty()
+    assert required(["calculator"]) == ["calculator.exe", NOTICES, "setup.exe"]
+    assert required(["search", "explorer", "search"]) == ["explorer.exe", "search.exe", "indexer.exe", NOTICES, "setup.exe"]
+    assert required(["explorer"]) == ["explorer.exe", "indexer.exe", NOTICES, "setup.exe"]
+    assert required(["search"]) == ["search.exe", "indexer.exe", NOTICES, "setup.exe"]
+}

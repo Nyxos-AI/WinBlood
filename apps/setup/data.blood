@@ -1,0 +1,148 @@
+/// An original can lose its data when Windows unregisters it. Keep the two copies
+/// until a second pass over the source has verified the destination.
+namespace setup
+
+const DATA: [str; 3] = ["Settings", "LocalState", "RoamingState"]
+
+fn Places.data(at: Places, family: str) -> str { "${at.local}\\Packages\\$family" }
+
+fn Places.safe(at: Places) -> bool needs { win.Sys } {
+    win.plain_folder(at.local) == .Some(true) && win.plain_folder("${at.local}\\Packages").is_some()
+        && win.plain_folder("${at.local}\\WinBlood").is_some() && win.plain_folder(at.originals()).is_some()
+}
+
+/// Never pick a folder to delete by the first match of a wildcard.
+fn App.backup(app: App, at: Places) -> Option<str> needs { win.Sys } {
+    let i = app.family.find("_") ?? { return .Some("") }
+    let home = at.originals()
+    if !win.plain_folder(home)? { return .Some("") }
+    let folders = win.Directory.open(home)?
+    defer folders.close()
+    let prefix = app.family[0..i + 1].lower()
+    let found = ""
+    while folders.next() is .Some(entry) {
+        if !entry.name.lower().starts_with(prefix) { continue }
+        let parts = entry.name.split("_")
+        if found != "" || parts.len() != 5 || "${parts[0]}_${parts[4]}" != app.family || !win.valid_name(entry.name) { return .None }
+        found = "$home\\${entry.name}"
+        if win.plain_folder(found) != .Some(true) { return .None }
+    }
+    if folders.complete { .Some(found) } else { .None }
+}
+
+/// Setup never unregisters an original until its backup has been renamed.
+/// Only the recorded, unpublished copy can be discarded after an interruption.
+fn finish_saving(home: str, key: str = suite.CHOSEN) -> bool needs { win.Sys } {
+    let name = win.registry_text(key, "Saving", win.USER)
+    if name == "" { return true }
+    let id = std.num.parse_u64(name) ?? { return false }
+    let stage = "$home\\Saving.$id"
+    if (win.plain_folder(stage) ?? { return false }) && !delete_folder(stage) { return false }
+    erase(win.USER, key, "Saving")
+}
+
+/// A package brought back by Windows may have new files. It must never
+/// overwrite an earlier backup.
+fn save_data(from: str, kept: str, old: str) -> bool needs { win.Sys, std.sys.Clock } {
+    if old == "" { return save_new(from, kept, suite.CHOSEN) }
+    if win.plain_folder(old) != .Some(true) || !transfer(from, "$old\\Data") { return false }
+    old == kept || win.Sys.move_file(win.wide(old), win.wide(kept), 8) != 0
+}
+
+/// Publish a new backup in one rename, only after it has been verified.
+fn save_new(from: str, kept: str, key: str) -> bool needs { win.Sys, std.sys.Clock } {
+    let id = std.perf.now_ns()
+    let stage = "${win.folder_of(kept)}Saving.$id"
+    if win.plain_folder(stage) != .Some(false) || !win.write_registry_text(key, "Saving", "$id") { return false }
+    if win.Sys.create_folders(0, win.wide(stage), 0) != 0 { let _ = erase(win.USER, key, "Saving"); return false }
+    let saved = transfer(from, "$stage\\Data") && win.Sys.move_file(win.wide(stage), win.wide(kept), 8) != 0
+    if !saved && !delete_folder(stage) { return false }
+    erase(win.USER, key, "Saving") && saved
+}
+
+/// Windows may create a blank hive at registration. Remember its contents for
+/// retries so a locked backup doesn't turn that blank hive into a conflict.
+fn restore_data(kept: str, to: str, register: () -> bool, finish: () -> bool) -> bool needs { win.Sys, std.sys.Clock } {
+    if win.plain_folder(kept) != .Some(true) || win.plain_folder(to).is_none() { return false }
+    let data = "$kept\\Data"
+    if win.plain_folder(data) ?? { return false } {
+        let files = win.Directory.open(data) ?? { return false }
+        defer files.close()
+        while files.next() is .Some(file) { if !DATA.any({ part => part == file.name }) { return false } }
+        if !files.complete { return false }
+    }
+    let (settings, blank) = ("$to\\Settings", "$kept\\Default.dat")
+    let present = win.plain_folder(settings) ?? { return false }
+    if !register() || win.plain_folder(to).is_none() || win.plain_folder(settings).is_none() { return false }
+    let hive = "$settings\\settings.dat"
+    if !present && win.Entry.at(hive) is .Some(file) {
+        if file.attributes & 0x410 != 0 || file.synced || win.in_cloud(file.attributes) || !win.copy_file(hive, blank) { return false }
+    }
+    transfer(data, to, blank) && finish() && delete_folder(kept)
+}
+
+/// On a retry, leave files already restored alone. Extra files at the destination belong to the user.
+priv fn transfer(from: str, to: str, blank: str = "") -> bool needs { win.Sys, std.sys.Clock } {
+    if win.plain_folder(from).is_none() || !win.ensure_plain_folder(to) { return false }
+    let folders: Vec<str> = []
+    for part in DATA {
+        if win.plain_folder("$from\\$part") ?? { return false } {
+            if !transfer_folder("$from\\$part", "$to\\$part", false, if part == "Settings" { blank } else { "" }) { return false }
+            folders.push(part.clone())
+        }
+    }
+    for part in DATA {
+        if win.plain_folder("$from\\$part") != .Some(folders.contains(part)) { return false }
+        if folders.contains(part) && !transfer_folder("$from\\$part", "$to\\$part", true) { return false }
+    }
+    true
+}
+
+priv fn transfer_folder(from: str, to: str, verify: bool, blank: str = "") -> bool needs { win.Sys, std.sys.Clock } {
+    if win.plain_folder(from) != .Some(true) { return false }
+    if verify { if win.plain_folder(to) != .Some(true) { return false } } else if !win.ensure_plain_folder(to) { return false }
+    let folder = win.Directory.open(from) ?? { return false }
+    defer folder.close()
+    while folder.next() is .Some(file) {
+        if !win.valid_name(file.name) || file.synced || file.attributes & 0x400 != 0 || win.in_cloud(file.attributes) { return false }
+        let (source, target) = ("$from\\${file.name}", "$to\\${file.name}")
+        if file.attributes & 16 != 0 {
+            if !transfer_folder(source, target, verify) { return false }
+        } else if win.Entry.at(target) is .Some(other) {
+            if other.synced || other.attributes & 0x410 != 0 || win.in_cloud(other.attributes) { return false }
+            if blank != "" && file.name == "settings.dat" && win.same_content(blank, target, other.size) {
+                if !other.stamp().current(target, true) || !win.copy_file(source, target, true) { return false }
+            } else if other.size != file.size || verify && !win.same_content(source, target, file.size) { return false }
+        } else if verify || !copy_missing(source, target) { return false }
+    }
+    folder.complete
+}
+
+priv fn copy_missing(source: str, target: str) -> bool needs { win.Sys, std.sys.Clock } {
+    // Windows can keep a package's settings hive locked for most of a minute after sign-in.
+    let deadline = std.perf.now_ns() + 60_000_000_000
+    while !win.copy_file(source, target) {
+        if !(win.Sys.last_error() is 32 | 33) || std.perf.now_ns() >= deadline { return false }
+        std.time.sleep(std.time.millis(250))
+    }
+    true
+}
+
+/// Only used for our own staging directories and verified backups.
+priv fn delete_folder(path: str) -> bool needs { win.Sys } {
+    if win.plain_folder(path) != .Some(true) { return false }
+    let folder = win.Directory.open(path) ?? { return false }
+    defer folder.close()
+    while folder.next() is .Some(file) {
+        if !win.valid_name(file.name) || file.synced || file.attributes & 0x400 != 0 { return false }
+        let name = "$path\\${file.name}"
+        if file.attributes & 16 != 0 {
+            if !delete_folder(name) { return false }
+        } else {
+            let wide = win.wide(name)
+            if file.attributes & 1 != 0 { let _ = win.Sys.set_attributes(wide, file.attributes & 0xFFFFFFFE) }
+            if win.Sys.delete_file(wide) == 0 { return false }
+        }
+    }
+    folder.complete && win.Sys.remove_folder(win.wide(path)) != 0
+}

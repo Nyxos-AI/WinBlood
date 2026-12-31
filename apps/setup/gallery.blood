@@ -1,0 +1,70 @@
+/// The start menu's Photos is OneDrive's gallery, a package that is registered from OneDrive's own folder. The one from the Store only shows single pictures.
+namespace setup
+
+const GALLERY: str = "Microsoft.OneDrive.Photos_8wekyb3d8bbwe"
+const REPOSITORY: str = "Software\\Classes\\Local Settings\\Software\\Microsoft\\Windows\\CurrentVersion\\AppModel\\Repository\\Packages"
+/// Remembers OneDrive's folder.
+const FOLDER: str = "Gallery"
+
+const OPTIONS: [u64; 2] = [0x422BF68F05CEE018, 0xC07FC79E6766A495]
+const URIS: [u64; 2] = [0x4FDF723E44A9796F, 0x84C0B0753E0318A2]
+
+/// The gallery has its own package and can have data even without the Store app.
+fn Places.remove_gallery(at: Places, app: App) -> bool needs { User } {
+    let package = win.Package.find(GALLERY) ?? { return true }
+    if !app.close() { return false }
+    let folder = win.registry_text("$REPOSITORY\\${package.name}", "PackageRootFolder", win.USER)
+    if gallery_file(folder).is_none() || !win.write_registry_text("${suite.CHOSEN}\\photos", FOLDER, folder) { return false }
+    let (from, kept) = (at.data(GALLERY), "${at.originals()}\\$GALLERY")
+    let exists = win.plain_folder(kept) ?? { return false }
+    if win.plain_folder(from) ?? { return false } {
+        if !save_data(from, kept, if exists { kept } else { "" }) { return false }
+    }
+    app.windows().is_empty() && winrt.unregister(package.name) && win.Package.find(GALLERY).is_none()
+}
+
+fn Places.restore_gallery(at: Places, folder: str) -> bool needs { User } {
+    let kept = "${at.originals()}\\$GALLERY"
+    let exists = win.plain_folder(kept) ?? { return false }
+    if !exists { return folder == "" || register_gallery(folder) }
+    restore_data(kept, at.data(GALLERY), { => register_gallery(folder) }, { => true })
+}
+
+/// OneDrive changes version folders on update. Find the installer both before
+/// removing the gallery and when it is time to put it back.
+priv fn gallery_file(folder: str) -> Option<str> needs { win.Sys } {
+    if win.plain_folder(folder) != .Some(true) { return .None }
+    let versions = win.Directory.open(folder)?
+    defer versions.close()
+    while versions.next() is .Some(version) {
+        if version.attributes & 0x410 != 16 || version.synced { continue }
+        let dir = "$folder\\${version.name}\\SparsePackage"
+        if win.plain_folder(dir) != .Some(true) { continue }
+        let path = "$dir\\OneDrivePhotos.msix"
+        if win.Entry.at(path) is .Some(file) && file.attributes & 0x410 == 0 && !file.synced && !win.in_cloud(file.attributes) && file.size > 0 { return .Some(path) }
+    }
+    .None
+}
+
+priv fn register_gallery(folder: str) -> bool needs { User } {
+    if win.Package.find(GALLERY).is_some() { return true }
+    let file = gallery_file(folder) ?? { return false }
+    let from = uri(file) ?? { return false }
+    defer from.release()
+    let at = uri(folder) ?? { return false }
+    defer at.release()
+    let options = winrt.activate("Windows.Management.Deployment.AddPackageOptions", OPTIONS) ?? { return false }
+    defer options.release()
+    // put_ExternalLocationUri, and AddPackageByUriAsync.
+    if win.Ordinals.call(options.method(13), options.at, at.at, 0, 0) != 0 { return false }
+    winrt.deploy(MANAGER9, "", { manager, _text, mut operation => Packages.add(manager.method(7), manager.at, from.at, options.at, mut operation) }) && win.Package.find(GALLERY).is_some()
+}
+
+priv fn uri(path: str) -> Option<win.Object> needs { win.Sys, win.Ordinals, winrt.Runtime } {
+    let factory = winrt.factory("Windows.Foundation.Uri", URIS)?
+    defer factory.release()
+    let text = winrt.string(path)
+    defer { let _ = winrt.Runtime.free(text) }
+    let at = 0u64
+    if factory.ask(6, text, mut at) == 0 { .Some(win.Object { at }) } else { .None }
+}

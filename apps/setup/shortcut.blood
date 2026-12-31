@@ -1,0 +1,72 @@
+/// Keep an existing Start menu item. If the user later edits, replaces or
+/// removes ours, leave that choice alone on updates and on removal.
+namespace setup
+
+fn App.shortcut(app: App, at: Places, key: str, title: str, icon: Option<str>, legacy: bool) -> bool needs { win.Sys, win.Ordinals } {
+    if at.programs == "" || !win.valid_name("$title.lnk") { return false }
+    let program = "${suite.ours()}\\${app.exe}.exe"
+    let name = win.registry_text(key, "Link", win.USER)
+    let previous = win.registry_bytes(key, "LinkData", win.USER)
+    let known = name != "" || legacy
+    if legacy { name = title.clone() }
+    if !known {
+        if icon.is_none() || win.registry_text(key, "Shortcut", win.USER) != "" { return true }
+        name = title.clone()
+        for i in 1..100 {
+            if win.Entry.at("${at.programs}\\$name.lnk").is_none() { break }
+            name = if i == 1 { "$title (WinBlood)" } else { "$title (WinBlood $i)" }
+        }
+    }
+    if !win.valid_name("$name.lnk") { return false }
+    let path = "${at.programs}\\$name.lnk"
+    if known {
+        let flags = win.Sys.attributes(win.wide(path))
+        if flags == std.u32.MAX { return win.Sys.last_error() is 2 | 3 }
+        if flags & 0x410 != 0 || win.in_cloud(flags) { return true }
+        if legacy {
+            let (target, args) = win.shortcut_command(path)
+            if target.lower() != program.lower() || args != "" { return true }
+        } else {
+            if previous.is_empty() { return false }
+            if win.Entry.at(path) is .Some(entry) && entry.size != previous.len() { return true }
+            let file = win.file_bytes(path, 1048576) ?? { return false }
+            if file != previous { return true }
+        }
+        if icon.is_none() { return win.Sys.delete_file(win.wide(path)) != 0 }
+    }
+    let temp = "${at.originals()}\\${app.exe}.${std.perf.now_ns()}.lnk"
+    defer { let _ = win.Sys.delete_file(win.wide(temp)) }
+    if !win.save_shortcut(temp, program, icon ?? { return false }, app.id) { return false }
+    let data = win.file_bytes(temp, 1048576) ?? { return false }
+    if !win.write_registry_text(key, "Link", name) { return false }
+    if win.write_registry_bytes(key, "LinkData", data) && win.copy_file(temp, path, known) { return true }
+    if previous.is_empty() {
+        let _ = erase(win.USER, key, "Link")
+        let _ = erase(win.USER, key, "LinkData")
+    } else { let _ = win.write_registry_bytes(key, "LinkData", previous) }
+    false
+}
+
+test "a namesake and a later replacement both survive updates and removal" {
+    provide { std.Unsafe } { provide { win.Sys, win.Ordinals, std.sys.Host } {
+        let apartment = win.Apartment.new()
+        defer apartment.close()
+        let dir = std.r#test.TempDir.with_prefix("setup")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let at = Places { local: dir.path().clone(), programs: dir.path().clone() }
+        std.sys.Fs.make_dir_all(at.originals())?
+        let key = "Software\\WinBlood.Test.${win.Sys.pid()}.${std.perf.now_ns()}"
+        defer win.delete_registry_key(key)
+        let app = App { exe: "example", english: "Example", german: "Beispiel" }
+        let (existing, added) = (dir.join("Example.lnk")?, dir.join("Example (WinBlood).lnk")?)
+        std.sys.write_text(existing, "original")?
+        assert app.shortcut(at, key, "Example", .Some(win.program()), false)
+        assert win.registry_text(key, "Link", win.USER) == "Example (WinBlood)"
+        assert win.file_bytes(added, 1048576) == .Some(win.registry_bytes(key, "LinkData", win.USER))
+        std.sys.write_text(added, "changed")?
+        assert app.shortcut(at, key, "Beispiel", .Some(win.program()), false)
+        assert app.shortcut(at, key, "Beispiel", .None, false)
+        assert win.file_text(existing, 16) == .Some("original") && win.file_text(added, 16) == .Some("changed")
+        assert win.Entry.at(dir.join("Beispiel.lnk")?).is_none()
+    } }
+}

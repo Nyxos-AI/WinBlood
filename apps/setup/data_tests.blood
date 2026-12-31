@@ -1,0 +1,184 @@
+namespace setup
+
+test "removing the document index leaves other user files alone" {
+    provide { win.Sys, std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("setup")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let at = Places { local: dir.path().clone() }
+        let folder = suite.document_folder(at.local)
+        std.sys.Fs.make_dir_all(folder)?
+        for suffix in ["", "-wal", "-shm", "-journal", ".txt"] {
+            std.sys.write_text("$folder\\documents.db$suffix", "keep")?
+        }
+        let file = win.open_read("$folder\\documents.db")
+        assert file != std.u64.MAX
+        let blocked = !at.clear_index() && win.Entry.at("$folder\\documents.db-wal").is_some()
+        let _ = win.Sys.close_handle(file)
+        assert blocked && at.clear_index()
+        for suffix in ["", "-wal", "-shm", "-journal"] { assert win.Entry.at("$folder\\documents.db$suffix").is_none() }
+        assert win.file_text("$folder\\documents.db.txt", 16) == .Some("keep")
+    }
+}
+
+test "a similar name or a second backup cannot select a folder for deletion" {
+    provide { win.Sys, std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("setup")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let at = Places { local: dir.join("local")? }
+        let app = App { exe: "example", english: "", german: "", family: "Test.App_owner" }
+        let home = at.originals()
+        assert app.backup(at) == .Some("")
+        std.sys.Fs.make_dir_all("$home\\Test.App_notes")?
+        assert app.backup(at).is_none()
+        assert win.Sys.remove_folder(win.wide("$home\\Test.App_notes")) != 0
+        let one = "$home\\Test.App_1.0.0.0_x64__owner"
+        std.sys.Fs.make_dir_all(one)?
+        assert app.backup(at) == .Some(one)
+        std.sys.Fs.make_dir_all("$home\\Test.App_2.0.0.0_x64__owner")?
+        assert app.backup(at).is_none()
+    }
+}
+
+test "only the unfinished copy recorded by this setup is discarded" {
+    provide { win.Sys, std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("setup")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let key = "Software\\WinBlood.Test.${win.Sys.pid()}.${std.perf.now_ns()}"
+        defer win.delete_registry_key(key)
+        for id in ["17", "170"] {
+            let folder = dir.join("Saving.$id")?
+            std.sys.Fs.make_dir_all(folder)?
+            std.sys.write_text("$folder\\file", "copy")?
+        }
+        assert finish_saving(dir.path(), key)
+        assert win.write_registry_text(key, "Saving", "..\\Saving.170") && !finish_saving(dir.path(), key)
+        assert win.write_registry_text(key, "Saving", "17") && finish_saving(dir.path(), key)
+        assert win.Entry.at(dir.join("Saving.17")?).is_none() && win.registry_values(key, win.USER).is_empty()
+        assert win.file_text(dir.join("Saving.170\\file")?, 8) == .Some("copy")
+    }
+}
+
+test "a saved package comes back with empty folders, nested files and unrelated new data intact" {
+    provide { win.Sys, std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("setup")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let (live, kept, back) = (dir.join("package")?, dir.join("Originals\\Example_1")?, dir.join("back")?)
+        std.sys.Fs.make_dir_all("$live\\LocalState\\Pictures\\Café")?
+        std.sys.Fs.make_dir_all("$live\\RoamingState")?
+        std.sys.write_text("$live\\LocalState\\Pictures\\empty", "")?
+        std.sys.write_text("$live\\RoamingState\\value", "roaming")?
+        let key = "Software\\WinBlood.Test.${win.Sys.pid()}.${std.perf.now_ns()}"
+        defer win.delete_registry_key(key)
+        assert save_new(live, kept, key)
+        assert win.plain_folder("$kept\\Data\\LocalState\\Pictures\\Café") == .Some(true)
+        assert win.Entry.at("$kept\\Data\\Settings").is_none()
+        std.sys.Fs.make_dir_all("$back\\LocalState")?
+        std.sys.write_text("$back\\LocalState\\new", "added later")?
+        std.sys.write_text("$kept\\Data\\unknown", "keep")?
+        assert !restore_data(kept, back, { => true }, { => true })
+        assert win.file_text("$kept\\Data\\unknown", 16) == .Some("keep")
+        assert win.Sys.delete_file(win.wide("$kept\\Data\\unknown")) != 0
+        assert restore_data(kept, back, { => true }, { => true })
+        assert win.Entry.at(kept).is_none()
+        assert win.plain_folder("$back\\LocalState\\Pictures\\Café") == .Some(true)
+        assert win.file_text("$back\\LocalState\\Pictures\\empty", 1) == .Some("")
+        assert win.file_text("$back\\RoamingState\\value", 32) == .Some("roaming")
+        assert win.file_text("$back\\LocalState\\new", 32) == .Some("added later")
+    }
+}
+
+test "a conflict in the last block of a file keeps both versions until a successful retry" {
+    provide { win.Sys, std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("setup")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let (kept, back) = (dir.join("saved")?, dir.join("back")?)
+        let (source, target) = ("$kept\\Data\\Settings\\settings.dat", "$back\\Settings\\settings.dat")
+        std.sys.Fs.make_dir_all("$kept\\Data\\Settings")?
+        std.sys.Fs.make_dir_all("$back\\Settings")?
+        let bytes = Vec.filled(262145, 1u8)
+        std.sys.Fs.write(source, bytes)?
+        bytes[262144] = 2
+        std.sys.Fs.write(target, bytes)?
+        assert !restore_data(kept, back, { => true }, { => true })
+        assert win.file_bytes(target, 262145) == .Some(bytes.clone())
+        bytes[262144] = 1
+        assert win.file_bytes(source, 262145) == .Some(bytes.clone())
+        assert win.Sys.delete_file(win.wide(target)) != 0
+        assert !restore_data(kept, back, { => true }, { => false })
+        assert win.same_content(source, target, 262145)
+        assert restore_data(kept, back, { => true }, { => true })
+        assert win.Entry.at(kept).is_none() && win.file_bytes(target, 262145) == .Some(bytes)
+    }
+}
+
+test "a failed backup is never published and a returning Store package cannot overwrite the first backup" {
+    provide { win.Sys, std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("setup")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let (live, kept, other) = (dir.join("live")?, dir.join("Originals\\App_1")?, dir.join("Originals\\App_2")?)
+        std.sys.Fs.make_dir_all("$live\\LocalState")?
+        let file = "$live\\LocalState\\draft"
+        std.sys.write_text(file, "first")?
+        assert win.Sys.set_attributes(win.wide(file), 0x1000) != 0
+        let key = "Software\\WinBlood.Test.${win.Sys.pid()}.${std.perf.now_ns()}"
+        defer win.delete_registry_key(key)
+        assert !save_new(live, kept, key)
+        assert win.Entry.at(kept).is_none()
+        assert win.Sys.set_attributes(win.wide(file), 128) != 0
+        assert save_new(live, kept, key)
+        std.sys.write_text(file, "later")?
+        assert !save_data(live, other, kept)
+        assert win.Entry.at(other).is_none()
+        assert win.file_text("$kept\\Data\\LocalState\\draft", 8) == .Some("first")
+        assert win.file_text(file, 8) == .Some("later")
+    }
+}
+
+test "only the settings file created by registration may be replaced" {
+    provide { std.Unsafe } { provide { win.Sys, win.Ordinals, std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("setup")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let (kept, back) = (dir.join("saved")?, dir.join("back")?)
+        let (source, target) = ("$kept\\Data\\Settings\\settings.dat", "$back\\Settings\\settings.dat")
+        assert win.write_text(source, "custom settings")
+        assert !restore_data(kept, back, { => false }, { => true })
+        assert win.Entry.at(target).is_none() && win.Entry.at(source).is_some()
+        let handle = win.Sys.open_file(win.wide(source), 0x80000000, 0, 0, 3, 0, 0)
+        assert handle != std.u64.MAX
+        let first = restore_data(kept, back, { => win.write_text(target, "new") }, { => true })
+        assert win.Sys.close_handle(handle) != 0 && !first
+        assert win.file_text(target, 32) == .Some("new") && win.file_text(source, 32) == .Some("custom settings")
+        assert win.write_text(target, "now")
+        assert !restore_data(kept, back, { => true }, { => true })
+        assert win.file_text(target, 32) == .Some("now")
+        assert win.write_text(target, "new")
+        assert restore_data(kept, back, { => true }, { => true })
+        assert win.file_text(target, 32) == .Some("custom settings")
+        assert win.write_text(source, "older")
+        assert !restore_data(kept, back, { => true }, { => true })
+        assert win.file_text(target, 32) == .Some("custom settings") && win.file_text(source, 32) == .Some("older")
+    } }
+}
+
+test "a locked target and a blocked parent never count as a restore" {
+    provide { win.Sys, std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("setup")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let (kept, back) = (dir.join("saved")?, dir.join("back")?)
+        let (source, target) = ("$kept\\Data\\Settings\\a", "$back\\Settings\\a")
+        std.sys.Fs.make_dir_all("$kept\\Data\\Settings")?
+        std.sys.write_text(source, "safe")?
+        std.sys.Fs.make_dir_all(back)?
+        std.sys.write_text("$back\\Settings", "occupied")?
+        assert !restore_data(kept, back, { => true }, { => true })
+        assert win.file_text("$back\\Settings", 16) == .Some("occupied")
+        assert win.Sys.delete_file(win.wide("$back\\Settings")) != 0
+        std.sys.Fs.make_dir_all("$back\\Settings")?
+        std.sys.write_text(target, "safe")?
+        let handle = win.Sys.open_file(win.wide(target), 0x80000000, 0, 0, 3, 0, 0)
+        assert handle != std.u64.MAX
+        defer { let _ = win.Sys.close_handle(handle) }
+        assert !restore_data(kept, back, { => true }, { => true })
+        assert win.file_text(source, 8) == .Some("safe")
+    }
+}

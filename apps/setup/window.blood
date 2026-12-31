@@ -1,0 +1,395 @@
+/// The window: which apps the user wants, and what is being done.
+namespace setup
+
+const CLASS: str = "WinBlood.Setup"
+const LOGO: u32 = 100
+const WIDTH: f32 = 460.0
+const TOP: f32 = 126.0
+const ROW: f32 = 44.0
+/// The part below the list, with the button.
+const BOTTOM: f32 = 88.0
+/// The apps the user wants, as long as setup is at it.
+const ORDER: str = "Order"
+const RETRY: str = "Retry"
+/// What Windows starts once when the user signs in.
+const ONCE: str = "Software\\Microsoft\\Windows\\CurrentVersion\\RunOnce"
+
+@derive(Copy, Eq)
+enum Spot { App(u64), Prefer(u64), Scroll(fluent.BarPart), Go }
+
+/// What the worker is asked for, and how far it is: the app it is at, or whether everything went well.
+struct Order { wanted: Vec<str>, now: Vec<str>, old: bool, at: Places }
+@derive(Copy)
+enum News { Preparing, At(u64), Done(bool) }
+
+struct State {
+    theme: fluent.Theme
+    version: str = ""
+    apps: Vec<App>
+    places: Places
+    titles: Vec<str>
+    wanted: Vec<bool>
+    now: Vec<str>
+    /// Whether the user has the apps from another version.
+    old: bool
+    /// Whether Windows opens some of an app's types with another program.
+    rivals: Vec<bool> = []
+    scroll: fluent.Scroll = fluent.Scroll {}
+    at: Option<u64> = .None
+    busy: bool = false
+    done: Option<bool> = .None
+}
+
+fn say(english: str, german_text: str) -> str needs { win.Sys } { if german() { german_text.clone() } else { english.clone() } }
+
+fn State.chosen(s: State) -> Vec<str> { [s.apps[i].exe.clone() for i in 0..s.apps.len() if s.wanted[i]] }
+
+/// Whether the user has the apps from another version than this, an original is there again, or setup was interrupted.
+priv fn outdated(apps: [App], at: Places) -> bool needs { win.Sys, Resources } {
+    if win.registry_text(UNINSTALL, "Staging") != "" { return true }
+    let now = installed()
+    if !now.is_empty() {
+        let current = build()
+        if current == "" || win.registry_text(suite.CHOSEN, "Build", win.USER) != current || win.registry_text(UNINSTALL, "Build") != current || !required(now).all({ name => ready(name) }) { return true }
+    }
+    apps.any({ a =>
+        if now.contains(a.exe) { win.Package.find(a.family).is_some() || a.exe == "photos" && win.Package.find(GALLERY).is_some() }
+        else { a.backup(at) != .Some("") }
+    })
+}
+
+/// Whether there is something to do.
+fn State.differs(s: State) -> bool {
+    if s.old || s.done == .Some(false) { return true }
+    for i in 0..s.apps.len() { if s.wanted[i] != s.now.contains(s.apps[i].exe) { return true } }
+    false
+}
+
+/// Whether all is done and the button only closes the window.
+fn State.ends(s: State) -> bool { s.done == .Some(true) && !s.differs() }
+
+/// Only the user can choose among several programs, and only in the settings of Windows.
+priv fn State.look_for_rivals(mut s: State) needs { win.Sys } {
+    let own = "${suite.ours()}\\".lower()
+    s.rivals = [s.now.contains(a.exe) && a.kinds.any({ kind => kind.types.split(" ").any({ type => !win.association(type, 2).lower().starts_with(own) }) }) for a in s.apps]
+}
+
+/// Only an explicit empty REG_SZ means uninstall. A damaged request must
+/// never silently turn into one when the user next signs in.
+priv fn unfinished(name: str) -> Option<Vec<str>> needs { Files, win.Sys } {
+    selection(raw(win.USER, suite.CHOSEN, name)?)
+}
+
+priv fn selection(record: [u8]) -> Option<Vec<str>> {
+    if record.len < 6 || std.bytes.load_u32_le(record, 0) != 1 { return .None }
+    let text = win.utf16(record[4..record.len])
+    let wanted = names(text)
+    if record.len != 6 + text.len() * 2 || std.text.join(wanted, " ") != text { return .None }
+    let all = apps()
+    if wanted.any({ name => !all.any({ a => a.exe == name }) }) { .None } else { .Some(wanted) }
+}
+
+test "only a valid interrupted order can run automatically" {
+    assert selection([]).is_none() && selection([4, 0, 0, 0, 0, 0, 0, 0]).is_none()
+    assert selection([1, 0, 0, 0, 0, 0]) == .Some([])
+    assert selection([1, 0, 0, 0, 0, 0, 1, 0]).is_none()
+    assert selection([1, 0, 0, 0, 97, 0, 0, 0]).is_none()
+    let order: Vec<u8> = [1, 0, 0, 0]
+    for unit in win.wide("notepad clock") { order.append_copy([unit.to_u8(), 0]) }
+    assert selection(order) == .Some(["notepad", "clock"])
+}
+
+/// An interrupted install can be resumed from another copy of setup.
+/// Remember which command we wrote and never take over someone else's entry.
+priv fn resume_command(interrupted: bool) -> str needs { Files, win.Sys } {
+    let command = "\"${win.program()}\""
+    let prior = raw(win.USER, ONCE, "WinBlood") ?? { return "" }
+    if !prior.is_empty() {
+        if !interrupted { return "" }
+        let saved = win.registry_text(suite.CHOSEN, "Resume", win.USER)
+        return if saved == "" { command } else { saved }
+    }
+    if win.write_registry_text(suite.CHOSEN, "Resume", command) && win.write_registry_text(ONCE, "WinBlood", command) { command } else { "" }
+}
+
+/// A shutdown resumes automatically. After a reported failure the user decides
+/// whether to retry, change the selection, or restore the remaining originals.
+fn Order.follow(order: Order, hwnd: u64, tell: (move News) -> ()) -> bool needs { User } {
+    if !order.at.safe() || !finish_saving(order.at.originals()) { return false }
+    let wanted = std.text.join(order.wanted, " ")
+    let interrupted = unfinished(ORDER).is_some()
+    if !win.write_registry_text(suite.CHOSEN, ORDER, wanted) { return false }
+    let command = resume_command(interrupted)
+    let good = order.carry_out(hwnd, tell)
+    if command != "" && win.registry_text(ONCE, "WinBlood", win.USER) == command { good = erase(win.USER, ONCE, "WinBlood") && good }
+    if !erase(win.USER, suite.CHOSEN, "Resume") { good = false }
+    let now = installed()
+    good = good && now == order.wanted
+    if good && !now.is_empty() { good = win.write_registry_text(suite.CHOSEN, "Build", build()) }
+    if good { good = erase(win.USER, suite.CHOSEN, RETRY) }
+    if !good { let _ = win.write_registry_text(suite.CHOSEN, RETRY, wanted) }
+    if !erase(win.USER, suite.CHOSEN, ORDER) { return false }
+    if now.is_empty() && (good || installed_files().is_empty() && win.registry_text(UNINSTALL, "Staging") == "" && win.Entry.at(order.at.originals()).is_none()) {
+        if !(win.Sys.reg_remove(win.USER, win.wide(suite.CHOSEN)) is 0 | 2 | 3) { return false }
+        let _ = remove_empty(win.USER, "Software\\WinBlood")
+        let _ = win.Sys.remove_folder(win.wide(order.at.originals()))
+        let _ = win.Sys.remove_folder(win.wide("${order.at.local}\\WinBlood"))
+    }
+    good
+}
+
+priv fn machine(hwnd: u64, wanted: Vec<str>) -> bool needs { User } {
+    run_machine(wanted, { args => win.run(win.program(), args, true, hwnd) == .Some(0) })
+}
+
+priv fn run_machine(wanted: Vec<str>, run: (str) -> bool) -> bool needs { User } {
+    let user = win.user_sid()
+    if user == "" { return false }
+    let open = [i for i in 0..RESUMING.len() if !RESUMING[i].windows().is_empty()]
+    // The elevation prompt can be answered by a different account.
+    let originals = [app.exe.clone() for app in apps() if wanted.contains(app.exe) && app.family != "" && win.Package.find(app.family).is_some()]
+    let done = run("--machine $user \"${std.text.join(wanted, " ")}\" \"${std.text.join(originals, " ")}\"")
+    for i in open {
+        let app = RESUMING[i]
+        let reopen = if done { wanted.contains(app.exe) } else { suite.prefers(app.exe) }
+        if reopen && app.windows().is_empty() { app.start() }
+    }
+    done
+}
+
+priv fn Order.carry_out(order: Order, hwnd: u64, tell: (move News) -> ()) -> bool needs { User } {
+    let all = apps()
+    for i in 0..all.len() {
+        if order.wanted.contains(all[i].exe) && all[i].original().is_none() { tell(.At(i)); return false }
+    }
+    // Older editors could not report a failed handover.
+    if order.now.contains("notepad") && !order.wanted.contains("notepad") && (win.registry_text(UNINSTALL, "Build") != build() || !ready("notepad.exe")) {
+        if !machine(hwnd, order.now) { return false }
+    }
+    defer Files.tell_shell(0x8000000, 0, 0, 0) // SHCNE_ASSOCCHANGED
+    if !order.prepare(hwnd, all, tell) { return false }
+    for i in 0..all.len() {
+        let app = all[i]
+        if !order.wanted.contains(app.exe) || !order.old && order.now.contains(app.exe) { continue }
+        tell(.At(i))
+        if !app.install(order.at) {
+            if !order.now.contains(app.exe) && (suite.prefers(app.exe) || app.backup(order.at) != .Some("")) { let _ = app.remove(order.at) }
+            // Drop aliases, tasks and files for any switches we never reached.
+            let actual = installed()
+            if actual != order.wanted { let _ = machine(hwnd, actual) }
+            return false
+        }
+    }
+    true
+}
+
+priv fn Order.prepare(order: Order, hwnd: u64, all: [App], tell: (move News) -> ()) -> bool needs { User } {
+    let removing = [i for i in 0..all.len if !order.wanted.contains(all[i].exe) && (order.now.contains(all[i].exe) || all[i].backup(order.at) != .Some(""))]
+    tell(.Preparing)
+    if removing.is_empty() { return machine(hwnd, order.wanted) }
+    let partial = false
+    let done = run_machine(order.wanted, { args =>
+        after_approval(hwnd, args, { =>
+            for i in removing {
+                tell(.At(i))
+                if !all[i].remove(order.at, uses_index(order.wanted)) {
+                    partial = installed() != order.now
+                    return false
+                }
+            }
+            tell(.Preparing)
+            true
+        })
+    })
+    if partial { let _ = machine(hwnd, installed()) }
+    done
+}
+
+fn State.show(mut s: State, mut p: pane.Pane<Spot>, w: win.Window) needs { pane.Ink } {
+    let c = s.theme
+    let title = 44.0f32
+    w.layout(win.px(title, w.scale()), [])
+    p.frame(w, c.dark, { mut p =>
+        let x = (p.w - WIDTH) / 2.0
+        p.image(LOGO, pane.rect(x, title + 2.0, 32.0, 32.0))
+        p.label(suite.PUBLISHER, pane.Font { face: 1, size: 28.0 }, c.text(), pane.rect(x + 42.0, title, WIDTH - 168.0, 36.0))
+        let width = std.f32.ceil(p.width(s.version, fluent.BODY))
+        p.label(s.version, fluent.BODY, c.text_secondary(), pane.rect(x + WIDTH - width, title + 8.0, width, 20.0))
+        let about = say("Choose which Windows apps WinBlood should replace.", "Wählen Sie, welche Windows-Apps WinBlood ersetzen soll.")
+        p.label(about, fluent.BODY, c.text_secondary(), pane.rect(x, 86.0, WIDTH, 20.0))
+        let (all, view) = s.list(p.h)
+        s.scroll.fit(view, all)
+        let offset = std.f32.round(s.scroll.place(win.now()))
+        if offset != s.scroll.to { p.moves = true }
+        let list = pane.rect(0.0, TOP, p.w, view)
+        p.wheel(list, .Scroll(.Thumb))
+        p.area(list, { mut p =>
+            c.card(mut p, pane.rect(x, -offset, WIDTH, all))
+            for i in 0..s.apps.len() {
+                let top = ROW * i.to_f32() - offset
+                if i != 0 { p.fill(pane.rect(x, top, WIDTH, 1.0), c.card_line()) }
+                let icon = pane.rect(x + 16.0, top + 10.0, 24.0, 24.0)
+                p.image(i.to_u32(), icon)
+                p.text(s.titles[i], fluent.BODY, c.text(), pane.rect(x + 56.0, top + 12.0, WIDTH - 130.0, 20.0))
+                if s.rivals[i] {
+                    let label = say("Set as default", "Als Standard festlegen")
+                    let across = std.f32.ceil(p.width(label, fluent.BODY))
+                    let at = pane.rect(x + WIDTH - 72.0 - across, top + 12.0, across, 20.0)
+                    p.text(label, fluent.BODY, c.link(p.spot(at, .Prefer(i))), at)
+                    c.stop(mut p, at, .Prefer(i))
+                    if p.reading { p.describe(.Prefer(i), win.Control { role: .Link, name: "${s.titles[i]}: $label" }) }
+                }
+                c.toggle(mut p, x + WIDTH - 56.0, top + 12.0, .App(i), s.wanted[i], "")
+                if p.reading { p.describe(.App(i), win.Control { role: .Toggle, class_name: "ToggleSwitch", name: s.titles[i].clone(), selected: s.wanted[i] }) }
+            }
+        })
+        c.scroll_bar(mut p, list, all, offset, { part => .Scroll(part) })
+        let foot = TOP + view + 24.0
+        let status = if s.busy {
+            if s.at is .Some(i) { "${s.titles[i]}…" } else { say("Getting ready…", "Wird vorbereitet…") }
+        } else {
+            match s.done {
+                .Some(true) => say("Done.", "Fertig.")
+                .Some(false) => if s.at is .Some(i) { say("Couldn't change ${s.titles[i]}.", "Fehler bei ${s.titles[i]}.") }
+                    else { say("Not everything could be changed.", "Es konnte nicht alles geändert werden.") }
+                .None => ""
+            }
+        }
+        let line = pane.rect(x, foot + 6.0, WIDTH - 140.0, 20.0)
+        p.text(status, fluent.BODY, c.text_secondary(), line)
+        p.element(line, win.Control { role: .Text, automation_id: "Status", name: status, live: true })
+        let ends = s.ends()
+        let label = if ends { say("Close", "Schließen") } else if s.done == .Some(false) { say("Retry", "Wiederholen") }
+            else if s.now.is_empty() { say("Install", "Installieren") } else if s.old { say("Update", "Aktualisieren") } else { say("Apply", "Übernehmen") }
+        let first: fluent.First = if ends { .Enter } else if s.busy || !s.differs() { .Waits } else { .Enter }
+        c.button(mut p, pane.rect(x + WIDTH - 120.0, foot, 120.0, 32.0), label, .Go, first)
+    })
+}
+
+test "only the title bar drags the setup window" {
+    provide { std.Unsafe } { provide { win.Sys, win.Ordinals, pane.Gdi, pane.Write } {
+        let w = win.Window.open(win.Start { class: "SetupWindowTest", title: "", w: 600.0, h: 480.0, dark: false })
+        defer w.close()
+        let s = State { theme: fluent.Theme.load(), apps: [], places: Places { local: "" }, titles: [], wanted: [], now: [], old: false }
+        let p: pane.Pane<Spot> = pane.Pane.new(fluent.faces())
+        s.show(mut p, w)
+        for (y, hit) in [(20.0f32, 2i64), (64.0, 1)] {
+            let pt = win.Point { x: w.size().0 / 2, y: win.px(y, w.scale()) }
+            assert win.Sys.client_to_screen(w.hwnd, mut pt) != 0
+            assert win.Sys.send(w.hwnd, 0x0084, 0, (pt.y & 65535).to_u64() << 16 | (pt.x & 65535).to_u64()) == hit
+        }
+    } }
+}
+
+/// The height of the list, and of the part of it that fits into the window.
+priv fn State.list(s: State, h: f32) -> (f32, f32) {
+    let all = ROW * s.apps.len().to_f32()
+    (all, std.num.min(all, h - TOP - BOTTOM))
+}
+
+/// Opens the window. `removes` stands for a user who has already told Windows to uninstall everything.
+fn open(removes: bool) -> bool needs { User, pane.Ink, image.Imaging, std.tasks.Tasks, std.sys.Env } {
+    let order = unfinished(ORDER)
+    let retry = unfinished(RETRY)
+    let others = win.siblings(CLASS)
+    // Two at once would get into each other's way.
+    if !others.is_empty() && !makes_room(others[0], removes) {
+        win.show_window(others[0])
+        return !removes
+    }
+    let apartment = win.Apartment.new()
+    defer apartment.close()
+    let all = apps()
+    let now = installed()
+    let wanted = if removes { [] } else { order ?? retry ?? if now.is_empty() { [a.exe.clone() for a in all if a.family == "" || a.original() is .Some(.Some(_))] } else { now.clone() } }
+    let places = Places.load()
+    let old = order.is_some() || retry.is_some() || outdated(all, places)
+    let s = State { theme: fluent.Theme.load(), version: "${own_version()} Beta", titles: [a.title() for a in all], wanted: [wanted.contains(a.exe) for a in all], now, old, apps: all, places }
+    if retry.is_some() && !removes && order.is_none() { s.done = .Some(false) }
+    let w = win.Window.open(win.Start { class: CLASS, title: say("WinBlood Setup", "WinBlood-Setup"), dark: s.theme.dark })
+    w.keep_above(WIDTH + 60.0, TOP + 3.0 * ROW + BOTTOM)
+    w.center(WIDTH + 86.0, TOP + ROW * s.apps.len().to_f32() + BOTTOM)
+    w.prepare()
+    let p: pane.Pane<Spot> = pane.Pane.new(fluent.faces())
+    if win.Resources.current().icon_at(1, win.px(32.0, w.scale())) is .Some(icon) { p.keep(LOGO, move icon) }
+    let across = win.px(24.0, w.scale())
+    for i in 0..s.apps.len() { if image.from_bytes(resource(0, RT_RCDATA, PREVIEW + i), across.to_u32()) is .Some(picture) { p.keep(i.to_u32(), picture) } }
+    s.look_for_rivals()
+    s.show(mut p, w)
+    w.present()
+    p.focus = .Some(.Go)
+    let front = true
+    let worker = win.Worker.new<Order, News>(1, 32)
+    defer { win.Worker.close(move worker) }
+    let hwnd = w.hwnd
+    scope {
+        let work = fork {
+            worker.stream(hwnd) { move order, batch =>
+                let good = order.follow(hwnd, { move news => let _ = worker.reply(batch, move news) })
+                let _ = worker.reply(batch, .Done(good))
+            }
+        }
+        if removes || order.is_some() { s.start(worker) }
+        while true {
+            while worker.take() is .Some(news) {
+                match news {
+                    .Preparing => s.at = .None
+                    .At(i) => s.at = .Some(i)
+                    .Done(good) => {
+                        s.busy = false
+                        s.done = .Some(good)
+                        s.now = installed()
+                        s.old = !good || outdated(s.apps, s.places)
+                        s.look_for_rivals()
+                        // The Task Manager that was started again stands in front.
+                        let _ = win.Sys.focus(hwnd)
+                    }
+                }
+                p.stale = true
+            }
+            if p.stale && !w.has_next() && !w.minimized() { s.show(mut p, w) }
+            w.wake_in(if w.minimized() { 0 } else { p.blink(w) })
+            let event = w.next()
+            // The user may come back from the settings of Windows.
+            if w.focused() != front {
+                front = !front
+                if front && !s.busy { s.look_for_rivals(); p.stale = true }
+            }
+            if event is .Close | .End && !s.busy { break }
+            if event is .Look { s.theme = fluent.Theme.load(); w.dress(s.theme.dark); p.stale = true }
+            if event is .Key { code: 27, .. } && !s.busy { break }
+            let touch = p.on(event)
+            let ((all, view), now) = (s.list(p.h), win.now())
+            if event is .Key { code, keys, .. } {
+                if code == 9 { p.step(keys.shift) }
+                if p.focus is .Some(.App(i) | .Prefer(i)) {
+                    s.scroll.show(ROW * i.to_f32(), ROW, view, all)
+                    p.stale = true
+                } else if touch.is_none() && s.scroll.key(code, view, all, now) { p.stale = true }
+            }
+            let touch = touch ?? { continue }
+            if touch.id is .Scroll(part) { s.scroll.touch(part, touch.kind, view, all, now); p.stale = true }
+            if touch.kind != .Click { continue }
+            match touch.id {
+                .App(i) => if !s.busy { s.wanted[i] = !s.wanted[i]; s.done = .None; p.stale = true }
+                .Prefer(i) => win.launch("ms-settings:defaultapps?registeredAppUser=WinBlood%20${s.apps[i].english.replace(" ", "%20")}")
+                .Go => {
+                    if s.ends() { break }
+                    s.start(worker)
+                    p.stale = true
+                }
+                .Scroll(_) => {}
+            }
+        }
+        worker.requests.close()
+        std.tasks.Task.join_ok(move work)
+    }
+    w.close()
+    s.done != .Some(false)
+}
+
+fn State.start(mut s: State, worker: win.Worker<Order, News>) {
+    if s.busy { return }
+    s.busy = worker.ask(Order { wanted: s.chosen(), now: s.now.clone(), old: s.old, at: s.places.clone() })
+    s.at = .None
+}

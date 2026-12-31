@@ -1,0 +1,194 @@
+/// The apps from the Store as Windows manages them.
+namespace setup
+
+shareable extern service Packages {
+    @indirect fn register(f: u64, manager: u64, family: u64, others: u64, options: u32, volume: u64, optional: u64, mut operation: u64) -> i32;
+    @indirect fn add(f: u64, manager: u64, file: u64, options: u64, mut operation: u64) -> i32;
+    fn find(@ptr family: [u16], flags: u32, mut count: u32, @ptr mut names: [u64], mut room: u32, @ptr mut text: [u16], @ptr mut properties: [u32]) -> i32 = "FindPackagesByPackageFamily";
+    fn family(process: u64, mut length: u32, @ptr mut name: [u16]) -> i32 = "GetPackageFamilyName";
+    fn image(process: u64, flags: u32, @ptr mut name: [u16], mut length: u32) -> i32 = "QueryFullProcessImageNameW";
+}
+
+const REGISTERS: [u64; 2] = [0x43131AFD711F3117, 0xA764B8E1B69B8C97]
+const PROVISIONS: [u64; 2] = [0x4E4F53CD0847E909, 0x47E4F680D1572E83]
+
+const DEPROVISIONS: [u64; 2] = [0x4EE21298B8575330, 0x82275D9C657FEE80]
+const MANAGER9: [u64; 2] = [0x4B2ECC711AA79035, 0xA779851D04C7A680]
+const KEPT: str = "$UNINSTALL\\Provisioned"
+
+/// A loose developer registration cannot be restored by its family name.
+/// Distinguish an absent original from an ambiguous or unreadable one.
+fn App.original(app: App) -> Option<Option<win.Package>> needs { Packages, win.Sys } {
+    if app.family == "" { return .Some(.None) }
+    let (n, room) = (1u32, 256u32)
+    let (names, text, flags) = ([0u64; 1], [0u16; 256], [0u32; 1])
+    // PACKAGE_FILTER_HEAD, PACKAGE_PROPERTY_DEVELOPMENT_MODE
+    if Packages.find(win.wide(app.family), 0x10, mut n, mut names, mut room, mut text, mut flags) != 0 || flags[0] & 0x10000 != 0 { return .None }
+    if n == 0 { return .Some(.None) }
+    let package = win.Package.find(app.family)?
+    if n == 1 && win.narrow(text) == package.name { .Some(.Some(package)) } else { .None }
+}
+
+/// IPackageManager9.FindProvisionedPackages. A package installed for one user
+/// need not be provisioned for new users.
+priv fn provisioned() -> Option<Vec<str>> needs { win.Sys, win.Ordinals, winrt.Runtime } {
+    let manager = winrt.activate("Windows.Management.Deployment.PackageManager", MANAGER9)?
+    defer manager.release()
+    let (at, count) = (0u64, 0u64)
+    if manager.get(6, mut at) != 0 { return .None }
+    let list = win.Object { at }
+    defer list.release()
+    if list.get(7, mut count) != 0 { return .None }
+    let families: Vec<str> = []
+    for i in 0..count {
+        if list.ask(6, i, mut at) != 0 { return .None }
+        let package = win.Object { at }
+        defer package.release()
+        if package.get(6, mut at) != 0 { return .None }
+        let id = win.Object { at }
+        defer id.release()
+        if id.get(13, mut at) != 0 { return .None }
+        families.push(winrt.text(at))
+    }
+    .Some(families)
+}
+
+/// Keep the originals available offline. Undo only provisioning we added,
+/// after the last user has successfully registered the original again.
+fn keep_files(active: Vec<str>, originals: Vec<str>) -> bool needs { Files, std.sys.Clock, win.Sys, win.Ordinals, winrt.Runtime } {
+    let ours = win.registry_values(KEPT)
+    if ours.is_empty() && originals.is_empty() { return true }
+    let current = provisioned() ?? { return false }
+    for app in apps() {
+        let family = app.family
+        if family == "" { continue }
+        if !active.contains(app.exe) && ours.contains(family) {
+            if current.contains(family) && !winrt.deploy(DEPROVISIONS, family, { manager, text, mut at => manager.ask(6, text, mut at) }) { return false }
+            if !erase(win.MACHINE, KEPT, family) { return false }
+            let _ = remove_empty(win.MACHINE, KEPT)
+        } else if originals.contains(app.exe) && !current.contains(family) {
+            if !win.write_registry_number(KEPT, family, 1, win.MACHINE) { return false }
+            if !winrt.deploy(PROVISIONS, family, { manager, text, mut at => manager.ask(6, text, mut at) }) { return false }
+        }
+    }
+    true
+}
+
+/// The process of a window, to be closed, or 0.
+priv fn process_of(hwnd: u64, rights: u32) -> u64 needs { win.Sys } {
+    let pid = 0u32
+    let _ = win.Sys.window_pid(hwnd, mut pid)
+    win.Sys.open_process(rights, 0, pid)
+}
+
+/// The program of a process, in small letters, or `""`.
+priv fn image_of(process: u64) -> str needs { Packages } {
+    let name: Vec<u16> = Vec.filled(1024, 0u16)
+    let length: u32 = 1024
+    if Packages.image(process, 0, mut name, mut length) == 0 { "" } else { win.narrow(name).lower() }
+}
+
+/// Whether a window is one of the original or of ours.
+priv fn App.shows(app: App, hwnd: u64) -> bool needs { Packages, win.Sys, win.Ordinals } {
+    // Windows itself shows the windows of UWP apps.
+    let id = win.window_app(hwnd)
+    if app.family != "" && id.starts_with("${app.family}!") || app.exe == "photos" && id.starts_with("$GALLERY!") { return true }
+    let process = process_of(hwnd, 0x1000)
+    if process == 0 { return false }
+    defer { let _ = win.Sys.close_handle(process) }
+    let path = image_of(process)
+    if path == "${suite.ours()}\\${app.exe}.exe".lower() || path.starts_with(aside(app.exe).lower()) { return true }
+    let name: Vec<u16> = Vec.filled(1024, 0u16)
+    let length: u32 = 1024
+    if app.family == "" || Packages.family(process, mut length, mut name) != 0 { return false }
+    let family = win.narrow(name)
+    family == app.family || app.exe == "photos" && family == GALLERY
+}
+
+fn App.windows(app: App) -> Vec<u64> needs { Packages, win.Sys, win.Ordinals } {
+    let out: Vec<u64> = []
+    let next = win.Sys.top_window(0)
+    // Windows can change the order meanwhile.
+    for _ in 0..4096 {
+        if next == 0 { break }
+        if win.Sys.is_visible(next) != 0 && app.shows(next) { out.push(next) }
+        next = win.Sys.related(next, 2)
+    }
+    out
+}
+
+/// Closes the app like its user would, so that it keeps what isn't saved or asks about it. Whether it has closed.
+fn App.close(app: App) -> bool needs { Packages, win.Sys, win.Ordinals, std.sys.Clock } {
+    // Windows doesn't let this reach a program with administrator rights. That one stays until the user closes it.
+    let deaf = [hwnd for hwnd in app.windows() if win.Sys.post(hwnd, 0x10, 0, 0) == 0]
+    // Who is asked may take their time. A window that stays after that was told to.
+    let left = 600u32
+    while left > 0 {
+        let windows = app.windows()
+        if windows.all({ hwnd => deaf.contains(hwnd) }) { return windows.is_empty() }
+        left = if windows.any({ hwnd => suite.asks(hwnd) }) { 20 } else { left - 1 }
+        std.time.sleep(std.time.millis(100))
+    }
+    false
+}
+
+/// Ends the app like Windows does when it shuts down, if all of its windows agree.
+fn App.end(app: App) needs { Packages, win.Sys, win.Ordinals, std.sys.Clock } {
+    let windows = app.windows()
+    if !windows.all({ hwnd => win.may_end(hwnd) }) { return }
+    for hwnd in windows { win.end(hwnd) }
+    for _ in 0..50 {
+        if app.windows().is_empty() { return }
+        std.time.sleep(std.time.millis(100))
+    }
+}
+
+/// Gives the app back to this user.
+fn register(family: str) -> bool needs { Packages, std.sys.Clock, win.Sys, win.Ordinals, winrt.Runtime } {
+    winrt.deploy(REGISTERS, family, { manager, text, mut at => Packages.register(manager.method(8), manager.at, text, 0, 0, 0, 0, mut at) })
+}
+
+/// A program that, started again, has everything that was open, so an update replaces it at once. The others go on until the user closes them.
+struct Resuming { exe: str, class: str, arguments: str = "" }
+const RESUMING: [Resuming; 3] = [Resuming { exe: "notepad", class: "Notepad" }, Resuming { exe: "taskmgr", class: "TaskManagerWindow" }, Resuming { exe: "search", class: "WinBloodSearch", arguments: "--startup" }]
+
+/// Its windows, also hidden ones.
+fn Resuming.windows(r: Resuming) -> Vec<u64> needs { Packages, win.Sys } {
+    let out: Vec<u64> = []
+    let (class, own) = (win.wide(r.class), "${suite.ours()}\\${r.exe}.exe".lower())
+    let next: u64 = 0
+    for _ in 0..4096 {
+        next = win.Sys.next_window(0, next, class, 0)
+        if next == 0 { break }
+        let process = process_of(next, 0x1000)
+        if process == 0 { continue }
+        if image_of(process) == own && !out.contains(next) { out.push(next) }
+        let _ = win.Sys.close_handle(process)
+    }
+    out
+}
+
+fn Resuming.end(r: Resuming) needs { Packages, win.Sys } {
+    for hwnd in r.windows() {
+        // SYNCHRONIZE
+        let process = process_of(hwnd, 0x100000)
+        // Notepad asks about its texts when it is closed, but not when Windows ends.
+        if r.exe == "notepad" { win.end(hwnd) } else { win.close(hwnd) }
+        if process == 0 { continue }
+        let _ = win.Sys.wait(process, 5000)
+        let _ = win.Sys.close_handle(process)
+    }
+}
+
+/// Starts it behind the other windows.
+fn Resuming.start(r: Resuming) needs { win.Sys } { let _ = win.Sys.execute(0, 0, win.wide("${suite.ours()}\\${r.exe}.exe"), win.wide(r.arguments), 0, 4) }
+
+/// Whether another setup makes room for this one, which it does unless it is at work or the same.
+fn makes_room(hwnd: u64, removes: bool) -> bool needs { Packages, win.Sys } {
+    let process = process_of(hwnd, 0x101000)
+    if process == 0 { return false }
+    defer { let _ = win.Sys.close_handle(process) }
+    if !removes && image_of(process) == win.program().lower() { return false }
+    win.close(hwnd)
+    win.Sys.wait(process, 1000) == 0
+}
