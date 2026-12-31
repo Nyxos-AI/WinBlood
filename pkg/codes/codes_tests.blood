@@ -1,0 +1,174 @@
+namespace codes
+
+priv fn stripes(runs: str, scale: u64 = 300, margin: u64 = 30) -> Vec<u8> {
+    let strip: Vec<u8> = Vec.filled(margin, 240u8)
+    let x = 17u64
+    for i in 0..runs.len() {
+        let before = x
+        x += (runs.byte(i) - 48).to_u64() * scale
+        for _ in before / 100..x / 100 { strip.push(if i % 2 == 0 { 20 } else { 240 }) }
+    }
+    for _ in 0..margin { strip.push(240) }
+    strip
+}
+
+priv fn bars_test(runs: str, expected: str, scale: u64 = 300, margin: u64 = 30) needs { win.Sys } {
+    let strip = stripes(runs, scale, margin)
+    let width = strip.len().to_i32()
+    assert (bars(Gray { w: width, h: 1, pixels: strip.clone() }, 128) ?? "") == expected
+    strip.reverse()
+    assert (bars(Gray { w: 1, h: width, pixels: move strip }, 128) ?? "") == expected
+}
+
+test "read retail and shipping labels on both axes in either direction" {
+    provide { std.Unsafe } { provide { win.Sys } {
+        let runs = "1112221212214111132111111231111413123211111"
+        bars_test(runs, "12345670")
+        bars_test("111411112312311141122122221111111", "06543217")
+        // Two different UPC-E labels fit these transitions at this scale.
+        bars_test("111213112131312312112222122111111", "", 112)
+        bars_test("1111122111221111121221212111221112211", "987654")
+        bars_test("1111121221211112122111211221111122211", "034321", 145)
+        bars_test("1111121221211112122111211221111122211", "", 300, 6)
+        bars_test("131131311131111311311113313111131131311", "A0")
+        bars_test("2112143113211311231221321131411321132133112311311141311221324131111212232331112", "WB-375250-m")
+        bars_test("2112321122321311231113232331112", "", 145)
+        let bad: Vec<i32> = [(runs.byte(i) - 48).to_i32() for i in 0..runs.len()]
+        bad[36] = 2
+        bad[38] = 2
+        assert ean(bad, 4).is_none()
+        let wrong = "2112321122321311231113232331112"
+        let runs128 = [(wrong.byte(i) - 48).to_i32() for i in 0..wrong.len()]
+        runs128.push(12)
+        assert code128(runs128).is_none()
+    } }
+}
+
+test "GS1 DataBar checks both halves of a product number even when stacked" {
+    provide { std.Unsafe } { provide { win.Sys } {
+        let label = "09521234543213"
+        bars_test("151115111238114311112234112211114725121211311", label, 185)
+        bars_test("111112181382117211111111112117118321812111111", "00000000000017")
+        let first = stripes("15111511123811431111221", 300, 33)
+        for (row, wanted) in [("1134112211114725121211311", label), ("1111112117118321812111111", "")] {
+            let last = stripes(row)
+            let pic = Gray { w: 210, h: 2, pixels: first.clone() }
+            for pixel in last { pic.pixels.push(pixel) }
+            assert (bars(pic, 128) ?? "") == wanted
+            pic.pixels.reverse()
+            assert (bars(pic, 128) ?? "") == wanted
+        }
+    } }
+}
+
+priv fn symbol() -> Vec<u8> {
+    let rows: [u32; 21] = [
+        0x1FDB7F, 0x105F41, 0x17425D, 0x17495D, 0x174D5D, 0x104741, 0x1FD57F,
+        0x001600, 0x1B9248, 0x08B429, 0x16747A, 0x1BDB9C, 0x1F5A40, 0x0A6D00,
+        0x092E7F, 0x10CC41, 0x16205D, 0x1B3F5D, 0x156A5D, 0x036441, 0x0ADE7F
+    ]
+    [((rows[i / 21] >> (i % 21).to_u32()) & 1).to_u8() for i in 0..441]
+}
+
+test "PDF417 identifies all three clusters and checks recovered words" {
+    let book = Symbols.new()
+    assert book.keys.len() == 2787
+    assert book.read([3, 1, 1, 1, 1, 1, 3, 6]) == .Some((0, 0))
+    assert book.read([1, 2, 6, 2, 1, 2, 2, 1]) == .Some((1, 928))
+    assert book.read([3, 3, 6, 1, 1, 1, 1, 1]) == .Some((2, 928))
+    let paper: Vec<i32> = [8, 547, 255, 866, 38, 149, 900, 900, 703, 529, 354, 339]
+    let damaged = paper.clone()
+    for i in [3u64, 4, 5] { damaged[i] = -1 }
+    assert recover(mut damaged, 4) && damaged == paper
+    damaged[1] = 67
+    assert !recover(mut damaged, 4)
+}
+
+test "PDF417 locates both edges when a row is missing" {
+    provide { std.Unsafe } { provide { win.Sys } {
+        let rows = [
+            "811111134111114421111425131431311122231551111152711311121"
+            "811111135111122411512142211135132113412361111133711311121"
+            "811111131111124623521211235212111151241221111254711311121"
+            "811111131111424322232222112523122215132121114251711311121"
+        ]
+        let pic = Gray { w: 0, h: 24, pixels: [] }
+        for i in 0..4 {
+            let line = stripes(rows[i], 200)
+            pic.w = line.len().to_i32()
+            if i == 1 { for x in 64..line.len() - 66 { line[x] = 240 } }
+            for _ in 0..6 { for pixel in line { pic.pixels.push(pixel) } }
+        }
+        assert barcode(pic) == .Some("SHIP 184")
+        pic.pixels.reverse()
+        assert barcode(pic) == .Some("SHIP 184")
+    } }
+}
+
+test "PDF417 switches alphabets, preserves numeric zeroes and unpacks byte groups" {
+    provide { std.Unsafe } { provide { win.Sys } {
+        assert pdf_text([810, 866, 476, 873, 804, 809, 699, 839, 746, 874, 430, 876, 895]) == .Some("a # @ ^ (9) [ok]?")
+        assert pdf_text([817, 589, 468, 854, 589, 814, 690, 375, 334, 887, 574, 559, 889, 664, 269, 924, 327, 746, 243, 858, 25, 900]) == .Some("https://example.test/weiß?q=1")
+        assert pdf_text([902, 442, 468, 658, 254, 249, 833, 72, 640, 676, 489, 54, 267, 648, 11, 223, 1, 718, 589]) == .Some("01234567890123456789012345678901234567890123456789")
+        assert pdf_text([819, 913, 6, 466]) == .Some("j\u{6}pq")
+        assert pdf_text([927, 26, 901, 195, 164]) == .Some("ä")
+        assert pdf_text([924, 12]).is_none() && pdf_text([902, 23]).is_none() && pdf_text([913]).is_none()
+    } }
+}
+
+test "both copies of the QR format and several data bytes can have damaged modules" {
+    provide { std.Unsafe } { provide { win.Sys } {
+        let code = symbol()
+        assert read_qr(code, 21) == .Some("TEST-02")
+        for i in [8u64, 29, 50, 20 * 21 + 8, 19 * 21 + 8, 18 * 21 + 8, 420, 401, 396, 350, 387, 259, 260] {
+            code[i] ^= 1
+        }
+        assert read_qr(code, 21) == .Some("TEST-02")
+        assert read_qr(code, 25).is_none()
+        assert read_qr(Vec.filled(441, 0u8), 21).is_none()
+    } }
+}
+
+test "read Japanese QR characters and a byte with an explicit character set" {
+    provide { std.Unsafe } { provide { win.Sys } {
+        assert message([0x80, 0x27, 0x1D, 0x3F, 0xEC, 0x00], 1) == .Some("日本")
+        assert message([0x71, 0x74, 0x01, 0x80, 0x00], 1) == .Some("€")
+    } }
+}
+
+test "find a rotated QR symbol across a brightness gradient" {
+    provide { std.Unsafe } { provide { win.Sys } {
+        let bits = symbol()
+        let g = Gray { w: 240, h: 200, pixels: Vec.filled(48000, 0u8) }
+        for y in 0..200 {
+            for x in 0..240 {
+                let (u, v) = (x.to_i32() - 120, y.to_i32() - 100)
+                let (a, b) = (4 * u + 3 * v + 315, 4 * v - 3 * u + 315)
+                let black = a >= 0 && b >= 0 && a < 630 && b < 630 && bits[(b / 30).to_u64() * 21 + (a / 30).to_u64()] != 0
+                g.pixels[y * 240 + x] = (if black { 20u8 } else { 185 }) + (x / 4).to_u8()
+            }
+        }
+        assert barcode(g) == .Some("TEST-02")
+        for i in 0..g.pixels.len() { g.pixels[i] = (i % 240).to_u8() }
+        assert barcode(g).is_none()
+    } }
+}
+
+test "find every QR symbol of a picture where it lies" {
+    provide { std.Unsafe } { provide { win.Sys } {
+        let bits = symbol()
+        let g = Gray { w: 300, h: 120, pixels: Vec.filled(36000, 250u8) }
+        for (size, left) in [(3u64, 20u64), (4, 150)] {
+            for i in 0..441 {
+                if bits[i] == 0 { continue }
+                for y in 0..size { for x in 0..size { g.pixels[(20 + i / 21 * size + y) * 300 + left + i % 21 * size + x] = 10 } }
+            }
+        }
+        let found = find(g)
+        assert found.len() == 2
+        for code in found {
+            let (left, size) = if code.at.a.x < 100.0 { (20.0f64, 63.0f64) } else { (150.0f64, 84.0f64) }
+            assert code.text == "TEST-02" && code.at.a.to(Point { x: left, y: 20.0 }) < 1.0 && code.at.c.to(Point { x: left + size, y: 20.0 + size }) < 1.0
+        }
+    } }
+}

@@ -1,0 +1,273 @@
+namespace codes
+
+/// EAN digits are four alternating runs of seven modules in all.
+const DIGITS: [i32; 10] = [3211, 2221, 2122, 1411, 1132, 1231, 1114, 1312, 1213, 3112]
+const PARITY: [u32; 10] = [0, 11, 13, 14, 19, 25, 28, 21, 22, 26]
+
+priv fn guard(runs: [i32], n: u64) -> bool {
+    let (low, high) = (runs[0], runs[0])
+    for i in 1..n {
+        low = std.num.min(low, runs[i])
+        high = std.num.max(high, runs[i])
+    }
+    low > 0 && high <= low + low / 2
+}
+
+priv fn digit(runs: [i32], reversed: bool) -> Option<(u32, u32)> {
+    let span = runs[0] + runs[1] + runs[2] + runs[3]
+    if span < 6 { return .None }
+    let (a, b) = (0i32, 0i32)
+    for i in 0..4 {
+        let v = (runs[i] * 7 + span / 2) / span
+        if v < 1 || v > 4 { return .None }
+        a = a * 10 + v
+        b = b * 10 + (runs[3 - i] * 7 + span / 2) / span
+    }
+    for i in 0..10 {
+        if a == DIGITS[i] { return .Some((i.to_u32(), 0)) }
+        if reversed && b == DIGITS[i] { return .Some((i.to_u32(), 1)) }
+    }
+    .None
+}
+
+priv fn ean(runs: [i32], half: u64) -> Option<str> {
+    let center = 3 + half * 4
+    let end = center + 5 + half * 4
+    if runs.len < end + 3 || !guard(runs, 3) || !guard(runs[center..], 5) || !guard(runs[end..], 3) { return .None }
+    let code: [u32; 13] = [0; 13]
+    let parity = 0u32
+    let first = 13 - 2 * half
+    for i in 0..(2 * half) {
+        let from = 3 + i * 4 + (if i >= half { 5 } else { 0 })
+        let (value, bit) = digit(runs[from..], half == 6 && i < half) ?? { return .None }
+        code[first + i] = value
+        if i < half { parity = parity * 2 + bit }
+    }
+    if half == 6 {
+        let prefix: Option<u32> = .None
+        for i in 0..10 { if PARITY[i] == parity { prefix = .Some(i.to_u32()); break } }
+        code[0] = prefix ?? { return .None }
+    }
+    let start = if half == 4 { 5u64 } else if code[0] == 0 { 1 } else { 0 }
+    let check = 0u32
+    for i in start..13 { check += code[i] * (if i % 2 == 0 { 1 } else { 3 }) }
+    if check % 10 != 0 { return .None }
+    let text = ""
+    for i in start..13 { text.push("${code[i]}") }
+    .Some(text)
+}
+
+/// The parity of UPC-E stores both the number system and the check digit.
+priv fn upce(runs: [i32]) -> Option<str> {
+    if runs.len < 34 || runs[33] < 2 * runs[32] || !guard(runs, 3) || !guard(runs[27..], 6) { return .None }
+    let parity = 0u32
+    let d: [u32; 6] = [0; 6]
+    for i in 0..6 {
+        let at = 3 + i * 4
+        if runs[0] == 1 && runs[at] + runs[at + 1] + runs[at + 2] + runs[at + 3] != 7 { return .None }
+        let (value, bit) = digit(runs[at..], true)?
+        d[i] = value
+        parity = parity * 2 + bit
+    }
+    let system = if parity >= 32 { 0u32 } else { 1u32 }
+    // Apply the UPC-A checksum after restoring the omitted zeroes.
+    let sum = system * 3 + d[0] + d[1] * 3
+    sum += match d[5] {
+        0 | 1 | 2 => d[5] + d[2] * 3 + d[3] + d[4] * 3
+        3 => d[2] + d[3] + d[4] * 3
+        4 => d[2] + d[3] * 3 + d[4] * 3
+        _ => d[2] + d[3] * 3 + d[4] + d[5] * 3
+    }
+    let check = (10 - sum % 10) % 10
+    let pattern = if check == 0 { 7u32 } else { PARITY[check.to_u64()] }
+    if parity != (if system == 0 { 63 - pattern } else { pattern }) { return .None }
+    let text = "$system"
+    for value in d { text.push("$value") }
+    text.push("$check")
+    .Some(text)
+}
+
+/// Interleaved 2 of 5 and Code 39 use the same ten pairs of wide bars.
+priv fn two_of_five(mask: u32) -> Option<u64> {
+    let pairs = [6u32, 17, 9, 24, 5, 20, 12, 3, 18, 10]
+    for i in 0..10 { if pairs[i] == mask { return .Some(i) } }
+    .None
+}
+
+priv fn wide(runs: [i32]) -> Option<(u32, u32)> {
+    let (low, high) = (runs[0], runs[0])
+    for v in runs { low = std.num.min(low, v); high = std.num.max(high, v) }
+    if low == 0 || high * 2 < low * 3 || high > low * 4 + 2 { return .None }
+    let masks = [0u32, 0]
+    for i in 0..runs.len {
+        let bit = if runs[i] * 2 > low + high { 1u32 } else { 0u32 }
+        masks[i % 2] = masks[i % 2] * 2 + bit
+    }
+    .Some((masks[0], masks[1]))
+}
+
+priv fn interleaved(runs: [i32], quiet: i32) -> Option<str> {
+    let margin = runs[0] + runs[1] + runs[2] + runs[3]
+    if quiet * 2 < 3 * margin || !guard(runs, 4) { return .None }
+    let text = ""
+    let at = 4u64
+    while at + 3 < runs.len {
+        if runs[at + 3] * 2 >= 3 * margin && wide(runs[at..at + 3]) == .Some((2, 0)) {
+            if text.len() >= 6 { return .Some(text) }
+            return .None
+        }
+        if at + 10 >= runs.len { return .None }
+        let (bars, gaps) = wide(runs[at..at + 10])?
+        text.push("${two_of_five(bars)?}${two_of_five(gaps)?}")
+        at += 10
+    }
+    .None
+}
+
+priv fn code39(runs: [i32], quiet: i32) -> Option<str> {
+    let text = ""
+    let at = 0u64
+    while at + 9 < runs.len {
+        let (bars, gaps) = wide(runs[at..at + 9])?
+        if bars == 6 && gaps == 8 {
+            let span = 0i32
+            for v in runs[at..at + 9] { span += v }
+            if (if at == 0 { quiet } else { runs[at + 9] }) * 2 < span { return .None }
+            if at != 0 {
+                if text == "" { return .None }
+                return .Some(text)
+            }
+        } else if at == 0 { return .None }
+        else if bars == 0 {
+            text.push(match gaps { 7 => "%", 11 => "+", 13 => "/", 14 => "$", _ => return .None })
+        } else {
+            let group = match gaps {
+                8 => "UVWXYZ-. *"
+                4 => "1234567890"
+                2 => "ABCDEFGHIJ"
+                1 => "KLMNOPQRST"
+                _ => return .None
+            }
+            let d = (two_of_five(bars)? + 9) % 10
+            text.push(group[d..d + 1])
+        }
+        at += 10
+    }
+    .None
+}
+
+/// With only one or two pixels per module, align transitions to the entire label.
+/// Rounding bars separately can turn two neighbouring bars into three modules or one.
+fn aligned<T: std.Eq>(runs: [i32], span: i32, modules: i32, read: ([i32]) -> Option<T>, limit: i32 = 4) -> Option<T> {
+    if span < modules { return .None }
+    let widths: Vec<i32> = Vec.with_capacity(runs.len + 1)
+    let best: Option<T> = .None
+    let error = 0i64
+    let narrow = span * 4 < modules * 5
+    let offsets = [0i32, 2, -2, 1, -1, 3, -3, 4, -4]
+    for bias in offsets {
+        for end in offsets {
+            let length = span * 8 + bias - end
+            widths.clear()
+            let (x, last) = (bias, 0i32)
+            let cost = 0i64
+            for r in runs {
+                x += r * 8
+                let edge = (x * modules + length / 2) / length
+                if edge <= last || edge > last + limit { break }
+                let delta = x * modules - edge * length
+                if 2 * std.num.max(delta, -delta) > 9 * modules { break }
+                cost += delta.to_i64() * delta.to_i64()
+                if !narrow && best.is_some() && cost >= error { break }
+                widths.push(edge - last)
+                last = edge
+            }
+            if widths.len() != runs.len || last != modules { continue }
+            widths.push(10)
+            if read(widths) is .Some(code) {
+                if cost == 0 { return .Some(code) }
+                if narrow && best is .Some(prior) && prior != code { return .None }
+                best = .Some(code)
+                error = cost
+            }
+        }
+    }
+    best
+}
+
+priv fn thin(runs: [i32], quiet: i32) -> Option<str> {
+    let sum = 0i32
+    for n in 0..runs.len {
+        let count = n.to_i32()
+        if n >= 5 && quiet * count < sum * 3 { break }
+        if n >= 25 && n % 2 == 1 && std.num.min(quiet, runs[n]) * count >= sum * 3 + count {
+            let stripe = runs[..n]
+            if n == 33 { return aligned(stripe, sum, 51, upce) }
+            if n == 59 { return aligned<str>(stripe, sum, 95, { row => ean(row, 6) }) }
+            if n == 43 && aligned<str>(stripe, sum, 67, { row => ean(row, 4) }) is .Some(code) { return .Some(code) }
+            if n % 10 == 7 && n >= 37 {
+                let pairs = count / 10
+                if aligned<str>(stripe, sum, pairs * 14 + 8, { row => interleaved(row, 10) }) is .Some(code) { return .Some(code) }
+            }
+            if n % 6 == 1 { return aligned(stripe, sum, count / 6 * 11 + 2, code128) }
+            break
+        }
+        sum += runs[n]
+    }
+    .None
+}
+
+/// Try both reading directions and both axes. Preserve the quiet zone on either side.
+fn bars(g: Gray, threshold: u8) -> Option<str> needs { win.Sys } {
+    let runs: Vec<i32> = []
+    let symbols = Symbols { keys: [] }
+    for vertical in [false, true] {
+        let (across, down) = if vertical { (g.h, g.w) } else { (g.w, g.h) }
+        if across < 46 || down == 0 { continue }
+        let stack = [DataBar {}, DataBar {}]
+        for band in [50i32, 35, 65, 20, 80, 42, 58, 27, 73, 12, 88, 5, 95, 48, 52] {
+            let at = down * band / 100
+            runs.clear()
+            let (dark, width) = (false, 0i32)
+            for i in 0..across.to_u64() {
+                let v = if vertical { g.at(at, i.to_i32()) } else { g.at(i.to_i32(), at) }
+                if (v <= threshold) != dark {
+                    runs.push(width)
+                    width = 0
+                    dark = !dark
+                }
+                width += 1
+            }
+            runs.push(width)
+            if dark { runs.push(0) }
+            if runs.len() < 10 { continue }
+            for direction in 0..2 {
+                let start = 1u64
+                let x = runs[0]
+                while start + 8 < runs.len() {
+                    let row = runs[start..]
+                    if row[0] >= 7 && pdf_start(row) {
+                        if pdf417(g, threshold, vertical, direction == 1, x, at, row[0], mut symbols) is .Some(code) { return .Some(code) }
+                    }
+                    if row.len >= 24 && runs[start - 1] >= 2 * runs[start] {
+                        for half in [6u64, 4] {
+                            let end = start + 11 + 8 * half
+                            if end >= runs.len() || runs[end] < 2 * runs[end - 1] { continue }
+                            if ean(runs[start..end], half) is .Some(code) { return .Some(code) }
+                        }
+                        if stack[direction].read(row, x, at) is .Some(code) { return .Some(code) }
+                        if upce(row) is .Some(code) { return .Some(code) }
+                        if code128(row) is .Some(code) { return .Some(code) }
+                        if code39(row, runs[start - 1]) is .Some(code) { return .Some(code) }
+                        if runs[start - 1] >= 7 && row[0] <= 9 && thin(row, runs[start - 1]) is .Some(code) { return .Some(code) }
+                        if interleaved(row, runs[start - 1]) is .Some(code) { return .Some(code) }
+                    }
+                    x += runs[start] + runs[start + 1]
+                    start += 2
+                }
+                runs.reverse()
+            }
+        }
+    }
+    .None
+}

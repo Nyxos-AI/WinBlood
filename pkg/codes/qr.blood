@@ -1,0 +1,212 @@
+namespace codes
+
+/// The two copies of the 15 format bits can each recover from three flipped modules.
+priv fn format_info(cells: [u8], n: u64) -> Option<(u64, u64)> {
+    let (a, b) = (0u32, 0u32)
+    for i in 0..15 {
+        let first = if i < 6 { i * n + 8 } else if i < 8 { (i + 1) * n + 8 }
+            else if i == 8 { 8 * n + 7 } else { 8 * n + 14 - i }
+        let other = if i < 8 { 9 * n - 1 - i } else { (n - 15 + i) * n + 8 }
+        a |= cells[first].to_u32() << i.to_u32()
+        b |= cells[other].to_u32() << i.to_u32()
+    }
+    let (closest, distance) = (0u64, 4u64)
+    for trial in 0..32 {
+        let data = trial.to_u32() << 10
+        let r = data
+        for i in 0..5 {
+            if r & (1u32 << (14 - i).to_u32()) != 0 { r ^= 0x537u32 << (4 - i).to_u32() }
+        }
+        let bits = data ^ r ^ 0x5412
+        for copy in [a, b] {
+            let mismatch = bits ^ copy
+            let count = 0u64
+            while mismatch != 0 { mismatch &= mismatch - 1; count += 1 }
+            if count < distance { closest = trial; distance = count }
+        }
+    }
+    if distance <= 3 { .Some((closest >> 3, closest & 7)) } else { .None }
+}
+
+priv fn reserved(n: u64, version: u64) -> Vec<bool> {
+    let map: Vec<bool> = Vec.filled(n * n, false)
+    for y in 0..n {
+        for x in 0..n {
+            map[y * n + x] = x == 6 || y == 6 || x < 9 && (y < 9 || y >= n - 8) || x >= n - 8 && y < 9 ||
+                version >= 7 && (x < 6 && y >= n - 11 || y < 6 && x >= n - 11)
+        }
+    }
+    if version == 1 { return map }
+    let count = 2 + version / 7
+    let step = if version == 32 { 26u64 } else { (4 * version + 2 * count + 1) / (2 * count - 2) * 2 }
+    for i in 0..count {
+        for j in 0..count {
+            if i == 0 && (j == 0 || j == count - 1) || j == 0 && i == count - 1 { continue }
+            let x = if i == 0 { 6u64 } else { n - 7 - (count - 1 - i) * step }
+            let y = if j == 0 { 6u64 } else { n - 7 - (count - 1 - j) * step }
+            for v in (y - 2)..(y + 3) { for u in (x - 2)..(x + 3) { map[v * n + u] = true } }
+        }
+    }
+    map
+}
+
+priv fn masked(mask: u64, x: u64, y: u64) -> bool {
+    match mask {
+        0 => (x + y) % 2 == 0
+        1 => y % 2 == 0
+        2 => x % 3 == 0
+        3 => (x + y) % 3 == 0
+        4 => (x / 3 + y / 2) % 2 == 0
+        5 => x * y % 6 == 0
+        6 => (x * y % 2 + x * y % 3) % 2 == 0
+        _ => ((x + y) % 2 + x * y % 3) % 2 == 0
+    }
+}
+
+fn read_qr(cells: [u8], n: u64) -> Option<str> needs { win.Sys } {
+    if n < 21 || n > 177 || n % 4 != 1 || cells.len != n * n { return .None }
+    let (level, mask) = format_info(cells, n) ?? { return .None }
+    let version = (n - 17) / 4
+    let occupied = reserved(n, version)
+    let bytes: Vec<u8> = Vec.with_capacity(n * n / 8)
+    let (right, up, bits, byte) = (n - 1, true, 0u32, 0u8)
+    while right > 0 {
+        if right == 6 { right -= 1 }
+        for row in 0..n {
+            let y = if up { n - row - 1 } else { row }
+            for x in [right, right - 1] {
+                let at = y * n + x
+                if occupied[at] { continue }
+                byte = byte << 1 | (cells[at] ^ (if masked(mask, x, y) { 1 } else { 0 }))
+                bits += 1
+                if bits == 8 { bytes.push(byte); bits = 0; byte = 0 }
+            }
+        }
+        if right < 2 { break }
+        right -= 2
+        up = !up
+    }
+    let data = deinterleave(bytes, version, level) ?? { return .None }
+    message(move data, version)
+}
+
+priv struct Bits { bytes: Vec<u8>, pos: u64 = 0 }
+
+priv fn Bits.take(mut b: Bits, width: u64) -> Option<u64> {
+    if b.pos + width > b.bytes.len() * 8 { return .None }
+    let value = 0u64
+    for _ in 0..width {
+        value = value * 2 + ((b.bytes[b.pos / 8] >> (7 - b.pos % 8).to_u8()) & 1).to_u64()
+        b.pos += 1
+    }
+    .Some(value)
+}
+
+priv const ALPHABET: str = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ $%*+-./:"
+
+fn code_page(eci: u64) -> Option<u32> {
+    if eci >= 3 && eci <= 18 { return .Some(28591 + (eci - 3).to_u32()) }
+    match eci {
+        0 | 2 => .Some(437)
+        1 => .Some(28591)
+        20 => .Some(932)
+        21 | 22 | 23 => .Some(1250 + (eci - 21).to_u32())
+        24 => .Some(1256)
+        25 => .Some(1201)
+        26 => .Some(65001)
+        27 => .Some(20127)
+        28 => .Some(950)
+        29 => .Some(54936)
+        30 => .Some(51949)
+        _ => .None
+    }
+}
+
+priv fn Bits.text(mut b: Bits, mode: u64, count: u64, page: u32) -> Option<str> needs { win.Sys } {
+    let bytes: Vec<u8> = []
+    for _ in 0..count {
+        if mode == 4 {
+            let byte = b.take(8) ?? { return .None }
+            bytes.push(byte.to_u8())
+        } else {
+            let code = b.take(13) ?? { return .None }
+            let stride = if mode == 8 { 192u64 } else { 96 }
+            let pair = code / stride * 256 + code % stride
+            let wide = if mode == 8 { pair + (if pair < 0x1F00 { 0x8140 } else { 0xC140 }) }
+                else { pair + (if pair < 0xA00 { 0xA1A1 } else { 0xA6A1 }) }
+            bytes.push((wide >> 8).to_u8())
+            bytes.push(wide.to_u8())
+        }
+    }
+    encoded(bytes, if mode == 8 { 932u32 } else if mode == 13 { 936 } else { page })
+}
+
+fn encoded(bytes: Vec<u8>, encoding: u32) -> Option<str> needs { win.Sys } {
+    if encoding == 1201 {
+        if bytes.len() % 2 != 0 { return .None }
+        return .Some(win.narrow([bytes[i * 2].to_u16() << 8 | bytes[i * 2 + 1].to_u16() for i in 0..bytes.len() / 2]))
+    }
+    if encoding == 0 || encoding == 65001 {
+        if (try std.text.from_utf8_slice(bytes)).ok() is .Some(text) { return .Some(text) }
+        if encoding == 65001 { return .None }
+    }
+    if encoding == 0 || encoding == 28591 { return .Some(win.narrow([v.to_u16() for v in bytes])) }
+    let units: Vec<u16> = Vec.filled(bytes.len(), 0u16)
+    let n = bytes.len().to_i32()
+    let got = win.Sys.to_wide(encoding, 8, bytes, n, mut units, n)
+    if got == 0 { return .None }
+    .Some(win.narrow(units[0..got.to_u64()]))
+}
+
+fn message(move data: Vec<u8>, version: u64) -> Option<str> needs { win.Sys } {
+    let b = Bits { bytes: move data }
+    let group = if version < 10 { 0u64 } else if version < 27 { 1 } else { 2 }
+    let out: Vec<u8> = []
+    let encoding = 0u32
+    while b.pos + 4 <= b.bytes.len() * 8 {
+        let mode = b.take(4) ?? { break }
+        if mode == 0 { break }
+        if mode == 7 {
+            let eci = b.take(8) ?? { return .None }
+            encoding = code_page(eci) ?? { return .None }
+            continue
+        }
+        if mode == 13 && b.take(4) != .Some(1) { return .None }
+        let width = match mode {
+            1 => 10 + 2 * group
+            2 => 9 + 2 * group
+            4 => if group == 0 { 8u64 } else { 16 }
+            8 | 13 => 8 + group * 2
+            _ => { return .None }
+        }
+        let left = b.take(width) ?? { return .None }
+        if mode >= 4 {
+            let text = b.text(mode, left, encoding) ?? { return .None }
+            for i in 0..text.len() {
+                if text.byte(i) == 0 { return .None }
+                out.push(text.byte(i))
+            }
+            continue
+        }
+        while left > 0 {
+            if mode == 1 {
+                let count = std.num.min(3u64, left)
+                let value = b.take(count * 3 + 1) ?? { return .None }
+                if value >= (if count == 3 { 1000 } else if count == 2 { 100 } else { 10 }) { return .None }
+                if count == 3 { out.push(48 + (value / 100).to_u8()) }
+                if count >= 2 { out.push(48 + (value / 10 % 10).to_u8()) }
+                out.push(48 + (value % 10).to_u8())
+                left -= count
+            } else {
+                let pair = left >= 2
+                let value = b.take(if pair { 11 } else { 6 }) ?? { return .None }
+                if value >= (if pair { 2025 } else { 45 }) { return .None }
+                if pair { out.push(ALPHABET.byte(value / 45)); left -= 1 }
+                out.push(ALPHABET.byte(value % 45))
+                left -= 1
+            }
+        }
+    }
+    if out.is_empty() { return .None }
+    (try std.text.from_utf8(out)).ok()
+}

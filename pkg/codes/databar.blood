@@ -1,0 +1,115 @@
+namespace codes
+
+/// A GS1 DataBar character ranks two groups of four widths in lexicographic order.
+/// Only one of the groups is required to contain an element one module wide.
+priv fn rank(d: [i32; 4], maximum: i32, narrow: bool) -> Option<i32> {
+    let sum = d[0] + d[1] + d[2] + d[3]
+    let value = 0i32
+    for i in 0..(maximum * maximum * maximum).to_u64() {
+        let a = 1 + i.to_i32() / (maximum * maximum)
+        let b = 1 + i.to_i32() / maximum % maximum
+        let c = 1 + i.to_i32() % maximum
+        let last = sum - a - b - c
+        if last < 1 || last > maximum || narrow && a > 1 && b > 1 && c > 1 && last > 1 { continue }
+        if d == [a, b, c, last] { return .Some(value) }
+        value += 1
+    }
+    .None
+}
+
+priv fn character(d: [i32], outer: bool) -> Option<(i32, i32)> {
+    let odd = [d[0], d[2], d[4], d[6]]
+    let even = [d[1], d[3], d[5], d[7]]
+    let (a, b, check) = (0i32, 0i32, 0i32)
+    for i in 0..4 { a += odd[i]; b += even[i] }
+    for i in 0..8 { check = check * 3 + d[7 - i] }
+    let value = if outer {
+        if a + b != 16 || a % 2 != 0 { return .None }
+        let group = ((12 - a) / 2).to_u64()
+        let limit = [8i32, 6, 4, 3, 1][group]
+        let base = [0i32, 161, 961, 2015, 2715][group]
+        base + rank(odd, limit, false)? * [1i32, 10, 34, 70, 126][group] + rank(even, 9 - limit, true)?
+    } else {
+        if a + b != 15 || b % 2 != 0 { return .None }
+        let group = ((10 - b) / 2).to_u64()
+        let limit = [2i32, 4, 6, 8][group]
+        let base = [0i32, 336, 1036, 1516][group]
+        base + rank(even, 9 - limit, false)? * [4i32, 20, 48, 81][group] + rank(odd, limit, true)?
+    }
+    .Some((value, check))
+}
+
+@derive(Copy, Eq)
+priv struct Pair { value: i32, check: i32, finder: i32 }
+
+/// Each half reads from the outside in, with its inner character reversed.
+priv fn pair(widths: [i32], right: bool) -> Option<Pair> {
+    let row = [0i32; 21]
+    for i in 0..21 { row[i] = widths[if right { 20 - i } else { i }] }
+    let mark = 0i32
+    for i in 8..13 { mark = mark * 10 + row[i] }
+    let patterns = [38211i32, 35511, 33711, 31911, 27411, 25611, 23811, 15711, 13911]
+    for i in 0..patterns.len {
+        if patterns[i] != mark { continue }
+        let (outer, a) = character(row[..8], true)?
+        let inner = [row[20], row[19], row[18], row[17], row[16], row[15], row[14], row[13]]
+        let (inside, b) = character(inner, false)?
+        return .Some(Pair { value: outer * 1597 + inside, check: a + 4 * b, finder: i.to_i32() })
+    }
+    .None
+}
+
+priv fn product(left: Pair, right: Pair) -> Option<str> {
+    let check = (left.check + 16 * right.check) % 79
+    // Two combinations of the left and right finders are reserved.
+    if check >= 8 { check += 1 }
+    if check >= 72 { check += 1 }
+    if check != left.finder * 9 + right.finder { return .None }
+    let n = left.value.to_u64() * 4537077 + right.value.to_u64()
+    if n >= 20000000000000 { return .None }
+    let digits = Vec.filled(14, 48u8)
+    let sum = 0u64
+    for i in 0..13 {
+        let digit = n % 10
+        sum += digit * (if i % 2 == 0 { 3 } else { 1 })
+        digits[12 - i] = 48 + digit.to_u8()
+        n /= 10
+    }
+    digits[13] = 48 + ((10 - sum % 10) % 10).to_u8()
+    .Some(std.text.from_utf8(digits) ?? { return .None })
+}
+
+@derive(Copy)
+priv struct Half { start: i32, width: i32, y: i32, data: Pair }
+
+struct DataBar { top: Option<Half> = .None, bottom: Option<Half> = .None }
+
+/// Omnidirectional has the two halves side by side. Stacked splits them into
+/// rows with different guards. Only join rows of the same size and position.
+fn DataBar.read(mut stack: DataBar, row: [i32], start: i32, y: i32) -> Option<str> {
+    for n in [45u64, 23, 25] {
+        if row.len <= n || row[n] < 2 * row[n - 1] { continue }
+        let width = 0i32
+        for i in 0..n { width += row[i] }
+        let modules = if n == 45 { 95 } else if n == 23 { 48 } else { 50 }
+        if row[n] * modules < width * 3 || row[0] * modules > width * 2 { continue }
+        if n == 45 {
+            let code = aligned<str>(row[..n], width, modules, { r => product(pair(r[1..22], false)?, pair(r[22..43], true)?) }, 9)
+            if code.is_some() { return code }
+            continue
+        }
+        let data = aligned<Pair>(row[..n], width, modules, { r =>
+            if n == 23 { pair(r[1..22], false) } else { pair(r[2..23], true) }
+        }, 9) ?? { continue }
+        let part = Half { start, width, y, data }
+        if n == 23 { stack.top = .Some(part) } else { stack.bottom = .Some(part) }
+        if stack.top is .Some(a) && stack.bottom is .Some(b) {
+            let tolerance = std.num.max(a.width, b.width)
+            let (dx, dy, dw) = (a.start - b.start, a.y - b.y, a.width - b.width)
+            if dx * dx * 16 <= tolerance * tolerance && dw * dw * 25 <= tolerance * tolerance && dy != 0 && dy * dy <= 4 * tolerance * tolerance {
+                return product(a.data, b.data)
+            }
+        }
+    }
+    .None
+}

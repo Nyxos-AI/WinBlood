@@ -1,0 +1,131 @@
+namespace codes
+
+/// PDF417 (ISO/IEC 15438). Adding neighbouring widths cancels ink spread.
+/// Within each cluster the assigned symbols are ordered by these five sums.
+struct Symbols { keys: Vec<u16> }
+
+/// Unassigned positions among the possible cluster-zero patterns, up to codeword 928.
+priv const GAPS: [u64; 17] = [
+    0x0010058403400500, 0x0028100280084040, 0x068005555000A008, 0x0028000400042028,
+    0x2001000040002014, 0x0002801000000040, 0x02005040AAAAAA00, 0x0040800500010001,
+    0x2040020000100010, 0x0005002000000000, 0x0202555555540000, 0x4000400800082000,
+    0x0000002004001000, 0x0000000000800000, 0x080020AA89555554, 0x0008808008022800,
+    0xFFFFFF8000208000
+]
+
+priv fn possible(key: u64, cluster: i32) -> bool {
+    let t = [0i32; 7]
+    for i in 1..6 { t[i] = 2 + ((key >> (3 * (5 - i))) & 7).to_i32() }
+    t[0] = 2 + (cluster + t[1] - t[4] + t[5] + 16) % 9
+    t[6] = 17 - t[0] - t[2] - t[4]
+    // Each of the eight individual runs must fit in one to six modules.
+    let (a, b) = (1i32, 6i32)
+    for i in 0..7 {
+        if i < 6 && t[i] > (if cluster == 0 { 7 } else { 9 }) { return false }
+        let low = std.num.max(1, t[i] - b)
+        b = std.num.min(6, t[i] - a)
+        if b < low { return false }
+        a = low
+    }
+    true
+}
+
+fn Symbols.new() -> Symbols {
+    let keys: Vec<u16> = Vec.with_capacity(3 * 929)
+    for cluster in [0i32, 3, 6] {
+        let stop = keys.len() + 929
+        let i = 0u64
+        for key in 0..32768 {
+            if !possible(key, cluster) { continue }
+            if cluster == 0 {
+                let gap = GAPS[i / 64] >> (i % 64) & 1
+                i += 1
+                if gap != 0 { continue }
+            } else if cluster == 3 {
+                if key is 28289 | 30722 | 31233 | 31242 | 31809 { continue }
+            } else if key is 31296 | 31304 | 31360 | 31368 | 31376 { continue }
+            keys.push(key.to_u16())
+            if keys.len() == stop { break }
+        }
+    }
+    Symbols { keys }
+}
+
+fn Symbols.read(book: Symbols, widths: [i32]) -> Option<(u64, i32)> {
+    let t = [0i32; 6]
+    let key = 0u16
+    let span = 0i32
+    for w in widths { span += w }
+    if span < 16 { return .None }
+    for i in 0..6 {
+        t[i] = ((widths[i] + widths[i + 1]) * 17 + span / 2) / span
+        if t[i] < 2 || t[i] > 9 { return .None }
+        if i != 0 { key = key * 8 + (t[i] - 2).to_u16() }
+    }
+    let cluster = (18 + t[0] - t[1] + t[4] - t[5]) % 9
+    if cluster % 3 != 0 { return .None }
+    let group = (cluster / 3).to_u64()
+    let base = group * 929
+    let (lo, hi) = (base, base + 929)
+    while lo < hi {
+        let i = (lo + hi) / 2
+        if book.keys[i] == key { return .Some((group, (i - base).to_i32())) }
+        if book.keys[i] < key { lo = i + 1 } else { hi = i }
+    }
+    .None
+}
+
+priv fn evaluate(words: [i32], x: i32) -> i32 {
+    let v = 0i32
+    for word in words { v = (v * x + word) % 929 }
+    v
+}
+
+/// Unread words are erasures. Recover them from the Reed–Solomon checks over
+/// the integers modulo 929, reserving at least one check for the result.
+fn recover(mut words: Vec<i32>, parity: u64) -> bool {
+    let missing: Vec<(u64, i32)> = []
+    let locator: Vec<i32> = [1]
+    let power = 1i32
+    for i in 0..words.len() {
+        let at = words.len() - 1 - i
+        if words[at] < 0 {
+            missing.push((at, power))
+            if missing.len() >= parity { return false }
+            words[at] = 0
+            // Multiply by (x - power), highest coefficient first.
+            locator.push(0)
+            for j in 0..missing.len() {
+                let k = missing.len() - j
+                locator[k] = (locator[k] + (929 - power) * locator[k - 1]) % 929
+            }
+        }
+        power = power * 3 % 929
+    }
+    let sums: Vec<i32> = []
+    power = 1
+    for _ in 0..missing.len() {
+        power = power * 3 % 929
+        sums.push(evaluate(words, power))
+    }
+    for (at, x) in missing {
+        // Division by (t - x) leaves a polynomial zero at all other erasures.
+        let (factor, total, weight) = (1i32, 0i32, 0i32)
+        for i in 0..missing.len() {
+            total = (total + factor * sums[missing.len() - 1 - i]) % 929
+            weight = (weight * x + factor) % 929
+            factor = (factor * x + locator[i + 1]) % 929
+        }
+        weight = weight * x % 929
+        if weight == 0 { return false }
+        let value = 0i32
+        while (value * weight + total) % 929 != 0 { value += 1 }
+        words[at] = value
+    }
+    power = 1
+    for _ in 0..parity {
+        power = power * 3 % 929
+        if evaluate(words, power) != 0 { return false }
+    }
+    true
+}

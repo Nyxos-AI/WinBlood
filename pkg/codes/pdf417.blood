@@ -1,0 +1,193 @@
+namespace codes
+
+/// All rows begin with an eight-module bar and end with the same stop mark.
+priv fn mark(runs: [i32], pattern: [i32], modules: i32) -> bool {
+    let span = 0i32
+    for i in 0..pattern.len { span += runs[i] }
+    if span < modules { return false }
+    for i in 0..pattern.len {
+        let diff = runs[i] * modules - pattern[i] * span
+        if std.num.max(diff, -diff) > modules + span / 3 { return false }
+    }
+    true
+}
+
+fn pdf_start(row: [i32]) -> bool {
+    row.len >= 8 && row[1] * 3 < row[0] && mark(row, [8, 1, 1, 1, 1, 1, 1, 3], 17)
+}
+
+priv fn stop_mark(row: [i32]) -> bool {
+    mark(row[row.len - 9..], [7, 1, 1, 3, 1, 1, 1, 2, 1], 18)
+}
+
+@derive(Copy)
+priv struct Scan { width: i32, height: i32, vertical: bool, reverse: bool, threshold: u8 }
+
+priv fn Scan.ink(s: Scan, g: Gray, x: i32, y: i32) -> bool {
+    if x < 0 || y < 0 || x >= s.width || y >= s.height { return false }
+    let u = if s.reverse { s.width - x - 1 } else { x }
+    (if s.vertical { g.at(y, u) } else { g.at(u, y) }) <= s.threshold
+}
+
+@derive(Copy)
+priv struct Rail { x: i32, y: i32, dx: i32, dy: i32 }
+
+/// Follow the wide bar on either side to straighten tilted or foreshortened rows.
+priv fn Scan.rail(s: Scan, g: Gray, x: i32, y: i32, width: i32) -> Option<Rail> {
+    let (top, first) = (y, x)
+    for step in [-1i32, 1] {
+        let (u, v) = (x, y)
+        while s.ink(g, u, v + step) {
+            let (left, right) = (u, u)
+            while s.ink(g, left - 1, v + step) { left -= 1 }
+            while s.ink(g, right + 1, v + step) { right += 1 }
+            let thick = right - left + 1
+            if 2 * thick < width || 2 * thick > 3 * width { break }
+            u = (left + right) / 2
+            v += step
+        }
+        if step < 0 { top = v; first = u }
+        else if v - top >= 7 { return .Some(Rail { x: first, y: top, dx: u - first, dy: v - top }) }
+    }
+    .None
+}
+
+/// A horizontal line through the start need not cross the stop mark.
+priv fn Scan.right(s: Scan, g: Gray, left: Rail, width: i32) -> Option<Rail> {
+    let runs: Vec<i32> = []
+    let mid = left.y + left.dy / 2
+    let step = std.num.max(1, left.dy / 6)
+    for i in 0..(s.height / step + 1).to_u64() {
+        for dir in [1i32, -1] {
+            let y = mid + dir * i.to_i32() * step
+            if y < 0 || y >= s.height || i == 0 && dir < 0 { continue }
+            let x = left.x + width * 4
+            runs.clear()
+            let (dark, span) = (false, 0i32)
+            while x <= s.width {
+                if s.ink(g, x, y) != dark {
+                    runs.push(span)
+                    span = 0
+                    dark = !dark
+                    let n = runs.len()
+                    if !dark && n >= 10 && runs[n - 9] * 2 >= width && stop_mark(runs) {
+                        let center = x - (runs[n - 9] + 1) / 2
+                        for k in n - 8..n { center -= runs[k] }
+                        if s.rail(g, center, y, runs[n - 9]) is .Some(right) && right.dy * 2 >= left.dy && right.dy <= left.dy * 2 { return .Some(right) }
+                    }
+                }
+                span += 1
+                x += 1
+            }
+        }
+    }
+    .None
+}
+
+priv fn Scan.line(s: Scan, g: Gray, x: i32, y: i32, dx: i32, dy: i32, mut runs: Vec<i32>) -> bool {
+    runs.clear()
+    if dx <= 0 || !s.ink(g, x, y) { return false }
+    let slope = dy.to_f32() / dx.to_f32()
+    let at = x
+    while s.ink(g, at - 1, y + std.f32.round((at - 1 - x).to_f32() * slope).to_i32()) { at -= 1 }
+    let (dark, width) = (true, 0i32)
+    while at <= s.width && runs.len() < 273 {
+        let v = y + std.f32.round((at - x).to_f32() * slope).to_i32()
+        if s.ink(g, at, v) != dark {
+            runs.push(width)
+            width = 0
+            dark = !dark
+            let n = runs.len()
+            if n == 8 && !pdf_start(runs) { return false }
+            if n >= 41 && n % 8 == 1 && stop_mark(runs) { return true }
+        }
+        at += 1
+        width += 1
+    }
+    false
+}
+
+@derive(Eq)
+priv struct PdfRow { index: u64, high: i32, low: i32, data: Vec<i32> }
+
+/// Each indicator gives the row group and one of three values. A pair
+/// identifies the row and supplies two of height, parity and column count.
+priv fn row_data(symbols: Symbols, row: [i32], columns: u64) -> Option<PdfRow> {
+    let (group, left) = symbols.read(row[8..16])?
+    let end = 16 + 8 * columns
+    let (side, right) = symbols.read(row[end..end + 8])?
+    if group != side || left / 30 != right / 30 { return .None }
+    let index = 3 * (left / 30).to_u64() + group
+    if index >= 90 { return .None }
+    let info = [-1i32; 3]
+    info[group] = left % 30
+    info[(group + 2) % 3] = right % 30
+    if info[2] >= 0 && info[2] + 1 != columns.to_i32() || info[1] > 26 { return .None }
+    let data: Vec<i32> = Vec.with_capacity(columns)
+    for i in 0..columns {
+        let start = 16 + i * 8
+        let word = if symbols.read(row[start..start + 8]) is .Some((cluster, value)) && cluster == group { value } else { -1 }
+        data.push(word)
+    }
+    .Some(PdfRow { index, high: info[0], low: info[1], data })
+}
+
+priv struct Paper { high: i32 = -1, low: i32 = -1, columns: u64 = 0, words: Vec<i32> = [] }
+
+priv fn Paper.add(mut paper: Paper, symbols: Symbols, runs: [i32]) {
+    let columns = (runs.len - 33) / 8
+    if paper.columns != 0 && columns != paper.columns { return }
+    let row = row_data(symbols, runs, columns)
+    if row.is_none() || row is .Some(r) && r.data.contains(-1) {
+        let span = 0i32
+        for width in runs { span += width }
+        let modules = (columns.to_i32() + 4) * 17 + 1
+        if aligned<PdfRow>(runs, span, modules, { line => row_data(symbols, line, columns) }, 8) is .Some(better) { row = .Some(move better) }
+    }
+    let r = row ?? { return }
+    if paper.columns == 0 { paper.columns = columns; paper.words = Vec.filled(columns * 90, -1i32) }
+    if r.high >= 0 {
+        if paper.high >= 0 && paper.high != r.high { return }
+        paper.high = r.high
+    }
+    if r.low >= 0 {
+        if paper.low >= 0 && paper.low != r.low { return }
+        paper.low = r.low
+    }
+    for i in 0..paper.columns {
+        let at = r.index * paper.columns + i
+        let word = r.data[i]
+        if word < 0 { continue }
+        // A line crossing a row boundary can read a different valid symbol.
+        // Use the check symbols to settle conflicting reads.
+        if paper.words[at] == -1 { paper.words[at] = word }
+        else if paper.words[at] != word { paper.words[at] = -2 }
+    }
+}
+
+fn pdf417(g: Gray, threshold: u8, vertical: bool, reverse: bool, x: i32, y: i32, width: i32, mut symbols: Symbols) -> Option<str> needs { win.Sys } {
+    let s = Scan { width: if vertical { g.h } else { g.w }, height: if vertical { g.w } else { g.h }, vertical, reverse, threshold }
+    let left = s.rail(g, x + width / 2, y, width)?
+    let right = s.right(g, left, width)?
+    let runs: Vec<i32> = []
+    if symbols.keys.is_empty() { symbols = Symbols.new() }
+    let paper = Paper {}
+    let step = std.num.max(1, width / 12)
+    let i = step / 2
+    while i <= left.dy {
+        let x0 = left.x + i * left.dx / left.dy
+        let x1 = right.x + i * right.dx / left.dy
+        let y0 = left.y + i
+        let y1 = right.y + i * right.dy / left.dy
+        if s.line(g, x0, y0, x1 - x0, y1 - y0, mut runs) { paper.add(symbols, runs) }
+        i += step
+    }
+    if paper.high < 0 || paper.low < 0 { return .None }
+    let rows = (paper.high * 3 + paper.low % 3 + 1).to_u64()
+    let parity = 2u64 << (paper.low / 3).to_u64()
+    let total = rows * paper.columns
+    if rows < 3 || rows > 90 || total > 928 || total <= parity + 1 { return .None }
+    paper.words.truncate(total)
+    if !recover(mut paper.words, parity) || paper.words[0] != (total - parity).to_i32() { return .None }
+    pdf_text(paper.words[1..total - parity])
+}

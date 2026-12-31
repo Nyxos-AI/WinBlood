@@ -1,0 +1,291 @@
+namespace codes
+
+/// Locate the three nested squares by their 1:1:3:1:1 cross-section.
+@derive(Copy)
+struct Finder { center: Point, module: f64, hits: u64 = 1 }
+
+priv fn span(runs: [i32; 5]) -> f64 {
+    let n = runs[0] + runs[1] + runs[2] + runs[3] + runs[4]
+    if n < 7 || runs[2] * 7 < 2 * n || runs[2] * 7 > 4 * n { return 0.0 }
+    for i in [0u64, 1, 3, 4] {
+        let w = runs[i] * 7
+        if w * 5 < n * 2 || w * 5 > n * 9 { return 0.0 }
+    }
+    n.to_f64() / 7.0
+}
+
+priv fn streak(g: Gray, along: i32, at: i32, step: i32, vertical: bool, dark: bool, threshold: u8, limit: i32) -> i32 {
+    let extent = if vertical { g.h } else { g.w }
+    let count = 0i32
+    while count < limit {
+        let pos = along + step * count
+        if pos < 0 || pos >= extent { break }
+        let value = if vertical { g.at(at, pos) } else { g.at(pos, at) }
+        if (value <= threshold) != dark { break }
+        count += 1
+    }
+    count
+}
+
+priv fn cross(g: Gray, along: i32, at: i32, vertical: bool, threshold: u8, expected: f64) -> Option<(f64, f64)> {
+    let limit = (expected * 5.0).to_i32() + 1
+    let before = streak(g, along - 1, at, -1, vertical, true, threshold, limit)
+    let after = streak(g, along, at, 1, vertical, true, threshold, limit)
+    if after == 0 || before + after > limit { return .None }
+    let l = along - before
+    let r = along + after
+    let a = streak(g, l - 1, at, -1, vertical, false, threshold, limit)
+    let b = streak(g, r, at, 1, vertical, false, threshold, limit)
+    let left = streak(g, l - a - 1, at, -1, vertical, true, threshold, limit)
+    let right = streak(g, r + b, at, 1, vertical, true, threshold, limit)
+    let module = span([left, a, r - l, b, right])
+    if module < expected * 0.55 || module > expected * 1.8 { return .None }
+    .Some(((l + r).to_f64() / 2.0, module))
+}
+
+priv fn add_finder(mut found: Vec<Finder>, center: Point, module: f64) {
+    for i in 0..found.len() {
+        let f = found[i]
+        if f.center.to(center) > module * 1.8 || std.f64.abs(f.module - module) > module { continue }
+        let n = f.hits.to_f64()
+        let x = (n * f.center.x + center.x) / (n + 1.0)
+        let y = (n * f.center.y + center.y) / (n + 1.0)
+        found[i] = Finder { center: Point { x, y }, module: (n * f.module + module) / (n + 1.0), hits: f.hits + 1 }
+        return
+    }
+    if found.len() < 96 { found.push(Finder { center, module }) }
+}
+
+priv fn finders(g: Gray, threshold: u8) -> Vec<Finder> {
+    let found: Vec<Finder> = []
+    let step = std.num.max(1, g.h / 540)
+    let y = 0i32
+    while y < g.h {
+        let runs: [i32; 5] = [0; 5]
+        let (dark, start) = (false, 0i32)
+        for i in 0..g.w.to_u64() {
+            let value = g.at(i.to_i32(), y) <= threshold
+            if value == dark { continue }
+            let x = i.to_i32()
+            runs = [runs[1], runs[2], runs[3], runs[4], x - start]
+            dark = value
+            start = x
+            if dark { continue }
+            let module = span(runs)
+            if module == 0.0 { continue }
+            let mid = x - runs[4] - runs[3] - runs[2] / 2 - 1
+            let (cy, sy) = cross(g, y, mid, true, threshold, module) ?? { continue }
+            let (cx, sx) = cross(g, mid, cy.to_i32(), false, threshold, sy) ?? { continue }
+            add_finder(mut found, Point { x: cx, y: cy }, (sx + sy) / 2.0)
+        }
+        y += step
+    }
+    [found[i] for i in win.sorted(found.len(), { a, b => found[b].hits.cmp(found[a].hits) })]
+}
+
+priv fn ink(g: Gray, p: Point, threshold: u8) -> bool {
+    p.x >= 0.0 && p.y >= 0.0 && p.x < g.w.to_f64() && p.y < g.h.to_f64() &&
+        g.at(p.x.to_i32(), p.y.to_i32()) <= threshold
+}
+
+priv fn grid(g: Gray, threshold: u8, map: Project, n: u64) -> Option<str> needs { win.Sys } {
+    let edge = (n - 7).to_f64()
+    let pitch = 1.0 / edge
+    // Reject a wrong size or three unrelated squares before sampling the whole symbol.
+    let errors = 0u64
+    for i in 8..(n - 8) {
+        let offset = (i - 3).to_f64() * pitch
+        let expected = i % 2 == 0
+        if ink(g, map.at(3.0 * pitch, offset), threshold) != expected { errors += 1 }
+        if ink(g, map.at(offset, 3.0 * pitch), threshold) != expected { errors += 1 }
+    }
+    if errors * 3 > 2 * (n - 16) { return .None }
+    let cells: Vec<u8> = Vec.with_capacity(n * n)
+    for y in 0..n {
+        let row = (y.to_f64() - 3.0) * pitch
+        for x in 0..n {
+            let at = map.at((x.to_f64() - 3.0) * pitch, row)
+            cells.push(if ink(g, at, threshold) { 1 } else { 0 })
+        }
+    }
+    read_qr(cells, n)
+}
+
+priv fn align(g: Gray, threshold: u8, q: Quad, n: u64) -> Option<Project> {
+    let distance = (n - 7).to_f64()
+    let k = 1.0 - 3.0 / distance
+    let plane = q.project() ?? { return .None }
+    let origin = plane.at(k, k)
+    let across = plane.at(k + 1.0 / distance, k)
+    let down = plane.at(k, k + 1.0 / distance)
+    let (ux, uy) = (across.x - origin.x, across.y - origin.y)
+    let (vx, vy) = (down.x - origin.x, down.y - origin.y)
+    let closest = 0.0f64
+    let best: Option<Point> = .None
+    let radius = std.num.clamp(n.to_i32() / 4, 8, 24)
+    let side = (2 * radius + 1).to_u64()
+    for row in 0..side {
+        for col in 0..side {
+            let dx = (col.to_i32() - radius).to_f64() / 2.0
+            let dy = (row.to_i32() - radius).to_f64() / 2.0
+            let p = Point { x: origin.x + ux * dx + vx * dy, y: origin.y + uy * dx + vy * dy }
+            if !ink(g, p, threshold) { continue }
+            let errors = 0i32
+            for i in 0..25 {
+                let x = (i % 5).to_i32() - 2
+                let y = (i / 5).to_i32() - 2
+                let mark = std.num.max(std.i32.abs(x), std.i32.abs(y)) != 1
+                let at = Point { x: p.x + ux * x.to_f64() + vx * y.to_f64(), y: p.y + uy * x.to_f64() + vy * y.to_f64() }
+                if ink(g, at, threshold) != mark {
+                    errors += 1
+                    if errors > 3 { break }
+                }
+            }
+            let score = dx * dx + dy * dy + 36.0 * errors.to_f64()
+            if errors <= 3 && (best.is_none() || score < closest) {
+                best = .Some(p)
+                closest = score
+            }
+        }
+    }
+    let point = best ?? { return .None }
+    Quad { a: q.a, b: q.b, c: point, d: q.d }.project(k)
+}
+
+priv fn try_grid(g: Gray, threshold: u8, a: Finder, b: Finder, d: Finder) -> Option<Code> needs { win.Sys } {
+    let (u, v) = (a.center.to(b.center), a.center.to(d.center))
+    let dot = (b.center.x - a.center.x) * (d.center.x - a.center.x) + (b.center.y - a.center.y) * (d.center.y - a.center.y)
+    if std.f64.abs(dot) > 0.36 * u * v || u > 1.85 * v || v > 1.85 * u { return .None }
+    // A horizontal section through a rotated square is wider than a side.
+    let axis = std.num.max(std.f64.abs(b.center.x - a.center.x), std.f64.abs(b.center.y - a.center.y)) / u
+    let extent = (u / (a.module + b.module) + v / (a.module + d.module)) / axis
+    if extent < 10.0 || extent > 188.0 { return .None }
+    let version = std.f64.round((extent - 10.0) / 4.0).to_i32()
+    let c = Point { x: b.center.x + d.center.x - a.center.x, y: b.center.y + d.center.y - a.center.y }
+    let q = Quad { a: a.center, b: b.center, c, d: d.center }
+    let plane = q.project() ?? { return .None }
+    // The projected area varies with the inverse cube of depth.
+    let gx = std.f64.pow(a.module / b.module, 2.0 / 3.0)
+    let gy = std.f64.pow(a.module / d.module, 2.0 / 3.0)
+    let z = gx + gy - 1.0
+    if z < 0.4 || z > 1.8 { return .None }
+    let corner = Point {
+        x: (gx * b.center.x + gy * d.center.x - a.center.x) / z
+        y: (gx * b.center.y + gy * d.center.y - a.center.y) / z
+    }
+    let tilted = Quad { a: a.center, b: b.center, c: corner, d: d.center }
+    for by in [0i32, 1, -1, 2, -2] {
+        let guess = version + by
+        if guess < 1 || guess > 40 { continue }
+        let n = 17 + 4 * guess.to_u64()
+        if grid(g, threshold, plane, n) is .Some(text) { return .Some(Code.new(text, plane, n)) }
+        if tilted.project() is .Some(sloped) && grid(g, threshold, sloped, n) is .Some(text) { return .Some(Code.new(text, sloped, n)) }
+        if n > 21 && align(g, threshold, tilted, n) is .Some(refined) {
+            if grid(g, threshold, refined, n) is .Some(text) { return .Some(Code.new(text, refined, n)) }
+        }
+    }
+    .None
+}
+
+/// A QR code with its outer corners, in pixels.
+pub struct Code { text: str, at: Quad }
+
+priv fn Code.new(text: str, map: Project, n: u64) -> Code {
+    let out = 3.5 / (n - 7).to_f64()
+    Code { text: text.clone(), at: Quad { a: map.at(-out, -out), b: map.at(1.0 + out, -out), c: map.at(1.0 + out, 1.0 + out), d: map.at(-out, 1.0 + out) } }
+}
+
+/// The code whose corner is square `i`, and which squares are its other two. They are among the closest.
+priv fn code_at(g: Gray, threshold: u8, list: [Finder], i: u64, used: [bool]) -> Option<(Code, u64, u64)> needs { win.Sys } {
+    let a = list[i]
+    let near = [n for n in 0..list.len if n != i && !used[n]]
+    near.sort_by({ (x: u64, y: u64) -> std.Ordering =>
+        let (x, y) = (list[x].center.to(a.center), list[y].center.to(a.center))
+        (x * 16.0).to_i64().cmp((y * 16.0).to_i64())
+    })
+    let count = std.num.min(9, near.len())
+    for j in 0..count {
+        for k in (j + 1)..count {
+            let (b, d) = (list[near[j]], list[near[k]])
+            let sign = (b.center.x - a.center.x) * (d.center.y - a.center.y) - (b.center.y - a.center.y) * (d.center.x - a.center.x)
+            let (right, below) = if sign > 0.0 { (b, d) } else { (d, b) }
+            if try_grid(g, threshold, a, right, below) is .Some(code) { return .Some((move code, near[j], near[k])) }
+        }
+    }
+    .None
+}
+
+/// The QR codes among the clearest squares, or only the first one.
+priv fn qr(g: Gray, threshold: u8, all: bool) -> Vec<Code> needs { win.Sys } {
+    let list = finders(g, threshold)
+    list.truncate(if all { 48 } else { 10 })
+    let used = Vec.filled(list.len(), false)
+    let found: Vec<Code> = []
+    for i in 0..list.len() {
+        if used[i] { continue }
+        let (code, j, k) = code_at(g, threshold, list, i, used) ?? { continue }
+        found.push(move code)
+        if !all { break }
+        used[i] = true
+        used[j] = true
+        used[k] = true
+    }
+    found
+}
+
+/// All QR codes in a picture.
+pub fn find(g: Gray) -> Vec<Code> needs { win.Sys } {
+    let (threshold, _) = g.contrast() ?? { return [] }
+    let found = qr(g, threshold, true)
+    for code in qr(local_contrast(g), 128, true) {
+        if !found.any({ c => c.at.a.to(code.at.a) < c.at.a.to(c.at.b) / 2.0 }) { found.push(code.clone()) }
+    }
+    found
+}
+
+/// What the first code in a picture says.
+pub fn barcode(g: Gray) -> Option<str> needs { win.Sys } {
+    let (threshold, _) = g.contrast() ?? { return .None }
+    if bars(g, threshold) is .Some(value) { return .Some(value) }
+    for code in qr(g, threshold, false) { return .Some(code.text.clone()) }
+    let flat = local_contrast(g)
+    if bars(flat, 128) is .Some(value) { return .Some(value) }
+    for code in qr(flat, 128, false) { return .Some(code.text.clone()) }
+    .None
+}
+
+/// A shadow can make white modules darker than the page-wide threshold.
+priv fn local_contrast(g: Gray) -> Gray {
+    let (w, h) = (g.w.to_u64(), g.h.to_u64())
+    let (cols, rows) = ((w + 23) / 24, (h + 23) / 24)
+    let low: Vec<u8> = Vec.filled(cols * rows, 255u8)
+    let high: Vec<u8> = Vec.filled(cols * rows, 0u8)
+    for y in 0..h {
+        for x in 0..w {
+            let i = y / 24 * cols + x / 24
+            let value = g.pixels[y * w + x]
+            low[i] = std.num.min(low[i], value)
+            high[i] = std.num.max(high[i], value)
+        }
+    }
+    let pixels: Vec<u8> = Vec.filled(w * h, 255u8)
+    for j in 0..rows {
+        for i in 0..cols {
+            let (a, b) = (255u8, 0u8)
+            for y in j.saturating_sub(1)..std.num.min(j + 2, rows) {
+                for x in i.saturating_sub(1)..std.num.min(i + 2, cols) {
+                    a = std.num.min(a, low[y * cols + x])
+                    b = std.num.max(b, high[y * cols + x])
+                }
+            }
+            if b - a < 36 { continue }
+            let split = a + (b - a) / 2
+            for y in j * 24..std.num.min(j * 24 + 24, h) {
+                for x in i * 24..std.num.min(i * 24 + 24, w) {
+                    if g.pixels[y * w + x] <= split { pixels[y * w + x] = 0 }
+                }
+            }
+        }
+    }
+    Gray { w: g.w, h: g.h, pixels: move pixels }
+}

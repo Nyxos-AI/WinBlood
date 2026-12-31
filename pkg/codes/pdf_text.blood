@@ -1,0 +1,102 @@
+namespace codes
+
+priv const MIXED: str = "0123456789&\r\t,:#-.$/+%*=^"
+priv const MARKS: str = ";<>@[\\]_`~!\r\t,:\n-.$/\"|*()?{}'"
+
+@derive(Copy, Eq)
+priv enum Alphabet { Upper, Lower, Mixed, Marks }
+
+priv struct Letters { current: Alphabet = .Upper, shift: Option<Alphabet> = .None }
+
+/// Each text codeword carries two base-30 digits. Shifts apply to one digit only.
+priv fn Letters.read(mut s: Letters, n: i32, mut out: Vec<u8>) {
+    let active = s.shift.take() ?? s.current
+    if active == .Marks {
+        if n == 29 { s.current = .Upper } else { out.push(MARKS.byte(n.to_u64())) }
+    } else if n == 29 { s.shift = .Some(.Marks) }
+    else if n == 28 { s.current = if active == .Mixed { .Upper } else { .Mixed } }
+    else if n == 27 {
+        if active == .Lower { s.shift = .Some(.Upper) } else { s.current = .Lower }
+    } else if n == 26 { out.push(32) }
+    else if active == .Mixed {
+        if n == 25 { s.current = .Marks } else { out.push(MIXED.byte(n.to_u64())) }
+    } else { out.push((if active == .Lower { 97u8 } else { 65 }) + n.to_u8()) }
+}
+
+/// Up to 44 decimal digits follow a leading 1 that protects initial zeroes.
+priv fn decimal(words: [i32], mut out: Vec<u8>) -> bool {
+    let digits = [0i32; 45]
+    for word in words {
+        let carry = word
+        for i in 0..45 {
+            let value = digits[i] * 900 + carry
+            digits[i] = value % 10
+            carry = value / 10
+        }
+    }
+    let n = 44u64
+    while n > 0 && digits[n] == 0 { n -= 1 }
+    if n == 0 || digits[n] != 1 { return false }
+    while n > 0 { n -= 1; out.push(48 + digits[n].to_u8()) }
+    true
+}
+
+priv fn pack_bytes(words: [i32], full: bool, mut out: Vec<u8>) -> bool {
+    let i = 0u64
+    if full && words.len % 5 != 0 { return false }
+    while i + 5 < words.len || full && i < words.len {
+        let value = 0u64
+        for j in i..i + 5 { value = value * 900 + words[j].to_u64() }
+        if value >> 48 != 0 { return false }
+        for j in 0..6 { out.push((value >> ((5 - j) * 8)).to_u8()) }
+        i += 5
+    }
+    for j in i..words.len {
+        if words[j] > 255 { return false }
+        out.push(words[j].to_u8())
+    }
+    true
+}
+
+fn pdf_text(words: [i32]) -> Option<str> needs { win.Sys } {
+    let letters = Letters {}
+    let (page, at) = (0u32, 0u64)
+    let bytes: Vec<u8> = []
+    let text = ""
+    while at < words.len {
+        let word = words[at]
+        at += 1
+        if word < 0 { return .None }
+        if word < 900 {
+            letters.read(word / 30, mut bytes)
+            letters.read(word % 30, mut bytes)
+        } else if word == 900 { letters = Letters {} }
+        else if word == 913 {
+            if at == words.len || words[at] < 0 || words[at] > 255 { return .None }
+            letters.shift = .None
+            bytes.push(words[at].to_u8())
+            at += 1
+        } else if word == 927 {
+            if at == words.len || words[at] < 0 { return .None }
+            if !bytes.is_empty() { text.push(encoded(bytes, page)?); bytes.clear() }
+            page = code_page(words[at].to_u64())?
+            at += 1
+        } else if word == 901 || word == 902 || word == 924 {
+            let start = at
+            while at < words.len && words[at] < 900 {
+                if words[at] < 0 { return .None }
+                at += 1
+            }
+            if start == at { return .None }
+            if word == 902 {
+                while start < at {
+                    let end = std.num.min(start + 15, at)
+                    if !decimal(words[start..end], mut bytes) { return .None }
+                    start = end
+                }
+            } else if !pack_bytes(words[start..at], word == 924, mut bytes) { return .None }
+        } else { return .None }
+    }
+    if !bytes.is_empty() { text.push(encoded(bytes, page)?) }
+    if text.is_empty() || text.contains("\0") { .None } else { .Some(text) }
+}
