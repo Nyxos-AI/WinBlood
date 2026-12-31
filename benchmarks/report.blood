@@ -1,0 +1,94 @@
+namespace bench
+
+@derive(std.Json)
+struct Sample {
+    action: str
+    pair: u64
+    position: u64
+    program: str
+    us: u64
+    last_pending_us: u64
+    private_after: u64
+    result: str
+    error: str
+}
+
+@derive(Copy, std.Json)
+struct Times { median_pending_us: u64, median_us: u64, mad_us: u64, p95_us: Option<u64>, median_private_bytes: u64 }
+
+@derive(std.Json)
+struct Report { action: str, pairs: u64, microsoft: Times, winblood: Times }
+
+fn median(sorted: [u64]) -> u64 {
+    let a = sorted[(sorted.len - 1) / 2]
+    a + (sorted[sorted.len / 2] - a) / 2
+}
+
+fn times(samples: [(u64, u64, u64)]) -> Times {
+    let pending = [start for (start, _, _) in samples]
+    let values = [end for (_, end, _) in samples]
+    let memory = [bytes for (_, _, bytes) in samples]
+    memory.sort()
+    pending.sort()
+    values.sort()
+    let middle = median(values)
+    let p95: Option<u64> = if values.len() < 20 { .None } else { .Some(values[values.len() - 1 - values.len() / 20]) }
+    for value in mut values { value = if value < middle { middle - value } else { value - middle } }
+    values.sort()
+    Times { median_pending_us: median(pending), median_us: middle, mad_us: median(values), p95_us: p95, median_private_bytes: median(memory) }
+}
+
+// Pair zero warms both apps. Keep every failure visible and never summarize
+// just the successful half of a pair or the surviving part of a truncated run.
+fn summarize(rows: [Sample], pairs: u64) -> Option<Report> {
+    if pairs == 0 || pairs > 100 || rows.len != 2 * (pairs + 1) { return .None }
+    let action = rows[0].action
+    let original: Vec<(u64, u64, u64)> = []
+    let replacement: Vec<(u64, u64, u64)> = []
+    let first = 0u64
+    for i in 0..rows.len {
+        let r = rows[i]
+        if action == "" || r.action != action || r.pair != i / 2 || r.position != i % 2 + 1 || r.us == 0 || r.private_after == 0 ||
+            r.last_pending_us > r.us || r.error != "" || r.result == "" || r.result != rows[0].result ||
+            (r.program != "Microsoft" && r.program != "WinBlood") { return .None }
+        if i % 2 == 1 && rows[i - 1].program == r.program { return .None }
+        if r.pair == 0 { continue }
+        if r.program == "Microsoft" {
+            if r.position == 1 { first += 1 }
+            original.push((r.last_pending_us, r.us, r.private_after))
+        } else { replacement.push((r.last_pending_us, r.us, r.private_after)) }
+    }
+    if first < pairs / 2 || first > (pairs + 1) / 2 { return .None }
+    .Some(Report { action: action.clone(), pairs, microsoft: times(original), winblood: times(replacement) })
+}
+
+fn report(text: str, count: u64) -> Option<Report> {
+    let samples: Vec<Sample> = []
+    for line in text.lines() {
+        if (try std.json.decode<Sample>(line)) is .Ok(row) { samples.push(move row) }
+        else { return .None }
+    }
+    summarize(samples, count)
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        if args.len() < 2 { return 2 }
+        let count = std.num.parse_u64(args[0]) ?? { return 2 }
+        let reports: Vec<Report> = []
+        let failed = false
+        for i in 1..args.len() {
+            let path = args[i]
+            let text: Option<str> = try std.sys.Fs.read_text(path)
+            if text is .Some(lines) && report(lines, count) is .Some(row) { reports.push(move row) }
+            else {
+                std.sys.Stdio.eprintln("No valid series in $path")
+                failed = true
+            }
+        }
+        let output = std.json.encode(reports)
+        if !(try std.sys.Stdio.write_out(output)).is_ok() { return 1 }
+        if failed { 1 } else { 0 }
+    }
+}
