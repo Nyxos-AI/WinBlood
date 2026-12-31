@@ -1,0 +1,246 @@
+namespace camera
+
+priv fn Dial.icon(d: Dial) -> str {
+    match d.control {
+        .Brightness => "\u{E706}"
+        .Focus => "\u{E7B3}"
+        .WhiteBalance => "\u{E790}"
+        .Shutter => "\u{E823}"
+        .Iso => "ISO"
+        .Zoom => "\u{E8A3}"
+        .Flash => "\u{E945}"
+        .Torch => "\u{E754}"
+        .Hdr => "HDR"
+        _ => ""
+    }
+}
+
+fn Dial.percent(d: Dial) -> i32 {
+    let first = if d.automatic { 1i64 } else { 0 }
+    let steps = std.num.max(1i64, d.last().to_i64() - first)
+    ((std.num.max(0i64, d.position.to_i64() - first) * 100 + steps / 2) / steps).to_i32()
+}
+
+fn Dial.ev(d: Dial, decimal: str) -> str {
+    let steps = match d.exposure { 1 => 6i32, 2 => 4, 4 => 3, 8 => 2, _ => 1 }
+    let value = d.value()
+    let sign = if value > 0 { "+" } else if value < 0 { "-" } else { "" }
+    let places = if value % steps == 0 { 0u64 } else if steps == 4 && value % 2 != 0 || steps == 6 { 2 } else { 1 }
+    let n = win.Numbers { decimal: decimal.clone(), group: "" }
+    "$sign${n.fixed(std.f64.abs(value.to_f64()) / steps.to_f64(), places)} EV"
+}
+
+fn State.value(mut s: State, d: Dial) -> str needs { win.Sys } {
+    if d.exposure != 0 { return d.ev(s.decimal) }
+    if d.auto() {
+        return s.word(if d.control == .Focus { "AccessibilityManualFocusAuto" } else { "AccessibilityExposureAuto" }, "Auto", "Automatisch")
+    }
+    let value = d.value()
+    match d.control {
+        .Brightness | .Focus | .Zoom => "${d.percent()}%"
+        .WhiteBalance => "$value K"
+        .Shutter => if value < 0 && value >= -30 { "1/${1u64 << (-value).to_u64()} s" }
+            else if value >= 0 && value < 31 { "${1u64 << value.to_u64()} s" } else { "$value" }
+        .Torch | .Flash => if value == 0 { s.words.get("NLNokiaCameraMenuListOffText", "Off", "Aus") }
+            else if value == 4 { s.word("PowerlineAutoText", "Auto", "Automatisch") }
+            else { s.words.get("NLNokiaCameraMenuListOnText", "On", "Ein") }
+        _ => "$value"
+    }
+}
+
+fn State.panel(mut s: State, mut p: pane.Pane<Spot>, box: pane.Rect, part: f32, track: Spot, thumb: Spot, label: str, vertical: bool = false) needs { All } {
+    p.round(box.within(1.0), 7.0, 0x99000000)
+    p.ring(box, 8.0, 0x33000000)
+    s.theme.slider(mut p, box.within(12.0), part, track, thumb, label, vertical: vertical, ring: false)
+    if p.marks(track) {
+        let radius = if vertical { 9.0f32 } else { 5.0 }
+        p.ring(box.within(5.0), radius, 0xE4000000, 2.0)
+        p.ring(box.within(7.0), radius - 2.0, 0xFFFFFFFF, 1.0)
+    }
+}
+
+/// An arc clockwise from the top, around what it stands for in the middle of the picture.
+fn State.gauge(mut s: State, mut p: pane.Pane<Spot>, part: f32, label: str) needs { All } {
+    let (x, y) = ((p.w - 44.0) / 2.0, (p.h + 33.0) / 2.0)
+    let at = pane.rect(x - 48.0, y - 48.0, 96.0, 96.0)
+    p.float(at, { mut p =>
+        let arc = [(0.0f32, 0.0f32); 81]
+        for i in 0..arc.len {
+            let a = 6.2831853 * (part * i.to_f32() / 80.0 - 0.25)
+            arc[i] = (x + 45.0 * std.f32.cos(a), y + 45.0 * std.f32.sin(a))
+        }
+        if part > 0.0 { p.stroke(arc, 6.0, fluent.fade(s.theme.accent(), 0.7)) }
+        let font = pane.Font { face: 1, size: 32.0 }
+        let width = p.width(label, font)
+        if width > 80.0 { font.size = 32.0 * 80.0 / width }
+        let height = std.f32.ceil(font.size * 1.33)
+        p.text(label, font, s.theme.accent(), pane.rect(at.x, y - height / 2.0, at.w, height), .Middle)
+    })
+}
+
+priv fn State.slider(mut s: State, mut p: pane.Pane<Spot>, d: Dial) needs { All } {
+    let box = pane.rect(64.0, std.f32.round((p.h + 32.0) / 2.0) - 149.0, 50.0, 298.0)
+    let label = s.value(d)
+    let last = std.num.max(1, d.last())
+    let part = d.position.to_f32() / last.to_f32()
+    p.float(box, { mut p =>
+        p.wheel(box, .Track)
+        p.grip(box)
+        s.panel(mut p, box, part, .Track, .Thumb, "", true)
+        if p.reading {
+            let (automation_id, slider) = s.slider_name(d.control)
+            let range = if d.control == .Zoom { win.Range { value: s.zoomed_by().to_f64(), min: 1.0, max: 1.0 + (last.to_f32() / d.whole()).to_f64(), small: 0.1, large: 10.0, inset: 9.0, vertical: true } }
+                else { win.Range { value: d.position.to_f64(), max: last.to_f64(), small: 1.0, large: std.num.max(1, last / 10).to_f64(), inset: 9.0, vertical: true } }
+            p.describe(.Track, win.Control { role: .Slider, name: slider, automation_id, value: label.clone(), range })
+        }
+    })
+    if d.control == .Zoom { return }
+    let time = win.now()
+    if s.read_until > time { p.later((s.read_until - time).to_u32()) }
+    else if !(p.held is .Some(.Thumb | .Track)) { return }
+    s.gauge(mut p, part, label)
+}
+
+priv fn State.available(s: State, control: Control) -> bool {
+    match control {
+        .Torch => s.mode == .Video
+        .Flash => s.mode != .Video
+        .Hdr => s.mode == .Photo && !s.settings.advanced
+        .Zoom => true
+        .Brightness => !s.mode.scan() && s.mode != .Barcode
+        .Focus | .WhiteBalance | .Shutter | .Iso => s.settings.advanced && (s.mode == .Photo || s.mode == .Video)
+        _ => false
+    }
+}
+
+fn State.dials(mut s: State, mut p: pane.Pane<Spot>) needs { All } {
+    // The dashboard follows the camera roll in the Tab order, from bottom to top.
+    let controls: Vec<Spot> = []
+    for id in [Spot.Dial(.Brightness), .Dial(.Shutter), .Dial(.Iso), .Dial(.Focus), .Dial(.WhiteBalance),
+        .Dial(.Zoom), .Timer, .Dial(.Hdr), .Slow, .Dial(.Torch), .Dial(.Flash)] {
+        if id == .Timer && s.mode == .Photo { controls.push(id) }
+        else if id == .Slow && s.mode == .Video && slow_motion(s.videos).is_some() { controls.push(id) }
+        else if id is .Dial(control) && s.available(control) && s.dial(control) is .Some(d) && d.last() > 0 { controls.push(id) }
+    }
+    let count = std.num.max(1u64, controls.len()).to_f32()
+    let pitch = std.num.min(48.0f32, (p.h - 80.0) / count)
+    let bottom = std.num.max(76.0f32 + count * pitch, (p.h + 32.0 + count * pitch) / 2.0)
+    for i in 0..controls.len() {
+        let id = controls[i]
+        let y = std.f32.round(bottom - (i.to_f32() + 0.5) * pitch - 19.0)
+        let at = pane.rect(5.0, y, 38.0, 38.0)
+        if id == .Slow {
+            s.icon(mut p, at, id, "\u{E916}", 16.0, !s.busy())
+            continue
+        }
+        if id == .Timer {
+            s.icon(mut p, at, .Timer, "\u{E916}", 16.0, !s.busy())
+            if s.delay != 0 { p.text("${DELAYS[s.delay]}", fluent.CAPTION, s.theme.accent(), pane.rect(32.0, y + 22.0, 16.0, 16.0)) }
+            continue
+        }
+        let control = if id is .Dial(c) { c } else { continue }
+        let d = s.dial(control) ?? { continue }
+        let selected = s.adjusting == .Some(d.control)
+        let icon = d.icon()
+        let ink = s.button(mut p, at, id)
+        let sub = d.control is .Focus | .WhiteBalance | .Iso | .Shutter | .Brightness
+        let face = if sub { pane.Rect { h: 26.0, ..at } } else { at }
+        if icon == "ISO" || icon == "HDR" { p.text(icon, fluent.BODY_STRONG, ink, face, .Middle) }
+        else { glyph(mut p, icon, 16.0, ink, face) }
+        if sub {
+            let word = if d.auto() { "A" } else { s.value(d).replace(" EV", "").replace(" ", "") }
+            let label = pane.rect(at.x, y + 22.0, at.w, 14.0)
+            p.text(word, pane.Font { face: 0, size: 10.0 }, ink, label, .Middle)
+            if p.reading {
+                let (key, _) = s.slider_name(d.control)
+                p.element(label, win.Control { role: .Text, automation_id: key.replace("Slider", "ButtonLabel"), name: word })
+            }
+        }
+        if p.reading {
+            let (automation_id, name) = s.dial_name(d.control)
+            p.describe(id, win.Control { automation_id, name, value: s.value(d), toggle: control != .Hdr, selected: selected || d.flags != 0 && d.position > 0 })
+        }
+        if selected { s.slider(mut p, d) }
+    }
+}
+
+priv fn Mode.icon(mode: Mode) -> str {
+    match mode {
+        .Panorama => "\u{E8B9}"
+        .Photo => "\u{E722}"
+        .Video => "\u{E714}"
+        .Document => "\u{E8A5}"
+        .Whiteboard => "\u{E7F4}"
+        .Barcode => "\u{ED14}"
+    }
+}
+
+priv fn State.shutter(mut s: State, mut p: pane.Pane<Spot>, x: f32, y: f32) needs { All } {
+    let at = pane.rect(x - 32.0, y - 32.0, 64.0, 64.0)
+    let lit = p.spot(at, .Shutter)
+    if p.reading {
+        let help = if s.mode == .Panorama { s.panorama_help() } else if s.busy() { "" } else { s.mode_help() }
+        p.describe(.Shutter, win.Control { automation_id: "CaptureButton_${s.mode.number()}", name: s.shutter_name(), help })
+    }
+    let red = 0xFFE81123u32
+    let long = s.theme.lasts(83.0)
+    let down = p.turned(.Shutter, lit.down, 0.0, 0.0, long)
+    let light = (255.0 - 51.0 * p.turned(.Shutter, lit.over || lit.down, 0.0, 0.0, long, 2) - 54.0 * down).to_u32()
+    p.round(at.within(1.0), 31.0, 0xFF000000 | light * 0x010101)
+    if s.live.is_some() { p.round(at.within(24.0), 2.0, red) }
+    else {
+        glyph(mut p, s.mode.icon(), 16.0, (255.0 - 127.0 * down).to_u32() << 24, at)
+    }
+    s.theme.stop(mut p, at, .Shutter, 32.0)
+}
+
+fn State.modes(mut s: State, mut p: pane.Pane<Spot>) needs { All } {
+    let x = p.w - 46.0
+    let y = (p.h + 32.0) / 2.0
+    if s.live.is_some() {
+        s.shutter(mut p, x, y)
+        let at = pane.rect(x - 24.0, y - 106.0, 48.0, 48.0)
+        let paused = s.live is .Some(pos) && pos.paused
+        s.icon(mut p, at, .Pause, if paused { "\u{E768}" } else { "\u{E769}" }, 16.0, !s.waiting)
+        p.ring(at, 24.0, 0xFFFFFFFF, 4.0)
+    } else {
+        if s.devices.len() > 1 { s.icon(mut p, pane.rect(x - 20.0, 37.0, 40.0, 40.0), .Switch, "\u{E89E}", 16.0, !s.busy()) }
+        // The arrows stay below the button for another camera.
+        let half = std.num.min(172.0f32, y - 132.0)
+        if p.reading {
+            let (_, name) = s.mode_name(s.mode)
+            p.element(pane.rect(x - 46.0, y - half, 92.0, 2.0 * half), win.Control { role: .List, class_name: "Carousel", automation_id: "ModeSwitcherAutomationId", name })
+        }
+        for down in [false, true] {
+            if down { s.shutter(mut p, x, y) }
+            let dir = if down { 1 } else { -1 }
+            for i in 1..3 {
+                let mode = s.mode.step(dir * i.to_i32(), s.camera)
+                let gap = 14.0 + 48.0 * i.to_f32()
+                if mode == s.mode.step(dir * (i.to_i32() - 1), s.camera) || gap + 19.0 > half - 38.0 { break }
+                let at = pane.rect(x - 19.0, y + dir.to_f32() * gap - 19.0, 38.0, 38.0)
+                let id = Spot.Mode(mode)
+                let lit = p.spot(at, id)
+                if p.reading {
+                    let (key, label) = s.description(id)
+                    p.identify(id, key, label)
+                }
+                s.theme.subtle(mut p, at, lit)
+                glyph(mut p, mode.icon(), 16.0, s.theme.text_of(lit), at)
+            }
+            s.icon(mut p, pane.rect(x - 19.0, y + dir.to_f32() * (half - 19.0) - 19.0, 38.0, 38.0), .Step(down), if down { "\u{E70D}" } else { "\u{E70E}" }, 18.0)
+        }
+        let at = pane.rect(x - 24.0, p.h - 70.0, 48.0, 48.0)
+        s.icon(mut p, at, .Roll, "", 16.0, !s.busy())
+        if p.hot == .Some(.Roll) { p.round(at, 4.0, 0xFF131313) }
+        if p.kept(THUMB) is .Some(pic) {
+            // It fills the frame, and a new one shrinks into it.
+            let left = if s.theme.animated { std.num.max(0.0, 1.0 - (win.now() - s.rolled).to_f32() / 300.0) } else { 0.0f32 }
+            let k = 46.0 / std.num.min(pic.w, pic.h).to_f32() * (1.0 + 0.7 * left * left)
+            let (w, h) = (pic.w.to_f32() * k, pic.h.to_f32() * k)
+            p.within(at.within(1.0), { mut p => p.image(THUMB, pane.rect(x - w / 2.0, at.y + 24.0 - h / 2.0, w, h)) })
+            if left > 0.0 { p.moves = true }
+        }
+        p.ring(at, 4.0, 0xFFFFFFFF)
+    }
+}

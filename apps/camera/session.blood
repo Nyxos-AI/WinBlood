@@ -1,0 +1,239 @@
+namespace camera
+
+const CLASS: str = "WinBlood.Camera"
+const FAMILY: str = "Microsoft.WindowsCamera_8wekyb3d8bbwe"
+const LOGO: u32 = 1
+const THUMB: u32 = 2
+const PHOTO: u32 = 3
+const STRIP: u32 = 5
+const DELAYS: [u64; 4] = [0, 2, 5, 10]
+/// How long the picture takes to come back after a shot.
+const BLINK: u64 = 200
+
+bundle All = { Camera, image.Plate, pane.Ink, media.Media, winrt.Sharing, win.Printer, std.sys.Env }
+
+@derive(win.Json)
+struct Settings {
+    former: u64 = 0
+    advanced: bool = false
+    grid: u64 = 0
+    hold: u64 = 0
+    light: u64 = 0
+    custom: bool = false
+    lapse: bool = false
+    preview: bool = false
+    device: str = ""
+    photo: Quality = Quality {}
+    video: Quality = Quality {}
+    controls: Vec<Choice> = []
+    place: Vec<i32> = []
+    zoomed: bool = false
+}
+
+fn Settings.take_over(mut s: Settings, home: str) needs { win.Sys } {
+    let saved = suite.new_settings(FAMILY, home, mut s.former) ?? { return }
+    defer saved.close()
+    s.advanced = saved.is_on("promode", false)
+    s.grid = saved.number("framinggrid") ?? 0
+    s.hold = saved.number("longpress") ?? 0
+    s.light = saved.number("focuslight") ?? 0
+    s.lapse = saved.is_on("timelapse", false)
+    s.custom = saved.number("AppDefaultSettingsType") == .Some(0)
+    s.controls.clear()
+}
+
+@derive(Copy, Eq)
+enum OptionList { Grid, Hold, Defaults, Photo, Light, Video, Flicker }
+
+@derive(Copy, Eq)
+enum Hold { None, Waiting, Burst, Video, Finishing }
+
+@derive(Copy, Eq)
+enum Spot {
+    Settings, Back, Error, Learn, Retry, Dismiss, Switch, Shutter, Mode(Mode), Step(bool), Pause, Timer, Slow, Roll, Read, Copy
+    Dial(Control), Track, Thumb, Preview
+    Group(u64), Advanced, Lapse, PreviewBuilds, Stabilize, Box(OptionList), Pick(fluent.ChoicePart)
+    CameraSettings, SoundSettings, Privacy, Location, Feedback, Help, Licenses, Source, Website
+    Options, Scroll(fluent.BarPart), Menu(u64, fluent.MenuPart)
+    Zoom, Scale, ScaleThumb, Rotate, Crop, Corner(u64), Reset, Apply, Cancel, Delete, Confirm, Filter, Use(Mode)
+    Share, More, Path, Folder, Print, Move(bool), Picture, Play, Seek, SeekThumb, Mute, Trim, Cut(bool), Dialog(bool)
+}
+
+struct State {
+    theme: fluent.Theme
+    words: suite.Labels
+    title: str
+    decimal: str
+    settings: Settings
+    folder: str = ""
+    frame: u64
+    child: u64
+    bounds: win.Rect = win.NO_RECT
+    clipped: i32 = 0
+    devices: Vec<record.Device> = []
+    selected: u64 = 0
+    camera: CameraType = .Other
+    mode: Mode = .Photo
+    slow: bool = false
+    format: Quality = Quality {}
+    photos: Vec<Quality> = []
+    videos: Vec<Quality> = []
+    controls: Vec<Dial> = []
+    adjusting: Option<Control> = .None
+    /// The part of a step that the wheel and fingers have zoomed further than the camera.
+    over: f32 = 0.0
+    /// The zoom when two fingers came down, and how many times as far apart they are now.
+    pinched: Option<(f32, f32)> = .None
+    /// When the wheel last turned to another photo, and whether to the next one.
+    turned: Option<(u64, bool)> = .None
+    target: Option<(pane.Rect, u64)> = .None
+    read_until: u64 = 0
+    slider: fluent.Slider = fluent.Slider {}
+    orders: Vec<Command> = []
+    jobs: Vec<Work> = []
+    connect: bool = true
+    initial: bool = true
+    suspended: bool = false
+    active: bool = false
+    failure: Option<Fault> = .None
+    notice: Option<Fault> = .None
+    writing: bool = false
+    saved_capture: Option<Mode> = .None
+    live: Option<Position> = .None
+    waiting: bool = false
+    delay: u64 = 0
+    hold: Hold = .None
+    next_shot: u64 = 0
+    space: bool = false
+    /// When the timer takes the photo, and how long it runs until then.
+    timer: u64 = 0
+    counted: u64 = 0
+    flash: u64 = 0
+    rolled: u64 = 0
+    page: Option<codes.Quad> = .None
+    guide: Option<Guide> = .None
+    code: str = ""
+    copied: u64 = 0
+    label: str = ""
+    labelled: u64 = 0
+    link_fallback: bool = false
+    files: Vec<Captured> = []
+    viewer: Viewer = Viewer {}
+    sharing: winrt.FileShare = winrt.FileShare.new()
+    cancel: bool = false
+    options: bool = false
+    expanded: [bool; 5] = [false; 5]
+    follow: bool = false
+    stacked: bool = false
+    picker: OptionList = .Grid
+    opened: Vec<OptionList> = []
+    choices: fluent.Choices = fluent.Choices.uwp()
+    scroll: fluent.Scroll = fluent.Scroll {}
+    content: f32 = 0.0
+    visible: f32 = 0.0
+    menus: fluent.Menus<Spot>
+}
+
+fn State.word(mut s: State, key: str, english: str, german: str) -> str needs { win.Sys } {
+    let path = if key == "" { "" } else { "WindowsCamera$key" }
+    s.words.get(path, english, german)
+}
+
+/// Names a choice over the picture for a moment.
+fn State.tell(mut s: State, move text: str) { s.label = text; s.labelled = win.now() }
+
+fn State.busy(s: State) -> bool {
+    s.writing || s.live.is_some() || s.guide.is_some() || s.waiting || s.hold is .Waiting | .Burst
+}
+
+fn State.dial(s: State, control: Control) -> Option<Dial> {
+    for d in s.controls { if d.control == control { return .Some(d) } }
+    .None
+}
+
+fn State.adjust(mut s: State, control: Control, position: i32) {
+    for i in 0..s.controls.len() {
+        let d = s.controls[i]
+        if d.control != control { continue }
+        let value = std.num.clamp(position, 0, d.last())
+        if value == d.position { return }
+        if control is .Focus | .Zoom { s.target = .None }
+        let choice = Choice { control, position: value }
+        s.controls[i].position = value
+        if s.adjusting == .Some(control) { s.read_until = win.now() + 900 }
+        s.orders.push(.Set(choice))
+        return
+    }
+}
+
+/// How many times as large as without zoom one sees what is before the camera.
+fn State.zoomed_by(s: State) -> f32 { if s.dial(.Zoom) is .Some(d) { 1.0 + (d.position.to_f32() + s.over) / d.whole() } else { 1.0 } }
+
+fn State.zoom_to(mut s: State, times: f32) {
+    let d = s.dial(.Zoom) ?? { return }
+    let wanted = std.num.clamp((times - 1.0) * d.whole(), 0.0, d.last().to_f32())
+    let position = std.f32.round(wanted)
+    s.over = wanted - position
+    s.adjust(.Zoom, position.to_i32())
+}
+
+/// Two fingers are `by` times as far apart as before. The way back together zooms out faster than the way apart zooms in.
+fn State.pinch(mut s: State, by: f32) {
+    let d = s.dial(.Zoom) ?? { return }
+    let (from, apart) = s.pinched ?? (s.zoomed_by(), 1.0f32)
+    apart *= by
+    s.pinched = .Some((from, apart))
+    s.zoom_to(from + (apart - 1.0) * if apart < 1.0 { 1.0 + d.last().to_f32() / d.whole() } else { 1.0 })
+}
+
+fn State.remember(mut s: State, d: Dial) {
+    if !s.settings.custom || d.control == .Torch || d.control == .Flash { return }
+    for i in 0..s.settings.controls.len() {
+        if s.settings.controls[i].control == d.control {
+            s.settings.controls[i].position = d.position
+            return
+        }
+    }
+    s.settings.controls.push(Choice { control: d.control, position: d.position })
+}
+
+fn State.aim(s: State) -> Aim {
+    let video = if s.slow { slow_motion(s.videos) ?? s.settings.video } else { s.settings.video }
+    Aim { view: s.child, folder: s.folder.clone(), device: s.settings.device.clone(), mode: s.mode,
+        photo: s.settings.photo, video, light: s.settings.light,
+        settings: if s.settings.custom { s.settings.controls.clone() } else { [] } }
+}
+
+fn State.reset(mut s: State) {
+    s.active = false
+    if s.hold != .Finishing {
+        s.saved_capture = .None
+        if !s.viewer.open { s.notice = .None }
+    }
+    s.page = .None
+    s.guide = .None
+    s.target = .None
+    s.code = ""
+    s.copied = 0
+    s.adjusting = .None
+    s.read_until = 0
+    s.timer = 0
+    s.failure = .None
+    s.orders.clear()
+}
+
+fn State.choose(mut s: State, mode: Mode) {
+    if s.busy() || mode == s.mode { return }
+    s.timer = 0
+    let change = s.mode == .Video || mode == .Video
+    s.mode = mode
+    s.slow = false
+    s.saved_capture = .None
+    s.adjusting = .None
+    s.target = .None
+    s.page = .None
+    s.code = ""
+    s.copied = 0
+    s.notice = .None
+    if change { s.connect = true } else { s.orders.push(.Mode(mode)) }
+}

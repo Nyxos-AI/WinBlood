@@ -1,0 +1,74 @@
+namespace camera
+
+fn camera_roll() -> str needs { win.Sys } {
+    let dir = win.known_folder([0x4F837CE2AB5FB87B, 0x7B53C94608555D91])
+    if dir != "" { return dir }
+    let pictures = win.known_folder([0x46764E1E33E28130, 0xBBC33B5C39985A83])
+    if pictures == "" { "" } else { "$pictures\\Camera Roll" }
+}
+
+fn two(n: u64) -> str { if n < 10 { "0$n" } else { "$n" } }
+
+fn new_path(folder: str, video: bool, time: [u16; 8]) -> str needs { win.Sys } {
+    if !win.make_folder(folder) { return "" }
+    let date = "${time[0]}${two(time[1].to_u64())}${two(time[3].to_u64())}"
+    let clock = "${two(time[4].to_u64())}_${two(time[5].to_u64())}_${two(time[6].to_u64())}"
+    let ext = if video { "mp4" } else { "jpg" }
+    win.unused_path(folder, "WIN_${date}_${clock}_Pro.$ext") ?? ""
+}
+
+struct Still { pic: win.Image, mode: Mode, page: Option<codes.Quad>, time: [u16; 8] }
+
+fn Still.save(move shot: Still, folder: str) -> Option<str> needs { image.Imaging } {
+    let path = new_path(folder, false, shot.time)
+    if path == "" { return .None }
+    if shot.mode.scan() { scan(mut shot.pic, shot.page, shot.mode == .Whiteboard) }
+    let part = [two(n.to_u64()) for n in shot.time]
+    let taken = "${part[0]}:${part[1]}:${part[3]} ${part[4]}:${part[5]}:${part[6]}"
+    let tags: Vec<(str, str)> = [("/app1/ifd/{ushort=305}", suite.PUBLISHER), ("/app1/ifd/exif/{ushort=36867}", taken), ("/app1/ifd/exif/{ushort=37521}", if shot.time[7] < 100 { "0${part[7]}" } else { part[7].clone() })]
+    if image.save(path, shot.pic, false, 90, tags) { .Some(path) } else { .None }
+}
+
+const LIMIT: u64 = 3 * 60 * 60 * 1000
+
+struct Recording {
+    movie: record.Movie
+    stretch: u64
+    frames: u64 = 0
+    last: u64 = 0
+    update: u64 = 0
+}
+
+@derive(Copy)
+struct Position { ms: u64, paused: bool, sound: bool }
+
+fn Recording.start(folder: str, format: record.Video, slow: bool) -> Option<Recording> needs { Camera } {
+    let path = new_path(folder, true, win.local_time())
+    if path == "" { return .None }
+    let stretch = if slow { SLOWDOWN } else { 1 }
+    let video = record.Video { fps: format.fps / stretch, ..format }
+    let mic = !slow && !record.devices().is_empty()
+    let movie = record.Movie.open(path, video, mic) ?? { return .None }
+    if mic { let _ = movie.switch(false) }
+    movie.timing.start = win.now()
+    .Some(Recording { movie, stretch: stretch.to_u64() })
+}
+
+fn Recording.position(r: Recording, time: u64) -> Position {
+    Position { ms: r.movie.timing.elapsed(time), paused: r.movie.timing.paused != 0, sound: r.movie.hearing(false) }
+}
+
+fn Recording.write(mut r: Recording, frame: record.Frame, elapsed: u64) -> bool needs { record.Recording, record.Sound } {
+    let at = if r.frames == 0 { 0u64 } else { elapsed * 10000 * r.stretch }
+    if r.frames > 0 && at <= r.last { return true }
+    if !r.movie.sound(elapsed) || !r.movie.writer.capture(frame, at, record.SECOND * r.stretch / frame.video.fps.to_u64()) { return false }
+    r.frames += 1
+    r.last = at
+    true
+}
+
+fn Recording.finish(move r: Recording) -> Option<str> needs { record.Recording, record.Sound } {
+    // A disconnected camera can leave a read outstanding for seconds.
+    let time = std.num.min(win.now(), r.movie.timing.start + r.last / 10000 / r.stretch + 100)
+    r.movie.finish(time, r.frames != 0)
+}

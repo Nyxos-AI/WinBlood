@@ -1,0 +1,159 @@
+namespace camera
+
+const TRIM: trim.Bar<Spot> = trim.Bar { track: .Seek, head: .SeekThumb, left: .Cut(false), right: .Cut(true) }
+
+fn Viewer.trim_input(mut v: Viewer, event: win.Event, touch: Option<pane.Touch<Spot>>, mut p: pane.Pane<Spot>) -> bool needs { media.Media } {
+    if v.change != .Trim || v.saving { return false }
+    let track = p.place(.Seek) ?? { return false }
+    let at = TRIM.input(mut v.cut, v.position.elapsed, track.w, mut p.focus, event, touch) ?? { return false }
+    v.pause()
+    v.seek(at)
+    true
+}
+
+priv fn Viewer.adjust(mut v: Viewer, i: u64, next: codes.Quad) {
+    if i < 4 && next.corner(i).to(v.crop.corner(i)) != 0.0 { v.feedback = .Some(.Corner(i)) }
+    v.crop = next
+}
+
+/// Moves the photo so that a corner isn't at the edge of the view.
+fn Viewer.reveal(mut v: Viewer, i: u64) {
+    let (at, from, to) = (v.crop.corner(i), v.room.a, v.room.c)
+    v.offset[0] += std.num.max(0.0, (from.x - at.x).to_f32() * v.area.w + 20.5) + std.num.min(0.0, (to.x - at.x).to_f32() * v.area.w - 20.5)
+    v.offset[1] += std.num.max(0.0, (from.y - at.y).to_f32() * v.area.h + 20.5) + std.num.min(0.0, (to.y - at.y).to_f32() * v.area.h - 20.5)
+}
+
+priv fn Viewer.pointer(mut v: Viewer, t: pane.Touch<Spot>) {
+    if t.kind == .Press {
+        v.anchor = v.offset
+        v.original = v.crop
+        v.zooming = false
+    } else if t.kind is .Drag { dx, dy } {
+        if v.change == .Crop && (t.id is .Corner(_) || v.zoom == 1.0) {
+            let i = if t.id is .Corner(i) { i } else { 4u64 }
+            let next = stretch(v.original, i, (dx / v.area.w).to_f64(), (dy / v.area.h).to_f64(), v.room)
+            v.adjust(i, next)
+        } else if v.zoom > 1.0 {
+            v.offset = [v.anchor[0] + dx, v.anchor[1] + dy]
+        }
+    }
+}
+
+/// How far a finger moves a photo that is seen as a whole to get to the next one.
+const SWIPE: f32 = 40.0
+/// So long after a turn of the wheel a further one leads to another photo, in milliseconds.
+const TURN: u64 = 200
+
+fn State.review_touch(mut s: State, t: pane.Touch<Spot>, mut p: pane.Pane<Spot>, w: win.Window) needs { All } {
+    if s.viewer.saving || s.viewer.change == .Delete {
+        if t.kind == .Click && t.id is .Cancel | .Confirm { s.review_action(t.id, mut p, w) }
+        return
+    }
+    match t.id {
+        .Scale | .ScaleThumb => {
+            let at = p.place(.Scale) ?? { return }
+            let part = s.slider.touch(t, .ScaleThumb, at.w, s.viewer.zoom - 1.0)
+            s.viewer.scale(1.0 + part)
+        }
+        .Seek | .SeekThumb => if s.viewer.change == .Browse {
+            let at = p.place(.Seek) ?? { return }
+            let length = std.num.max(1u64, s.viewer.position.duration).to_f32()
+            let part = s.slider.touch(t, .SeekThumb, at.w, s.viewer.position.elapsed.to_f32() / length)
+            if t.kind is .Press | .Twice | .Drag { .. } { s.viewer.seek(std.f32.round(part * length).to_u64()) }
+        }
+        .Picture | .Corner(_) => if s.viewer.ready {
+            let browse = s.viewer.change == .Browse
+            if t.kind is .Press | .Twice { s.viewer.struck = t.kind == .Press }
+            if t.kind is .Drag { dx, dy } && std.f32.abs(dx) + std.f32.abs(dy) > 4.0 { s.viewer.struck = false }
+            if t.kind == .Menu && browse { s.actions(mut p, .Picture) }
+            else if t.kind is .Drag { dx, .. } && p.finger && browse && s.viewer.zoom == 1.0 {
+                if std.f32.abs(dx) >= SWIPE {
+                    p.held = .None
+                    s.review_action(.Move(dx < 0.0), mut p, w)
+                }
+            } else if t.kind is .Wheel { dx, dy, ctrl, .. } && browse {
+                let (x, y) = p.mouse()
+                let by = std.f32.pow(win.NOTCH, -dy)
+                if ctrl { if s.viewer.engine.is_none() { if p.finger { s.viewer.enlarge(by, x, y) } else { s.viewer.notch(by, x, y, win.now()) } } }
+                else if s.viewer.zoom > 1.0 { s.viewer.pan(dx, dy) }
+                else {
+                    let (time, on) = (win.now(), dx + dy > 0.0)
+                    let same = s.turned is .Some((last, way)) && way == on && time <= last + TURN
+                    s.turned = .Some((time, on))
+                    if !same { s.review_action(.Move(on), mut p, w) }
+                }
+            } else if s.viewer.engine.is_some() {
+                if t.kind == .Click { s.viewer.play() }
+            } else if t.kind == .Click && browse {
+                if s.viewer.struck { s.viewer.bare = !s.viewer.bare }
+            } else if t.kind == .Press || !browse || p.finger { s.viewer.pointer(t) }
+        }
+        _ => if t.kind == .Click { s.review_action(t.id, mut p, w) }
+    }
+}
+
+/// Moves an enlarged photo below the view, by 15 % of it for a notch of the wheel or an arrow key.
+priv fn Viewer.pan(mut v: Viewer, dx: f32, dy: f32) {
+    let (from, to) = (v.room.a, v.room.c)
+    v.offset[0] -= dx * 0.15 * ((to.x - from.x).to_f32() * v.area.w + 21.0)
+    v.offset[1] -= dy * 0.15 * ((to.y - from.y).to_f32() * v.area.h + 21.0)
+}
+
+priv fn Viewer.arrow(mut v: Viewer, id: Spot, code: u32, shift: bool) -> bool needs { media.Media } {
+    let sign = if code == 37 || code == 38 { -1.0f32 } else { 1.0f32 }
+    let (dx, dy) = if code == 37 || code == 39 { (sign, 0.0f32) } else { (0.0f32, sign) }
+    if id is .Corner(i) {
+        let step = PART * if v.zoom == 1.0 { 10.0 } else { 5.0 * v.zoom }
+        let next = stretch(v.crop, i, (dx * step / v.area.w).to_f64(), (dy * step / v.area.h).to_f64(), v.room)
+        v.adjust(i, next)
+    } else if id == .Scale {
+        v.scale(v.zoom + (dx - dy) / 99.0)
+    } else if v.change == .Crop && id == .Picture {
+        v.pan(dx, dy)
+    } else if id == .Seek {
+        let step = if shift { 10000i64 } else { 1000i64 }
+        v.seek(std.num.max(0i64, v.position.elapsed.to_i64() + (dx - dy).to_i64() * step).to_u64())
+    } else { return false }
+    true
+}
+
+fn State.review_key(mut s: State, code: u32, keys: win.Keys, mut p: pane.Pane<Spot>, w: win.Window) needs { All } {
+    // Escape ends only what has been opened over the photo.
+    if code == if s.viewer.change == .Browse && !s.viewer.zooming { 8u32 } else { 27 } { s.review_action(.Cancel, mut p, w); return }
+    if s.viewer.saving { return }
+    if s.files.is_empty() { if code == 13 || code == 32 { s.cancel_review(mut p) }; return }
+    let id = p.focus ?? .Picture
+    if s.viewer.change == .Delete {
+        if code == 37 || code == 39 { p.step(code == 37) }
+        if code == 13 || code == 32 { s.review_action(if id == .Confirm { .Confirm } else { .Cancel }, mut p, w) }
+        return
+    }
+    if code == 13 || code == 32 {
+        if code == 13 && s.viewer.change == .Trim && !(id is .Cancel | .Reset | .Play | .Mute) { s.review_action(.Apply, mut p, w) }
+        else if p.place(id).is_some() && !(id is .Seek | .Cut(_) | .Corner(_)) { s.review_action(id, mut p, w) }
+        else if s.viewer.engine.is_some() { s.viewer.play() }
+        return
+    }
+    if code >= 37 && code <= 40 && s.viewer.arrow(id, code, keys.shift) { return }
+    if s.viewer.change != .Browse { return }
+    if code == 93 || code == 121 && keys.shift {
+        if s.viewer.ready { s.actions(mut p, .Picture, true) }
+        return
+    }
+    if code == 36 || code == 35 {
+        if id == .Scale { s.viewer.scale(if code == 36 { 1.0 } else { 2.0 }) }
+        else if id == .Seek { s.viewer.seek(if code == 36 { 0 } else { s.viewer.position.duration }) }
+        else { s.review(if code == 36 { 0 } else { s.files.len() - 1 }, mut p, w.hwnd) }
+        return
+    }
+    let command: Spot = match code {
+        33 | 37 | 38 => .Move(false)
+        34 | 39 | 40 => .Move(true)
+        46 => .Delete
+        67 if keys.ctrl => if keys.shift { .Path } else { .Copy }
+        82 if keys.ctrl => .Rotate
+        77 if s.viewer.engine.is_some() => .Mute
+        _ => return
+    }
+    s.review_action(command, mut p, w)
+}

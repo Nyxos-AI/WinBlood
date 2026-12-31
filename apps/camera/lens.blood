@@ -1,0 +1,262 @@
+namespace camera
+
+/// A position is a step the device actually supports. Automatic mode gets its own stop.
+@derive(Copy, Eq, win.Json)
+enum Control { Brightness, Focus, WhiteBalance, Shutter, Iso, Zoom, Flash, Torch, Stabilize, Hdr, Flicker }
+
+@derive(Copy, Eq)
+enum Driver { Camera, Processor, Extended, Digital }
+
+@derive(Copy)
+struct Dial {
+    control: Control
+    driver: Driver
+    id: u32
+    min: i32 = 0
+    max: i32 = 0
+    step: i32 = 1
+    automatic: bool = false
+    position: i32 = 0
+    flags: u64 = 0
+    exposure: u64 = 0
+    assistant: bool = false
+}
+
+const ISO: [i32; 11] = [50, 80, 100, 200, 400, 800, 1600, 3200, 6400, 12800, 25600]
+
+/// How many steps of the zoom are as much as the whole picture.
+fn Dial.whole(d: Dial) -> f32 { std.num.max(1, d.min).to_f32() / d.step.to_f32() }
+
+fn Dial.last(d: Dial) -> i32 {
+    if d.flags != 0 {
+        let n = 0i32
+        for bit in 0..12u64 { if d.flags & (1u64 << bit) != 0 { n += 1 } }
+        return n - (if d.control == .Iso { 1 } else { 0 })
+    }
+    let count = (d.max.to_i64() - d.min.to_i64()) / std.num.max(1i64, d.step.to_i64())
+    std.num.clamp(count + (if d.automatic { 1 } else { 0 }), 0, std.i32.MAX.to_i64()).to_i32()
+}
+
+fn Dial.auto(d: Dial) -> bool { d.automatic && d.position == 0 }
+
+fn Dial.flag(d: Dial) -> u64 {
+    let n = if d.control == .Iso { 0 } else { 1 }
+    for bit in 0..12u64 {
+        let mask = 1u64 << bit
+        if d.flags & mask == 0 { continue }
+        if n == d.position { return mask }
+        n += 1
+    }
+    0
+}
+
+fn Dial.value(d: Dial) -> i32 {
+    if d.flags != 0 {
+        let flag = d.flag()
+        if d.control != .Iso { return flag.to_i32() }
+        for i in 0..ISO.len { if flag == 2u64 << i { return ISO[i] } }
+        return 0
+    }
+    let n = std.num.clamp(d.position, 0, d.last()) - (if d.automatic { 1 } else { 0 })
+    (d.min.to_i64() + d.step.to_i64() * std.num.max(0, n).to_i64()).to_i32()
+}
+
+fn Dial.locate(mut d: Dial, value: i32, auto: bool) {
+    if auto && d.automatic { d.position = 0; return }
+    let offset = std.num.clamp(value, d.min, d.max).to_i64() - d.min.to_i64()
+    let step = d.step.to_i64()
+    d.position = std.num.min(d.last().to_i64(), (offset + step / 2) / step + (if d.automatic { 1 } else { 0 })).to_i32()
+}
+
+fn Dial.choose(mut d: Dial, flag: u64) {
+    for i in 0..(d.last() + 1).to_u64() {
+        d.position = i.to_i32()
+        if d.flag() == flag { return }
+    }
+    d.position = 0
+}
+
+shareable extern service Lens {
+    @indirect fn range(f: u64, obj: u64, id: u32, mut low: i32, mut high: i32, mut step: i32, mut normal: i32, mut flags: u32) -> i32;
+    @indirect fn get(f: u64, obj: u64, id: u32, mut value: i32, mut flags: u32) -> i32;
+    @indirect fn set(f: u64, obj: u64, id: u32, value: i32, flags: u32) -> i32;
+    @indirect fn service(f: u64, obj: u64, @ptr kind: [u64], @ptr iid: [u64], mut out: u64) -> i32;
+    @indirect fn extended(f: u64, obj: u64, scope: u32, id: u32, mut out: u64) -> i32;
+    @indirect fn choose(f: u64, obj: u64, stream: u64, kind: u64, mut out: u64) -> i32;
+    @indirect fn flags(f: u64, obj: u64) -> u64;
+    @indirect fn lock(f: u64, obj: u64, mut data: u64, mut n: u32) -> i32;
+    @indirect fn fact(f: u64, @ptr path: [u16], @ptr key: [u64], mut kind: u32, @ptr mut out: [u16], mut size: u32, flags: u32) -> u32;
+    @indirect fn locate(f: u64, mut device: u32, @ptr id: [u16], flags: u32) -> u32;
+    @indirect fn place(f: u64, device: u32, @ptr key: [u64], mut kind: u32, @ptr mut out: [u16], mut size: u32, flags: u32) -> u32;
+    @indirect fn property(f: u64, obj: u64, @ptr key: [u64], length: u32, @ptr mut data: [u32], size: u32, mut used: u32) -> i32;
+}
+
+/// Whether the firmware says that a camera sits at the back of the device.
+fn rear(id: str) -> bool needs { Optics } {
+    let fact = win.function("cfgmgr32.dll", "CM_Get_Device_Interface_PropertyW")
+    // The ACPI _PLD can be on the camera interface itself or on its device node.
+    let location = [0x45BC8B40540B947Eu64, 0xA2BD4C890B6AA2A8, 9]
+    let at: [u16; 16] = [0; 16]
+    let (kind, size) = (0u32, 32u32)
+    if Lens.fact(fact, win.wide(id), location, mut kind, mut at, mut size, 0) == 0 && size >= 16 { return at[4] >> 3 & 7 == 5 }
+    let locate = win.function("cfgmgr32.dll", "CM_Locate_DevNodeW")
+    let place = win.function("cfgmgr32.dll", "CM_Get_DevNode_PropertyW")
+    let node: [u16; 256] = [0; 256]
+    let device = 0u32
+    size = 512
+    if Lens.fact(fact, win.wide(id), [0x4ACA104A78C34FC8, 0x576E99524D52A49E, 256], mut kind, mut node, mut size, 0) != 0 { return false }
+    if Lens.locate(locate, mut device, node, 0) != 0 { return false }
+    size = 32
+    Lens.place(place, device, location, mut kind, mut at, mut size, 0) == 0 && size >= 16 && at[4] >> 3 & 7 == 5
+}
+
+bundle Optics = { Lens, win.Sys, win.Ordinals, std.Unsafe }
+
+priv fn q31(value: f32) -> u32 {
+    std.num.clamp(value.to_f64() * 2147483648.0, 0.0, 2147483647.0).to_u32()
+}
+
+/// One KSCAMERA_EXTENDEDPROP_ROI_FOCUS in the current field of view.
+/// A header with a count of zero releases the region.
+fn focus_region(source: win.Object, area: Option<pane.Rect>) -> bool needs { Optics } {
+    let ks = source.cast([0x11D206FD28F54685, 0x963122C9A0007AB2]) ?? { return false }
+    defer ks.release()
+    let key: [u64; 3] = [0x4213C0D21CB79112, 0x727992DB4FCDA69C, 0x200000016]
+    let size = if area.is_some() { 104u32 } else { 48u32 }
+    let data: [u32; 26] = [
+        1, 0xFFFFFFFF, size, 0, 0, 0, 0, 0xC0000000,
+        size - 32, 0, 0, 0,
+        13, 1, 0, 0,
+        0, 0, 0, 0, 1, 0, 100, 0, 0, 0
+    ]
+    if area is .Some(r) {
+        data[9] = 1
+        data[16] = q31(r.x)
+        data[17] = q31(r.y)
+        data[18] = q31(r.x + r.w)
+        data[19] = q31(r.y + r.h)
+    }
+    let used = 0u32
+    Lens.property(ks.method(3), ks.at, key, 24, mut data, size, mut used) == 0 && data[3] == 0 && data[14] == 0
+}
+
+priv fn Driver.open(driver: Driver, source: win.Object, id: u32) -> Option<win.Object> needs { Optics } {
+    match driver {
+        .Camera => source.cast([0x11D030ACC6E13370, 0x568911C9A0008CA1])
+        .Processor => source.cast([0x11D030ACC6E13360, 0x568911C9A0008CA1])
+        .Extended => {
+            let services = source.cast([0x415A4383FA993888, 0xF7F68C2A47DD30A9]) ?? { return .None }
+            defer services.release()
+            let at = 0u64
+            if Lens.service(services.method(3), services.at, [0, 0], [0x4AF4CA03B91EBFEE, 0xFCA0F45217A3828A], mut at) != 0 { return .None }
+            let extended = win.Object { at }
+            defer extended.release()
+            if Lens.extended(extended.method(3), extended.at, 0xFFFFFFFF, id, mut at) != 0 { return .None }
+            .Some(win.Object { at })
+        }
+        .Digital => .None
+    }
+}
+
+priv fn standard(source: win.Object, control: Control, driver: Driver, id: u32) -> Option<Dial> needs { Optics } {
+    let o = driver.open(source, id) ?? { return .None }
+    defer o.release()
+    let (min, max, step, value, flags, mode) = (0i32, 0i32, 0i32, 0i32, 0u32, 0u32)
+    if Lens.range(o.method(3), o.at, id, mut min, mut max, mut step, mut value, mut flags) != 0 ||
+       max <= min || step < 1 || flags & 2 == 0 || Lens.get(o.method(5), o.at, id, mut value, mut mode) != 0 { return .None }
+    let d = Dial { control, driver, id, min, max, step, automatic: flags & 1 != 0 }
+    d.locate(value, mode & 1 != 0)
+    .Some(d)
+}
+
+const MANUAL_ISO: u64 = 0x0080000000000000
+
+/// Some sources include KSCAMERA_EXTENDEDPROP_HEADER in the locked payload.
+priv fn payload(o: win.Object, size: u32) -> Option<std.ffi.MutPtr<i32>> needs { Optics } {
+    let (at, n) = (0u64, 0u32)
+    if Lens.lock(o.method(6), o.at, mut at, mut n) != 0 { return .None }
+    if at != 0 && (n == size || n >= size + 32) {
+        return .Some(std.ffi.MutPtr.from_raw<i32>(if n == size { at } else { at + 32 }))
+    }
+    let _ = o.call(7)
+    .None
+}
+
+priv fn extended(source: win.Object, control: Control, id: u32) -> Option<Dial> needs { Optics } {
+    let o = Driver.Extended.open(source, id) ?? { return .None }
+    defer o.release()
+    let capabilities = Lens.flags(o.method(3), o.at)
+    let current = Lens.flags(o.method(5), o.at)
+    let d = Dial { control, driver: .Extended, id }
+    if id == 16 || id == 26 {
+        if id == 26 && capabilities & MANUAL_ISO == 0 { return .None }
+        let p = payload(o, if id == 16 { 24 } else { 32 }) ?? { return .None }
+        defer { let _ = o.call(7) }
+        d.min = p.read_at(1)
+        d.max = p.read_at(2)
+        if d.max <= d.min { return .None }
+        if id == 16 {
+            d.exposure = current & capabilities & 31
+            if d.exposure == 0 || d.exposure & (d.exposure - 1) != 0 { return .None }
+            d.locate(p.read_at(3), false)
+        } else {
+            d.step = p.read_at(3)
+            if d.min < 0 || d.step < 1 { return .None }
+            d.automatic = capabilities & 1 != 0
+            d.locate(p.read_at(4), current & 1 != 0)
+        }
+    } else {
+        d.assistant = control == .Flash && capabilities & 0x100 != 0
+        d.flags = capabilities & (match control { .Iso => 0xFFFu64, .Flash => 5, .Torch => 1, _ => 3 })
+        d.automatic = control == .Iso && d.flags & 1 != 0
+        if d.last() <= 0 { return .None }
+        d.choose(current & d.flags)
+    }
+    .Some(d)
+}
+
+/// KSPROPERTY_CAMERACONTROL_EXTENDED_ADVANCEDPHOTO
+const HDR: u32 = 33
+
+fn dials(source: win.Object) -> Vec<Dial> needs { Optics } {
+    let out: Vec<Dial> = []
+    for (control, driver, id) in [(Control.Brightness, Driver.Processor, 0u32), (.Focus, .Camera, 6), (.WhiteBalance, .Processor, 7),
+        (.Shutter, .Camera, 4), (.Zoom, .Camera, 3), (.Flicker, .Processor, 13)] {
+        if control == .Brightness && extended(source, control, 16) is .Some(d) { out.push(d); continue }
+        if standard(source, control, driver, id) is .Some(d) { out.push(d) }
+    }
+    let zooms = false
+    for d in out { if d.control == .Zoom { zooms = true } }
+    // In tenths, for a camera that can't zoom.
+    if !zooms { out.push(Dial { control: .Zoom, driver: .Digital, id: 0, min: 10, max: 40 }) }
+    if extended(source, .Iso, 26) is .Some(d) { out.push(d) }
+    else if extended(source, .Iso, 14) is .Some(d) { out.push(d) }
+    for (control, id) in [(Control.Flash, 9u32), (.Torch, 8), (.Stabilize, 27)] {
+        if extended(source, control, id) is .Some(d) { out.push(d) }
+    }
+    // Without a driver that joins several exposures the photo is a plain one, as the original's.
+    out.push(Dial { control: .Hdr, driver: .Digital, id: if extended(source, .Hdr, HDR).is_some() { HDR } else { 0 }, max: 1 })
+    out
+}
+
+fn Dial.setting(d: Dial, light: u64) -> u64 {
+    if d.exposure != 0 { return d.exposure }
+    if d.id == 26 { return if d.auto() { 1 } else { MANUAL_ISO } }
+    let flag = d.flag()
+    if d.assistant && (light == 1 || light == 0 && flag != 0) { flag | 0x100 } else { flag }
+}
+
+fn Dial.apply(d: Dial, source: win.Object, light: u64 = 0) -> bool needs { Optics } {
+    if d.position < 0 || d.position > d.last() { return false }
+    let o = d.driver.open(source, d.id) ?? { return false }
+    defer o.release()
+    if d.driver != .Extended {
+        return Lens.set(o.method(4), o.at, d.id, d.value(), if d.auto() { 1 } else { 2 }) == 0
+    }
+    if d.exposure != 0 || d.id == 26 && !d.auto() {
+        let p = payload(o, if d.exposure != 0 { 24 } else { 32 }) ?? { return false }
+        p.write_at(if d.exposure != 0 { 3 } else { 4 }, d.value())
+        if o.call(7) != 0 { return false }
+    }
+    o.call(4, d.setting(light)) == 0 && o.call(8) == 0
+}

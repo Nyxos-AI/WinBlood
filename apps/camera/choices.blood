@@ -1,0 +1,144 @@
+namespace camera
+
+fn State.count(s: State, list: OptionList) -> u64 {
+    match list {
+        .Grid => 5
+        .Hold | .Light => 3
+        .Defaults => 2
+        .Photo => s.photos.len()
+        .Video => s.videos.len()
+        .Flicker => if s.dial(.Flicker) is .Some(d) { std.num.min(d.last(), 3).to_u64() + 1 } else { 0 }
+    }
+}
+
+fn State.chosen(s: State, list: OptionList) -> u64 {
+    match list {
+        .Grid => s.settings.grid
+        .Hold => s.settings.hold
+        .Light => s.settings.light
+        .Defaults => if s.settings.custom { 0 } else { 1 }
+        .Flicker => if s.dial(.Flicker) is .Some(d) { d.position.to_u64() } else { 0 }
+        .Photo | .Video => {
+            let video = list == .Video
+            let current = if video == (s.mode == .Video) { s.format }
+                else if video { best(s.videos, s.settings.video, true) }
+                else { best(s.photos, s.settings.photo, false) }
+            for i in 0..s.count(list) {
+                let q = if video { s.videos[i] } else { s.photos[i] }
+                if q.matches(current, video) { return i }
+            }
+            0
+        }
+    }
+}
+
+fn State.select(mut s: State, list: OptionList, i: u64) {
+    if i >= s.count(list) || i == s.chosen(list) { return }
+    match list {
+        .Grid => s.settings.grid = i
+        .Hold => s.settings.hold = i
+        .Light => { s.settings.light = i; s.orders.push(.Light(i)) }
+        .Defaults => {
+            s.settings.custom = i == 0
+            s.settings.controls.clear()
+            if s.settings.custom {
+                for j in 0..s.controls.len() { s.remember(s.controls[j]) }
+            }
+        }
+        .Flicker => s.adjust(.Flicker, i.to_i32())
+        .Photo => { s.settings.photo = s.photos[i]; if s.mode != .Video { s.connect = true } }
+        .Video => { s.settings.video = s.videos[i]; s.slow = false; if s.mode == .Video { s.connect = true } }
+    }
+}
+
+fn Quality.shape(q: Quality) -> (i32, i32) {
+    let a = q.width
+    let b = q.height
+    while b > 0 { let r = a % b; a = b; b = r }
+    if a < 1 { (0, 0) } else { (q.width / a, q.height / a) }
+}
+
+fn Quality.megapixels(q: Quality, decimal: str) -> str {
+    let tenths = (q.area() + 50000) / 100000
+    if tenths % 10 == 0 { "${tenths / 10}" } else { "${tenths / 10}$decimal${tenths % 10}" }
+}
+
+fn Quality.label(q: Quality, video: bool, decimal: str) -> str {
+    let (w, h) = q.shape()
+    if w == 0 { return "" }
+    if video { "${q.height}p $w:$h ${q.fps}fps" } else { "${q.megapixels(decimal)}MP $w:$h (${q.width}x${q.height})" }
+}
+
+/// An option for a screen reader.
+fn State.spoken(mut s: State, list: OptionList, i: u64) -> str needs { win.Sys } {
+    if !(list is .Photo | .Video) || i >= s.count(list) { return s.option(list, i) }
+    let q = if list == .Photo { s.photos[i] } else { s.videos[i] }
+    let (w, h) = q.shape()
+    let ratio = s.word("PhotoResolutionReadoutAspectRatio", "{0} by {1}", "{0} zu {1}").replace("{0}", "$w").replace("{1}", "$h")
+    if list == .Video {
+        return s.word("VideoResolutionReadout", "{0}p, {1} aspect ratio, {2} fps", "{0}p, Seitenverhältnis {1}, {2} Bilder/Sek.").replace("{0}", "${q.height}").replace("{1}", ratio).replace("{2}", "${q.fps}")
+    }
+    s.word("PhotoResolutionReadout", "{0} megapixels, {1} aspect ratio, {2} by {3} resolution", "{0} Megapixel, Seitenverhältnis {1}, Auflösung {2} zu {3}")
+        .replace("{0}", q.megapixels(s.decimal)).replace("{1}", ratio).replace("{2}", "${q.width}").replace("{3}", "${q.height}")
+}
+
+fn State.option(mut s: State, list: OptionList, i: u64) -> str needs { win.Sys } {
+    if i >= s.count(list) { return "" }
+    match list {
+        .Grid => match i {
+            1 => s.words.get("NLNokiaCameraRuleOfThirdsText", "Rule of thirds", "Drittel-Regel")
+            2 => s.words.get("NLNokiaCameraGoldenRatioText", "Golden ratio", "Goldener Schnitt")
+            3 => s.words.get("NLNokiaCameraCrosshairsText", "Crosshairs", "Fadenkreuz")
+            4 => s.words.get("NLNokiaCameraSquareText", "Square", "Quadrat")
+            _ => s.words.get("NLNokiaCameraViewfindGridOffText", "Off", "Aus")
+        }
+        .Hold => match i {
+            1 => s.words.get("NLNokiaCameraHWKeyBehaviourLongPressBurstText", "Start a photo burst", "Fotoserie starten")
+            2 => s.words.get("NLNokiaCameraHWKeyBehaviourLongPressVideoText", "Start capturing video", "Videoaufnahme starten")
+            _ => s.words.get("NLNokiaCameraHWKeyBehaviourLongPressSingleText", "Take one photo", "Ein Foto aufnehmen")
+        }
+        .Defaults => if i == 0 { s.word("UseCustomInAppSettings", "Use custom in-app settings", "Benutzerdefinierte App-Einstellungen verwenden") }
+            else { s.word("UseSystemSettings", "Use system settings", "Systemeinstellungen verwenden") }
+        .Light => match i {
+            1 => s.words.get("NLNokiaCameraFocusLightAutoText", "Auto", "Automatisch")
+            2 => s.words.get("NLNokiaCameraFocusLightOffText", "Always off", "Immer aus")
+            _ => s.words.get("NLNokiaCameraFocusLightFollowFlashText", "Use flash settings", "Blitzeinstellungen verwenden")
+        }
+        .Photo => s.photos[i].label(false, s.decimal)
+        .Video => s.videos[i].label(true, s.decimal)
+        .Flicker => match i {
+            1 => "50 Hz"
+            2 => "60 Hz"
+            3 => s.word("", "Auto", "Automatisch")
+            _ => s.word("DigitalVideoStabilizationSetting/OffContent", "Off", "Aus")
+        }
+    }
+}
+
+fn State.open_list(mut s: State, mut p: pane.Pane<Spot>, list: OptionList) needs { win.Sys, pane.Ink } {
+    let at = p.place(.Box(list)) ?? { return }
+    let count = s.count(list)
+    if count == 0 { return }
+    let items: Vec<str> = []
+    let width = std.num.min(220.0f32, at.w)
+    let wide = width
+    for i in 0..count {
+        let text = s.option(list, i)
+        wide = std.num.max(wide, std.f32.ceil(p.width(text, fluent.BODY)) + 36.0)
+        items.push(text)
+    }
+    if !s.stacked { at.x += at.w - width }
+    at.w = width
+    s.picker = list
+    if !s.opened.contains(list) { s.opened.push(list) }
+    let selected = s.chosen(list)
+    s.choices.show(move items, .Some(selected), at, std.num.min(wide, p.w - 16.0))
+    s.choices.names = [s.spoken(list, i) for i in 0..count]
+    p.focus = .Some(.Pick(.Row(selected)))
+}
+
+fn State.dismiss(mut s: State, mut p: pane.Pane<Spot>, index: Option<u64> = .None) {
+    if index is .Some(i) { s.select(s.picker, i) }
+    s.choices.close()
+    p.focus = .Some(.Box(s.picker))
+}

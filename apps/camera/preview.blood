@@ -1,0 +1,126 @@
+namespace camera
+
+/// A camera supplies NV12. Let the video processor do colour conversion and present to a child window.
+shareable extern service Graphics {
+    @indirect fn create(f: u64, adapter: u64, driver: u32, software: u64, flags: u32, levels: u64, n: u32, sdk: u32, @ptr desc: [u64], mut swap: u64, mut device: u64, level: u64, mut context: u64) -> i32;
+    @indirect fn texture(f: u64, obj: u64, @ptr desc: [u32], initial: u64, mut texture: u64) -> i32;
+    @indirect fn enumerator(f: u64, obj: u64, @ptr desc: [u32], mut enumerator: u64) -> i32;
+    @indirect fn processor(f: u64, obj: u64, enumerator: u64, index: u32, mut processor: u64) -> i32;
+    @indirect fn view(f: u64, obj: u64, texture: u64, enumerator: u64, @ptr desc: [u32], mut view: u64) -> i32;
+    @indirect fn buffer(f: u64, obj: u64, index: u32, @ptr iid: [u64], mut texture: u64) -> i32;
+    @indirect fn resize(f: u64, obj: u64, count: u32, w: u32, h: u32, format: u32, flags: u32) -> i32;
+    @indirect fn upload(f: u64, obj: u64, dest: u64, index: u32, box: u64, src: u64, pitch: u32, depth: u32);
+    @indirect fn paint(f: u64, obj: u64, dest: u64, index: u32, box: u64, @ptr src: [u32], pitch: u32, depth: u32);
+    @indirect fn process(f: u64, obj: u64, processor: u64, output: u64, index: u32, count: u32, @ptr stream: [u64]) -> i32;
+    @indirect fn source(f: u64, obj: u64, processor: u64, stream: u32, on: i32, @ptr part: [i32]);
+    @indirect fn colors(f: u64, obj: u64, processor: u64, stream: u32, @ptr space: [u32]);
+}
+
+bundle Display = { win.Sys, win.Ordinals, Graphics }
+
+/// A pair of flip-model BGRA buffers that the window scales, with its device and context.
+priv fn buffers(hwnd: u64, w: u32, h: u32, driver: u32, flags: u32) -> Option<(win.Object, win.Object, win.Object)> needs { Display } {
+    let make = win.function("d3d11.dll", "D3D11CreateDeviceAndSwapChain")
+    if make == 0 { return .None }
+    let (a, b, c) = (0u64, 0u64, 0u64)
+    let desc: [u64; 9] = [w.to_u64() | h.to_u64() << 32, 0, 87, 1u64 << 32, 32u64 << 32, 2, hwnd, 1 | (3u64 << 32), 0]
+    if Graphics.create(make, 0, driver, 0, flags, 0, 0, 7, desc, mut a, mut b, 0, mut c) < 0 { return .None }
+    .Some((win.Object { at: a }, win.Object { at: b }, win.Object { at: c }))
+}
+
+priv fn back(swap: win.Object) -> Option<win.Object> needs { Display } {
+    let at = 0u64
+    if Graphics.buffer(swap.method(9), swap.at, 0, [0x4E89D2086F15AAF2, 0x9C4FD3359548B49A], mut at) < 0 { return .None }
+    .Some(win.Object { at })
+}
+
+struct Preview {
+    swap: win.Object
+    context: win.Object
+    video: win.Object
+    processor: win.Object
+    texture: win.Object
+    input: win.Object
+    output: win.Object
+    index: u32 = 0
+}
+
+fn Preview.new(hwnd: u64, format: record.Video) -> Option<Preview> needs { Display } {
+    let (w, h, rate) = (format.width.to_u32(), format.height.to_u32(), format.fps)
+    let (swap, device, context) = buffers(hwnd, w, h, 1, 0x820)?
+    let (a, ok) = (0u64, false)
+    defer device.release()
+    defer { if !ok { context.release(); swap.release() } }
+    let hardware = device.cast([0x4689975A10EC4D5B, 0x33E30FC3AAD0E4B9]) ?? { return .None }
+    defer hardware.release()
+    let video = context.cast([0x4A743C0E61F21C45, 0xE4D59A0D1067EA9C]) ?? { return .None }
+    defer { if !ok { video.release() } }
+    if Graphics.enumerator(hardware.method(10), hardware.at, [0, rate, 1, w, h, rate, 1, w, h, 0], mut a) < 0 { return .None }
+    let formats = win.Object { at: a }
+    defer formats.release()
+    if Graphics.processor(hardware.method(4), hardware.at, formats.at, 0, mut a) < 0 { return .None }
+    let processor = win.Object { at: a }
+    defer { if !ok { processor.release() } }
+    if format.nv12 is .Some(color) {
+        let flags = (if color.bt709 { 4u32 } else { 0 }) | (if color.full { 32 } else { 16 })
+        Graphics.colors(video.method(28), video.at, processor.at, 0, [flags])
+    }
+    if Graphics.texture(device.method(5), device.at, [w, h, 1, 1, 103, 1, 0, 0, 0, 0, 0], 0, mut a) < 0 { return .None }
+    let texture = win.Object { at: a }
+    defer { if !ok { texture.release() } }
+    if Graphics.view(hardware.method(8), hardware.at, texture.at, formats.at, [0, 1, 0, 0], mut a) < 0 { return .None }
+    let input = win.Object { at: a }
+    defer { if !ok { input.release() } }
+    let back = back(swap)?
+    defer back.release()
+    if Graphics.view(hardware.method(9), hardware.at, back.at, formats.at, [1, 0, 0, 0], mut a) < 0 { return .None }
+    ok = true
+    .Some(Preview { swap, context, video, processor, texture, input, output: win.Object { at: a } })
+}
+
+fn Preview.show(mut p: Preview, image: record.Planes, zoom: f32) -> bool needs { Display } {
+    let (x, y) = ((image.width.to_f32() * (0.5 - 0.5 / zoom)).to_i32(), (image.height.to_f32() * (0.5 - 0.5 / zoom)).to_i32())
+    Graphics.source(p.video.method(30), p.video.at, p.processor.at, 0, 1, [x, y, image.width - x, image.height - y])
+    Graphics.upload(p.context.method(48), p.context.at, p.texture.at, 0, 0, image.data, image.width.to_u32(), 0)
+    let stream: [u64; 9] = [1, 0, 0, 0, p.input.at, 0, 0, 0, 0]
+    if Graphics.process(p.video.method(53), p.video.at, p.processor.at, p.output.at, p.index, 1, stream) < 0 { return false }
+    p.index += 1
+    let hr = p.swap.call(8, 0, 8)
+    hr >= 0 || hr.to_u32() == 0x887A000A
+}
+
+fn Preview.close(p: Preview) needs { win.Sys, win.Ordinals } {
+    p.output.release()
+    p.input.release()
+    p.texture.release()
+    p.processor.release()
+    p.video.release()
+    p.context.release()
+    p.swap.release()
+}
+
+/// The preview on a machine without a graphics card. Windows composes it with a third of the work of what is drawn into a window.
+struct Sheet { hwnd: u64, swap: win.Object, context: win.Object, pic: win.Image }
+
+fn Sheet.new(hwnd: u64) -> Option<Sheet> needs { Display } {
+    let (swap, device, context) = buffers(hwnd, 1, 1, 5, 0x20)?
+    device.release()
+    .Some(Sheet { hwnd, swap, context, pic: win.Image { w: 0, h: 0, pixels: [] } })
+}
+
+fn Sheet.show(mut s: Sheet, p: record.Planes) needs { Display, record.Api } {
+    let bounds = win.NO_RECT
+    if win.Sys.client_rect(s.hwnd, mut bounds) == 0 || bounds.right <= 0 || bounds.bottom <= 0 { return }
+    let (w, h) = (std.num.min(bounds.right, p.width), std.num.min(bounds.bottom, p.height))
+    if (w != s.pic.w || h != s.pic.h) && Graphics.resize(s.swap.method(13), s.swap.at, 0, w.to_u32(), h.to_u32(), 0, 0) < 0 { return }
+    convert(p, mut s.pic, w, h)
+    let back = back(s.swap) ?? { return }
+    defer back.release()
+    Graphics.paint(s.context.method(48), s.context.at, back.at, 0, 0, s.pic.pixels, w.to_u32() * 4, 0)
+    let _ = s.swap.call(8, 0, 8)
+}
+
+fn Sheet.close(s: Sheet) needs { win.Sys, win.Ordinals } {
+    s.context.release()
+    s.swap.release()
+}

@@ -1,0 +1,88 @@
+namespace camera
+
+@derive(Copy, Eq, win.Json)
+enum Mode { Photo, Video, Document, Whiteboard, Barcode, Panorama }
+
+@derive(Copy, Eq)
+enum CameraType { Other, FixedRear, Rear }
+
+fn CameraType.modes(camera: CameraType) -> Vec<Mode> {
+    match camera {
+        .Other => [.Video, .Photo, .Barcode]
+        .FixedRear => [.Panorama, .Video, .Photo, .Barcode]
+        .Rear => [.Panorama, .Video, .Photo, .Document, .Whiteboard, .Barcode]
+    }
+}
+
+/// How Windows Camera counts them in its automation ids.
+fn Mode.number(m: Mode) -> u64 { match m { .Photo => 0, .Video => 1, .Document => 2, .Whiteboard => 3, .Panorama => 4, .Barcode => 5 } }
+
+fn Mode.scan(m: Mode) -> bool { m == .Document || m == .Whiteboard }
+
+fn Mode.step(m: Mode, by: i32, camera: CameraType) -> Mode {
+    let all = camera.modes()
+    for i in 0..all.len() {
+        if all[i] == m { return all[std.num.clamp(i.to_i32() + by, 0, all.len().to_i32() - 1).to_u64()] }
+    }
+    m
+}
+
+@derive(Copy, Eq, win.Json)
+struct Quality { width: i32 = 0, height: i32 = 0, fps: u32 = 0 }
+
+fn quality(v: record.Video) -> Quality { Quality { width: v.width, height: v.height, fps: v.fps } }
+
+fn Quality.area(q: Quality) -> i64 { q.width.to_i64() * q.height.to_i64() }
+
+const SLOWDOWN: u32 = 4
+
+fn slow_motion(list: [Quality]) -> Option<Quality> {
+    for q in list { if q.fps / SLOWDOWN >= 24 { return .Some(q) } }
+    .None
+}
+
+fn Quality.matches(q: Quality, m: Quality, video: bool) -> bool {
+    q.width == m.width && q.height == m.height && (!video || q.fps == m.fps)
+}
+
+fn Quality.rank(q: Quality) -> u64 {
+    // At a given resolution prefer 30 fps. A slower mode can be the only option for stills.
+    if q.fps >= 30 { q.fps.to_u64() - 30 } else { 1000000 - q.fps.to_u64() }
+}
+
+/// Keep alternative native formats for drivers that advertise an unusable one.
+fn formats(modes: [record.Mode]) -> Vec<record.Mode> {
+    let order = win.sorted(modes.len, { i, j =>
+        let (a, b) = (modes[i], modes[j])
+        let (one, two) = (quality(a.video), quality(b.video))
+        if one.area() != two.area() { return two.area().cmp(one.area()) }
+        if one.width != two.width { return two.width.cmp(one.width) }
+        if one.fps != two.fps { return one.rank().cmp(two.rank()) }
+        if a.code == b.code { return a.index.cmp(b.index) }
+        if a.code == 0x3231564E { .Less } else if b.code == 0x3231564E { .Greater } else { a.index.cmp(b.index) }
+    })
+    [modes[i] for i in order]
+}
+
+fn qualities(modes: [record.Mode], video: bool) -> Vec<Quality> {
+    let list: Vec<Quality> = []
+    for m in modes {
+        let q = quality(m.video)
+        if list.is_empty() || !q.matches(list[list.len() - 1], video) { list.push(q) }
+    }
+    // Wide pictures come first, the largest of each shape before the others.
+    let order = win.sorted(list.len(), { a, b => (list[b].width.to_i64() * list[a].height.to_i64()).cmp(list[a].width.to_i64() * list[b].height.to_i64()) })
+    [list[i] for i in order]
+}
+
+fn best(list: [Quality], saved: Quality, video: bool) -> Quality {
+    if list.len == 0 { return Quality {} }
+    for q in list { if q.matches(saved, video) { return q } }
+    if video {
+        for q in list { if q.area() <= 1920 * 1080 && q.fps >= 24 { return q } }
+        for q in list { if q.fps >= 24 { return q } }
+    }
+    let largest = list[0]
+    for q in list { if q.area() > largest.area() { largest = q } }
+    largest
+}

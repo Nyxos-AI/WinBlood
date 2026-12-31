@@ -1,0 +1,220 @@
+namespace camera
+
+fn State.place(mut s: State, bounds: win.Rect, top: i32 = 0) needs { win.Sys } {
+    let clipped = std.num.max(0, top - bounds.top)
+    if s.child == 0 || s.bounds == bounds && s.clipped == clipped { return }
+    s.bounds = bounds
+    s.clipped = clipped
+    let width = bounds.right - bounds.left
+    let height = bounds.bottom - bounds.top
+    if height <= clipped { win.hide(s.frame); return }
+    let _ = win.Sys.place_window(s.child, 0, 0, -clipped, width, height, 0x14)
+    let _ = win.Sys.place_window(s.frame, 0, bounds.left, bounds.top + clipped, width, height - clipped, 0x50)
+}
+
+fn fit(area: pane.Rect, width: i32, height: i32) -> pane.Rect {
+    if width <= 0 || height <= 0 { return area }
+    let scale = std.num.min(area.w / width.to_f32(), area.h / height.to_f32())
+    let (w, h) = (width.to_f32() * scale, height.to_f32() * scale)
+    pane.rect(area.x + (area.w - w) / 2.0, area.y + (area.h - h) / 2.0, w, h)
+}
+
+/// The same area with its edges between pixels, for what lies over the live picture.
+fn snapped(at: pane.Rect, scale: f32) -> pane.Rect {
+    let (x, y) = (std.f32.round(at.x * scale) / scale, std.f32.round(at.y * scale) / scale)
+    pane.rect(x, y, std.f32.round((at.x + at.w) * scale) / scale - x, std.f32.round((at.y + at.h) * scale) / scale - y)
+}
+
+fn over(at: pane.Rect, p: codes.Point) -> (f32, f32) { (at.x + p.x.to_f32() * at.w, at.y + p.y.to_f32() * at.h) }
+
+fn guides(mut p: pane.Pane<Spot>, at: pane.Rect, kind: u64) {
+    let white = 0xFFFFFFFFu32
+    if kind == 4 {
+        let side = std.f32.ceil(std.num.min(at.w, at.h))
+        let x = std.f32.round(at.x + (at.w - side) / 2.0)
+        let y = std.f32.round(at.y + (at.h - side) / 2.0)
+        p.ring(pane.rect(x, y, side, side), 0.0, white, 2.0)
+        return
+    }
+    let a = if kind == 1 { 1.0f32 / 3.0 } else if kind == 2 { 0.381966 } else { 0.5 }
+    // XAML gives the cells between them whole lengths, each a part of what is left.
+    let (x, y) = (std.f32.round(a * at.w), std.f32.round(a * std.f32.round(at.h)))
+    for i in 0..if kind == 3 { 1u64 } else { 2 } {
+        if i == 1 {
+            let k = (1.0 - 2.0 * a) / (1.0 - a)
+            x += std.f32.round(k * (at.w - x))
+            y += std.f32.round(k * (std.f32.round(at.h) - y))
+        }
+        p.fill(pane.rect(std.f32.round(at.x + x) - 2.0, at.y, 2.0, at.h), white)
+        p.fill(pane.rect(at.x, std.f32.round(at.y + y) - 2.0, at.w, 2.0), white)
+    }
+}
+
+/// Rounds the live picture, which knows no corners of its own.
+fn State.corners(mut s: State, mut p: pane.Pane<Spot>, at: pane.Rect, r: f32, seen: pane.Rect) {
+    for (x, y, dx, dy) in [(at.x, at.y, r, r), (at.x + at.w, at.y, -r, r), (at.x, at.y + at.h, r, -r), (at.x + at.w, at.y + at.h, -r, -r)] {
+        p.float(pane.rect(std.num.min(x, x + dx), std.num.min(y, y + dy), r, r), { mut p =>
+            let edge = [(x, y); 10]
+            for i in 1..edge.len {
+                let a = (i - 1).to_f32() * 0.19634954
+                edge[i] = (x + dx * (1.0 - std.f32.cos(a)), y + dy * (1.0 - std.f32.sin(a)))
+            }
+            p.within(seen, { mut p => p.shape(edge, s.theme.base()) })
+        })
+    }
+}
+
+priv fn State.caption(mut s: State, mut p: pane.Pane<Spot>, view: pane.Rect) needs { All } {
+    let age = win.now() - s.labelled
+    if s.label == "" || age >= 1400 { return }
+    let lines = p.wrap(s.label, fluent.SUBTITLE, view.w - 226.0)
+    let width = 0.0f32
+    for line in lines { width = std.num.max(width, p.width(line, fluent.SUBTITLE)) }
+    let height = lines.len().to_f32() * 27.0 + 16.0
+    let box = pane.rect(view.x + 113.0, std.f32.round((p.h + 33.0 - height) / 2.0), std.f32.ceil(width) + 24.0, height)
+    let part = std.num.clamp((1400 - age).to_f32() / 400.0, 0.0, 1.0)
+    p.float(box, { mut p =>
+        p.round(box, 4.0, fluent.fade(0x99000000, part))
+        for i in 0..lines.len() { p.text(lines[i], fluent.SUBTITLE, fluent.fade(0xFFFFFFFF, part), pane.rect(box.x + 12.0, box.y + 7.0 + i.to_f32() * 27.0, box.w, 27.0)) }
+    })
+    if age < 1000 { p.later((1000 - age).to_u32()) } else { p.moves = true }
+}
+
+fn duration(ms: u64) -> str {
+    let total = ms / 1000
+    let short = "${two(total / 60 % 60)}:${two(total % 60)}"
+    if total < 3600 { short } else { "${two(total / 3600)}:$short" }
+}
+
+priv fn State.elapsed(mut s: State, mut p: pane.Pane<Spot>, position: Position) needs { All } {
+    let label = duration(position.ms)
+    let font = pane.Font { face: 0, size: 20.0 }
+    let width = std.f32.ceil(p.width(label, font)) + 36.0 + if position.sound { 0.0 } else { 24.0 }
+    let box = pane.rect((p.w - width) / 2.0, p.h - 48.0, width, 32.0)
+    p.float(box, { mut p =>
+        p.round(box, 4.0, 0x99000000)
+        if position.paused { glyph(mut p, "\u{E769}", 12.0, 0xFFFFFFFF, pane.rect(box.x + 4.0, box.y + 6.0, 20.0, 20.0)) }
+        else { p.round(pane.rect(box.x + 10.0, box.y + 12.0, 8.0, 8.0), 4.0, 0xFFFF0000) }
+        let at = pane.rect(box.x + 26.0, box.y + 2.0, width - 32.0, 27.0)
+        p.label(label, font, 0xFFFFFFFF, at, "TimerTextBlock")
+        if !position.sound { glyph(mut p, "\u{EC54}", 16.0, 0xFFFFFFFF, pane.rect(box.x + box.w - 24.0, box.y, 16.0, 32.0)) }
+    })
+}
+
+priv fn State.readout(mut s: State, mut p: pane.Pane<Spot>, at: pane.Rect) needs { All } {
+    let hint = if s.copied != 0 && s.link_fallback {
+        s.word("BarcodeLinkCopiedFallbackText/Text", "Couldn't open link. Link copied to clipboard.", "Link konnte nicht geöffnet werden. Link in die Zwischenablage kopiert.")
+    } else if s.copied != 0 { s.word("BarcodeTextCopiedText/Text", "Text copied", "Text kopiert") }
+        else if web_link(s.code) { s.word("", "Open link", "Link öffnen") }
+        else { s.word("BarcodeClickToCopyText/Text", "Click text to copy", "Zum Kopieren auf den Text klicken") }
+    let content = std.num.max(p.width(s.code, fluent.BODY), p.width(hint, fluent.CAPTION))
+    let width = std.num.min(at.w - 32.0, std.num.clamp(content + 72.0, 260.0f32, 520.0))
+    let lines = p.wrap(hint, fluent.CAPTION, width - 62.0)
+    let height = 44.0 + lines.len().to_f32() * 16.0
+    let box = pane.rect(at.x + (at.w - width) / 2.0, at.y + at.h - height - 24.0, width, height)
+    p.float(box, { mut p =>
+        p.round(box, 6.0, 0xE6202020)
+        let hit = pane.Rect { w: box.w - 44.0, ..box }
+        let lit = p.spot(hit, .Read)
+        if p.reading { p.describe(.Read, win.Control { role: if web_link(s.code) { .Link } else { .Button }, automation_id: "BarcodeResult", name: s.code.clone(), help: hint.clone() }) }
+        s.theme.subtle(mut p, hit, lit)
+        p.text(s.code, fluent.BODY, s.theme.link(lit), pane.rect(box.x + 14.0, box.y + 9.0, width - 62.0, 19.0))
+        for i in 0..lines.len() {
+            p.text(lines[i], fluent.CAPTION, s.theme.text_secondary(), pane.rect(box.x + 14.0, box.y + 32.0 + i.to_f32() * 16.0, width - 62.0, 16.0))
+        }
+        s.theme.stop(mut p, hit, .Read)
+        s.icon(mut p, pane.rect(box.x + width - 42.0, box.y + (height - 36.0) / 2.0, 36.0, 36.0), .Copy, "\u{E8C8}")
+    })
+}
+
+fn State.complain(mut s: State, mut p: pane.Pane<Spot>, f: Fault) needs { All } {
+    let text = match f {
+        .Panorama => s.panorama_help()
+        .CameraSetting => s.word("", "This camera setting is unavailable.", "Diese Kameraeinstellung ist nicht verfügbar.")
+        .Time => s.word("VideoCaptureExceededTimeLimitText", "The three-hour video has been saved. Start a new video to continue.", "Das dreistündige Video wurde gespeichert. Starten Sie eine neue Aufnahme.")
+        .Open => s.word("", "Can’t open this item.", "Dieses Element kann nicht geöffnet werden.")
+        .Delete => s.word("", "Can’t delete this item.", "Dieses Element kann nicht gelöscht werden.")
+        .Share => s.word("", "Can’t share this item.", "Dieses Element kann nicht geteilt werden.")
+        _ => if s.mode == .Video { s.word("VideoCaptureFailedText", "Couldn’t save the video.", "Das Video konnte nicht gespeichert werden.") }
+            else { s.word("PhotoCaptureFailedText", "Couldn’t save the photo.", "Das Foto konnte nicht gespeichert werden.") }
+    }
+    let title = s.words.get("NLNokiaCameraCardGenericErrorDialogTitleText", "Something went wrong", "Da hat etwas nicht geklappt.")
+    let close = s.word("", "Close", "Schließen")
+    let ask: fluent.Ask<Spot> = fluent.Ask { title, text, buttons: [(close, .Dismiss)], first: .Plain }
+    // Above the live picture, which is a window too.
+    p.float(pane.rect(0.0, 0.0, p.w, p.h), { mut p =>
+        s.theme.dialog_box(mut p, ask, { smoke => .Dialog(smoke) }, { mut _p, _at => {} })
+    })
+}
+
+priv fn State.panorama(mut s: State, mut p: pane.Pane<Spot>, view: pane.Rect, guide: Guide) needs { All } {
+    let mid = view.y + view.h / 2.0
+    let w = std.num.min(1000.0f32, view.w * 0.816)
+    let frame = w * 0.24
+    let h = frame * view.h / view.w
+    let box = pane.rect(view.x + (view.w - w) / 2.0, mid - h / 2.0, w, h)
+    let ratio = if p.kept(STRIP) is .Some(pic) { pic.w.to_f32() / pic.h.to_f32() } else { view.w / view.h }
+    let width = std.num.clamp(ratio * box.h, frame, box.w)
+    let edge = box.x + width
+    p.fill(view, 0x66000000)
+    p.fill(box, 0x80000000)
+    p.fill(pane.rect(edge, mid - 1.0, box.w - width, 2.0), 0x66FFFFFF)
+    p.image(STRIP, pane.rect(box.x, box.y, width, box.h))
+    p.ring(pane.rect(edge - frame, box.y, frame, box.h), 0.0, 0xFFFFFFFF, 2.0)
+    let d = std.num.min(34.0f32, box.h * 0.8)
+    let circle = pane.rect(std.num.min(edge + 20.0, box.x + box.w - d - 2.0), mid - d / 2.0, d, d)
+    p.ring(circle, d / 2.0, 0xFFFFFFFF, 2.0)
+    let arrow = if guide == .Up { "\u{E74A}" } else if guide == .Down { "\u{E74B}" } else { "\u{E651}" }
+    glyph(mut p, arrow, d * 0.58, 0xFFFFFFFF, circle)
+    if guide is .Slower | .Up | .Down {
+        let text = s.guidance(guide)
+        p.text(text, fluent.BODY_STRONG, 0xFFFFFFFF, pane.rect(box.x, box.y - 32.0, box.w, 20.0), .Middle)
+    }
+    if p.reading { p.element(box, win.Control { role: .Image, automation_id: "PanoramaPreviewCtrl", name: s.guidance(guide) }) }
+}
+
+fn State.viewfinder(mut s: State, mut p: pane.Pane<Spot>) needs { All } {
+    let view = snapped(fit(pane.rect(48.0, 32.0, p.w - 140.0, p.h - 31.0), s.format.width, s.format.height), p.scale)
+    s.place(p.box(view).pixels())
+    let _ = p.spot(view, .Preview, false)
+    p.wheel(view, .Preview)
+    p.grip(view, true)
+    if p.slides_since(view) > 0.0 { s.pinched = .None }
+    if p.reading {
+        let help = if s.mode == .Panorama { s.panorama_help() } else if s.dial(.Zoom).is_some() { s.word("AccessibilityZoomViewfinder", "Viewfinder image, scroll to zoom", "Sucherbild, zum Zoomen scrollen") } else { "" }
+        p.element(view, win.Control { role: .Image, automation_id: "CameraPreview", name: s.devices[s.selected].name.clone(), help })
+    }
+    let time = win.now()
+    if s.target is .Some((_, start)) && time >= start + 1050 { s.target = .None }
+    if s.page.is_some() || s.settings.grid > 0 || s.flash > time || s.guide.is_some() || s.target.is_some() {
+        p.float(view, { mut p =>
+            if s.guide is .Some(guide) { s.panorama(mut p, view, guide) }
+            else if s.settings.grid > 0 { guides(mut p, view, s.settings.grid) }
+            if s.page is .Some(q) { p.shape([over(view, q.a), over(view, q.b), over(view, q.c), over(view, q.d)], 0x660078D4) }
+            if s.target is .Some((r, start)) {
+                let at = pane.rect(view.x + r.x * view.w, view.y + r.y * view.h, r.w * view.w, r.h * view.h)
+                let age = time - start
+                let alpha = if s.theme.animated { 0.5 + std.f32.abs((age % 350).to_f32() / 350.0 - 0.5) } else { 1.0 }
+                p.ring(at, 0.0, fluent.fade(0xFFFFFFFF, alpha), 2.0)
+                p.later(if s.theme.animated { 16 } else { (1050 - age).to_u32() })
+            }
+            if s.flash > time {
+                p.fill(view, fluent.fade(s.theme.base(), (s.flash - time).to_f32() / BLINK.to_f32()))
+                p.moves = true
+            }
+        })
+    }
+    if s.timer != 0 {
+        let left = s.timer.saturating_sub(time)
+        s.gauge(mut p, left.to_f32() / s.counted.to_f32(), "${(left + 999) / 1000}")
+        p.moves = true
+    }
+    s.corners(mut p, view, 8.0, view)
+    s.caption(mut p, view)
+    s.modes(mut p)
+    if s.mode != .Panorama { s.dials(mut p) }
+    if s.live is .Some(position) { s.elapsed(mut p, position) }
+    if s.code != "" { s.readout(mut p, view) }
+    if s.copied > time { p.later((s.copied - time).to_u32()) }
+    if s.notice is .Some(f) { s.complain(mut p, f) }
+}

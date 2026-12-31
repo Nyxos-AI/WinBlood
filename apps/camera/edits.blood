@@ -1,0 +1,114 @@
+namespace camera
+
+struct Captured {
+    path: str
+    mode: Mode
+    rotation: u32 = 0
+    /// Where the photo is kept as it was taken while the file has a filter, and which part of it the file shows.
+    original: str = ""
+    page: codes.Quad = FULL
+    stamp: win.FileStamp
+}
+
+fn Captured.open(path: str, mode: Mode) -> Option<Captured> needs { win.Sys } {
+    .Some(Captured { path: path.clone(), mode, stamp: win.FileStamp.at(path)? })
+}
+
+fn Captured.current(file: Captured) -> bool needs { win.Sys } {
+    file.stamp.current(file.path, true)
+}
+
+@derive(Copy)
+enum Edit { Rotate, Crop(codes.Quad), Filter(Mode), Trim(record.Trim) }
+
+const FULL: codes.Quad = codes.Quad { a: codes.Point { x: 0.0, y: 0.0 }, b: codes.Point { x: 1.0, y: 0.0 }, c: codes.Point { x: 1.0, y: 1.0 }, d: codes.Point { x: 0.0, y: 1.0 } }
+
+/// Keep all four corners in clockwise order and between the first and third of `room`. Crossing an edge folds the projected photo over itself.
+fn stretch(q: codes.Quad, i: u64, dx: f64, dy: f64, room: codes.Quad = FULL) -> codes.Quad {
+    let points = [q.a, q.b, q.c, q.d]
+    if i < 4 {
+        points[i].x = std.num.clamp(points[i].x + dx, room.a.x, room.c.x)
+        points[i].y = std.num.clamp(points[i].y + dy, room.a.y, room.c.y)
+    } else {
+        let (x, y) = (dx, dy)
+        for p in points {
+            x = std.num.clamp(x, room.a.x - p.x, room.c.x - p.x)
+            y = std.num.clamp(y, room.a.y - p.y, room.c.y - p.y)
+        }
+        for p in mut points { p.x += x; p.y += y }
+    }
+    for j in 0..4 {
+        let (a, b, c) = (points[j], points[(j + 1) % 4], points[(j + 2) % 4])
+        if (b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x) < 0.002 { return q }
+    }
+    let next = codes.Quad { a: points[0], b: points[1], c: points[2], d: points[3] }
+    if next.project().is_some() { next } else { q }
+}
+
+fn edges(pic: win.Image) -> Option<codes.Quad> {
+    document(codes.Gray.of(pic, std.num.max(1, std.num.max(pic.w, pic.h) / 960)))
+}
+
+priv fn Captured.trim(file: Captured, cut: record.Trim, target: str, cancelled: () -> bool, progress: (f32) -> ()) -> Option<str> needs { record.Recording } {
+    let clip = cut.clip(file.path) ?? { return .None }
+    defer clip.close()
+    let writer = record.Writer.open(target, clip.video, clip.audio) ?? { return .None }
+    let frames = 0u64
+    let report = win.now()
+    while !cancelled() {
+        let part = clip.read()
+        if part == .Done && frames != 0 && file.current() { return writer.finish() }
+        if !clip.send(part, writer) { break }
+        if part == .Frame { frames += 1 }
+        let time = win.now()
+        if time >= report + 120 { report = time; progress(clip.progress()) }
+    }
+    writer.discard()
+    .None
+}
+
+/// Where a point of a picture is once that is turned clockwise.
+priv fn turned(p: codes.Point) -> codes.Point { codes.Point { x: 1.0 - p.y, y: p.x } }
+
+/// Edits write over the file, but only once all of the new picture is there. `folder` gets shortened movies, `keep` photos as they were taken.
+fn Captured.edit(file: Captured, job: Edit, folder: str, keep: str, cancelled: () -> bool, progress: (f32) -> ()) -> Option<Captured> needs { image.Imaging, record.Recording } {
+    if !file.current() || cancelled() { return .None }
+    if job is .Trim(cut) {
+        let target = if file.mode == .Video { new_path(folder, true, win.local_time()) } else { "" }
+        if target == "" { return .None }
+        return Captured.open(file.trim(cut, target, cancelled, progress)?, .Video)
+    }
+    if file.mode == .Video { return .None }
+    let next = file.clone()
+    match job {
+        .Rotate => {
+            if !image.rotate(file.path, { => file.current() && !cancelled() }) { return .None }
+            if file.original != "" {
+                if !image.rotate(file.original, { => true }) { next.original = "" }
+                let q = file.page
+                next.page = codes.Quad { a: turned(q.d), b: turned(q.a), c: turned(q.b), d: turned(q.c) }
+            }
+            next.rotation = (file.rotation + 90) % 360
+        }
+        .Filter(.Photo) => {
+            if !win.copy_file(file.original, file.path, true) { return .None }
+            next.mode = .Photo
+            next.original = ""
+            next.page = FULL
+        }
+        _ => {
+            if file.original == "" {
+                next.original = "$keep\\${win.file_name(file.path)}"
+                if !win.make_folder(keep) || !win.copy_file(file.path, next.original, true) { return .None }
+            }
+            let pic = image.read(next.original) ?? { return .None }
+            if job is .Crop(page) { next.page = page }
+            else if file.mode == .Photo { next.page = edges(pic) ?? FULL }
+            if job is .Filter(filter) { next.mode = filter }
+            scan(mut pic, .Some(next.page), next.mode == .Whiteboard)
+            if cancelled() || !file.current() || !image.save(file.path, pic, true, 90) { return .None }
+        }
+    }
+    next.stamp = win.FileStamp.at(file.path)?
+    .Some(move next)
+}

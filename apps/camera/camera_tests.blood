@@ -1,0 +1,290 @@
+namespace camera
+
+@tag("device")
+test "camera failures distinguish privacy, policy and other apps" {
+    assert access_error(0x80070005u32.to_i32()) == .Access(0x80070005)
+    assert access_error(0xC00DB798u32.to_i32(), .Lost) == .Access(0xC00DB798)
+    assert access_error(0x800704ECu32.to_i32()) == .Policy
+    assert access_error(0x80070020u32.to_i32()) == .InUse
+    assert access_error(0xC00D3704u32.to_i32()) == .InUse
+    assert access_error(0xC00D3EA3u32.to_i32(), .Lost) == .InUse
+    assert access_error(0xC00D3EA2u32.to_i32(), .Lost) == .Lost
+    assert access_error(0x80004005u32.to_i32()) == .Connect
+}
+
+test "a perspective crop stays on the page and rejects crossed handles" {
+    let area = stretch(stretch(stretch(stretch(FULL, 0, 0.1, 0.25), 1, -0.07, 0.1), 2, -0.14, -0.05), 3, 0.1, -0.18)
+    let crossed = stretch(area, 2, -1.0, -1.0)
+    assert crossed.c.to(area.c) == 0.0
+    let moved = stretch(area, 4, -0.3, -0.6)
+    assert moved.a.x == 0.0 && moved.b.y == 0.0
+    assert std.f64.abs(moved.c.to(moved.a) - area.c.to(area.a)) < 0.000001
+    let source = win.Image { w: 41, h: 31, pixels: [0xFF000000u32 | i.to_u32() for i in 0..1271] }
+    let unchanged = straighten(source, FULL) ?? { assert false; return }
+    assert unchanged.w == source.w && unchanged.h == source.h && unchanged.pixels == source.pixels
+    let crop = straighten(source, area) ?? { assert false; return }
+    assert crop.w < source.w && crop.h < source.h
+}
+
+priv fn Captured.changed(file: Captured, job: Edit, stop: bool = false) -> Option<Captured> needs { image.Imaging, record.Recording } {
+    let folder = win.folder_of(file.path)
+    file.edit(job, folder, "${folder}keep", { => stop }, { _ => })
+}
+
+priv fn width(path: str) -> i32 needs { image.Imaging } { if image.read(path) is .Some(pic) { pic.w } else { 0 } }
+
+test "edits write over a photo and the way back gives it as it was taken" {
+    provide { std.Unsafe } { provide { win.Sys, win.Ordinals, image.Wic, record.Api, std.sys.Host } {
+        let com = win.Apartment.new()
+        defer com.close()
+        let dir = std.r#test.TempDir.with_prefix("roll")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("Test.jpg")?
+        assert image.save(path, win.Image { w: 64, h: 48, pixels: Vec.filled(3072, 0xFF8F9DA0u32) }, false, 90, [("/app1/ifd/{ushort=305}", "Windows 11")])
+        let taken = std.sys.Fs.read(path)?
+        let photo = Captured.open(path, .Photo) ?? { assert false; return }
+        let board = photo.changed(.Filter(.Whiteboard)) ?? { assert false; return }
+        assert board.path == path && board.mode == .Whiteboard && board.current() && !photo.current()
+        assert std.sys.Fs.read(path)? != taken && std.sys.Fs.read(board.original)? == taken
+        let part = stretch(stretch(FULL, 1, -0.3, 0.0), 2, -0.3, -0.2)
+        let crop = board.changed(.Crop(part)) ?? { assert false; return }
+        assert crop.page.c.x == part.c.x && width(path) < 64
+        // All of the photo is still there for the next filter and to cut it anew.
+        let page = crop.changed(.Filter(.Document)) ?? { assert false; return }
+        assert page.page.c.x == part.c.x && page.original == board.original
+        let whole = page.changed(.Crop(FULL)) ?? { assert false; return }
+        assert width(path) == 64
+        let again = whole.changed(.Crop(part)) ?? { assert false; return }
+        let turned = again.changed(.Rotate) ?? { assert false; return }
+        assert turned.rotation == 90 && turned.page.d.x == 1.0 - part.c.y && turned.page.d.y == part.c.x
+        let back = turned.changed(.Filter(.Photo)) ?? { assert false; return }
+        assert back.mode == .Photo && back.original == "" && width(path) == 48
+        for angle in [180u32, 270, 0] {
+            back = back.changed(.Rotate) ?? { assert false; return }
+            assert back.rotation == angle && back.current()
+        }
+        assert std.sys.Fs.read(path)?.len() >= taken.len() && width(path) == 64
+        // What another program has changed since stays as it is, and so does all else if an edit is refused.
+        assert back.changed(.Filter(.Document), true).is_none() && back.current()
+        assert image.save(path, win.Image { w: 15, h: 9, pixels: Vec.filled(135, 0xFF003399u32) }, true)
+        assert !back.current() && back.changed(.Rotate).is_none() && back.changed(.Filter(.Document)).is_none()
+        assert std.sys.Fs.list(dir.path())?.len() == 2
+    } }
+}
+
+test "resolution choices keep driver alternatives and distinguish frame rates only for video" {
+    let list = formats([
+        record.Mode { index: 0, code: 1, video: record.Video { width: 1280, height: 720 } },
+        record.Mode { index: 1, code: 2, video: record.Video { width: 3840, height: 2160, fps: 15 } },
+        record.Mode { index: 2, code: 0x3231564E, video: record.Video { width: 1280, height: 720 } },
+        record.Mode { index: 3, code: 1, video: record.Video { width: 1280, height: 720, fps: 60 } }
+    ])
+    assert list.len() == 4 && list[1].index == 2 && list[2].index == 0
+    let photos = qualities(list, false)
+    let movies = qualities(list, true)
+    assert photos.len() == 2 && movies.len() == 3
+    assert best(photos, Quality {}, false).width == 3840
+    assert best(movies, Quality {}, true) == Quality { width: 1280, height: 720, fps: 30 }
+    assert best(movies, movies[2], true).fps == 60
+    assert slow_motion(movies).is_none()
+    let high = Quality { width: 1280, height: 720, fps: 120 }
+    assert slow_motion([movies[1], high]) == .Some(high)
+    let shapes: [(i32, i32); 4] = [(1600, 1200), (1280, 720), (1920, 1080), (640, 480)]
+    let mixed = qualities(formats([record.Mode { index: i.to_u32(), code: 1, video: record.Video { width: shapes[i].0, height: shapes[i].1 } } for i in 0..4]), false)
+    assert [q.width for q in mixed] == [1920, 1280, 1600, 640] && best(mixed, Quality {}, false).width == 1920
+}
+
+test "camera modes, localized resolution labels and preview bounds" {
+    let mode = Mode.Video
+    assert mode.step(-1, .Rear) == .Panorama && mode.step(-2, .Rear) == .Panorama && mode.step(2, .Rear) == .Document && mode.step(8, .Rear) == .Barcode
+    assert mode.step(-1, .FixedRear) == .Panorama && mode.step(2, .FixedRear) == .Barcode
+    assert mode.step(-1, .Other) == .Video && mode.step(1, .Other) == .Photo && mode.step(2, .Other) == .Barcode
+    let photo = Quality { width: 1920, height: 1080, fps: 30 }
+    assert photo.label(false, ",") == "2,1MP 16:9 (1920x1080)"
+    assert photo.label(true, ".") == "1080p 16:9 30fps"
+    let area = pane.rect(48.0, 32.0, 958.0, 707.0)
+    let r = fit(area, photo.width, photo.height)
+    assert snapped(r, 1.0) == pane.rect(48.0, 116.0, 958.0, 539.0)
+    let between = snapped(r, 1.5)
+    assert between == pane.rect(48.0, 116.0, 958.0, between.h) && std.f32.round(between.h * 1.5) == 808.0
+    let wide = pane.rect(0.0, 127.0, 769.0, 612.0)
+    assert snapped(preview_rect(1098.0, wide, 31.0, photo), 1.0) == pane.rect(777.0, 132.0, 265.0, 149.0)
+    let compact = pane.rect(0.0, 127.0, 500.0, 392.0)
+    assert snapped(preview_rect(500.0, compact, 130.0, photo), 1.0) == pane.rect(37.0, 127.0, 284.0, 160.0)
+    assert duration(59999) == "00:59" && duration(3601000) == "01:00:01"
+}
+
+test "a focus target stays square in the preview and inside the sensor at the edges" {
+    assert focus_box(400.0, 200.0, 800.0, 400.0) == pane.rect(0.45, 0.4, 0.1, 0.2)
+    assert focus_box(0.0, 0.0, 100.0, 200.0) == pane.rect(0.0, 0.0, 0.25, 0.125)
+    assert focus_box(500.0, 200.0, 400.0, 200.0) == pane.rect(0.875, 0.75, 0.125, 0.25)
+}
+
+test "scan results can offer the browser only for a single web address" {
+    assert web_link("https://example.test/weiß?q=1") && web_link("HTTP://example.test")
+    for code in ["", "2000000000015", "https://", "https:///C:", "file:///C:/test", "mailto:test", "http://host\ntext", "https://host \"", "https://host\\text"] {
+        assert !web_link(code)
+    }
+}
+
+test "driver stops include auto and skip unsupported ISO speeds" {
+    let dial = Dial { control: .Shutter, driver: .Camera, id: 4, min: -11, max: 1, step: 2, automatic: true }
+    assert dial.percent() == 0
+    assert (Dial { position: 4, ..dial }).percent() == 50
+    assert (Dial { position: 7, ..dial }).percent() == 100
+    assert dial.auto() && dial.last() == 7
+    dial.locate(-7, false)
+    assert dial.position == 3 && dial.value() == -7
+    dial.locate(8, false)
+    assert dial.value() == 1
+    let iso = Dial { control: .Iso, driver: .Extended, id: 14, flags: 1 | 8 | 64 | 512, automatic: true }
+    assert iso.auto() && iso.last() == 3
+    iso.choose(64)
+    assert iso.position == 2 && iso.value() == 800
+    iso.position = 3
+    assert iso.value() == 6400 && iso.flag() == 512
+    let flash = Dial { control: .Flash, driver: .Extended, id: 9, flags: 5 }
+    assert flash.last() == 2 && flash.flag() == 0
+    flash.choose(4)
+    assert flash.position == 2 && flash.flag() == 4
+}
+
+test "exposure compensation uses the reported EV step and focus light follows the flash" {
+    let d = Dial { control: .Brightness, driver: .Extended, id: 16, exposure: 4, min: -6, max: 6, position: 4 }
+    assert d.last() == 12 && d.ev(",") == "-0,7 EV" && d.setting(0) == 4
+    d.position = 6
+    assert d.ev(".") == "0 EV"
+    d.position = 7
+    d.exposure = 2
+    assert d.ev(".") == "+0.25 EV"
+    let flash = Dial { control: .Flash, driver: .Extended, id: 9, flags: 5, assistant: true }
+    assert flash.setting(0) == 0 && flash.setting(1) == 0x100 && flash.setting(2) == 0
+    flash.position = 2
+    assert flash.setting(0) == 0x104 && flash.setting(1) == 0x104 && flash.setting(2) == 4
+}
+
+test "studio and full range NV12 share black and white without crushing shadows" {
+    let tv = matrix(record.Yuv {})
+    assert tv.rgb(16, 128, 128) == 0xFF000000 && tv.rgb(235, 128, 128) == 0xFFFFFFFF
+    assert tv.rgb(81, 90, 240) == 0xFFFF0000
+    let full = matrix(record.Yuv { full: true, bt709: true })
+    assert full.rgb(0, 128, 128) == 0xFF000000 && full.rgb(255, 128, 128) == 0xFFFFFFFF
+    assert full.rgb(16, 128, 128) == 0xFF101010
+    assert full.rgb(54, 99, 255) == 0xFFFE0000
+}
+
+priv fn texture(x: i32, y: i32) -> u8 {
+    let (a, b) = ((x + 80) / 9, (y + 60) / 7)
+    (24 + (a * 57 + b * 79 + a * b * 23) % 161 + (x + y + 200) % 17).to_u8()
+}
+
+priv fn Sweep.pan(mut s: Sweep, x: i32, y: i32, brighter: u8 = 0) -> Guide {
+    let light = codes.Gray { w: 320, h: 180, pixels: [texture(i.to_i32() % 320 + x, i.to_i32() / 320 + y) + brighter for i in 0..57600] }
+    s.advance(move light, { =>
+        win.Image { w: 320, h: 180, pixels: [0xFF000000 | texture(i.to_i32() % 320 + x, i.to_i32() / 320 + y).to_u32() * 0x010101 for i in 0..57600] }
+    })
+}
+
+test "a sweep crops drift, ignores motion to the left and tolerates exposure changes" {
+    let s = Sweep {}
+    assert s.pan(0, 0) == .Right && s.pan(0, 0) == .Right && s.pan(-16, 0) == .Right
+    assert s.pan(57, 6, 25) == .Continue && s.image.w == 377 && s.image.h == 174
+    assert s.pan(118, 26) == .Up && s.image.w == 377
+    assert s.pan(118, -3) == .Continue && s.image.w == 438 && s.image.h == 171
+    for i in 0..s.image.pixels.len() {
+        let value = texture(i.to_i32() % 438, i.to_i32() / 438 + 6)
+        assert s.image.pixels[i] == 0xFF000000 | value.to_u32() * 0x010101
+    }
+}
+
+test "a sweep never joins blank or repeating regions" {
+    for repeat in [false, true] {
+        let s = Sweep {}
+        for i in 0..2 {
+            let light = codes.Gray { w: 120, h: 72, pixels: [if repeat && j % 12 < 6 { 190u8 } else { 80u8 } for j in 0..8640] }
+            let step = s.advance(move light, { => win.Image { w: 120, h: 72, pixels: Vec.filled(8640, 0xFF505050u32) } })
+            assert step == if i == 0 { Guide.Right } else { .Slower }
+        }
+        assert s.image.w == 120
+    }
+}
+
+test "a tilted document keeps all four corners and a blank wall is not a page" {
+    let g = codes.Gray { w: 200, h: 150, pixels: Vec.filled(30000, 50u8) }
+    assert document(g).is_none()
+    for y in 15..135 {
+        let edge = (y - 15) / 8
+        for x in (20 + edge)..(180 - edge) { g.pixels[y * 200 + x] = 220 }
+    }
+    let page = document(g) ?? { assert false; return }
+    assert page.a.x < 0.11 && page.b.x > 0.89 && page.c.x < 0.84 && page.d.x > 0.16
+    let map = page.project() ?? { assert false; return }
+    assert map.at(0.0, 0.0).to(page.a) < 0.00001
+    assert map.at(1.0, 0.0).to(page.b) < 0.00001
+    assert map.at(1.0, 1.0).to(page.c) < 0.00001
+    assert map.at(0.0, 1.0).to(page.d) < 0.00001
+    let pic = win.Image { w: 200, h: 150, pixels: [0xFF000000 | v.to_u32() * 0x010101 for v in g.pixels] }
+    scan(mut pic, .Some(page), false)
+    assert pic.w >= 157 && pic.w <= 161 && pic.h >= 118 && pic.h <= 122
+    for y in 0..150 { for x in 0..100 { g.pixels[y * 200 + x] = 220 } }
+    assert document(g).is_none()
+}
+
+test "a second capture in one second cannot replace the first" {
+    provide { std.Unsafe } { provide { win.Sys, win.Ordinals, image.Wic, std.sys.Host } {
+        let com = win.Apartment.new()
+        defer com.close()
+        let dir = std.r#test.TempDir.with_prefix("camera")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let folder = dir.join("Roll")?
+        let time: [u16; 8] = [2026, 9, 6, 5, 14, 8, 1, 23]
+        for color in [0xFF009933u32, 0xFFCC5500] {
+            let pic = win.Image { w: 32, h: 24, pixels: Vec.filled(768, color) }
+            let shot = Still { pic, time, mode: .Photo, page: .None }
+            let path = shot.save(folder) ?? { assert false; return }
+            assert win.file_name(path) == if color == 0xFF009933 { "WIN_20260905_14_08_01_Pro.jpg" } else { "WIN_20260905_14_08_01_Pro (2).jpg" }
+        }
+        let first = image.read("$folder\\WIN_20260905_14_08_01_Pro.jpg") ?? { assert false; return }
+        assert first.w == 32 && first.h == 24 && (first.pixels[10] >> 8) & 255 > 140
+        let bytes = std.sys.Fs.read("$folder\\WIN_20260905_14_08_01_Pro.jpg")?
+        for text in ["WinBlood\0", "2026:09:05 14:08:01\0", "023\0"] {
+            let tag = std.bytes.of_str(text)
+            let found = false
+            for i in 0..bytes.len() - tag.len() { if bytes[i..i + tag.len()] == tag { found = true; break } }
+            assert found
+        }
+        assert new_path("", false, time) == ""
+    } }
+}
+
+test "an enlarged photo moves as far as the view that grew with it" {
+    let view = pane.rect(0.0, 72.0, 800.0, 600.0)
+    let v = Viewer { width: 1200, height: 600 }
+    let at = v.fit(view)
+    assert at.x == 0.0 && at.y == 172.0 && at.w == 800.0 && at.h == 400.0
+    v.scale(1.25)
+    v.offset = [350.0, 270.0]
+    let enlarged = v.fit(view)
+    assert enlarged.x == 0.0 && enlarged.y == 197.0
+    v.scale(2.0)
+    v.offset = [-980.0, -600.0]
+    let end = v.fit(view)
+    assert end.x + end.w == 800.0 && end.y + end.h == 472.0
+    v.scale(0.0)
+    assert v.zoom == 1.0 && v.offset[0] == 0.0 && v.offset[1] == 0.0
+    // What lies between two fingers stays there.
+    v.area = v.fit(view)
+    v.enlarge(1.5, 500.0, 412.0)
+    v.enlarge(1.2, 500.0, 412.0)
+    assert std.f32.abs(v.zoom - 1.8) < 0.001 && std.f32.abs(v.offset[0] + 80.0) < 0.01 && std.f32.abs(v.offset[1] + 32.0) < 0.01
+}
+
+test "a quick turn of the wheel zooms further than single notches" {
+    for (gap, zoom) in [(60u64, 1.45f32), (200, 1.772), (300, 1.331)] {
+        let v = Viewer { width: 1200, height: 600 }
+        v.area = v.fit(pane.rect(0.0, 72.0, 800.0, 600.0))
+        for i in 0u64..3 { v.notch(win.NOTCH, 400.0, 372.0, 1000 + i * gap) }
+        assert v.roll(1100 + 2 * gap) && !v.roll(1200 + 2 * gap)
+        assert std.f32.abs(v.zoom - zoom) < 0.002
+    }
+}

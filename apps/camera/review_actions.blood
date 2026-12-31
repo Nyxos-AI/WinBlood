@@ -1,0 +1,215 @@
+namespace camera
+
+fn State.review_label(mut s: State, id: Spot) -> (str, str) needs { win.Sys } {
+    match id {
+        .Back => ("PreviewCloseButton", s.word("BackButtonToolTip/Content", "Back", "Zurück"))
+        .Zoom => ("ZoomPreviewButtonId", s.word("ZoomButtonToolTip/Content", "Zoom", "Zoom"))
+        .Rotate => ("RotateButtonId", s.word("RotateButtonToolTip/Content", "Rotate", "Drehen"))
+        .Crop => ("CropButtonId", s.word("CropButtonToolTip/Content", "Crop", "Zuschneiden"))
+        .Corner(i) => {
+            let name = match i {
+                0 => s.word("TopLeftCornerAutomationName", "Top left corner", "Obere linke Ecke")
+                1 => s.word("TopRightCornerAutomationName", "Top right corner", "Obere rechte Ecke")
+                2 => s.word("BottomRightCornerAutomationName", "Bottom right corner", "Untere rechte Ecke")
+                _ => s.word("BottomLeftCornerAutomationName", "Bottom left corner", "Untere linke Ecke")
+            }
+            ("CropCorner$i", name)
+        }
+        .Reset => ("ResetCropQuadButtonId", s.word("ResetCropQuadButtonLabel/Text", "Reset", "Zurücksetzen"))
+        .Apply => ("DoneCropButtonId", s.word("DoneCropButtonLabel/Text", "Done", "Fertig"))
+        .Cancel => ("CancelCropButton", s.word("CancelCropButton/Content", "Cancel", "Abbrechen"))
+        .Delete => ("DeleteCaptureButtonId", s.word("DeleteCaptureButtonToolTip/Content", "Delete", "Löschen"))
+        .Filter => ("ScanModeButtonId", s.word("ScanModeButtonToolTip/Content", "Filters", "Filter"))
+        .Share => ("ShareButtonId", s.word("ShareButtonToolTip/Content", "Share", "Teilen"))
+        .More => ("SeeMoreButtonId", s.word("SeeMoreButtonToolTip/Content", "See more", "Mehr anzeigen"))
+        .Copy => ("CopyButton", s.word("CopyFlyoutButtonText/Text", "Copy", "Kopieren"))
+        .Path => ("CopyPathSeeMoreMenuItem", s.word("CopyPathFlyoutButtonText/Text", "Copy as path", "Als Pfad kopieren"))
+        .Folder => ("FolderButton", s.word("FolderFlyoutButtonText/Text", "Open folder", "Ordner öffnen"))
+        .Print => ("PrintButton", s.word("PrintText/Text", "Export", "Exportieren"))
+        .Move(forward) => if forward { ("NextButtonHorizontal", s.word("", "Next", "Weiter")) } else { ("PreviousButtonHorizontal", s.word("", "Previous", "Zurück")) }
+        .Play => if s.viewer.position.paused || s.viewer.position.ended { ("PlayButton", s.word("PlayButtonToolTip/Content", "Play", "Wiedergabe")) }
+            else { ("PauseButton", s.word("", "Pause", "Pause")) }
+        .Mute => if s.viewer.muted { ("MuteButton", s.word("", "Unmute", "Ton ein")) } else { ("MuteButton", s.word("", "Mute", "Ton aus")) }
+        .Trim => ("TrimButtonId", s.word("TrimButtonToolTip/Content", "Trim", "Kürzen"))
+        .Cut(right) => if right { ("RightKnobButton", s.word("RightKnobButtonToolTip/Content", "End of trim area", "Ende des Kürzungsbereichs")) }
+            else { ("LeftKnobButton", s.word("LeftKnobButtonToolTip/Content", "Start of trim area", "Anfang des Kürzungsbereichs")) }
+        .Dismiss => ("CloseButton", s.word("", "Close", "Schließen"))
+        _ => ("", "")
+    }
+}
+
+fn State.actions(mut s: State, mut p: pane.Pane<Spot>, id: Spot, keyboard: bool = false) needs { win.Sys, pane.Ink } {
+    let v = s.viewer.index
+    let items: Vec<fluent.Item<Spot>> = []
+    let least = if id == .Filter { 194.0f32 } else { 222.0 }
+    let anchor = fluent.Anchor { x: p.w - 2.0, below: 85.0, above: 34.0, side: .Right }
+    if id == .Filter {
+        let board = 0xE7F4u32
+        for (mode, icon) in [(Mode.Photo, 0xE722u32), (.Document, 0xE8A5), (.Whiteboard, board)] {
+            let (key, fallback) = s.mode_name(mode)
+            let button = if mode == .Whiteboard { "WhiteboardFlyoutButton" } else { "${key}FlyoutButton" }
+            let name = s.word("${button}Text/Text", fallback, fallback)
+            let current = s.files[v].mode == mode
+            let usable = mode != .Photo || s.files[v].original != "" || current
+            items.push(fluent.Item { text: name, automation_id: button, usable, icon, mark: if current { .Dot } else { .Off }, choice: .Some(Spot.Use(mode)) })
+        }
+        let x = std.f32.round(p.w / 2.0) + if s.files[v].mode.scan() { 80.0f32 } else { 60.0 }
+        anchor = fluent.Anchor { x, below: 82.0, above: 34.0, side: .Middle }
+    } else {
+        for (command, icon) in [(Spot.Copy, 0xE16Fu32), (.Path, 0xE62F), (.Folder, 0xE8B7), (.Print, 0xE749)] {
+            if command == .Print && !s.files[v].mode.scan() { continue }
+            let (key, name) = s.review_label(command)
+            let automation_id = if id == .Picture && command == .Path { "CopyPathContextMenuItem" } else { key }
+            let keys = if command == .Copy { "Ctrl+C" } else { "" }
+            items.push(fluent.Item { text: name, automation_id, icon, keys, choice: .Some(command) })
+        }
+        if id == .Picture {
+            let (x, y) = if keyboard { (p.w / 2.0, p.h / 2.0) } else { p.mouse() }
+            anchor = fluent.Anchor { x, below: y + 8.0, above: y - 8.0 }
+            // Every row has room for keys.
+            least = 0.0
+            for item in items { least = std.num.max(least, std.f32.ceil(p.width(item.text, fluent.BODY)) + 119.0) }
+        }
+    }
+    s.menus.show(move items, anchor, least, 0.0, keyboard || p.marks(id))
+}
+
+priv fn State.step_review(mut s: State, forward: bool, mut p: pane.Pane<Spot>, hwnd: u64) needs { All } {
+    if s.viewer.change != .Browse || s.viewer.saving { return }
+    let i = s.viewer.index
+    if forward && i + 1 < s.files.len() { s.review(i + 1, mut p, hwnd) }
+    else if !forward && i > 0 { s.review(i - 1, mut p, hwnd) }
+}
+
+fn Viewer.pause(mut v: Viewer) needs { media.Media } {
+    if v.engine is .Some(movie) { movie.pause() }
+    v.waiting = false
+}
+
+fn Viewer.scale(mut v: Viewer, zoom: f32) {
+    v.glide = .None
+    v.zoom = std.num.clamp(zoom, 1.0, 2.0)
+    if v.zoom == 1.0 { v.offset = [0.0; 2] }
+}
+
+/// Makes the photo `by` times as large around a place in the window.
+fn Viewer.enlarge(mut v: Viewer, by: f32, x: f32, y: f32) {
+    let old = v.zoom
+    v.scale(old * by)
+    let (at, k) = (v.area, v.zoom / old)
+    v.offset[0] -= (x - at.x - at.w / 2.0) * (k - 1.0)
+    v.offset[1] -= (y - at.y - at.h / 2.0) * (k - 1.0)
+    v.area = pane.rect(x - (x - at.x) * k, y - (y - at.y) * k, at.w * k, at.h * k)
+}
+
+const GLIDE: u64 = 200
+
+/// Makes the photo `by` times as large with the wheel. What the notch just before has done until now adds to that.
+fn Viewer.notch(mut v: Viewer, by: f32, x: f32, y: f32, now: u64) {
+    let _ = v.roll(now)
+    let to = if v.glide is .Some(g) && g.to > g.from == by > 1.0 { g.to * v.zoom / g.from } else { v.zoom }
+    v.glide = .Some(Glide { from: v.zoom, to: std.num.clamp(to * by, 1.0, 2.0), x, y, since: now })
+}
+
+/// Zooms as far as the wheel has turned by now. Returns whether there is more to come.
+fn Viewer.roll(mut v: Viewer, now: u64) -> bool {
+    let g = v.glide ?? { return false }
+    let part = std.num.min((now - g.since).to_f32() / GLIDE.to_f32(), 1.0)
+    v.enlarge(g.from * std.f32.pow(g.to / g.from, part) / v.zoom, g.x, g.y)
+    if now < g.since + GLIDE + 50 { v.glide = .Some(g) }
+    part < 1.0
+}
+
+fn State.cancel_review(mut s: State, mut p: pane.Pane<Spot>) needs { All } {
+    if s.viewer.saving {
+        if s.viewer.change == .Trim { s.cancel = true; s.viewer.saving = false }
+        return
+    }
+    if s.viewer.zooming { s.viewer.zooming = false; p.focus = .Some(.Zoom); return }
+    if s.viewer.change == .Browse { s.leave(mut p); return }
+    if s.viewer.change == .Crop { return }
+    p.focus = .Some(if s.viewer.change == .Delete { s.viewer.before } else { .Picture })
+    s.viewer.change = .Browse
+    s.viewer.feedback = .None
+    s.viewer.cut = record.Trim {}
+}
+
+fn State.review_action(mut s: State, id: Spot, mut p: pane.Pane<Spot>, w: win.Window) needs { All } {
+    if id == .Cancel || id == .Back { s.cancel_review(mut p); return }
+    if id == .Dismiss { s.notice = .None; return }
+    if s.viewer.saving { return }
+    if id is .Move(forward) { s.step_review(forward, mut p, w.hwnd); return }
+    let file = s.files[s.viewer.index]
+    let video = file.mode == .Video
+    if id == .Confirm && s.viewer.change == .Delete {
+        s.viewer.close()
+        s.sharing.cancel()
+        s.viewer.saving = true
+        s.jobs.push(.Delete(file.clone()))
+        return
+    }
+    if !s.viewer.ready || s.viewer.change == .Delete { return }
+    if s.viewer.change == .Crop && id is .Apply | .Crop { s.edit(.Crop(s.viewer.crop)); return }
+    if id == .Apply {
+        if s.viewer.change == .Trim {
+            let cut = s.viewer.cut
+            if cut.left != 0 || cut.right != cut.duration { s.edit(.Trim(cut)); return }
+        }
+        s.cancel_review(mut p)
+        return
+    }
+    if id == .Reset {
+        if s.viewer.change == .Crop { s.viewer.feedback = .Some(.Reset) }
+        s.viewer.crop = file.page
+        s.viewer.cut.left = 0
+        s.viewer.cut.right = s.viewer.cut.duration
+        return
+    }
+    if id == .Play || id == .Picture && video { s.viewer.play(); return }
+    if id == .Mute {
+        s.viewer.muted = !s.viewer.muted
+        if s.viewer.engine is .Some(movie) { movie.volume(100, s.viewer.muted) }
+        return
+    }
+    if s.viewer.change != .Browse && !(s.viewer.change == .Crop && id == .Zoom) { return }
+    if id != .Zoom { s.viewer.zooming = false }
+    match id {
+        .Zoom => { s.viewer.zooming = !s.viewer.zooming; if s.viewer.zooming { p.focus = .Some(.Scale) } }
+        .Rotate if !video => s.edit(.Rotate)
+        // Shows the photo as it was taken first.
+        .Crop if !video && !s.viewer.loading => {
+            let taken = Captured.open(file.original, .Photo) ?? { s.notice = .Some(.Open); return }
+            s.viewer.loading = true
+            s.jobs.push(.View(move taken))
+        }
+        .Trim if video => {
+            s.viewer.pause()
+            s.viewer.change = .Trim
+            let duration = s.viewer.position.duration
+            s.viewer.cut = record.Trim { right: duration, duration }
+            p.focus = .Some(.Cut(false))
+        }
+        .Delete => {
+            s.viewer.pause()
+            s.viewer.change = .Delete
+            s.viewer.before = p.focus ?? .Picture
+            p.focus = .Some(.Confirm)
+        }
+        .Share => {
+            s.viewer.pause()
+            let text = s.word("ShareUITitleText", "Shared from Camera", "Aus Kamera geteilt")
+            if !file.current() || !s.sharing.open(w.hwnd, file.path, win.file_name(file.path), text) { s.notice = .Some(.Share) }
+        }
+        .Folder => suite.reveal(file.path)
+        .Filter | .More => s.actions(mut p, id)
+        .Use(mode) => if mode != file.mode { s.edit(.Filter(mode)) }
+        .Path | .Copy => {
+            let ok = if id == .Path { win.try_copy(w.hwnd, file.path) }
+                else if video { win.copy_files(w.hwnd, [file.path.clone()]) }
+                else if p.kept(PHOTO) is .Some(pic) { image.copy(w.hwnd, pic, file.path) } else { false }
+            if ok { s.copied = win.now() + 2000 } else { s.notice = .Some(.Share) }
+        }
+        .Print if !video => if p.kept(PHOTO) is .Some(pic) { let _ = image.print(w.hwnd, win.file_name(file.path), pic) }
+        _ => {}
+    }
+}

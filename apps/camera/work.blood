@@ -1,0 +1,145 @@
+namespace camera
+
+enum Work { Watch(Aim), Photo(Still), Thumbnail(str), Devices, View(Captured), Edit(Captured, Edit), Delete(Captured) }
+enum Report {
+    Camera(Notice), Saved(Option<str>), Thumbnail(str, Option<win.Image>), Devices(Vec<record.Device>)
+    Picture(str, Option<win.Image>), Edited(Option<Captured>), Deleted(bool), Progress(f32)
+}
+
+fn Work.perform(move job: Work, folder: str, keep: str, input: win.Line<Command>, cancelled: () -> bool, send: (move Report) -> ()) needs { image.Imaging, Camera } {
+    let report: Report = match job {
+        .Watch(aim) => { aim.capture(input, cancelled, { move notice => send(.Camera(move notice)) }); return }
+        .Photo(shot) => .Saved(shot.save(folder))
+        .Thumbnail(path) => {
+            let pic = win.picture(path, 256, true)
+            .Thumbnail(move path, move pic)
+        }
+        .Devices => .Devices(record.cameras())
+        .View(file) => {
+            let pic: Option<win.Image> = if file.current() { image.read(file.path) } else { .None }
+            .Picture(move file.path, move pic)
+        }
+        .Edit(file, edit) => .Edited(file.edit(edit, folder, keep, cancelled, { part => send(.Progress(part)) }))
+        .Delete(file) => if file.current() && win.recycle(file.path) is .Some(item) {
+            item.close()
+            .Deleted(true)
+        } else { .Deleted(false) }
+    }
+    send(move report)
+}
+
+fn State.saved(mut s: State, move file: Option<str>) needs { win.Sys } {
+    s.writing = false
+    s.waiting = false
+    let path = file ?? { s.notice = .Some(.Write); s.timer = 0; return }
+    let item = Captured.open(path, if s.mode == .Panorama { .Photo } else { s.mode }) ?? { s.notice = .Some(.Open); return }
+    s.jobs.push(.Thumbnail(move path))
+    s.files.push(move item)
+    s.saved_capture = .Some(s.mode)
+}
+
+fn State.receive(mut s: State, move report: Report, mut p: pane.Pane<Spot>, hwnd: u64) needs { All } {
+    match report {
+        .Camera(notice) => s.observe(move notice, mut p)
+        .Saved(file) => s.saved(move file)
+        .Thumbnail(path, picture) => if !s.files.is_empty() && path == s.files[s.files.len() - 1].path {
+            let _ = p.take(THUMB)
+            if picture is .Some(pic) { p.keep(THUMB, move pic) }
+            s.rolled = win.now()
+        }
+        .Picture(path, picture) => s.loaded(path, move picture, mut p)
+        .Progress(value) => s.viewer.progress = value
+        .Edited(result) => s.edited(move result, mut p, hwnd)
+        .Deleted(ok) => s.deleted(ok, mut p, hwnd)
+        .Devices(devices) => {
+            let changed = s.devices.len() != devices.len()
+            if !changed {
+                for i in 0..devices.len() {
+                    if devices[i].id != s.devices[i].id { changed = true; break }
+                }
+            }
+            if changed && !s.busy() && !s.suspended { s.connect = true }
+        }
+    }
+}
+
+priv fn State.observe(mut s: State, move message: Notice, mut p: pane.Pane<Spot>) needs { win.Sys } {
+    if s.initial && message is .Ready(_) | .Failed(_) {
+        p.focus = .Some(if message is .Ready(_) { .Shutter } else { .Error })
+        p.lead()
+    }
+    match message {
+        .Devices(devices, selected) => {
+            s.devices = move devices
+            s.selected = selected
+            if !s.devices.is_empty() { s.settings.device = s.devices[selected].id.clone() }
+        }
+        .Ready(profile) => {
+            s.format = profile.active
+            if s.slow && s.format.fps / SLOWDOWN < 24 { s.slow = false; s.notice = .Some(.CameraSetting) }
+            s.photos = move profile.photos
+            s.videos = move profile.videos
+            s.controls = move profile.controls
+            s.camera = if !profile.rear { .Other } else if s.dial(.Focus).is_none() { .FixedRear } else { .Rear }
+            s.active = true
+            s.failure = .None
+            if !s.camera.modes().contains(s.mode) { s.choose(.Photo) }
+            if s.hold == .Video { s.fire() }
+            else if s.hold == .Finishing { s.hold = .None }
+        }
+        .Control(d, requested) => if d.position == requested { s.remember(d) } else {
+            // A newer drag can already have moved the thumb again.
+            for i in 0..s.controls.len() {
+                if s.controls[i].control == d.control && s.controls[i].position == requested { s.controls[i] = d }
+            }
+            s.notice = .Some(.CameraSetting)
+        }
+        .LightRefused(requested, actual) => {
+            if s.settings.light == requested { s.settings.light = actual }
+            s.notice = .Some(.CameraSetting)
+        }
+        .Page(page) => s.page = page
+        .Focus(at) => s.target = .Some((at, win.now()))
+        .Code(code) => if s.mode == .Barcode && s.code != code { s.code = move code; s.copied = 0 }
+        .Panorama(guide, image) => {
+            if s.guide.is_none() { s.waiting = false }
+            s.guide = .Some(guide)
+            if image is .Some(pic) { p.keep(STRIP, move pic) }
+        }
+        .Taken(shot) => {
+            s.guide = .None
+            s.waiting = false
+            s.writing = true
+            let _ = p.take(STRIP)
+            s.flash = win.now() + BLINK
+            s.jobs.push(.Photo(move shot))
+        }
+        .Live(position) => { s.live = .Some(position); s.waiting = false }
+        .Done(file) => {
+            s.live = .None
+            s.saved(move file)
+            if s.hold is .Video | .Finishing {
+                s.space = false
+                s.hold = .Finishing
+                s.mode = .Photo
+                s.connect = true
+            }
+        }
+        .Failed(f) => if f is .Missing | .Access(_) | .Policy | .Connect | .InUse | .Lost {
+            let _ = p.take(STRIP)
+            s.reset()
+            s.failure = .Some(f)
+            s.waiting = false
+            s.writing = false
+            s.hold = .None
+            s.space = false
+            s.controls.clear()
+            s.photos.clear()
+            s.videos.clear()
+        } else {
+            if f == .Panorama { s.guide = .None; s.waiting = false; let _ = p.take(STRIP) }
+            if f == .Write { s.writing = false; s.timer = 0; s.hold = .None; s.space = false }
+            s.notice = .Some(f)
+        }
+    }
+}

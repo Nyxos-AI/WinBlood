@@ -1,0 +1,303 @@
+namespace camera
+
+bundle Camera = { record.Capture, record.Sound, Lens, Graphics, image.Imaging, winrt.Runtime }
+
+@derive(Copy, win.Json)
+struct Choice { control: Control, position: i32 }
+
+struct Aim {
+    view: u64
+    folder: str
+    device: str
+    mode: Mode
+    photo: Quality
+    video: Quality
+    settings: Vec<Choice>
+    light: u64
+}
+
+struct Profile {
+    photos: Vec<Quality>
+    videos: Vec<Quality>
+    active: Quality
+    rear: bool
+    controls: Vec<Dial>
+}
+
+@derive(Copy)
+enum Command { Set(Choice), Light(u64), Focus(pane.Rect), Mode(Mode), Shot, Start(bool), Pause, Stop, Close }
+
+@derive(Copy, Eq)
+enum Fault { Missing, Access(u32), Policy, InUse, Connect, Lost, Write, Time, CameraSetting, Open, Delete, Share, Panorama }
+
+enum Notice {
+    Devices(Vec<record.Device>, u64)
+    Ready(Profile)
+    Control(Dial, i32)
+    LightRefused(u64, u64)
+    Focus(pane.Rect)
+    Page(Option<codes.Quad>)
+    Code(str)
+    Panorama(Guide, Option<win.Image>)
+    Taken(Still)
+    Live(Position)
+    Done(Option<str>)
+    Failed(Fault)
+}
+
+priv struct Stream {
+    view: u64
+    camera: record.Camera
+    preview: Option<Preview>
+    sheet: Option<Sheet> = .None
+    format: record.Video
+    mode: Mode
+    controls: Vec<Dial>
+    light: u64 = 0
+    targeted: bool = false
+    recording: Option<Recording> = .None
+    sweep: Option<Sweep> = .None
+    photo: bool = false
+    lag: i64 = std.i64.MAX
+    next_scan: u64 = 0
+    code: str = ""
+    last_seen: u64 = 0
+}
+
+fn access_error(hr: i32, fallback: Fault = .Connect) -> Fault {
+    match hr.to_u32() {
+        0x80070005 | 0xC00DB798 => .Access(hr.to_u32())
+        0x800704EC => .Policy
+        0x80070020 | 0xC00D3704 | 0xC00D3EA3 => .InUse
+        _ => fallback
+    }
+}
+
+priv fn select(mut c: record.Camera, modes: [record.Mode], wanted: Quality) -> Option<record.Video> needs { record.Capture } {
+    for exact in [true, false] {
+        for m in modes {
+            if (quality(m.video) == wanted) == exact && c.select(m) { return .Some(m.video) }
+        }
+    }
+    .None
+}
+
+priv fn Stream.center(mut s: Stream) needs { Optics } {
+    if s.targeted && focus_region(s.camera.source, .None) { s.targeted = false }
+}
+
+priv fn Stream.adjust(mut s: Stream, choice: Choice) -> Option<Dial> needs { Optics } {
+    if choice.control is .Zoom | .Focus { s.center() }
+    for i in 0..s.controls.len() {
+        let d = s.controls[i]
+        if d.control != choice.control { continue }
+        d.position = std.num.clamp(choice.position, 0, d.last())
+        if d.driver == .Digital || d.apply(s.camera.source, s.light) { s.controls[i] = d }
+        return .Some(s.controls[i])
+    }
+    .None
+}
+
+/// How far the picture itself is enlarged.
+priv fn Stream.zoom(s: Stream) -> f32 {
+    for d in s.controls { if d.control == .Zoom && d.driver == .Digital { return 1.0 + d.position.to_f32() / 10.0 } }
+    1.0
+}
+
+priv fn Stream.assist(mut s: Stream, light: u64, send: (move Notice) -> ()) needs { Optics } {
+    for d in s.controls {
+        if !d.assistant { continue }
+        if d.apply(s.camera.source, light) { s.light = light } else { send(.LightRefused(light, s.light)) }
+    }
+}
+
+priv fn Stream.stop(mut s: Stream, send: (move Notice) -> ()) needs { Camera } {
+    if s.recording.take() is .Some(r) { send(.Done(r.finish())) }
+    if s.sweep.take() is .Some(sweep) {
+        if sweep.image.w > sweep.light.w { send(.Taken(Still { pic: move sweep.image, mode: .Panorama, page: .None, time: win.local_time() })) }
+        else { send(.Failed(.Panorama)) }
+    }
+}
+
+priv fn Stream.command(mut s: Stream, job: Command, folder: str, send: (move Notice) -> ()) needs { Camera } {
+    match job {
+        .Set(choice) => {
+            if s.adjust(choice) is .Some(d) { send(.Control(d, choice.position)) }
+            else { send(.Failed(.CameraSetting)) }
+        }
+        .Light(light) => s.assist(light, send)
+        .Focus(area) => {
+            let k = 1.0 / s.zoom()
+            let part = pane.rect(0.5 + (area.x - 0.5) * k, 0.5 + (area.y - 0.5) * k, area.w * k, area.h * k)
+            if focus_region(s.camera.source, .Some(part)) {
+                s.targeted = true
+                send(.Focus(area))
+            }
+        }
+        .Mode(mode) => { s.center(); s.mode = mode; s.code = ""; s.next_scan = 0 }
+        .Shot => { s.photo = true; s.next_scan = 0 }
+        .Start(slow) => if s.mode == .Panorama {
+            s.sweep = .Some(Sweep {})
+            s.next_scan = 0
+        } else if s.recording.is_none() {
+            let r = Recording.start(folder, s.format, slow) ?? { send(.Done(.None)); return }
+            send(.Live(r.position(win.now())))
+            s.recording = .Some(move r)
+        }
+        .Pause => if s.recording.take() is .Some(r) {
+            let time = win.now()
+            r.movie.pause(time)
+            send(.Live(r.position(time)))
+            s.recording = .Some(move r)
+        }
+        .Stop => s.stop(send)
+        .Close => {}
+    }
+}
+
+/// When a frame was taken, on the clock of `time`, when it arrived. While a file opens, frames wait and then come at once.
+priv fn Stream.taken(mut s: Stream, frame: i64, time: u64) -> u64 {
+    let lag = time.to_i64() * 10000 - frame
+    if lag < s.lag || lag - s.lag > 10000000 { s.lag = lag }
+    ((frame + s.lag) / 10000).to_u64()
+}
+
+priv fn Stream.write(mut s: Stream, frame: record.Frame, time: u64, send: (move Notice) -> ()) needs { Camera } {
+    let r = s.recording.take() ?? { return }
+    let position = r.position(time)
+    if !position.paused {
+        if position.ms >= LIMIT || !r.write(frame, position.ms) {
+            send(.Done(r.finish()))
+            send(.Failed(if position.ms >= LIMIT { .Time } else { .Write }))
+            return
+        }
+        if time >= r.update { r.update = time + 200; send(.Live(position)) }
+    }
+    s.recording = .Some(move r)
+}
+
+priv fn Stream.display(mut s: Stream, planes: record.Planes, time: u64, send: (move Notice) -> ()) needs { Camera } {
+    let zoom = s.zoom()
+    if s.preview.take() is .Some(gpu) {
+        if gpu.show(planes, zoom) { s.preview = .Some(move gpu) } else { gpu.close() }
+    }
+    if zoom > 1.0 && (s.preview.is_none() || s.photo || s.recording.is_some() || !(s.mode is .Photo | .Video) && time >= s.next_scan) { enlarge(planes, zoom) }
+    if s.preview.is_none() && s.view != 0 {
+        let sheet = s.sheet.take()
+        if sheet.is_none() { sheet = Sheet.new(s.view) }
+        if sheet is .Some(x) { x.show(planes); s.sheet = .Some(move x) }
+    }
+    if !s.photo && time < s.next_scan { return }
+    if s.sweep.take() is .Some(sweep) {
+        s.next_scan = time + 125
+        sweep.follow(planes, send)
+        let done = sweep.guide == .Done
+        s.sweep = .Some(move sweep)
+        if done { s.stop(send) }
+        return
+    }
+    let page: Option<codes.Quad> = if s.mode.scan() { document(sample(planes, 400)) } else { .None }
+    if s.mode.scan() { send(.Page(page)); s.next_scan = time + 200 }
+    if s.mode == .Barcode {
+        let code = codes.barcode(sample(planes, 880)) ?? ""
+        // Keep the result clickable through a brief occlusion or autofocus change.
+        if code != "" { s.last_seen = time }
+        if s.photo || code != s.code && (code != "" || time >= s.last_seen + 1280) {
+            s.code = code.clone()
+            send(.Code(move code))
+        }
+        s.next_scan = time + 320
+    } else if s.photo {
+        let pic = win.Image { w: 0, h: 0, pixels: [] }
+        convert(planes, mut pic, planes.width, planes.height)
+        send(.Taken(Still { pic, mode: s.mode, page, time: win.local_time() }))
+    }
+    s.photo = false
+}
+
+/// Whether the driver joins several exposures for the photo that was asked for.
+priv fn Stream.joins(s: Stream) -> bool {
+    if s.photo { for d in s.controls { if d.id == HDR && d.position != 0 { return s.mode == .Photo } } }
+    false
+}
+
+priv fn Stream.run(mut s: Stream, folder: str, input: win.Line<Command>, cancelled: () -> bool, send: (move Notice) -> ()) needs { Camera } {
+    let last = win.now()
+    while !cancelled() {
+        while input.take() is .Some(job) {
+            if job is .Close { return }
+            s.command(job, folder, send)
+        }
+        if s.joins() { return }
+        let incoming = s.camera.next(100)
+        let time = win.now()
+        let frame = match incoming {
+            .Err(hr) => { send(.Failed(access_error(hr, .Lost))); return }
+            .Ok(got) => got ?? {
+                if time - last >= 6000 { send(.Failed(.Lost)); return }
+                continue
+            }
+        }
+        defer frame.close()
+        last = time
+        if frame.lock() is .Some(planes) {
+            s.display(planes, time, send)
+            planes.unlock()
+        } else if s.photo { s.photo = false; send(.Failed(.Write)) }
+        let taken = s.taken(frame.time, time)
+        if s.recording.is_some() { s.write(frame, taken, send) }
+    }
+}
+
+/// The reader, its callback, the swap chain and both recording streams stay on one COM thread.
+fn Aim.capture(mut a: Aim, input: win.Line<Command>, cancelled: () -> bool, send: (move Notice) -> ()) needs { Camera } {
+    while a.session(input, cancelled, send) {}
+}
+
+/// Whether to go on after a photo for which the reader had to let go of the camera.
+priv fn Aim.session(mut a: Aim, input: win.Line<Command>, cancelled: () -> bool, send: (move Notice) -> ()) -> bool needs { Camera } {
+    let devices = record.cameras()
+    if devices.is_empty() { send(.Devices([], 0)); send(.Failed(.Missing)); return false }
+    let selected = 0u64
+    for i in 0..devices.len() { if devices[i].id == a.device { selected = i; break } }
+    let id = devices[selected].id.clone()
+    send(.Devices(move devices, selected))
+    if cancelled() { return false }
+    let camera = match record.Camera.open(id) {
+        .Err(hr) => { send(.Failed(access_error(hr))); return false }
+        .Ok(c) => move c
+    }
+    let modes = formats(camera.modes())
+    let photos = qualities(modes, false)
+    let videos = qualities(modes, true)
+    let wanted = if a.mode == .Video { best(videos, a.video, true) } else { best(photos, a.photo, false) }
+    let format = select(mut camera, modes, wanted) ?? { camera.close(); send(.Failed(.Connect)); return false }
+    let controls = dials(camera.source)
+    let preview: Option<Preview> = if a.view != 0 { Preview.new(a.view, format) } else { .None }
+    let stream = Stream { view: a.view, camera, preview, format, mode: a.mode, controls }
+    if a.light != 0 { stream.assist(a.light, send) }
+    for choice in a.settings { let _ = stream.adjust(choice) }
+    send(.Ready(Profile { photos, videos, active: quality(format), rear: rear(id), controls: stream.controls.clone() }))
+    stream.run(a.folder, input, cancelled, send)
+    stream.stop(send)
+    stream.center()
+    for d in stream.controls {
+        if d.control == .Torch && d.position != 0 {
+            let off = d
+            off.position = 0
+            let _ = off.apply(stream.camera.source)
+        }
+    }
+    if stream.preview is .Some(gpu) { gpu.close() }
+    if stream.sheet is .Some(x) { x.close() }
+    stream.camera.close()
+    if cancelled() || !stream.joins() { return false }
+    let pic = hdr_photo(id, wanted, stream.zoom(), format.nv12 ?? record.Yuv {})
+    if pic is .Some(pic) { send(.Taken(Still { pic, mode: .Photo, page: .None, time: win.local_time() })) } else { send(.Failed(.Write)) }
+    a.device = id
+    a.mode = .Photo
+    a.light = stream.light
+    a.settings.clear()
+    for d in stream.controls { a.settings.push(Choice { control: d.control, position: d.position }) }
+    true
+}

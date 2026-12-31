@@ -1,0 +1,156 @@
+namespace camera
+
+fn glyph(mut p: pane.Pane<Spot>, icon: str, size: f32, color: u32, at: pane.Rect) needs { pane.Ink } {
+    p.glyph(icon, fluent.glyphs(size), color, at)
+}
+
+fn State.button(mut s: State, mut p: pane.Pane<Spot>, at: pane.Rect, id: Spot, usable: bool = true) -> u32 needs { All } {
+    let lit = if usable { p.spot(at, id) } else { pane.Lit { over: false, down: false } }
+    let open = id == .Filter && s.menus.is_open() && p.focus == .Some(id)
+    if open { lit = pane.Lit { over: true, down: true } }
+    let selected = id == .Slow && s.slow || id == .Zoom && s.viewer.zooming || id == .Crop && s.viewer.change == .Crop || id is .Dial(control) && s.adjusting == .Some(control)
+    if p.reading {
+        let (automation_id, name) = s.description(id)
+        let help = if id == .Roll { s.word("CameraRollButton/[using:Windows.UI.Xaml.Automation]AutomationProperties/HelpText",
+            "See your recent photos and videos", "Zuletzt aufgenommene Fotos und Videos anzeigen") } else { "" }
+        let control = win.Control { automation_id, name, help, disabled: !usable, toggle: id is .Slow | .Zoom | .Crop, selected }
+        if usable { p.describe(id, move control) } else { p.element(at, move control) }
+    }
+    if selected { s.theme.accent_control(mut p, at, lit) }
+    else if open { s.theme.control(mut p, at, lit) }
+    else if s.viewer.open && id == .Zoom { if lit.over { s.theme.control(mut p, at, lit) } }
+    else if id is .Settings | .Rotate | .Crop | .Delete | .Filter | .Share | .More {
+        if lit.over { p.round(at, s.theme.round, s.theme.control_fill(lit)) }
+        if lit.over && id == .Filter { s.theme.edge(mut p, at, lit) }
+    }
+    else { s.theme.subtle(mut p, at, lit) }
+    if usable { s.theme.stop(mut p, if id == .Roll { at.within(3.0) } else { at }, id, s.theme.round, .Some(pane.rect(1.0, 1.0, p.w - 2.0, p.h - 2.0))) }
+    if selected { s.theme.text_on_accent(lit.down) } else if usable { s.theme.text_of(lit) } else { s.theme.text_disabled() }
+}
+
+fn State.icon(mut s: State, mut p: pane.Pane<Spot>, at: pane.Rect, id: Spot, icon: str, size: f32 = 16.0, usable: bool = true) needs { All } {
+    let ink = s.button(mut p, at, id, usable)
+    glyph(mut p, icon, size, ink, at)
+}
+
+priv fn State.top(mut s: State, mut p: pane.Pane<Spot>) needs { All } {
+    if s.viewer.bare { return }
+    let inner = s.options || s.viewer.open
+    let x = if inner { 36.0f32 } else { 0.0f32 }
+    if inner { s.icon(mut p, pane.rect(0.0, 1.0, 48.0, 32.0), .Back, "\u{E72B}", 12.0, s.viewer.change != .Crop) }
+    let at = pane.rect(x + 12.0, 5.0, 24.0, 24.0)
+    if p.reading { p.element(at, win.Control { role: .Image }) }
+    p.image(LOGO, at)
+    let title = pane.rect(x + 48.0, 9.0, std.f32.ceil(p.width(s.title, fluent.CAPTION)), 16.0)
+    p.label(s.title, fluent.CAPTION, s.theme.text(), title)
+}
+
+priv fn State.reason(mut s: State, f: Fault) -> (str, str, str) needs { win.Sys } {
+    match f {
+        .Missing => (
+            s.word("CameraInitSensorIdNotFoundErrorTitleText", "We can’t find your camera", "Keine Kamera gefunden"),
+            s.word("CameraInitSensorIdNotFoundErrorDesktopText", "Check that your camera is connected and installed, and that your security software allows access. Check for driver updates. If your PC has a camera switch or button, make sure it’s turned on.", "Prüfen Sie, ob Ihre Kamera richtig angeschlossen und installiert ist. Prüfen Sie die Freigabe in der Sicherheitssoftware und aktualisieren Sie die Treiber. Falls Ihr PC einen Kameraschalter besitzt, schalten Sie ihn ein."),
+            "0xA00F4244<NoCamerasAreAttached>"
+        )
+        .Access(_) => (
+            s.word("CameraInitUnauthorizedAccessTitleText", "We need your permission", "Wir benötigen Ihre Zustimmung."),
+            s.word("CameraInitCameraAccessDeniedText", "Allow camera access in Windows privacy settings.", "Lassen Sie den Kamerazugriff in den Windows-Datenschutzeinstellungen zu."),
+            ""
+        )
+        .Policy => (
+            s.word("CameraUnavailableTitleText", "Camera unavailable", "Kamera nicht verfügbar"),
+            s.word("CameraUnavailableText", "Your organization has blocked use of the camera on this device.", "Ihre Organisation hat die Verwendung der Kamera auf diesem Gerät blockiert."),
+            "0x800704EC"
+        )
+        .InUse => (
+            s.word("AppAlreadyRunningInAnotherWindowTitleText", "Close other apps", "Andere Apps schließen"),
+            s.word("AppAlreadyRunningInAnotherWindowText", "Another app is using the camera.", "Eine andere App verwendet die Kamera bereits."),
+            ""
+        )
+        _ => (
+            s.word("CameraInitExhaustedAllRetriesTitleText", "Can’t start your camera", "Ihre Kamera kann nicht gestartet werden"),
+            s.word("CameraInitExhaustedAllRetriesDesktopText", "Check the camera connection and look for updated drivers.", "Überprüfen Sie die Verbindung und suchen Sie nach aktualisierten Treibern."),
+            ""
+        )
+    }
+}
+
+priv fn State.error(mut s: State, mut p: pane.Pane<Spot>, f: Fault) needs { All } {
+    let (heading, body, code) = s.reason(f)
+    if code != "" {
+        let prefix = s.words.get("NLNokiaCameraCardGenericErrorDialogCodeText", "If you need it, here’s the error code: {0}", "Der Fehlercode, falls erforderlich, lautet wie folgt: {0}")
+        body.push("\n\n")
+        body.push(prefix.replace("{0}", "\n$code"))
+    }
+    let width = std.num.min(494.0f32, p.w - 82.0)
+    let lines = p.wrap(body, fluent.BODY, width)
+    let height = 95.0f32 + std.f32.ceil(lines.len().to_f32() * fluent.BODY_LINE)
+    let x = (p.w - width) / 2.0
+    let y = std.f32.round((p.h + 32.0 - height) / 2.0)
+    let text = pane.rect(x, y + 39.0, width, height - 95.0)
+    let header = pane.rect(x, y, width, 27.0)
+    let panel = pane.rect(x, y, width, height)
+    let focus = p.stop(.Error)
+    if p.reading {
+        let frame = if p.marks(.Learn) { pane.Rect { h: height + 3.0, ..panel } } else { panel }
+        p.element(frame, win.Control { role: .Text, automation_id: "ErrorContainer", live: true }, .Some(.Error))
+        p.element(header, win.Control { role: .Text, name: heading.clone() })
+        p.element(text, win.Control { role: .Text, name: body })
+    }
+    p.text(heading, fluent.SUBTITLE, s.theme.text(), pane.Rect { x: x - 0.25, ..header }, .Middle, true)
+    let first = text.y + text.h - lines.len().to_f32() * fluent.BODY_LINE
+    for i in 0..lines.len() {
+        let row = pane.rect(x, std.f32.round(first + i.to_f32() * fluent.BODY_LINE), width, 19.0)
+        p.text(lines[i].trim_end(), fluent.BODY, s.theme.text(), row, .Middle, true)
+    }
+    let label = if f is .Access(_) { s.word("CommonPrivacySettingsButtonText", "Privacy settings", "Datenschutzeinstellungen") }
+        else { s.word("CommonLearnHowButtonText", "Learn more", "Weitere Informationen") }
+    let w = std.f32.ceil(p.width(label, fluent.BODY)) + 24.0
+    let (help, ok) = (s.words.get("WindowsCameraGetHelpButtonText", "Get help", "Hilfe"), s.word("", "OK", "OK"))
+    let buttons: Vec<(str, Spot, f32)> = [(label.clone(), .Learn, w), (help, .Help, 100.0)]
+    if f is .Access(_) { buttons.push((ok, .Dismiss, 100.0)) }
+    let left = x + (width - 8.0 * buttons.len().to_f32()) / 2.0
+    for (_, _, wide) in buttons { left -= wide / 2.0 }
+    for (text, id, wide) in buttons {
+        s.theme.button(mut p, pane.rect(std.f32.round(left), y + height - 32.0, wide, 32.0), text, id, if id == .Learn { .Enter } else { .Plain })
+        left += wide + 8.0
+    }
+    if p.reading && !(f is .Access(_)) { p.describe(.Learn, win.Control { role: .Link, name: label, class_name: "Button" }) }
+    if focus {
+        p.ring(panel, 0.0, 0xFFFFFFFF, 2.0)
+        p.ring(panel.within(2.0), 0.0, 0xB3000000, 1.0)
+    }
+}
+
+fn State.draw(mut s: State, mut p: pane.Pane<Spot>) needs { All } {
+    if s.space { p.later(30) }
+    if s.hold is .Waiting | .Burst { p.later(std.num.max(1u64, s.next_shot.saturating_sub(win.now())).to_u32()) }
+    s.top(mut p)
+    if !s.active { s.place(win.NO_RECT) }
+    if s.viewer.open { s.gallery(mut p) }
+    else if s.options { s.preferences(mut p) }
+    else {
+        if p.reading {
+            p.element(pane.rect(0.0, 33.0, p.w, p.h - 33.0), win.Control {
+                role: .Text, class_name: "TextBlock", automation_id: "AccessibilityText", name: s.announcement(), live: true
+            })
+        }
+        s.icon(mut p, pane.rect(5.0, 33.0, 38.0, 38.0), .Settings, "\u{E713}", 16.0, !s.busy())
+        if s.failure is .Some(f) { s.error(mut p, f) }
+        else if s.active { s.viewfinder(mut p) }
+        else if s.initial {
+            let (x, y) = (p.w / 2.0, p.h / 2.0)
+            let at = pane.rect(x - 48.0, y - 48.0, 96.0, 96.0)
+            if p.reading { p.element(at, win.Control { role: .Image }) }
+            p.image(LOGO, at)
+        }
+    }
+    if s.choices.is_open() {
+        let owner = p.owner(.Box(s.picker))
+        s.choices.draw(mut p, s.theme, owner, { part => .Pick(part) }, .None, false, s.picker.text_id())
+    } else if s.menus.is_open() {
+        s.menus.draw(mut p, s.theme, { depth, part => .Menu(depth, part) }, { mut p, item, at, ink =>
+            if item.icon != 0 { glyph(mut p, win.narrow([item.icon.to_u16()]), 16.0, ink, at) }
+        })
+    } else { s.hints(mut p) }
+}

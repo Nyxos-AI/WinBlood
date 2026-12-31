@@ -1,0 +1,288 @@
+namespace camera
+
+priv fn State.tools(mut s: State, mut p: pane.Pane<Spot>, video: bool) needs { All } {
+    let center = std.f32.round(p.w / 2.0)
+    if s.viewer.change == .Trim {
+        let span = std.num.min(116.0, std.f32.floor(p.w / 3.0))
+        for (i, id) in [(-1i32, Spot.Cancel), (0, .Reset), (1, .Apply)] {
+            let at = pane.rect(center + (i.to_f32() - 0.5) * span + 3.0, 36.0, span - 6.0, 32.0)
+            let (key, name) = s.review_label(id)
+            s.theme.button(mut p, at, name, id, if id == .Apply { .Enter } else { .Plain })
+            if p.reading { p.identify(id, key, name) }
+        }
+        return
+    }
+    let ready = s.viewer.ready
+    let cropping = s.viewer.change == .Crop
+    if video {
+        s.icon(mut p, pane.rect(center - 38.0, 35.0, 36.0, 36.0), .Trim, "\u{E78A}", 16.0, ready && s.viewer.position.duration > 34)
+        s.icon(mut p, pane.rect(center + 2.0, 35.0, 36.0, 36.0), .Delete, "\u{E74D}", 16.0, ready)
+    } else {
+        // A plain photo is not for cropping.
+        let scan = s.files[s.viewer.index].mode.scan()
+        let x = center - if scan { 110.0f32 } else { 90.0 }
+        for (id, icon) in [(Spot.Zoom, "\u{E8A3}"), (.Rotate, "\u{E7AD}"), (.Crop, "\u{E7A8}"), (.Delete, "\u{E74D}")] {
+            if id == .Crop && !scan { continue }
+            s.icon(mut p, pane.rect(x, 35.0, 36.0, 36.0), id, icon, 16.0, ready && (!cropping || id is .Zoom | .Crop))
+            x += 40.0
+        }
+        let ink = s.button(mut p, pane.rect(x, 36.0, 60.0, 34.0), .Filter, ready && !cropping)
+        glyph(mut p, "\u{E71C}", 16.0, ink, pane.rect(x + 3.0, 35.0, 36.0, 36.0))
+        glyph(mut p, "\u{E70D}", 12.0, if cropping { s.theme.text() } else { ink }, pane.rect(x + 33.0, 35.0, 16.0, 36.0))
+    }
+    let x = p.w - 84.0
+    let label = "${s.viewer.index + 1}/${s.files.len()}"
+    let n = std.f32.ceil(p.width(label, fluent.BODY))
+    if x - 14.0 - n >= center + if video { 40.0f32 } else { 112.0f32 } {
+        p.text(label, fluent.BODY, s.theme.text(), pane.rect(x - 14.0 - n, 44.0, n, 19.0), .Right)
+    }
+    s.icon(mut p, pane.rect(x, 33.0, 40.0, 40.0), .Share, "\u{E72D}", 16.0, ready && !cropping)
+    s.icon(mut p, pane.rect(x + 42.0, 33.0, 40.0, 40.0), .More, "\u{E712}", 16.0, ready && !cropping)
+}
+
+/// Which part of the enlarged picture is to be seen, for a moment after it changed.
+priv fn State.whereabouts(mut s: State, mut p: pane.Pane<Spot>, view: pane.Rect) needs { All } {
+    let v = s.viewer
+    let shown = p.fades(p.keeps(.Picture, v.zoom * 10000.0 + v.offset[0] + v.offset[1] / 7.0) - 1000.0, 62.0)
+    if v.zoom == 1.0 || shown == 0.0 { return }
+    let color = fluent.fade(s.theme.strong(), shown)
+    let (w, h) = (view.w - 16.0, view.h - 16.0)
+    let at = pane.rect(view.x + 1.0 + (w - w / v.zoom) / 2.0 - v.offset[0] * w / view.w / v.zoom, view.y + 1.0 + (h - h / v.zoom) / 2.0 - v.offset[1] * h / view.h / v.zoom, w / v.zoom, h / v.zoom)
+    p.fill(pane.rect(at.x, view.y + view.h - 5.0, at.w, 2.0), color)
+    p.fill(pane.rect(view.x + view.w - 5.0, at.y, 2.0, at.h), color)
+}
+
+priv fn State.zoom_bar(mut s: State, mut p: pane.Pane<Spot>) needs { All } {
+    // Below the middle of its button.
+    let x = std.f32.round(p.w / 2.0) - if s.files[s.viewer.index].mode.scan() { 92.0f32 } else { 72.0 }
+    let at = pane.rect(std.num.max(8.0, x - 144.0), 81.0, 288.0, 48.0)
+    p.float(at, { mut p =>
+        p.shadow(at.within(1.0), 7.0, 10.0, 8.0, 0.23)
+        let _ = p.spot(at, .Dialog(false), false)
+        let value = std.f32.round(1.0 + (s.viewer.zoom - 1.0) * 99.0)
+        s.panel(mut p, at, s.viewer.zoom - 1.0, .Scale, .ScaleThumb, "${value.to_u32()}")
+        let (_, name) = s.review_label(.Zoom)
+        if p.reading { p.describe(.Scale, win.Control { role: .Slider, automation_id: "ZoomSlider", name, range: win.Range { value: value.to_f64(), min: 1.0, max: 100.0, small: 1.0, large: 1.0, inset: 9.0 } }) }
+    })
+}
+
+/// The buttons beside a photo to be cropped. Returns the width of the wider one.
+priv fn State.crop_buttons(mut s: State, mut p: pane.Pane<Spot>) -> f32 needs { All } {
+    let top = std.f32.floor((p.h - 41.0) / 2.0)
+    let buttons = [(Spot.Reset, "\u{E7A6}", top, 0.0f32), (.Apply, "\u{E8FB}", top + 58.0, 0.0)]
+    let widest = 0.0f32
+    for b in mut buttons {
+        let (_, name) = s.review_label(b.0)
+        b.3 = std.num.min(68.0, std.f32.ceil(p.width(name, fluent.CAPTION)))
+        widest = std.num.max(widest, b.3 + 24.0)
+    }
+    for (id, icon, y, w) in buttons {
+        let at = pane.rect(p.w - 1.0 - widest, y, w + 24.0, 56.0)
+        let ink = s.button(mut p, at, id)
+        glyph(mut p, icon, 16.0, ink, pane.Rect { y: y + 12.0, h: 16.0, ..at })
+        let (_, name) = s.review_label(id)
+        let text = pane.rect(at.x + 12.0, y + 28.0, w, 16.0)
+        p.within(text, { mut p => p.text(name, fluent.CAPTION, ink, pane.Rect { w: p.w, ..text }) })
+    }
+    widest
+}
+
+priv fn State.crop_tools(mut s: State, mut p: pane.Pane<Spot>) needs { All } {
+    let (at, q, zoom) = (s.viewer.area, s.viewer.crop, s.viewer.zoom)
+    let edge = [over(at, q.a), over(at, q.b), over(at, q.c), over(at, q.d), over(at, q.a)]
+    let (r, b) = (at.x + at.w, at.y + at.h)
+    p.within(at, { mut p => p.shape([(at.x, at.y), (r, at.y), (r, b), (at.x, b), (at.x, at.y), edge[0], edge[1], edge[2], edge[3], edge[0]], 0x66000000, .EvenOdd) })
+    p.line(edge, 3.0 * PART * zoom, s.theme.text())
+    for i in [0u64, 1, 3, 2] {
+        let (x, y) = edge[i]
+        let half = 10.5 * zoom
+        let hit = pane.rect(x - half, y - half, 2.0 * half, 2.0 * half)
+        let _ = p.spot(hit, .Corner(i))
+        if p.reading {
+            let (automation_id, name) = s.review_label(.Corner(i))
+            let help = s.word("CropHandleHelpText", "Use arrow keys to move the corner", "Verschieben Sie die Ecke mit den Pfeiltasten")
+            p.describe(.Corner(i), win.Control { name, automation_id, help, role: .Thumb })
+        }
+        p.round(hit, half, s.theme.text())
+        if p.stop(.Corner(i)) {
+            p.ring(hit.within(-1.0), half + 1.0, 0xB3000000)
+            p.ring(hit.within(-2.0), half + 2.0, s.theme.text())
+        }
+    }
+}
+
+const PART: f32 = 0.9
+/// For how many milliseconds the arrows to other photos stay when the pointer rests or has left.
+const ARROWS: f32 = 3900.0
+
+fn Viewer.fit(mut v: Viewer, view: pane.Rect) -> pane.Rect {
+    let area = fit(view, v.width, v.height)
+    let (w, h) = (area.w * v.zoom, area.h * v.zoom)
+    // A photo to be cropped takes a part of the view and lies on a sheet of twice its size, others on one as large as the view.
+    let (x, y) = if v.change == .Crop { (std.num.max(0.0, w - view.w / PART / 2.0), std.num.max(0.0, h - view.h / PART / 2.0)) }
+        else { (view.w * (v.zoom - 1.0) / 2.0, view.h * (v.zoom - 1.0) / 2.0) }
+    v.offset[0] = std.num.clamp(v.offset[0], -x, x)
+    v.offset[1] = std.num.clamp(v.offset[1], -y, y)
+    let (left, top) = (view.x + (view.w - w) / 2.0 + v.offset[0], view.y + (view.h - h) / 2.0 + v.offset[1])
+    let (l, t) = (std.f32.floor(left), std.f32.floor(top))
+    pane.rect(l, t, std.f32.ceil(left + w) - l, std.f32.ceil(top + h) - t)
+}
+
+priv fn State.transport(mut s: State, mut p: pane.Pane<Spot>) needs { All } {
+    let pos = s.viewer.position
+    let line = p.h - 32.0
+    let icon = if pos.paused || pos.ended { "\u{E768}" } else { "\u{E769}" }
+    s.icon(mut p, pane.rect(8.0, line - 20.0, 40.0, 40.0), .Play, icon)
+    s.icon(mut p, pane.rect(p.w - 48.0, line - 20.0, 40.0, 40.0), .Mute, if s.viewer.muted { "\u{E74F}" } else { "\u{E767}" })
+    let label = s.accessible("SeekButton", "Seek", "Suchen")
+    if s.viewer.change == .Trim {
+        let cut = s.viewer.cut
+        let elapsed = std.num.clamp(pos.elapsed, cut.left, cut.right) - cut.left
+        let _ = trim.time(mut p, s.theme, line - 66.0, duration(elapsed), duration(cut.right - cut.left))
+        TRIM.draw(mut p, s.theme, 68.0, line, p.w - 136.0, cut, pos.elapsed, { ms => duration(ms) })
+        if p.reading {
+            p.identify(.Seek, "TrimProgressSlider", label)
+            p.identify(.SeekThumb, "SeekKnobButton", label)
+            for right in [false, true] {
+                let (key, name) = s.review_label(.Cut(right))
+                p.identify(.Cut(right), key, name)
+            }
+        }
+    } else {
+        let width = if pos.duration >= 3600000 { 80.0f32 } else { 56.0f32 }
+        p.text(duration(pos.elapsed), fluent.BODY, s.theme.text(), pane.rect(48.0, line - 10.0, width, 20.0), .Middle)
+        p.text(duration(pos.duration), fluent.BODY, s.theme.text(), pane.rect(p.w - width - 48.0, line - 10.0, width, 20.0), .Middle)
+        let track = pane.rect(48.0 + width, line - 16.0, p.w - 96.0 - 2.0 * width, 32.0)
+        let part = pos.elapsed.to_f32() / std.num.max(1u64, pos.duration).to_f32()
+        s.theme.slider(mut p, track, part, .Seek, .SeekThumb, label)
+        if p.reading { p.describe(.Seek, win.Control { role: .Slider, name: label, automation_id: "VideoSlider", range: win.Range { value: pos.elapsed.to_f64(), max: pos.duration.to_f64(), small: 1000.0, large: 10000.0, inset: 9.0 } }) }
+    }
+}
+
+priv fn State.progress(mut s: State, mut p: pane.Pane<Spot>) needs { All } {
+    p.cover()
+    let _ = p.spot(pane.rect(0.0, 32.0, p.w, p.h - 32.0), .Dialog(true), false)
+    let width = std.num.min(p.w - 40.0, 368.0)
+    let at = pane.rect((p.w - width) / 2.0, (p.h - 98.0) / 2.0, width, 98.0)
+    p.float(at, { mut p =>
+        p.round(at, 8.0, s.theme.base())
+        let track = pane.rect(at.x + 24.0, at.y + 22.0, width - 48.0, 4.0)
+        let part = std.num.clamp(s.viewer.progress, 0.0, 1.0)
+        p.round(track, 2.0, s.theme.strong())
+        p.round(pane.Rect { w: track.w * part, ..track }, 2.0, s.theme.accent())
+        if p.reading { p.element(track, win.Control { role: .Progress, automation_id: "ProgressBar", range: win.Range { value: part.to_f64() } }) }
+        let (key, name) = s.review_label(.Cancel)
+        s.theme.button(mut p, pane.rect(at.x + width - 138.0, at.y + 44.0, 114.0, 32.0), name, .Cancel)
+        if p.reading { p.identify(.Cancel, key, name) }
+    })
+}
+
+priv fn State.review_feedback(mut s: State) -> str needs { win.Sys } {
+    let action = s.viewer.feedback ?? { return "" }
+    let current = s.files[s.viewer.index]
+    match action {
+        .Rotate => s.word("ItemRotatedText", "Rotated 90 degrees clockwise, rotated to {0} degrees",
+            "Um 90 Grad im Uhrzeigersinn auf {0} Grad gedreht").replace("{0}", "${current.rotation}")
+        .Crop => s.word("CropCompleted", "{0} cropped", "{0} zugeschnitten").replace("{0}", win.file_name(current.path))
+        .Corner(_) => {
+            let (_, name) = s.review_label(action)
+            s.word("CropCornerMoved", "{0} moved", "{0} verschoben").replace("{0}", name)
+        }
+        .Reset => s.word("ResetCropButtonText", "Crop handles reset", "Zuschneidepunkte zurückgesetzt")
+        _ => ""
+    }
+}
+
+fn State.gallery(mut s: State, mut p: pane.Pane<Spot>) needs { All } {
+    if s.files.is_empty() {
+        let text = s.word("EmptySessionText/Text", "No photos or videos from this session.", "Keine Fotos oder Videos von dieser Sitzung.")
+        let at = pane.rect(0.0, std.f32.floor((p.h + 72.0 - 19.0) / 2.0), p.w, 19.0)
+        p.label(text, fluent.BODY, s.theme.text(), at, "", .Middle)
+        return
+    }
+    let video = s.files[s.viewer.index].mode == .Video
+    let bottom = if !video { 0.0f32 } else if s.viewer.change == .Trim { 119.0 } else { 64.0 }
+    let top = if s.viewer.bare { 0.0f32 } else { 73.0 }
+    let view = pane.rect(0.0, top, p.w, p.h - top - bottom)
+    if !s.viewer.bare { s.tools(mut p, video) }
+    let below = std.num.max(top, 32.0)
+    let free = pane.rect(0.0, below, p.w, p.h - below - bottom)
+    let _ = p.spot(free, .Picture)
+    p.wheel(free, .Picture)
+    p.grip(free, true)
+    if p.reading {
+        let name = if s.viewer.change == .Crop {
+            s.word("CropControlAutomationName", "Crop control - use arrow keys to pan the view", "Mit den Pfeiltasten können Sie den Bildausschnitt verschieben")
+        } else { win.file_name(s.files[s.viewer.index].path) }
+        p.describe(.Picture, win.Control { role: .Image, automation_id: "CurrentItem", name })
+        p.element(view, win.Control { role: .Text, class_name: "TextBlock", automation_id: "AccessibilityText", live: true, name: s.review_feedback() })
+    }
+    if s.viewer.engine is .Some(movie) {
+        let bounds = if s.viewer.ready && s.viewer.change != .Delete { p.box(fit(view, s.viewer.width, s.viewer.height)).pixels() } else { win.NO_RECT }
+        if bounds != s.viewer.bounds { movie.place(bounds); s.viewer.bounds = bounds }
+        if s.viewer.ready { s.transport(mut p) }
+        if !s.viewer.ready || !s.viewer.position.paused && !s.viewer.position.ended || s.viewer.waiting { p.later(33) }
+    } else if !video && s.viewer.ready {
+        let editing = s.viewer.change == .Crop
+        if editing {
+            // The original gives the photo no more height than width.
+            view.x = 1.0
+            view.w = p.w - 1.0 - s.crop_buttons(mut p)
+            view.h = std.num.min(view.h, view.w + 4.0)
+        }
+        if s.viewer.roll(win.now()) { p.moves = true }
+        let at = s.viewer.fit(if editing { pane.rect(view.x + view.w * (1.0 - PART) / 2.0, view.y + view.h * (1.0 - PART) / 2.0, view.w * PART, view.h * PART) } else { view })
+        s.viewer.area = at
+        let (l, t) = (view.x + 10.5 - at.x, view.y + 10.5 - at.y)
+        s.viewer.room = codes.Quad {
+            a: codes.Point { x: (l / at.w).to_f64(), y: (t / at.h).to_f64() }
+            c: codes.Point { x: ((l + view.w - 21.0) / at.w).to_f64(), y: ((t + view.h - 21.0) / at.h).to_f64() }, ..FULL
+        }
+        if editing { s.theme.stop(mut p, pane.Rect { x: 0.0, w: view.w + 1.0, ..view }.within(3.0), .Picture, -3.0) }
+        p.within(view, { mut p =>
+            p.image(PHOTO, at)
+            if editing { s.crop_tools(mut p) }
+        })
+        s.whereabouts(mut p, view)
+        if s.viewer.zooming { s.zoom_bar(mut p) }
+        else if !editing { s.theme.stop(mut p, view.within(3.0), .Picture, 1.0) }
+    }
+    let still = p.rests(.Picture, view)
+    if still < ARROWS { p.later((ARROWS - still).to_u32() + 1) }
+    if s.viewer.change == .Browse && (!p.finger && still < ARROWS || p.hot is .Some(.Move(_))) {
+        for next in [false, true] {
+            if next && s.viewer.index + 1 >= s.files.len() || !next && s.viewer.index == 0 { continue }
+            let at = pane.rect(if next { p.w - 17.0 } else { 1.0 }, view.y + view.h / 2.0 - 19.0, 16.0, 38.0)
+            p.float(at, { mut p =>
+                let lit = p.spot(at, .Move(next))
+                if p.reading {
+                    let (key, name) = s.review_label(.Move(next))
+                    p.identify(.Move(next), key, name)
+                }
+                p.glass(at, 4.0, s.theme.flyout_acrylic())
+                glyph(mut p, if next { "\u{EDDA}" } else { "\u{EDD9}" }, if lit.down { 7.0 } else { 8.0 }, if lit.over { s.theme.text_secondary() } else { s.theme.strong() }, at)
+            })
+        }
+    }
+    if s.viewer.saving {
+        if s.viewer.change == .Trim { s.progress(mut p) } else { p.cover() }
+    } else if s.viewer.change == .Delete {
+        let title = s.word("DeleteDialogTitle", "Delete this item?", "Dieses Element löschen?")
+        let yes = s.word("DeleteDialogConfirm", "Delete", "Löschen")
+        let no = s.word("DeleteDialogCancel", "Cancel", "Abbrechen")
+        let ask: fluent.Ask<Spot> = fluent.Ask { title, buttons: [(yes, .Confirm), (no, .Cancel)] }
+        s.theme.dialog_box(mut p, ask, { smoke => .Dialog(smoke) }, { mut _p, _at => {} })
+    }
+    let time = win.now()
+    if s.copied > time {
+        let text = s.word("CopyConfirmationInfoBar/Message", "Copied to clipboard.", "In die Zwischenablage kopiert.")
+        let width = p.width(text, fluent.BODY) + 32.0
+        let at = pane.rect((p.w - width) / 2.0, view.y + view.h - 56.0, width, 40.0)
+        p.float(at, { mut p =>
+            p.round(at, 6.0, s.theme.base())
+            p.text(text, fluent.BODY, s.theme.text(), at.within(10.0), .Middle)
+        })
+        p.later((s.copied - time).to_u32())
+    }
+    if s.notice is .Some(f) { s.complain(mut p, f) }
+}

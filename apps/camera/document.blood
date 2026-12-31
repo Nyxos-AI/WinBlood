@@ -1,0 +1,133 @@
+namespace camera
+
+priv fn codes.Quad.include(mut q: codes.Quad, x: i32, y: i32) {
+    let p = codes.Point { x: x.to_f64() + 0.5, y: y.to_f64() + 0.5 }
+    if p.x + p.y < q.a.x + q.a.y { q.a = p }
+    if p.x - p.y > q.b.x - q.b.y { q.b = p }
+    if p.x + p.y > q.c.x + q.c.y { q.c = p }
+    if p.x - p.y < q.d.x - q.d.y { q.d = p }
+}
+
+priv fn codes.Quad.area(q: codes.Quad) -> f64 {
+    ((q.c.x - q.a.x) * (q.d.y - q.b.y) - (q.c.y - q.a.y) * (q.d.x - q.b.x)) / 2.0
+}
+
+/// Flood along rows. Only the ends of each run can be a corner.
+priv fn paper(g: codes.Gray, threshold: u8) -> Option<codes.Quad> {
+    let bits = g.pixels.clone()
+    let runs: Vec<u64> = []
+    let width = g.w.to_u64()
+    let area = bits.len()
+    let best: Option<codes.Quad> = .None
+    let largest = area / 18
+    for start in 0..area {
+        if bits[start] <= threshold { continue }
+        runs.clear()
+        runs.push(start)
+        let point = codes.Point { x: (start % width).to_f64() + 0.5, y: (start / width).to_f64() + 0.5 }
+        let q = codes.Quad { a: point, b: point, c: point, d: point }
+        let (count, edge, next) = (0u64, 0u64, 0u64)
+        while next < runs.len() {
+            let at = runs[next]
+            next += 1
+            if bits[at] <= threshold { continue }
+            let y = at / width
+            let row = y * width
+            let l = at
+            while l > row && bits[l - 1] > threshold { l -= 1 }
+            let (r, above, below) = (l, false, false)
+            while r < row + width && bits[r] > threshold {
+                bits[r] = 0
+                let up = y != 0 && bits[r - width] > threshold
+                let down = r + width < area && bits[r + width] > threshold
+                if up && !above { runs.push(r - width) }
+                if down && !below { runs.push(r + width) }
+                above = up
+                below = down
+                r += 1
+            }
+            count += r - l
+            if y == 0 || row + width == area { edge += r - l }
+            if l == row || r == row + width { edge += 1 }
+            q.include((l - row).to_i32(), y.to_i32())
+            q.include((r - row - 1).to_i32(), y.to_i32())
+        }
+        if count <= largest || edge * 10 > width + g.h.to_u64() { continue }
+        let shape = q.area()
+        if shape < area.to_f64() / 14.0 || shape > area.to_f64() * 0.97 ||
+           count.to_f64() < shape * 0.45 || count.to_f64() > shape * 1.16 || q.project().is_none() { continue }
+        // Stay inside the measured edge even where the full-resolution scan interpolates two rows.
+        let inset = 0.85f64
+        q.a.x += inset
+        q.a.y += inset
+        q.b.x -= inset
+        q.b.y += inset
+        q.c.x -= inset
+        q.c.y -= inset
+        q.d.x += inset
+        q.d.y -= inset
+        best = .Some(q.scale(1.0 / g.w.to_f64(), 1.0 / g.h.to_f64()))
+        largest = count
+    }
+    best
+}
+
+fn document(g: codes.Gray) -> Option<codes.Quad> {
+    let (split, white) = g.contrast() ?? { return .None }
+    let spread = white - split
+    let first = paper(g, white - spread / 4)
+    if first.is_some() || spread < 12 { return first }
+    paper(g, split + spread / 2)
+}
+
+priv fn mix(a: u32, b: u32, f: u32) -> u32 {
+    let g = 256 - f
+    let rb = ((a & 0xFF00FF) * g + (b & 0xFF00FF) * f + 0x800080) >> 8
+    let green = ((a & 0xFF00) * g + (b & 0xFF00) * f + 0x8000) >> 8
+    0xFF000000 | rb & 0xFF00FF | green & 0xFF00
+}
+
+/// White beside the picture.
+priv fn color_at(pic: win.Image, p: codes.Point) -> u32 {
+    if p.x < -0.5 || p.y < -0.5 || p.x > pic.w.to_f64() - 0.5 || p.y > pic.h.to_f64() - 0.5 { return 0xFFFFFFFF }
+    let x = std.num.clamp(p.x, 0.0, pic.w.to_f64() - 1.0)
+    let y = std.num.clamp(p.y, 0.0, pic.h.to_f64() - 1.0)
+    let (l, t) = (x.to_u64(), y.to_u64())
+    let (w, h) = (pic.w.to_u64(), pic.h.to_u64())
+    let (r, b) = (std.num.min(l + 1, w - 1), std.num.min(t + 1, h - 1))
+    let (fx, fy) = (((x - l.to_f64()) * 256.0).to_u32(), ((y - t.to_f64()) * 256.0).to_u32())
+    let top = mix(pic.pixels[t * w + l], pic.pixels[t * w + r], fx)
+    let bottom = mix(pic.pixels[b * w + l], pic.pixels[b * w + r], fx)
+    mix(top, bottom, fy)
+}
+
+fn straighten(pic: win.Image, page: codes.Quad) -> Option<win.Image> {
+    let q = page.scale(pic.w.to_f64() - 1.0, pic.h.to_f64() - 1.0)
+    let map = q.project() ?? { return .None }
+    let w = std.f64.round(std.f64.max(q.a.to(q.b), q.d.to(q.c))).to_i32() + 1
+    let h = std.f64.round(std.f64.max(q.a.to(q.d), q.b.to(q.c))).to_i32() + 1
+    if w < 2 || h < 2 || w.to_i64() * h.to_i64() > pic.pixels.len().to_i64() * 8 { return .None }
+    let pixels: Vec<u32> = Vec.with_capacity(w.to_u64() * h.to_u64())
+    for y in 0..h.to_u64() {
+        let v = y.to_f64() / (h - 1).to_f64()
+        for x in 0..w.to_u64() {
+            pixels.push(color_at(pic, map.at(x.to_f64() / (w - 1).to_f64(), v)))
+        }
+    }
+    .Some(win.Image { w, h, pixels: move pixels })
+}
+
+/// Make a white background without losing coloured pen strokes.
+priv fn whiten(value: u32, black: u32, range: u32) -> u32 {
+    std.num.min(255u32, (value.saturating_sub(black) * 255 + range / 2) / range)
+}
+
+fn scan(mut pic: win.Image, page: Option<codes.Quad>, board: bool) {
+    if page is .Some(q) && straighten(pic, q) is .Some(flat) { pic = move flat }
+    let (black, range) = if board { (40u32, 175u32) } else { (18u32, 216u32) }
+    for i in 0..pic.pixels.len() {
+        let p = pic.pixels[i]
+        let (r, g, b) = (whiten((p >> 16) & 255, black, range), whiten((p >> 8) & 255, black, range), whiten(p & 255, black, range))
+        pic.pixels[i] = 0xFF000000 | r << 16 | g << 8 | b
+    }
+}

@@ -1,0 +1,114 @@
+namespace camera
+
+bundle Advanced = { Optics, winrt.Runtime, record.Api }
+
+const PHOTO_STREAM: u64 = 3
+
+/// Waits for what an asynchronous method started.
+priv fn finished(status: i32, at: u64) -> Option<winrt.Operation> needs { Advanced } {
+    if status != 0 { return .None }
+    let o = winrt.Operation.take(at) ?? { return .None }
+    if o.wait(10000) { return .Some(o) }
+    o.close()
+    .None
+}
+
+priv fn done(status: i32, at: u64) -> bool needs { Advanced } {
+    let o = finished(status, at) ?? { return false }
+    o.close()
+    true
+}
+
+priv fn result(status: i32, at: u64) -> Option<win.Object> needs { Advanced } {
+    let o = finished(status, at) ?? { return .None }
+    defer o.close()
+    o.result()
+}
+
+priv fn select_photo(controller: win.Object, wanted: Quality) needs { Advanced } {
+    let streams = controller.cast([0x48FB209AF6F8F5CE, 0xE617F37845D4FC86]) ?? { return }
+    defer streams.release()
+    let (at, count) = (0u64, 0u64)
+    if streams.ask(6, PHOTO_STREAM, mut at) != 0 { return }
+    let kinds = win.Object { at }
+    defer kinds.release()
+    let _ = kinds.get(7, mut count)
+    for i in 0..count {
+        if kinds.ask(6, i, mut at) != 0 { continue }
+        let kind = win.Object { at }
+        defer kind.release()
+        let video = kind.cast([0x4F2A37C276EE6C9A, 0x3D37B4BB82120A88]) ?? { continue }
+        defer video.release()
+        let (w, h) = (0u64, 0u64)
+        let _ = video.get(9, mut w)
+        let _ = video.get(11, mut h)
+        if w.to_i32() != wanted.width || h.to_i32() != wanted.height { continue }
+        let status = Lens.choose(streams.method(8), streams.at, PHOTO_STREAM, kind.at, mut at)
+        let _ = done(status, at)
+        return
+    }
+}
+
+priv fn picture(frame: win.Object, zoom: f32, color: record.Yuv) -> Option<win.Image> needs { Advanced } {
+    let holder = frame.cast([0x49B58503B58E8B6E, 0x3DFFA3267D89869E]) ?? { return .None }
+    defer holder.release()
+    let (at, w, h) = (0u64, 0u64, 0u64)
+    if holder.get(6, mut at) != 0 || at == 0 { return .None }
+    let bitmap = win.Object { at }
+    defer bitmap.release()
+    if bitmap.get(8, mut w) != 0 || bitmap.get(9, mut h) != 0 { return .None }
+    let buffer = winrt.buffer(w * h * 3 / 2, mut at) ?? { return .None }
+    defer buffer.release()
+    if bitmap.call(18, buffer.at) != 0 { return .None }
+    let planes = record.Planes.at(at, w.to_i32(), h.to_i32(), color)
+    if zoom > 1.0 { enlarge(planes, zoom) }
+    let pic = win.Image { w: 0, h: 0, pixels: [] }
+    convert(planes, mut pic, planes.width, planes.height)
+    .Some(pic)
+}
+
+/// A photo that the driver puts together from several exposures. No reader may have the camera open.
+fn hdr_photo(id: str, wanted: Quality, zoom: f32, color: record.Yuv) -> Option<win.Image> needs { Advanced } {
+    let settings = winrt.activate("Windows.Media.Capture.MediaCaptureInitializationSettings", [0x4900EA659782BA70, 0x84687287A88C5693]) ?? { return .None }
+    defer settings.release()
+    let capture = winrt.activate("Windows.Media.Capture.MediaCapture", [0x4A34FB10C61AFBB4, 0xEEE7C8D980CA18AC]) ?? { return .None }
+    defer capture.release()
+    let camera = capture.cast([0x40267FA430D5A829, 0x9EA94EAE5BD7BB83]) ?? { return .None }
+    defer { let _ = camera.call(6); camera.release() }
+    let at = 0u64
+    // Video without sound.
+    if winrt.put_string(settings, 8, id) != 0 || settings.call(10, 2) != 0 { return .None }
+    let started = capture.ask(7, settings.at, mut at)
+    if !done(started, at) || capture.get(25, mut at) != 0 { return .None }
+    let controller = win.Object { at }
+    defer controller.release()
+    select_photo(controller, wanted)
+    let advanced = controller.cast([0x41C3D371EA9FBFAF, 0xD2DFEB874A82179A]) ?? { return .None }
+    defer advanced.release()
+    if advanced.get(11, mut at) != 0 { return .None }
+    let control = win.Object { at }
+    defer control.release()
+    let mode = winrt.activate("Windows.Media.Devices.AdvancedPhotoCaptureSettings", [0x445B001808F3863A, 0x5CD05E1C6D64D293]) ?? { return .None }
+    defer mode.release()
+    if mode.call(7, 0) != 0 || control.call(9, mode.at) != 0 { return .None }
+    let formats = winrt.factory("Windows.Media.MediaProperties.ImageEncodingProperties", [0x46B03824F6C25B29, 0x3CBEE12913506E95]) ?? { return .None }
+    defer formats.release()
+    if formats.ask(6, 0, mut at) != 0 { return .None }
+    let format = win.Object { at }
+    defer format.release()
+    let capture4 = capture.cast([0x4947FB08BACD6FD6, 0x13CEF0EF14CEA2AE]) ?? { return .None }
+    defer capture4.release()
+    let prepared = capture4.ask(18, format.at, mut at)
+    let photo = result(prepared, at) ?? { return .None }
+    defer photo.release()
+    let taken = photo.get(6, mut at)
+    let shot = result(taken, at) ?? { return .None }
+    defer shot.release()
+    if shot.get(6, mut at) != 0 { return .None }
+    let frame = win.Object { at }
+    defer frame.release()
+    let pic = picture(frame, zoom, color)
+    let finish = photo.get(12, mut at)
+    let _ = done(finish, at)
+    pic
+}

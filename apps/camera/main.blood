@@ -1,0 +1,163 @@
+namespace camera
+
+priv fn theme() -> fluent.Theme needs { win.Sys } {
+    let c = fluent.Theme.load(.All)
+    c.dark = true
+    // Camera uses the same dark-theme blue for buttons and links.
+    if c.accents[1] == 0xFF4CC2FF { c.accents[1] = 0xFF60CDFF }
+    c
+}
+
+priv fn State.show(mut s: State, mut p: pane.Pane<Spot>, w: win.Window) needs { All } {
+    let edge = win.px(33.0, w.scale())
+    let back = win.Rect { left: 0, top: 0, right: win.px(48.0, w.scale()), bottom: edge }
+    if s.options || s.viewer.open { w.layout(edge, [back]) } else { w.layout(edge, []) }
+    p.frame(w, true, { mut p =>
+        p.fill(pane.rect(0.0, 0.0, p.w, p.h), s.theme.base())
+        s.draw(mut p)
+        fluent.Buttons { ink: 0xFFFFFFFF, over: 0x33FFFFFF, over_ink: 0xFFFFFFFF, down: 0xFFEDEDED, down_ink: 0xFFFFFFFF }.draw(mut p)
+    })
+    w.point_with(if p.hot is .Some(id) && link(id) { 32649 } else { 32512 })
+}
+
+priv fn State.event(mut s: State, mut p: pane.Pane<Spot>, w: win.Window, event: win.Event) needs { All } {
+    match event {
+        .Down { .. } | .Access { .. } => s.initial = false
+        .Look => { s.theme = theme(); p.stale = true }
+        .Devices => s.jobs.push(.Devices)
+        .Changed => {
+            if (s.space || s.hold != .None) && !w.focused() { s.release(false); p.held = .None }
+            if w.minimized() { return }
+            if s.choices.is_open() { s.dismiss(mut p) }
+            s.settings.zoomed = w.zoomed()
+            if !s.settings.zoomed { s.settings.place = w.place().edges() }
+        }
+        .Wake => {
+            if s.tick() || s.playback() { p.stale = true }
+            if !s.sharing.offer(w.hwnd) { s.notice = .Some(.Share); p.stale = true }
+        }
+        .Signal(code) => if code == media.FRAME { s.viewer.bounds = win.NO_RECT; p.stale = true }
+        .Key { code, keys } => {
+            s.initial = false
+            if !s.viewer.trim_input(event, .None, mut p) { s.key(code, keys, mut p, w) }
+            p.stale = true
+        }
+        _ => {}
+    }
+    if p.on(event) is .Some(touch) && !(event is .Key { .. }) {
+        if touch.id is .Group(i) && event is .Access { action: .Expand(open), .. } {
+            s.expanded[i] = open
+        } else if touch.id is .Box(list) && event is .Access { action: .Expand(open), .. } {
+            if open { s.open_list(mut p, list) }
+            else if s.choices.is_open() && list == s.picker { s.dismiss(mut p) }
+        } else if !s.viewer.trim_input(event, .Some(touch), mut p) { s.touch(touch, mut p, w) }
+        p.stale = true
+    }
+}
+
+priv fn State.submit(mut s: State, jobs: win.Worker<Work, Report>) {
+    let pending = std.mem.take(mut s.jobs)
+    for job in move pending { let _ = jobs.ask(move job) }
+}
+
+priv fn State.run(mut s: State, mut p: pane.Pane<Spot>, mut w: win.Window) needs { All, std.tasks.Tasks } {
+    let camera = win.Worker.new<Work, Report>(1, 0)
+    let input: win.Line<Command> = win.Line.new()
+    let files = win.Worker.new<Work, Report>(0, 0)
+    defer { win.Worker.close(move camera); win.Line.release(move input); win.Worker.close(move files) }
+    let folder = s.folder.clone()
+    let keep = "${std.sys.Env.var("TEMP") ?? ""}\\WinBlood\\Camera"
+    let hwnd = w.hwnd
+    scope {
+        let reading = fork {
+            camera.stream(hwnd) { move job, batch =>
+                job.perform(folder, keep, input, { => camera.cancelled(batch) }, { move report => let _ = camera.reply(batch, move report) })
+            }
+        }
+        let writing = fork {
+            files.stream(hwnd) { move job, batch =>
+                job.perform(folder, keep, input, { => files.cancelled(batch) }, { move report => let _ = files.reply(batch, move report) })
+            }
+        }
+        win.rest()
+        while true {
+            while camera.take() is .Some(message) {
+                s.receive(move message, mut p, hwnd)
+                p.stale = true
+            }
+            if s.cancel { files.reset(); s.cancel = false }
+            while files.take() is .Some(report) { s.receive(move report, mut p, hwnd); p.stale = true }
+            let hidden = w.minimized()
+            let suspend = hidden || s.viewer.open
+            if suspend != s.suspended && !s.busy() { s.suspended = suspend; s.connect = true }
+            if s.connect && !s.busy() {
+                s.connect = false
+                camera.reset()
+                while input.take().is_some() {}
+                s.reset()
+                if !s.suspended { let _ = camera.ask(.Watch(s.aim())) }
+                p.stale = true
+            }
+            let orders = std.mem.take(mut s.orders)
+            for order in move orders { let _ = input.send(order) }
+            s.submit(files)
+            if p.stale && !w.has_next() && !hidden { s.show(mut p, w) }
+            w.wake_in(if hidden { 0 } else { p.blink(w) })
+            let event = w.next()
+            if event is .Close | .End { break }
+            s.event(mut p, w, event)
+        }
+        // Wait for the last encoder packet and any photo still passing through WIC.
+        if s.viewer.saving { files.reset() }
+        s.viewer.close()
+        s.sharing.close()
+        let _ = input.send(.Close)
+        camera.requests.close()
+        std.tasks.Task.join_ok(move reading)
+        while camera.take() is .Some(message) { s.receive(move message, mut p, hwnd) }
+        s.submit(files)
+        files.requests.close()
+        std.tasks.Task.join_ok(move writing)
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.Unsafe } { provide { win.Sys, win.Ordinals, winrt.Runtime, winrt.Transfer, media.Api, record.Api, record.Sensor, record.Sound, Lens, Graphics, image.Plate, image.Wic, win.Printer, pane.Gdi, pane.Write, std.sys.Host, std.tasks.PoolTasks } {
+        let launch = suite.launch(CLASS)
+        let others = win.siblings(CLASS)
+        if !others.is_empty() { launch.done(); win.show_window(others[0]); return 0 }
+        let apartment = win.Apartment.new()
+        defer apartment.close()
+        let home = suite.app_folder("Camera")
+        let config = "$home\\settings.json"
+        let settings = win.from_json<Settings>(win.file_text(config, std.u32.MAX) ?? "") ?? Settings {}
+        settings.take_over(home)
+        if settings.grid > 4 { settings.grid = 0 }
+        if settings.hold > 2 { settings.hold = 0 }
+        if settings.light > 2 { settings.light = 0 }
+        let words = suite.Labels.open(FAMILY, home, "LensSDK/Resources")
+        let title = words.get("AppTitle", "Camera", "Kamera")
+        let faces = fluent.faces()
+        let p: pane.Pane<Spot> = pane.Pane.new(move faces)
+        let place = win.Rect.of(settings.place)
+        let w = win.Window.open(win.Start { class: CLASS, title: title.clone(), uwp: true, place, zoomed: settings.zoomed, w: 1100.0, h: 740.0, dark: true })
+        w.keep_above(500.0, 501.0)
+        w.prepare()
+        let c = theme()
+        if win.Resources.current().icon_at(1, 128) is .Some(icon) { p.keep(LOGO, move icon) }
+        // The parent clips the live image as the settings page scrolls under its heading.
+        let frame = win.Sys.create_window(0, win.wide("Static"), 0, 0x4A000004, 0, 0, 1, 1, w.hwnd, 0, 0, 0)
+        let child = win.Sys.create_window(0, win.wide("Static"), 0, 0x58000004, 0, 0, 1, 1, frame, 0, 0, 0)
+        let s = State { title, theme: c, words, settings, frame, child, decimal: win.Numbers.load().decimal, menus: fluent.Menus.new<Spot>() }
+        s.show(mut p, w)
+        w.present()
+        launch.done()
+        s.folder = camera_roll()
+        s.run(mut p, mut w)
+        let saved = win.write_text(config, win.to_json(s.settings))
+        w.close()
+        if !saved { return 1 }
+        s.words.resources.save()
+    } }
+    0
+}

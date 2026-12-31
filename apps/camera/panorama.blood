@@ -1,0 +1,150 @@
+namespace camera
+
+@derive(Copy, Eq)
+enum Guide { Right, Continue, Slower, Up, Down, Done }
+
+struct Sweep {
+    image: win.Image = win.Image { w: 0, h: 0, pixels: [] }
+    light: codes.Gray = codes.Gray { w: 0, h: 0, pixels: [] }
+    small: codes.Gray = codes.Gray { w: 0, h: 0, pixels: [] }
+    guide: Guide = .Right
+    drift: i32 = 0
+    top: i32 = 0
+}
+
+priv fn codes.Gray.stride(g: codes.Gray) -> i32 { std.num.max(1, std.num.max(g.w, g.h) / 128) }
+
+/// Average a regular grid in each cell. A single sample aliases edges as the lens moves.
+priv fn codes.Gray.blocks(g: codes.Gray) -> codes.Gray {
+    let step = g.stride()
+    let (w, h) = (g.w / step, g.h / step)
+    let n = std.num.min(step, 4)
+    let pixels: Vec<u8> = Vec.with_capacity((w * h).to_u64())
+    for y in 0..h.to_u64() {
+        for x in 0..w.to_u64() {
+            let sum = 0i32
+            for j in 0..n.to_u64() {
+                let row = y.to_i32() * step + (2 * j.to_i32() + 1) * step / (2 * n)
+                for i in 0..n.to_u64() {
+                    let col = x.to_i32() * step + (2 * i.to_i32() + 1) * step / (2 * n)
+                    sum += g.at(col, row).to_i32()
+                }
+            }
+            pixels.push((sum / (n * n)).to_u8())
+        }
+    }
+    codes.Gray { w, h, pixels: move pixels }
+}
+
+/// Twice the covariance divided by the combined variance. Changes in exposure
+/// mostly cancel. Compare near the seam where perspective changes least.
+priv fn agreement(a: codes.Gray, b: codes.Gray, dx: i32, dy: i32) -> f32 {
+    let (one, two, squares, product) = (0i32, 0i32, 0i32, 0i32)
+    let center = (a.w - dx) / 2
+    for j in 0..15 {
+        let y = (j.to_i32() + 3) * a.h / 20
+        for i in 0..9 {
+            let x = center + (i.to_i32() - 4) * a.w / 36
+            let u = a.at(x + dx, y + dy).to_i32()
+            let v = b.at(x, y).to_i32()
+            one += u
+            two += v
+            squares += u * u + v * v
+            product += u * v
+        }
+    }
+    let spread = 135.0f32 * squares.to_f32() - one.to_f32() * one.to_f32() - two.to_f32() * two.to_f32()
+    if spread < 135.0 * 135.0 * 50.0 { return 0.0 }
+    2.0 * (135.0 * product.to_f32() - one.to_f32() * two.to_f32()) / spread
+}
+
+priv fn shift(a: codes.Gray, b: codes.Gray, left: i32, right: i32, top: i32, bottom: i32) -> Option<(i32, i32)> {
+    let (best, dx, dy) = (0.0f32, 0i32, 0i32)
+    let columns: Vec<f32> = []
+    let x = std.num.max(left, -a.w / 8)
+    let start = x
+    while x <= std.num.min(right, a.w * 2 / 5) {
+        let y = std.num.max(top, -a.h / 8)
+        let score = 0.0f32
+        while y <= std.num.min(bottom, a.h / 8) {
+            let value = agreement(a, b, x, y)
+            if value > best { best = value; dx = x; dy = y }
+            score = std.num.max(score, value)
+            y += 1
+        }
+        columns.push(score)
+        x += 1
+    }
+    if best < 0.62 { return .None }
+    for i in 0..columns.len() {
+        if std.i32.abs(start + i.to_i32() - dx) > 3 && columns[i] > best - 0.025 { return .None }
+    }
+    .Some((dx, dy))
+}
+
+/// Only rows present in every exposure survive. Feather a narrow strip
+/// halfway between the optical axes instead of superimposing the edges.
+priv fn Sweep.join(mut s: Sweep, next: win.Image, dx: i32, dy: i32) {
+    let old = std.num.max(0, dy - s.top)
+    s.top = std.num.max(0, s.top - dy)
+    s.drift += dy
+    let w = s.image.w + dx
+    let h = std.num.min(s.image.h - old, next.h - s.top)
+    let start = w - next.w
+    let seam = start + (next.w - dx) / 2
+    let half = std.num.max(1, next.w / 80)
+    let pixels: Vec<u32> = Vec.with_capacity((w * h).to_u64())
+    for row in 0..h.to_u64() {
+        let a = (row + old.to_u64()) * s.image.w.to_u64()
+        let b = (row + s.top.to_u64()) * next.w.to_u64()
+        for x in 0..(seam - half).to_u64() { pixels.push(s.image.pixels[a + x]) }
+        for x in (seam - half).to_u64()..(seam + half).to_u64() {
+            let alpha = (x.to_i32() - seam + half) * 255 / (2 * half)
+            pixels.push(pane.mix(s.image.pixels[a + x], next.pixels[b + x - start.to_u64()], alpha.to_u32()))
+        }
+        for x in (seam + half - start).to_u64()..next.w.to_u64() { pixels.push(next.pixels[b + x]) }
+    }
+    s.image = win.Image { w, h, pixels: move pixels }
+}
+
+fn Sweep.advance(mut s: Sweep, move light: codes.Gray, color: () -> win.Image) -> Guide {
+    let small = light.blocks()
+    if s.image.w == 0 {
+        s.image = color()
+        s.small = move small
+        s.light = move light
+        return .Right
+    }
+    let (w, h) = (light.w, light.h)
+    if w != s.light.w || h != s.light.h || small.w < 24 || small.h < 16 { return .Slower }
+    let (x, y) = shift(s.small, small, -small.w, small.w, -small.h, small.h) ?? { return .Slower }
+    let n = light.stride()
+    let drift = s.drift + y * n
+    if drift > h / 8 { return .Up }
+    if drift < -h / 8 { return .Down }
+    if x * n < w / 8 { return if x < 0 || s.image.w == w { .Right } else { .Continue } }
+    let (dx, dy) = shift(s.light, light, (x - 1) * n, (x + 1) * n, (y - 1) * n, (y + 1) * n) ?? { return .Slower }
+    s.join(color(), dx, dy)
+    s.light = move light
+    s.small = move small
+    if s.image.w >= w * 4 { .Done } else { .Continue }
+}
+
+fn Sweep.follow(mut s: Sweep, planes: record.Planes, send: (move Notice) -> ()) needs { Camera } {
+    let before = s.image.w
+    let light = sample(planes, 1300)
+    let step = planes.width / light.w
+    let guide = s.advance(move light, { =>
+        let pic = win.Image { w: 0, h: 0, pixels: [] }
+        convert(planes, mut pic, planes.width / step, planes.height / step)
+        move pic
+    })
+    if guide == s.guide && before == s.image.w { return }
+    s.guide = guide
+    let strip: Option<win.Image> = .None
+    if before != s.image.w && guide != .Done {
+        let w = std.num.min(1200, s.image.w * 144 / s.image.h)
+        strip = image.resize(s.image, w, std.num.max(1, w * s.image.h / s.image.w))
+    }
+    send(.Panorama(guide, move strip))
+}

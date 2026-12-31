@@ -1,0 +1,288 @@
+namespace camera
+
+fn State.fire(mut s: State) {
+    if !s.active || s.waiting || s.writing { return }
+    s.saved_capture = .None
+    s.notice = .None
+    if s.live.is_some() || s.guide.is_some() {
+        s.waiting = true
+        s.orders.push(.Stop)
+    } else if s.mode == .Video || s.mode == .Panorama {
+        s.waiting = true
+        s.orders.push(.Start(s.slow))
+    } else {
+        s.writing = s.mode != .Barcode
+        s.orders.push(.Shot)
+    }
+}
+
+priv fn State.press(mut s: State) {
+    if !s.active || s.options { return }
+    if s.timer != 0 { s.timer = 0; return }
+    if s.delay != 0 && s.mode == .Photo && !s.writing {
+        s.counted = DELAYS[s.delay] * 1000
+        s.timer = win.now() + s.counted
+    } else { s.fire() }
+}
+
+priv fn State.arm(mut s: State) -> bool {
+    if s.settings.hold == 0 || s.camera != .Rear || !s.active || s.mode != .Photo || s.delay != 0 || s.busy() { return false }
+    s.notice = .None
+    s.hold = .Waiting
+    s.next_shot = win.now() + 500
+    true
+}
+
+fn State.release(mut s: State, click: bool) {
+    s.space = false
+    let held = s.hold
+    if held == .Finishing { return }
+    s.hold = .None
+    if held == .Waiting && click { s.press() }
+    if held == .Video {
+        if s.waiting || s.live.is_some() {
+            s.hold = .Finishing
+            s.waiting = true
+            s.orders.push(.Stop)
+        } else { s.choose(.Photo) }
+    }
+}
+
+fn State.tick(mut s: State) -> bool needs { win.Sys } {
+    let time = win.now()
+    if s.space && win.Sys.key_state(32) >= 0 { s.release(true); return true }
+    if s.hold is .Waiting | .Burst && time >= s.next_shot {
+        if s.settings.hold == 2 {
+            s.hold = .Video
+            s.choose(.Video)
+        } else {
+            s.hold = .Burst
+            s.next_shot = time + 125
+            if s.notice.is_none() { s.fire() }
+        }
+        return true
+    }
+    if s.timer != 0 && time >= s.timer && !s.writing {
+        s.timer = if s.settings.lapse { time + s.counted } else { 0 }
+        s.fire()
+        return true
+    }
+    if s.flash != 0 && time >= s.flash { s.flash = 0; return true }
+    if s.copied != 0 && time >= s.copied { s.copied = 0; return true }
+    s.timer != 0
+}
+
+priv fn State.turn(mut s: State, control: Control, mut p: pane.Pane<Spot>) needs { win.Sys } {
+    let d = s.dial(control) ?? { return }
+    if control is .Torch | .Flash | .Hdr | .Stabilize {
+        s.adjust(control, if d.position >= d.last() { 0 } else { d.position + 1 })
+        if s.dial(control) is .Some(now) { let (_, name) = s.dial_name(control); s.tell(if control == .Hdr { move name } else { "$name: ${s.value(now)}" }) }
+    } else if s.adjusting == .Some(control) { s.adjusting = .None }
+    else {
+        s.adjusting = .Some(control)
+        s.read_until = 0
+        if p.marks(.Dial(control)) { p.focus = .Some(.Track) }
+    }
+}
+
+fn web_link(code: str) -> bool {
+    let lower = code.lower()
+    let prefix = if lower.starts_with("https://") { 8u64 } else if lower.starts_with("http://") { 7u64 } else { return false }
+    if code.len() <= prefix || code.byte(prefix) == 47 { return false }
+    for i in 0..code.len() {
+        let b = code.byte(i)
+        if b < 33 || b == 127 || b == 34 || b == 92 { return false }
+    }
+    true
+}
+
+priv fn State.act(mut s: State, id: Spot, mut p: pane.Pane<Spot>, w: win.Window) needs { All } {
+    if s.viewer.open { s.review_action(id, mut p, w); return }
+    match id {
+        .Settings => if !s.busy() {
+            s.options = true
+            s.opened.clear()
+            s.adjusting = .None
+            p.focus = .Some(.Back)
+        }
+        .Back => { s.options = false; p.focus = .Some(.Settings) }
+        .Group(i) => s.expanded[i] = !s.expanded[i]
+        .Advanced => s.settings.advanced = !s.settings.advanced
+        .Lapse => s.settings.lapse = !s.settings.lapse
+        .PreviewBuilds => s.settings.preview = !s.settings.preview
+        .Stabilize => s.turn(.Stabilize, mut p)
+        .Box(list) => s.open_list(mut p, list)
+        .Learn => if s.failure is .Some(.Access(_)) { win.launch("ms-settings:privacy-webcam") }
+            else { win.launch("https://support.microsoft.com/windows/camera-doesn-t-work-in-windows-32adb016-b29c-a928-0073-53d31da0dad5") }
+        .CameraSettings => win.launch("ms-settings:camera")
+        .SoundSettings => win.launch("ms-settings:sound")
+        .Privacy => win.launch("ms-settings:privacy")
+        .Location => win.launch("ms-settings:privacy-location")
+        .Help => win.launch(suite.SITE)
+        .Feedback => win.launch(suite.FEEDBACK)
+        .Licenses => win.launch(suite.LICENSE)
+        .Source => win.launch(suite.REPOSITORY)
+        .Website => win.launch(suite.SITE)
+        .Dismiss => { s.menus.close(); s.notice = .None; s.failure = .None }
+        .Retry => if !s.busy() { s.connect = true }
+        .Switch => if !s.busy() && s.devices.len() > 1 {
+            s.slow = false
+            s.selected = (s.selected + 1) % s.devices.len()
+            s.settings.device = s.devices[s.selected].id.clone()
+            s.settings.controls.clear()
+            s.connect = true
+            p.focus = .Some(.Shutter)
+        }
+        .Mode(mode) => { s.choose(mode); p.focus = .Some(.Shutter) }
+        .Step(down) => s.choose(s.mode.step(if down { 1 } else { -1 }, s.camera))
+        .Timer => if !s.busy() {
+            s.delay = (s.delay + 1) % DELAYS.len
+            let (_, name) = s.description(.Timer)
+            s.tell(move name)
+        }
+        .Slow => if !s.busy() && s.mode == .Video { s.slow = !s.slow; s.connect = true }
+        .Shutter => s.press()
+        .Pause => if !s.waiting && s.live.is_some() { s.waiting = true; s.orders.push(.Pause) }
+        .Dial(control) => s.turn(control, mut p)
+        .Roll => if !s.busy() {
+            if s.files.is_empty() { s.viewer.open = true; p.focus = .Some(.Back) } else { s.review(s.files.len() - 1, mut p, w.hwnd) }
+        }
+        .Read | .Copy => if s.code != "" {
+            let link = id == .Read && web_link(s.code)
+            if link && win.try_launch(s.code) { return }
+            if win.try_copy(w.hwnd, s.code) { s.copied = win.now() + 2000; s.link_fallback = link }
+        }
+        _ => {}
+    }
+}
+
+fn focus_box(x: f32, y: f32, width: f32, height: f32) -> pane.Rect {
+    let d = std.num.min(80.0f32, std.num.min(width, height) / 4.0)
+    let (w, h) = (d / width, d / height)
+    pane.rect(std.num.clamp(x / width - w / 2.0, 0.0, 1.0 - w), std.num.clamp(y / height - h / 2.0, 0.0, 1.0 - h), w, h)
+}
+
+fn State.touch(mut s: State, t: pane.Touch<Spot>, mut p: pane.Pane<Spot>, w: win.Window) needs { All } {
+    if t.kind == .Press && !(t.id is .Menu(_, _) | .Dialog(_)) {
+        p.focus = if s.viewer.open { .Some(if t.id == .ScaleThumb { .Scale } else if t.id == .SeekThumb { .Seek } else { t.id }) }
+            else if s.options && !(t.id is .Scroll(_) | .Options | .Pick(_)) { .Some(t.id) } else { .None }
+    }
+    if s.viewer.open && !(t.id is .Menu(_, _)) { s.review_touch(t, mut p, w); return }
+    match t.id {
+        .Pick(part) => {
+            if part == .Around && t.kind == .Press { s.dismiss(mut p) }
+            else if s.choices.touch(part, t.kind, win.now()) is .Some(i) { s.dismiss(mut p, .Some(i)) }
+        }
+        .Menu(depth, part) => if s.menus.touch(depth, part, t.kind, win.now()) is .Some(choice) { s.act(choice, mut p, w) }
+        .Scroll(part) => s.scroll.touch(part, t.kind, s.visible, s.content, win.now())
+        .Shutter => if t.kind is .Press | .Twice { let _ = s.arm() }
+            else if t.kind is .Click | .Drop {
+                if s.hold != .None { s.release(t.kind == .Click) }
+                else if t.kind == .Click { s.press() }
+            }
+        .Options => if t.kind is .Wheel { .. } { s.scroll.touch(.Thumb, t.kind, s.visible, s.content, win.now()) }
+        .Preview => if t.kind is .Wheel { dy, ctrl, .. } && ctrl && s.mode != .Panorama {
+            if p.finger { s.pinch(std.f32.pow(win.NOTCH, -dy)) } else { s.zoom_to(s.zoomed_by() - 0.3 * dy) }
+        } else if t.kind == .Click && s.mode != .Panorama {
+            if s.adjusting.is_some() { s.adjusting = .None; return }
+            let view = p.place(.Preview) ?? { return }
+            if s.dial(.Focus) is .Some(d) && d.automatic { s.adjust(.Focus, 0) }
+            s.orders.push(.Focus(focus_box(t.x, t.y, view.w, view.h)))
+        }
+        .Track | .Thumb => if s.adjusting is .Some(control) && s.dial(control) is .Some(d) {
+            if t.kind is .Wheel { dy, .. } { s.adjust(control, d.position - dy.to_i32()); return }
+            let at = p.place(.Track) ?? { return }
+            let last = std.num.max(1, d.last()).to_f32()
+            let part = s.slider.touch(t, .Thumb, at.h, d.position.to_f32() / last, true)
+            s.adjust(control, std.f32.round(part * last).to_i32())
+        }
+        _ => if t.kind == .Click { s.act(t.id, mut p, w) }
+    }
+}
+
+priv fn State.option_key(mut s: State, code: u32, mut p: pane.Pane<Spot>) needs { All } {
+    if p.focus is .Some(.Box(list)) && fluent.choice_step(code, s.chosen(list), s.count(list)) is .Some(i) {
+        s.select(list, i)
+    } else if p.focus is .Some(.Advanced | .Lapse | .Stabilize | .PreviewBuilds) && (code == 38 || code == 40) {
+        p.step(code == 38)
+        s.follow = true
+    } else if p.focus != .Some(.Back) { let _ = s.scroll.key(code, s.visible, s.content, win.now()) }
+}
+
+fn State.key(mut s: State, code: u32, keys: win.Keys, mut p: pane.Pane<Spot>, w: win.Window) needs { All } {
+    if s.hold != .None {
+        if code == 27 { s.release(false); p.held = .None }
+        return
+    }
+    if s.choices.is_open() {
+        match s.choices.key(code, keys) {
+            .Stay => if s.choices.current() is .Some(i) { p.focus = .Some(.Pick(.Row(i))) }
+            .Take(i) => s.dismiss(mut p, .Some(i))
+            .Cancel => {
+                s.dismiss(mut p)
+                if code == 9 { p.step(keys.shift); s.follow = true }
+            }
+        }
+        return
+    }
+    if s.options && p.focus is .Some(.Box(list)) && fluent.Choices.toggle(code, keys) { s.open_list(mut p, list); return }
+    if s.menus.is_open() {
+        if s.menus.key(code) is .Some(choice) { s.act(choice, mut p, w) }
+        return
+    }
+    if s.notice.is_some() {
+        if code == 13 || code == 27 || code == 32 { s.notice = .None }
+        return
+    }
+    if code == 9 {
+        p.step(keys.shift)
+        if s.adjusting is .Some(d) && p.focus != .Some(.Track) && p.focus != .Some(.Dial(d)) { s.adjusting = .None }
+        s.follow = s.options
+        if s.viewer.change == .Crop && p.focus is .Some(.Corner(i)) { s.viewer.reveal(i) }
+        return
+    }
+    if s.viewer.open { s.review_key(code, keys, mut p, w); return }
+    if code == 27 || keys.alt && code == 37 {
+        if s.options { s.act(.Back, mut p, w) }
+        else if s.adjusting is .Some(d) { p.focus = .Some(.Dial(d)); s.adjusting = .None }
+        else if s.timer != 0 || s.live.is_some() || s.guide.is_some() { s.press() }
+        return
+    }
+    if code == 13 || code == 32 {
+        if p.focus is .Some(id) && id != .Shutter && p.place(id).is_some() && (code == 13 || s.options || p.marks(id) && id != .Settings) {
+            s.act(id, mut p, w)
+        } else {
+            if code == 32 && !s.options && win.Sys.key_state(32) < 0 {
+                if s.space { return }
+                s.space = true
+                if s.arm() { return }
+            }
+            s.press()
+        }
+        return
+    }
+    if s.options { s.option_key(code, mut p); return }
+    if keys.ctrl && code == 188 { s.act(.Settings, mut p, w); return }
+    if code == 116 { s.act(.Retry, mut p, w); return }
+    if !s.active { return }
+    if s.adjusting is .Some(control) && s.dial(control) is .Some(d) && code >= 33 && code <= 40 {
+        let value = match code {
+            33 => d.position.saturating_add(std.num.max(1, d.last() / 10))
+            34 => d.position - std.num.max(1, d.last() / 10)
+            36 => 0
+            35 => d.last()
+            37 | 40 => d.position - 1
+            _ => d.position.saturating_add(1)
+        }
+        s.adjust(control, value)
+        return
+    }
+    match code {
+        38 | 40 => { s.choose(s.mode.step(if code == 38 { -1 } else { 1 }, s.camera)); p.focus = .Some(.Shutter) }
+        80 if s.live.is_some() => s.act(.Pause, mut p, w)
+        67 if keys.ctrl && s.mode == .Barcode => s.act(.Copy, mut p, w)
+        67 if keys.ctrl => s.act(.Switch, mut p, w)
+        187 | 189 | 107 | 109 if keys.ctrl && s.mode != .Panorama => s.zoom_to(s.zoomed_by() + if code == 187 || code == 107 { 0.1 } else { -0.1 })
+        _ => {}
+    }
+}

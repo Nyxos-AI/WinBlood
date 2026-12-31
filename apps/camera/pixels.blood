@@ -1,0 +1,84 @@
+namespace camera
+
+/// Fixed-point coefficients for an opaque sRGB picture, scaled by 256.
+@derive(Copy)
+struct Matrix { offset: i32, scale: i32, rv: i32, gu: i32, gv: i32, bu: i32 }
+
+fn matrix(color: record.Yuv) -> Matrix {
+    if color.full {
+        if color.bt709 { Matrix { offset: 0, scale: 256, rv: 403, gu: 48, gv: 120, bu: 475 } }
+        else { Matrix { offset: 0, scale: 256, rv: 359, gu: 88, gv: 183, bu: 454 } }
+    } else if color.bt709 { Matrix { offset: 16, scale: 298, rv: 459, gu: 55, gv: 136, bu: 541 } }
+    else { Matrix { offset: 16, scale: 298, rv: 409, gu: 100, gv: 208, bu: 516 } }
+}
+
+@overflow(wrap) priv fn channel(value: i32) -> u32 { std.num.clamp(value >> 8, 0, 255).to_u32() }
+
+@overflow(wrap) fn Matrix.rgb(m: Matrix, y: u8, u: u8, v: u8) -> u32 {
+    let light = (y.to_i32() - m.offset) * m.scale + 128
+    let (b, r) = (u.to_i32() - 128, v.to_i32() - 128)
+    0xFF000000 | channel(light + m.rv * r) << 16 | channel(light - m.gu * b - m.gv * r) << 8 | channel(light + m.bu * b)
+}
+
+/// Each point of a smaller picture is as light as four of the frame, so that fine lines stay.
+fn convert(p: record.Planes, mut pic: win.Image, w: i32, h: i32) needs { record.Api } {
+    if w != pic.w || h != pic.h {
+        pic.w = w
+        pic.h = h
+        pic.pixels = Vec.filled(w.to_u64() * h.to_u64(), 0u32)
+    }
+    let (width, height, cols) = (p.width.to_u64(), p.height.to_u64(), w.to_u64())
+    let (across, down) = ((width << 16) / cols, (height << 16) / h.to_u64())
+    let (beside, below) = (if w < p.width { 1u64 } else { 0 }, if h < p.height { width } else { 0 })
+    let yuv = matrix(p.color)
+    let light: Vec<u8> = Vec.filled(width + below, 0u8)
+    let tint: Vec<u8> = Vec.filled(width, 0u8)
+    for row in 0..h.to_u64() {
+        let y = row * down >> 16
+        p.read(y, mut light)
+        p.read(height + y / 2, mut tint)
+        yuv.line(light, tint, across, beside, below, mut pic.pixels[row * cols..(row + 1) * cols])
+    }
+}
+
+@overflow(wrap) priv fn Matrix.line(m: Matrix, light: [u8], tint: [u8], across: u64, beside: u64, below: u64, mut out: [u32]) {
+    for col in 0..out.len() {
+        let x = col * across >> 16
+        let pair = x / 2 * 2
+        let sum = light[x].to_u32() + light[x + beside].to_u32() + light[x + below].to_u32() + light[x + below + beside].to_u32()
+        out[col] = m.rgb(((sum + 2) / 4).to_u8(), tint[pair], tint[pair + 1])
+    }
+}
+
+/// Fills a frame with its middle part.
+fn enlarge(p: record.Planes, zoom: f32) needs { record.Api } {
+    let (w, h) = (p.width.to_u64(), p.height.to_u64())
+    let step = (65536.0 / zoom).to_i64()
+    let old: Vec<u8> = Vec.filled(w * h * 3 / 2, 0u8)
+    p.read(0, mut old)
+    let line: Vec<u8> = Vec.filled(w, 0u8)
+    for (first, rows, parts) in [(0u64, h, 1u64), (h, h / 2, 2)] {
+        let (left, y) = ((w / parts).to_i64() * (65536 - step) / 2, rows.to_i64() * (65536 - step) / 2)
+        for row in 0..rows {
+            let a = (y >> 16).to_u64()
+            let (one, two) = ((first + a) * w, (first + std.num.min(a + 1, rows - 1)) * w)
+            between(old[one..one + w], old[two..two + w], y & 65535, left, step, parts, mut line)
+            p.write(first + row, line)
+            y += step
+        }
+    }
+}
+
+@overflow(wrap) priv fn between(upper: [u8], lower: [u8], down: i64, left: i64, step: i64, parts: u64, mut out: [u8]) {
+    let (w, x) = (out.len(), left)
+    for col in 0..w / parts {
+        let (b, along) = ((x >> 16).to_u64() * parts, x & 65535)
+        let next = std.num.min(b + parts, w - parts)
+        for c in 0..parts {
+            let up = upper[b + c].to_i64() * (65536 - along) + upper[next + c].to_i64() * along
+            let low = lower[b + c].to_i64() * (65536 - along) + lower[next + c].to_i64() * along
+            out[col * parts + c] = ((up * (65536 - down) + low * down) >> 32).to_u8()
+        }
+        x += step
+    }
+}

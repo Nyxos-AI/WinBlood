@@ -1,0 +1,198 @@
+namespace camera
+
+@derive(Copy, Eq)
+enum Change { Browse, Crop, Trim, Delete }
+
+/// What a notch of the wheel does to a photo within [[GLIDE]] milliseconds, around a place in the window.
+@derive(Copy)
+struct Glide { from: f32, to: f32, x: f32, y: f32, since: u64 }
+
+struct Viewer {
+    open: bool = false
+    index: u64 = 0
+    change: Change = .Browse
+    /// What had the keyboard before a dialog opened.
+    before: Spot = .Picture
+    feedback: Option<Spot> = .None
+    loading: bool = false
+    /// Whether a click has hidden everything but the photo.
+    bare: bool = false
+    ready: bool = false
+    saving: bool = false
+    progress: f32 = 0.0
+    width: i32 = 0
+    height: i32 = 0
+    area: pane.Rect = pane.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+    zoom: f32 = 1.0
+    zooming: bool = false
+    glide: Option<Glide> = .None
+    offset: [f32; 2] = [0.0; 2]
+    anchor: [f32; 2] = [0.0; 2]
+    /// Whether a press on the photo is still a click.
+    struck: bool = false
+    crop: codes.Quad = FULL
+    original: codes.Quad = FULL
+    /// How far its corners can go beside the photo, which is white there.
+    room: codes.Quad = FULL
+    engine: Option<media.Engine> = .None
+    position: media.Position = media.Position {}
+    bounds: win.Rect = win.NO_RECT
+    muted: bool = false
+    waiting: bool = false
+    cut: record.Trim = record.Trim {}
+}
+
+fn Viewer.close(mut v: Viewer) needs { media.Media } {
+    if v.engine.take() is .Some(engine) { engine.close() }
+    v.bounds = win.NO_RECT
+}
+
+fn State.leave(mut s: State, mut p: pane.Pane<Spot>) needs { All } {
+    s.viewer.close()
+    s.sharing.cancel()
+    s.viewer = Viewer {}
+    s.copied = 0
+    s.notice = .None
+    s.menus.close()
+    let _ = p.take(PHOTO)
+    p.focus = .Some(if s.files.is_empty() { .Shutter } else { .Roll })
+}
+
+fn State.review(mut s: State, index: u64, mut p: pane.Pane<Spot>, hwnd: u64) needs { All } {
+    if index >= s.files.len() || s.viewer.saving { return }
+    s.sharing.cancel()
+    s.menus.close()
+    s.viewer.close()
+    let _ = p.take(PHOTO)
+    s.viewer = Viewer { open: true, index, loading: s.viewer.loading, bare: s.viewer.bare && s.files[index].mode != .Video, muted: s.viewer.muted }
+    s.copied = 0
+    s.notice = .None
+    p.focus = .Some(.Picture)
+    let file = s.files[index]
+    if file.mode != .Video {
+        if !s.viewer.loading {
+            s.viewer.loading = true
+            s.jobs.push(.View(file.clone()))
+        }
+        return
+    }
+    if !file.current() { s.notice = .Some(.Open); return }
+    let engine = media.Engine.new(hwnd, video: true) ?? { s.notice = .Some(.Open); return }
+    if engine.open(file.path) < 0 { engine.close(); s.notice = .Some(.Open); return }
+    engine.volume(100, s.viewer.muted)
+    s.viewer.engine = .Some(move engine)
+    p.focus = .Some(.Play)
+}
+
+fn State.loaded(mut s: State, path: str, move picture: Option<win.Image>, mut p: pane.Pane<Spot>) {
+    if !s.viewer.open { return }
+    let file = s.files[s.viewer.index]
+    s.viewer.loading = false
+    if file.mode == .Video { return }
+    let crop = path == file.original && s.viewer.ready && s.viewer.change == .Browse && !s.viewer.saving
+    if file.path != path && !crop {
+        s.viewer.loading = true
+        s.jobs.push(.View(file.clone()))
+        return
+    }
+    let pic = picture ?? { s.notice = .Some(.Open); return }
+    s.viewer.width = pic.w
+    s.viewer.height = pic.h
+    s.viewer.ready = true
+    p.keep(PHOTO, move pic)
+    if crop {
+        s.viewer.scale(1.0)
+        s.viewer.feedback = .None
+        s.viewer.change = .Crop
+        s.viewer.crop = file.page
+        p.focus = .Some(.Picture)
+    }
+}
+
+fn State.edit(mut s: State, change: Edit) needs { media.Media } {
+    if s.viewer.saving || !s.viewer.ready { return }
+    s.viewer.saving = true
+    s.viewer.progress = 0.0
+    if s.viewer.engine is .Some(movie) { movie.pause() }
+    s.jobs.push(.Edit(s.files[s.viewer.index].clone(), change))
+}
+
+fn State.edited(mut s: State, move result: Option<Captured>, mut p: pane.Pane<Spot>, hwnd: u64) needs { All } {
+    s.viewer.saving = false
+    let item = result ?? { s.notice = .Some(.Write); return }
+    let i = s.viewer.index
+    let rotated = item.rotation != s.files[i].rotation
+    let cropped = s.viewer.change == .Crop
+    if item.path == s.files[i].path { s.files[i] = move item }
+    else { i = s.files.len(); s.files.push(move item) }
+    s.review(i, mut p, hwnd)
+    if rotated { s.viewer.feedback = .Some(.Rotate) }
+    if cropped { s.viewer.feedback = .Some(.Crop) }
+    if i + 1 == s.files.len() { s.jobs.push(.Thumbnail(s.files[i].path.clone())) }
+}
+
+fn State.deleted(mut s: State, ok: bool, mut p: pane.Pane<Spot>, hwnd: u64) needs { All } {
+    let i = s.viewer.index
+    s.viewer.saving = false
+    // Keep the displayed photo. Reopening it could download the file that the bin refused.
+    if !ok && s.files[i].mode != .Video {
+        s.cancel_review(mut p)
+        s.notice = .Some(.Delete)
+        return
+    }
+    if ok {
+        let _ = s.files.remove(i) ?? { return }
+        if i >= s.files.len() {
+            let _ = p.take(THUMB)
+            if s.files.is_empty() { s.leave(mut p); return }
+        }
+    }
+    let next = std.num.min(i, s.files.len() - 1)
+    let path = s.files[next].path
+    if win.Entry.at(path) is .Some(entry) && entry.attributes & 0x410 == 0 && !win.in_cloud(entry.attributes) {
+        s.review(next, mut p, hwnd)
+        if ok && i >= s.files.len() { s.jobs.push(.Thumbnail(path.clone())) }
+    } else { s.leave(mut p) }
+    if !ok { s.notice = .Some(.Delete) }
+}
+
+fn State.playback(mut s: State) -> bool needs { media.Media } {
+    let movie = s.viewer.engine ?? { return false }
+    let pos = movie.position()
+    if pos.error != 0 {
+        s.viewer.close()
+        s.viewer.ready = false
+        s.notice = .Some(.Open)
+        return true
+    }
+    if !s.viewer.ready && pos.ready {
+        let (w, h) = movie.aspect()
+        s.viewer.width = w.to_i32()
+        s.viewer.height = h.to_i32()
+        s.viewer.ready = w != 0 && h != 0
+    }
+    if s.viewer.cut.active() && !pos.paused && pos.elapsed >= s.viewer.cut.right {
+        movie.pause()
+        movie.seek(s.viewer.cut.left)
+    }
+    s.viewer.position = move pos
+    if !s.viewer.position.paused || s.viewer.position.ended { s.viewer.waiting = false }
+    true
+}
+
+fn Viewer.play(mut v: Viewer) needs { media.Media } {
+    let movie = v.engine ?? { return }
+    if v.position.paused || v.position.ended {
+        if v.position.ended || v.cut.active() && (v.position.elapsed >= v.cut.right || v.position.elapsed < v.cut.left) {
+            movie.seek(v.cut.left)
+        }
+        v.waiting = movie.play() >= 0
+    } else { movie.pause(); v.waiting = false }
+}
+
+fn Viewer.seek(mut v: Viewer, at: u64) needs { media.Media } {
+    if v.engine is .Some(movie) {
+        v.position.elapsed = std.num.min(at, v.position.duration)
+        movie.seek(v.position.elapsed)
+    }
+}
