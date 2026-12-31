@@ -1,0 +1,142 @@
+/// A local Cloud Files provider serves identical content for both files.
+/// Only hydration can set them apart in a content search.
+namespace fixtures
+
+shareable extern service Cloud {
+    fn register(@ptr root: [u16], @ptr registration: [u64], @ptr policies: [u32], flags: u32) -> i32 = "CfRegisterSyncRoot";
+    fn unregister(@ptr root: [u16]) -> i32 = "CfUnregisterSyncRoot";
+    fn connect(@ptr root: [u16], @ptr handlers: [u64], context: u64, flags: u32, mut key: u64) -> i32 = "CfConnectSyncRoot";
+    fn disconnect(key: u64) -> i32 = "CfDisconnectSyncRoot";
+    fn create(@ptr root: [u16], @ptr mut row: [u64], count: u32, flags: u32, written: u64) -> i32 = "CfCreatePlaceholders";
+    fn transfer(@ptr info: [u64], @ptr mut data: [u64]) -> i32 = "CfExecute";
+    fn counter(security: u64, initial: i32, maximum: i32, name: u64) -> u64 = "CreateSemaphoreW";
+    fn count(handle: u64, n: i32, previous: u64) -> i32 = "ReleaseSemaphore";
+    fn address(@ptr bytes: [u8], from: u64, n: u64) -> u64 = "memmove";
+    @c_symbol("fixture_fetch") fn fetch() -> std.ffi.CFn<fn(u64, u64)>;
+}
+
+priv const CONTENT: str = "cinnamon"
+
+@c_fn("fixture_fetch")
+pub fn fetch(info: u64, _params: u64) {
+    provide { std.Unsafe, Cloud } {
+        // Connection key, callback context, transfer key and request key.
+        let request = std.ffi.Ptr.from_raw<u64>(info)
+        let _ = Cloud.count(request.read_at(2), 1, 0)
+        let op = [48u64, request.read_at(1), request.read_at(14), 0, 0, request.read_at(18)]
+        let data = [40u64, 0, Cloud.address(CONTENT, 0, 0), 0, CONTENT.len()]
+        let _ = Cloud.transfer(op, mut data)
+    }
+}
+
+priv fn count(counter: u64, label: str, expected: u64 = 0) -> bool needs { win.Sys, std.sys.Stdio } {
+    let n = 0u64
+    while win.Sys.wait(counter, 0) == 0 { n += 1 }
+    let _ = try std.sys.Stdio.write_out("$label  $n\n")
+    n == expected
+}
+
+bundle Checks = { Cloud, index.Disk, index.Ipc, index.Sql, index.Shell, win.Sys, win.Ordinals, std.sys.Host }
+
+priv fn read_once(counter: u64, path: str) -> bool needs { Checks } {
+    let bytes = (try std.sys.Fs.read_text(path)).ok()
+    count(counter, "Read ${win.file_name(path)}", 1) && bytes == .Some(CONTENT)
+}
+
+priv fn matches(text: index.WordQuery, db: str, root: str) -> Vec<str> needs { Checks } {
+    let hits: Vec<str> = []
+    if !text.scan(db, root, true, 0, { move page =>
+        for hit in move page { hits.push(move hit.path) }
+        true
+    }) { return [] }
+    hits.sort()
+    move hits
+}
+
+priv fn probe(root: str, counter: u64) -> str needs { Checks } {
+    for name in ["CloudLocal.txt", "CloudOnline.txt"] {
+        let file = win.wide(name)
+        defer win.keep(file)
+        let p = win.Sys.address(file, 0, 0)
+        // CF_PLACEHOLDER_CREATE_INFO uses the filename as identity. Mark both in sync.
+        let row: [u64; 11] = [p, 0, 0, 0, 0, 0x80, CONTENT.len(), p, 2u64 << 32 | file.len() * 2, 0, 0]
+        let hr = Cloud.create(win.wide(root), mut row, 1, 1, 0)
+        if hr < 0 || row[9].to_i32() < 0 { return "create $name ($hr, ${row[9].to_i32()})" }
+    }
+    let local = "$root\\CloudLocal.txt"
+    let online = "$root\\CloudOnline.txt"
+    if !read_once(counter, local) { return "first read" }
+    // Populate just the test tree. The query opens the real paths.
+    let names = index.Volume.new(root[0..2].clone(), 0)
+    let parent = 0u64
+    for folder in root[3..root.len()].clone().split("\\") {
+        if !names.put(parent + 1, parent, folder, 16) { return "index parent" }
+        parent += 1
+    }
+    let dir = win.Directory.open(root) ?? { return "open sync folder" }
+    defer dir.close()
+    let id = parent
+    while dir.next() is .Some(entry) {
+        if !entry.synced || win.in_cloud(entry.attributes) != (entry.name == "CloudOnline.txt") { return "inspect placeholders" }
+        id += 1
+        if !names.put(id, parent, entry.name, entry.attributes) { return "index placeholder" }
+    }
+    if !count(counter, "Name index") || !dir.complete { return "index names" }
+    let parser = index.Parser.new()
+    defer parser.close()
+    let query = parser.parse("Cloud") ?? { return "parse name" }
+    let reply = names.readable(index.Request { query, scope: "$root\\", limit: 10 }, win.Words.new())
+    if !count(counter, "Name search") || !reply.complete || reply.hits.len() != 2 ||
+        !reply.hits.any({ h => h.path == local }) || !reply.hits.any({ h => h.path == online }) { return "find both names" }
+
+    let db = "${win.folder_of(root)}documents.db"
+    let w = index.DocumentIndex.open(db, index.Locations { folders: [root.clone()] }) ?? { return "open documents" }
+    defer w.close()
+    let indexed = w.walk({ => true })
+    if !count(counter, "Document index") || !indexed { return "index documents" }
+    let text = parser.words("System.Search.Contents:$CONTENT") ?? { return "parse contents" }
+    let initial = matches(text, db, root)
+    if !count(counter, "Content search") || initial != [local.clone()] { return "local content" }
+
+    if !read_once(counter, online) { return "control read" }
+    if w.events.is_empty() || win.Sys.wait(w.events[0], 3500) != 0 || !w.update(0, { => true }) { return "observe hydration" }
+    let updated = matches(text, db, root)
+    if !count(counter, "Update") || updated != [local, online] { return "newly available content" }
+    ""
+}
+
+priv fn check_cloud() -> str needs { Checks } {
+    let com = win.Apartment.new()
+    defer com.close()
+    let dir = (try std.r#test.TempDir.new_in(win.folder_of(win.program()), "cloud")).ok() ?? { return "create working folder" }
+    defer std.r#test.TempDir.close_quiet(move dir)
+    let root = (try dir.join("Sync")).ok() ?? { return "sync path" }
+    if !win.make_folder(root) { return "create sync folder" }
+    let provider = win.wide("WinBlood test")
+    let version = win.wide("1")
+    defer { win.keep(provider); win.keep(version) }
+    let reg = [72u64, win.Sys.address(provider, 0, 0), win.Sys.address(version, 0, 0), 0, 0, 0, 0, 0, 0]
+    // Full hydration on demand, with all children already listed.
+    let hr = Cloud.register(win.wide(root), reg, [24, 2, 3, 0, 0, 0], 0)
+    if hr < 0 { return "register sync root ($hr)" }
+    let counter = Cloud.counter(0, 0, 65535, 0)
+    defer { if counter != 0 { let _ = win.Sys.close_handle(counter) } }
+    let key = 0u64
+    let callbacks = [0u64, Cloud.fetch().raw(), 0xFFFF_FFFF, 0]
+    let error = if counter == 0 { "create counter" }
+        else if Cloud.connect(win.wide(root), callbacks, counter, 0, mut key) < 0 { "connect sync root" }
+        else {
+            let result = probe(root, counter)
+            if Cloud.disconnect(key) < 0 { "disconnect sync root" } else { move result }
+        }
+    if Cloud.unregister(win.wide(root)) < 0 { return "unregister sync root" }
+    move error
+}
+
+fn cloud() -> u8 needs { Checks } {
+    let _ = try std.sys.Stdio.write_out("Cloud file fetches\n")
+    let error = check_cloud()
+    if error.is_empty() { return 0 }
+    let _ = try std.sys.Stdio.write_out("Cloud check failed at $error\n")
+    1
+}
