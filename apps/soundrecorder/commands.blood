@@ -1,0 +1,95 @@
+namespace soundrecorder
+
+fn State.import_files(mut s: State, paths: [str]) needs { All } {
+    if paths.len == 0 || s.capturing { return }
+    s.menus.close()
+    s.delete = false
+    s.credits = false
+    s.leave()
+    s.busy = true
+    s.fault = .None
+    s.jobs.push(.Import(paths.to_vec()))
+    s.options = false
+    s.pane_open = false
+}
+
+fn State.pick(mut s: State, hwnd: u64) needs { All } {
+    if s.capturing || s.busy { return }
+    let title = s.words.get("ImportFile", "Import file", "Datei importieren")
+    let audio = s.words.get("", "Audio files", "Audiodateien")
+    let dialog = win.FileDialog { title, kinds: [(audio, AUDIO)] }
+    if dialog.show(hwnd) is .Some(selection) { s.import_files(selection.paths) }
+}
+
+fn State.share(mut s: State, hwnd: u64) needs { winrt.Sharing } {
+    let file = s.file ?? { return }
+    let description = s.words.get("ShareDescription", "Created using Sound Recorder", "Mit Audiorekorder erstellt")
+    if !s.sharing.open(hwnd, file.path, s.name, description) { s.fault = .Some(.Share) }
+}
+
+fn State.validate(mut s: State, name: str) -> str needs { Files } {
+    let file = s.file ?? { return "" }
+    if name.trim() == "" { return s.words.get("RenameAllWhitespace", "This recording needs a name.", "Diese Aufzeichnung benötigt einen Namen.") }
+    let leaf = "$name${win.extension(file.path)}"
+    if win.wide(leaf).len() > 256 {
+        return s.words.get("RenameNameTooLong", "This name is too long. Try a shorter name.", "Dieser Name ist zu lang. Versuchen Sie einen kürzeren Namen.")
+    }
+    if !win.valid_name(name) || !win.valid_name(leaf) {
+        return s.words.get("RenameInvalidName", "This name isn't allowed or may contain invalid characters. Try a different name.", "Dieser Name ist nicht zulässig oder enthält ungültige Zeichen. Versuchen Sie einen anderen Namen.")
+    }
+    let path = "${win.folder_of(file.path)}$leaf"
+    if path.lower() != file.path.lower() && win.Sys.attributes(win.wide(path)) != std.u32.MAX {
+        return s.words.get("RenameDuplicateName", "There's already a file with this name. Choose another name.", "Eine Datei mit diesem Namen ist bereits vorhanden. Wählen Sie einen anderen Namen.")
+    }
+    ""
+}
+
+fn State.edited(mut s: State) {
+    if s.rename == .Some(.More) { s.invalid = "" }
+}
+
+fn State.accept(mut s: State, mut p: pane.Pane<Spot>) needs { All } {
+    if s.rename is .Some(origin) {
+        let name = s.field.text.clone()
+        s.invalid = s.validate(name)
+        if s.invalid != "" { p.focus = .Some(.Field); s.reveal = origin is .Row(_); return }
+        s.rename = .None
+        p.focus = .Some(origin)
+        if name != s.name && s.file.take() is .Some(file) {
+            let changes = s.change()
+            s.leave()
+            s.busy = true
+            s.jobs.push(.Rename(move file, move changes, name))
+        }
+        return
+    } else if s.delete {
+        s.delete = false
+        if s.file.take() is .Some(file) {
+            s.dirty = false
+            s.leave()
+            s.busy = true
+            s.jobs.push(.Delete(move file))
+            p.focus = .Some(.Delete)
+            return
+        }
+    }
+    p.focus = .None
+}
+
+fn State.dismiss(mut s: State, mut p: pane.Pane<Spot>) {
+    s.menus.close()
+    if s.rename.take() is .Some(origin) {
+        p.focus = .Some(origin)
+        s.reveal = origin is .Row(_)
+        return
+    }
+    if s.markers { p.focus = .Some(if p.w >= SHOW_SPEED { .Split } else { .Overflow }) }
+    else if s.pane_open { p.focus = .Some(.Library) }
+    else if s.credits { p.focus = .Some(.About(3)) }
+    else if s.delete { p.focus = .Some(if rail(p.w) > 0.0 { .Row(s.selected) } else { .More }) }
+    s.delete = false
+    s.credits = false
+    s.markers = false
+    s.pane_open = false
+    s.access = false
+}

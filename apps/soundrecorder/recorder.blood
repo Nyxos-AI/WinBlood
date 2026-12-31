@@ -1,0 +1,203 @@
+namespace soundrecorder
+
+priv fn State.show(mut s: State, mut p: pane.Pane<Spot>, w: win.Window) needs { All } {
+    let edge = win.px(32.0, w.scale())
+    let back = win.Rect { left: 0, top: 0, right: win.px(40.0, w.scale()), bottom: edge }
+    if s.options { w.layout(edge, [back]) } else { w.layout(edge, []) }
+    p.frame(w, s.theme.dark, { mut p =>
+        s.draw(mut p)
+        s.theme.store_buttons().draw(mut p)
+    })
+    w.point_with(if p.hot == .Some(.Field) { 32513 } else { 32512 })
+}
+
+priv fn State.event(mut s: State, mut p: pane.Pane<Spot>, w: win.Window, event: win.Event) needs { All } {
+    match event {
+        .Look => {
+            let system = fluent.Theme.load(.All)
+            s.system_dark = system.dark
+            s.theme = s.settings.theme(system)
+            p.stale = true
+        }
+        .Given(files) => { s.import_files(win.given(files)); p.stale = true }
+        .Devices => s.jobs.push(.Devices)
+        .Contents => s.changed = true
+        .Access { key, action: .Focus } if s.options => {
+            s.reveal = p.access_id(key) is .Some(.Fold(_) | .Pick(_, _) | .About(_) | .Feedback)
+        }
+        .Move { .. } if p.hot == .Some(.Seek) => p.stale = true
+        .Changed => if !w.minimized() {
+            if !w.focused() { s.menus.close(); p.stale = true }
+            s.tick()
+            s.settings.zoomed = w.zoomed()
+            if !s.settings.zoomed { s.settings.place = w.place().edges() }
+        }
+        .Wake => {
+            if s.player.is_some() && (s.playing || !s.ready) { s.tick(); p.stale = true }
+            if !s.sharing.offer(w.hwnd) { s.fault = .Some(.Share); p.stale = true }
+        }
+        .Down { y, .. } => {
+            s.access = false
+            if s.pane_open && y.to_f32() >= (p.h - FOOT) * p.scale && !s.editing() {
+                s.pane_open = false
+                p.stale = true
+            }
+        }
+        .Alt => {
+            if s.menus.is_open() { s.menus.tips = !s.menus.tips }
+            else { s.access = !s.access }
+            p.stale = true
+        }
+        .Key { code, keys } => { s.skip_char = false; s.key(code, keys, mut p, w); p.stale = true }
+        .Char(ch) => {
+            if s.skip_char { s.skip_char = false }
+            else if s.rename.is_some() && p.focus == .Some(.Field) && s.field.type(ch) { s.edited(); p.stale = true }
+        }
+        _ => {}
+    }
+    if p.on(event) is .Some(touch) && !(event is .Key { .. }) {
+        if event is .Access { action: .Expand(open), .. } && (touch.id == .Split || touch.id.dropdown()) {
+            if touch.id == .Split { s.act(if open { .Markers } else { .Dismiss }, mut p, w) }
+            else if open { s.act(touch.id, mut p, w) }
+            else if s.owner == touch.id { s.menus.close() }
+        } else { s.touch(touch, mut p, w) }
+        p.stale = true
+    }
+}
+
+priv fn State.flush(mut s: State, jobs: win.Worker<Work, Report>) {
+    let pending = std.mem.take(mut s.jobs)
+    for job in move pending { let _ = jobs.ask(move job) }
+}
+
+priv fn State.run(mut s: State, mut p: pane.Pane<Spot>, mut w: win.Window, home: str) needs { All, std.sys.Clock, std.tasks.Tasks } {
+    let hwnd = w.hwnd
+    let take = std.sync.Atomic.new(STOP)
+    let turn: std.sync.Channel<bool> = std.sync.Channel.new(0)
+    let version = std.sync.Atomic.new(1u64)
+    let jobs = win.Worker.new<Work, Report>(0, 0)
+    let audio = win.Worker.new<Work, Report>(1, 0)
+    defer { win.Worker.close(move jobs); win.Worker.close(move audio); std.sync.Channel.release(move turn) }
+    defer { if s.watch != 0 { let _ = win.Sys.stop_listening(s.watch) } }
+    let library = Library { folder: s.folder.clone(), home: home.clone(), decimal: s.decimal.clone() }
+    scope {
+        let indexing = fork {
+            jobs.stream(hwnd) { move job, batch =>
+                library.work(move job, version, take, turn, { move report => let _ = jobs.reply(batch, move report) })
+            }
+        }
+        // Keep the record button responsive even while a long recording's waveform is being read.
+        let writing = fork {
+            audio.stream(hwnd) { move job, batch =>
+                library.work(move job, version, take, turn, { move report => let _ = audio.reply(batch, move report) })
+            }
+        }
+        win.rest()
+        let dark = s.theme.dark
+        let (opening, watches) = (true, false)
+        while true {
+            while jobs.take() is .Some(message) {
+                let listed = message is .List(_, _, false)
+                if listed && !watches { watches = audio.ask(.Watch(hwnd)) }
+                if message is .Error(.Load) {
+                    watches = false
+                    if s.watch != 0 { let _ = win.Sys.stop_listening(s.watch); s.watch = 0 }
+                }
+                let follow = opening && p.focus.is_none() || s.busy || p.focus is .Some(.Row(_))
+                s.receive(move message)
+                if listed {
+                    if follow && !s.options && !s.editing() && !s.capturing {
+                        let next: Spot = match p.focus {
+                            .Some(.Refresh) => .Play
+                            .Some(.Delete) => .Share
+                            _ => .Row(s.selected)
+                        }
+                        p.focus = .Some(if s.file.is_none() { .Import } else { next })
+                        if opening && s.file.is_none() { p.lead() }
+                    }
+                    opening = false
+                }
+                p.stale = true
+            }
+            while audio.take() is .Some(message) { s.receive(move message); p.stale = true }
+            if s.changed && !s.busy && !s.capturing && !s.dirty && !s.editing() {
+                s.changed = false
+                s.jobs.push(.Check)
+            }
+            version.store(s.version, .Relaxed)
+            if take.load(.Relaxed) != s.phase {
+                take.store(s.phase, .Relaxed)
+                let _ = turn.try_send(true)
+            }
+            if s.take.take() is .Some(request) { let _ = audio.ask(.Record(move request)) }
+            s.flush(jobs)
+            if dark != s.theme.dark { dark = s.theme.dark; w.dress(dark) }
+            if p.stale && !w.has_next() && !w.minimized() { s.show(mut p, w) }
+            w.wake_in(if w.minimized() { 0 } else { p.blink(w) })
+            let event = w.next()
+            if event is .Close | .End { break }
+            s.event(mut p, w, event)
+        }
+        // Drain both queues without cancelling a take or its final marker write.
+        version.store(0, .Relaxed)
+        take.store(STOP, .Relaxed)
+        let _ = turn.try_send(true)
+        audio.requests.close()
+        std.tasks.Task.join_ok(move writing)
+        while audio.take() is .Some(message) { if message is .Done(_) { s.receive(move message) } }
+        s.leave()
+        s.flush(jobs)
+        jobs.requests.close()
+        s.sharing.close()
+        std.tasks.Task.join_ok(move indexing)
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.Unsafe } { provide { win.Sys, win.Ordinals, winrt.Runtime, winrt.Transfer, media.Api, record.Api, record.Sound, image.Wic, pane.Gdi, pane.Write, std.sys.Host, std.tasks.PoolTasks } {
+        let args = [win.full_path(path) for path in suite.arguments()]
+        let launch = suite.launch(CLASS)
+        let others = win.siblings(CLASS)
+        if !others.is_empty() {
+            launch.done()
+            if args.is_empty() { win.show_window(others[0]) } else { win.give_files(others[0], args) }
+            return 0
+        }
+        let apartment = win.Apartment.new()
+        defer apartment.close()
+        let home = local()
+        let config = "$home\\settings.json"
+        let settings = win.from_json<Settings>(win.file_text(config, std.u32.MAX) ?? "") ?? Settings {}
+        settings.take_over(home)
+        if settings.format >= FORMATS.len { settings.format = 0 }
+        if settings.quality > 3 { settings.quality = 0 }
+        if settings.look > 2 { settings.look = 2 }
+        let system = fluent.Theme.load(.All)
+        let theme = settings.theme(system)
+        let words = suite.Labels.open(FAMILY, home)
+        let title = words.get("AppName/Text", "Sound Recorder", "Audiorekorder")
+        let faces = fluent.faces()
+        faces.push(pane.Face { family: "Segoe UI Variable", weight: 500 })
+        faces.push(pane.Face { family: "Segoe UI Variable", weight: 600 })
+        faces.push(pane.Face { family: "Segoe UI" })
+        let p: pane.Pane<Spot> = pane.Pane.new(move faces)
+        let place = win.Rect.of(settings.place)
+        let w = win.Window.open(win.Start { class: CLASS, title: title.clone(), uwp: true, place, zoomed: settings.zoomed, w: 1100.0, h: 740.0, dark: theme.dark, takes_files: true })
+        w.keep_above(500.0, 518.0)
+        w.prepare()
+        if win.Resources.current().icon_at(1, 64) is .Some(icon) { p.keep(LOGO, move icon) }
+        let decimal = win.Numbers.load().decimal
+        let s = State { title, theme, system_dark: system.dark, words, settings, decimal, folder: "", field: pane.Field.new(), menus: fluent.Menus.new<Spot>() }
+        s.show(mut p, w)
+        w.present()
+        launch.done()
+        s.folder = recordings(s.words.get("RecordingsFolder", "Sound Recordings", "Audioaufzeichnungen"))
+        s.jobs.push(.Devices)
+        if args.is_empty() { s.jobs.push(.Scan) } else { s.import_files(args) }
+        s.run(mut p, mut w, home)
+        let _ = win.write_text(config, win.to_json(s.settings))
+        w.close()
+        s.words.resources.save()
+    } }
+    0
+}

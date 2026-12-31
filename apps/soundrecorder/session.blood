@@ -1,0 +1,230 @@
+namespace soundrecorder
+
+const CLASS: str = "WinBlood.SoundRecorder"
+const FAMILY: str = "Microsoft.WindowsSoundRecorder_8wekyb3d8bbwe"
+const LOGO: u32 = 1
+const MARK: u32 = 0xFFDB354B
+const SPEEDS: [f64; 6] = [0.25, 0.5, 1.0, 1.5, 2.0, 4.0]
+
+bundle All = { pane.Ink, winrt.Sharing, record.Recording, record.Sound, media.Media, std.sys.Env }
+
+@derive(win.Json)
+struct Settings {
+    former: u64 = 0
+    format: u64 = 0
+    quality: u64 = 0
+    look: u64 = 2
+    device: str = ""
+    place: Vec<i32> = []
+    zoomed: bool = false
+}
+
+fn Settings.take_over(mut s: Settings, home: str) needs { win.Sys } {
+    let saved = suite.new_settings(FAMILY, home, mut s.former) ?? { return }
+    defer saved.close()
+    s.format = saved.number("SaveRecordingFileType") ?? 0
+    s.quality = saved.number("AudioEncodingQuality") ?? 0
+    s.look = saved.number("AppTheme") ?? 2
+}
+
+fn Settings.theme(settings: Settings, system: fluent.Theme) -> fluent.Theme {
+    let c = system
+    if settings.look < 2 { c.dark = settings.look == 1 }
+    c.round = 2.0
+    let accent = c.pick(0xFFB73443, 0xFFD44054)
+    c.accents = [0xFFEB8594, 0xFFD44054, MARK, accent, 0xFFB73443, 0xFFB73443, 0xFFA62A37]
+    c
+}
+
+@derive(Copy, Eq)
+enum Spot {
+    Import, Library, Back, Record, Play, Restart, Seek, Speed, Rate(u64), Overflow, Source, Device(u64), SoundSettings
+    Row(u64), List, Scroll(fluent.BarPart), WaveScroll(fluent.BarPart), Marker(u64), Split, Mark, Markers, Note(u64), Jump(u64), Erase(u64), MarkerList, MarkerScroll(fluent.BarPart)
+    Share, More, Rename, Field, Edit(u32), Clear, Delete, Folder, Dialog(bool), Notices, NoticeBar(fluent.BarPart), Accept, Cancel
+    Settings, Fold(u64), Pick(u64, u64), Dot(u64, u64), About(u64), Feedback
+    Menu(u64, fluent.MenuPart), Dismiss, Notice, Close, Refresh
+}
+
+struct State {
+    theme: fluent.Theme
+    system_dark: bool = false
+    words: suite.Labels
+    title: str
+    decimal: str
+    folder: str
+    settings: Settings
+    files: Vec<Recording> = []
+    file: Option<Recording> = .None
+    devices: Vec<record.Device> = []
+    /// Where the card of each file begins in the list, and where a further one would.
+    tops: Vec<f32> = []
+    selected: u64 = 0
+    notes: Notes = Notes {}
+    dirty: bool = false
+    /// The notification of changes in the folder, or 0.
+    watch: u32 = 0
+    loading: bool = false
+    busy: bool = false
+    version: u64 = 1
+    jobs: Vec<Work> = []
+    fault: Option<Fault> = .None
+    changed: bool = false
+    take: Option<Take> = .None
+    capturing: bool = false
+    phase: u64 = STOP
+    live: bool = false
+    name: str = ""
+    peaks: Vec<Peak> = []
+    bars: Vec<Peak> = []
+    group: u64 = 1
+    laid: Laid = Laid {}
+    laid_at: u64 = 0
+    length: u64 = 0
+    elapsed: u64 = 0
+    rate: u64 = 2
+    player: Option<media.Engine> = .None
+    playing: bool = false
+    ready: bool = false
+    seeking: bool = false
+    access: bool = false
+    skip_char: bool = false
+    pane_open: bool = false
+    options: bool = false
+    credits: bool = false
+    notices: fluent.DialogScroll = fluent.DialogScroll {}
+    changed_theme: bool = false
+    expanded: [bool; 3] = [false; 3]
+    scroll: fluent.Scroll = fluent.Scroll {}
+    content: f32 = 0.0
+    visible: f32 = 0.0
+    markers: bool = false
+    marker_scroll: fluent.Scroll = fluent.Scroll {}
+    rename: Option<Spot> = .None
+    reveal: bool = false
+    field: pane.Field
+    invalid: str = ""
+    delete: bool = false
+    menus: fluent.Menus<Spot>
+    owner: Spot = .More
+    sharing: winrt.FileShare = winrt.FileShare.new()
+}
+
+fn State.source(s: State) -> u64 {
+    let choice = 0u64
+    for i in 0..s.devices.len() {
+        if s.devices[i].id == s.settings.device { return i }
+        if s.devices[i].preferred { choice = i }
+    }
+    choice
+}
+
+fn State.can_mark(s: State) -> bool {
+    if s.busy { return false }
+    if s.capturing { return s.live && s.settings.format != 4 && s.phase != STOP }
+    if s.file is .Some(file) { return s.notes.created != 0 && win.extension(file.path).lower() != ".wav" }
+    false
+}
+
+fn State.change(mut s: State) -> Option<Notes> {
+    if !s.dirty { return .None }
+    s.dirty = false
+    .Some(s.notes.clone())
+}
+
+fn State.leave(mut s: State) needs { All } {
+    s.rename = .None
+    s.version += 1
+    s.unload()
+    s.sharing.cancel()
+    if s.file is .Some(file) && s.change() is .Some(changes) { s.jobs.push(.Remember(file.clone(), move changes)) }
+    s.file = .None
+    s.notes = Notes {}
+    s.loading = false
+    s.peaks.clear()
+    s.bars.clear()
+    s.name = ""
+    s.length = 0
+    s.elapsed = 0
+    s.markers = false
+}
+
+fn State.load_preview(mut s: State) {
+    if s.loading || !s.peaks.is_empty() { return }
+    let file = s.file ?? { return }
+    s.loading = true
+    s.jobs.push(.Read(s.version, file.clone()))
+}
+
+fn State.select(mut s: State, index: u64, open: bool = true) needs { All } {
+    if s.capturing || s.busy || index >= s.files.len() { return }
+    s.selected = index
+    if s.file is .Some(file) && file.path == s.files[index].path && file.stamp() == s.files[index].stamp() {
+        if open { s.load_preview() }
+        return
+    }
+    s.leave()
+    let file = s.files[index]
+    s.name = win.stem(file.path)
+    s.file = .Some(file.clone())
+    s.length = file.length
+    // Selecting the first row on launch must not download its contents.
+    if open || !file.online_only { s.load_preview() }
+}
+
+fn State.receive(mut s: State, move message: Report) needs { All } {
+    match move message {
+        .Devices(devices) => s.devices = move devices
+        .Error(error) => {
+            if error == .Load { s.busy = false }
+            s.fault = .Some(error)
+        }
+        .List(files, select, checking) => {
+            if s.capturing || checking && s.busy { return }
+            if !s.busy && (s.editing() || s.dirty) { s.changed = true; return }
+            // A marker write also wakes the folder watch. Only a change of rows needs a refresh.
+            if checking && !same_rows(s.files, files) { s.fault = .Some(.Changed); return }
+            s.busy = false
+            if s.fault is .Some(.Load | .Changed) { s.fault = .None }
+            let path = if select == "" && s.file is .Some(file) { file.path.clone() } else { select }
+            s.files = move files
+            s.tops.clear()
+            if s.files.is_empty() { s.leave(); return }
+            let at = std.num.min(s.selected, s.files.len() - 1)
+            for i in 0..s.files.len() { if s.files[i].path == path { at = i; break } }
+            s.select(at, false)
+            if select != "" { s.scroll = fluent.Scroll {} }
+        }
+        .Watching(id) => s.watch = id
+        .Markers(id, notes) => if s.version == id { s.notes = move notes }
+        .Wave(id, preview) => if s.version == id {
+            s.loading = false
+            if preview is .Some(v) {
+                s.peaks = move v.peaks
+                s.bars.clear()
+                s.length = v.length
+                if s.selected < s.files.len() { s.files[s.selected].length = v.length }
+            } else { s.fault = .Some(.Decode) }
+        }
+        .Live(data) => {
+            s.live = true
+            s.elapsed = data.elapsed
+            s.length = data.elapsed
+            s.peaks.append_copy(data.peaks)
+        }
+        .Done(saved) => {
+            s.menus.close()
+            s.capturing = false
+            s.live = false
+            s.phase = STOP
+            s.fault = saved.error
+            s.busy = true
+            if saved.path == "" { s.jobs.push(.Scan) }
+            else { s.jobs.push(.Recorded(move saved.path, s.notes.times.clone())) }
+            s.notes = Notes {}
+            s.dirty = false
+            s.jobs.push(.Devices)
+        }
+    }
+}
+
+fn State.editing(s: State) -> bool { s.rename.is_some() || s.delete || s.menus.is_open() }

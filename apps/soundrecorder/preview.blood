@@ -1,0 +1,62 @@
+namespace soundrecorder
+
+/// Raise it when a waveform is computed in another way.
+const FORMAT: u64 = 3
+
+struct Preview { length: u64, peaks: Vec<Peak> }
+
+/// One small binary cache per file. A rename or an external edit invalidates the picture.
+fn Recording.cache(r: Recording, home: str) -> str { "$home\\Waves\\${win.file_name(r.path)}.dat" }
+
+fn Recording.encode(r: Recording, preview: Preview) -> Vec<u8> {
+    let b = Vec.with_capacity<u8>(48 + preview.peaks.len() * 4)
+    for n in [FORMAT, r.created, r.changed, r.size, preview.length, preview.peaks.len()] { b.push_u64_le(n) }
+    for peak in preview.peaks {
+        b.push_u16_le(peak.high.to_u16())
+        b.push_u16_le(peak.low.to_u16())
+    }
+    b
+}
+
+fn Recording.decode(r: Recording, data: [u8]) -> Option<Preview> {
+    let reader = std.bytes.Reader.new(data)
+    if reader.u64_le()? != FORMAT || reader.u64_le()? != r.created || reader.u64_le()? != r.changed || reader.u64_le()? != r.size { return .None }
+    let length = reader.u64_le()?
+    let count = reader.u64_le()?
+    if length == 0 || count == 0 || data.len % 4 != 0 || count != reader.remaining() / 4 { return .None }
+    let peaks = Vec.with_capacity<Peak>(count)
+    for _ in 0..count {
+        let high = reader.u16_le()?.to_i16()
+        let low = reader.u16_le()?.to_i16()
+        if high < 0 || low > 0 { return .None }
+        peaks.push(Peak { high, low })
+    }
+    .Some(Preview { length, peaks })
+}
+
+/// The UI changes the generation on selection, record and close, including during a long decode.
+fn Recording.preview(r: Recording, home: str, current: () -> bool) -> Option<Preview> needs { record.Recording } {
+    if !current() || !r.current() { return .None }
+    let path = r.cache(home)
+    if win.file_bytes(path, std.u32.MAX) is .Some(bytes) {
+        if r.decode(bytes) is .Some(preview) { return .Some(move preview) }
+    }
+    let c = record.Clip.open(r.path, 0, std.i64.MAX.to_u64() / 48000, false, true)?
+    defer c.close()
+    let levels = Levels {}
+    while current() {
+        match c.read() {
+            .Failed => { return .None }
+            .Done => { break }
+            .Sound => levels.samples(c.samples)
+            _ => {}
+        }
+    }
+    if !current() || levels.frames == 0 || !r.current() { return .None }
+    levels.finish()
+    // The Windows FLAC property handler rounds its duration down to whole seconds.
+    let length = if r.length == 0 || win.extension(r.path).lower() == ".flac" { levels.frames * 1000 / levels.rate } else { r.length }
+    let preview = Preview { length, peaks: move levels.peaks }
+    let _ = win.write_bytes(path, r.encode(preview))
+    .Some(move preview)
+}

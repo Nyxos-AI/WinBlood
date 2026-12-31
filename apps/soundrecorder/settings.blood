@@ -1,0 +1,213 @@
+namespace soundrecorder
+
+const GROUPS: [u64; 3] = [5, 4, 3]
+
+fn State.choose(mut s: State, group: u64, index: u64) {
+    if group >= GROUPS.len || index >= GROUPS[group] { return }
+    if group == 0 { s.settings.format = index }
+    else if group == 1 { s.settings.quality = index }
+    else if s.settings.look != index {
+        s.changed_theme = true
+        s.settings.look = index
+        s.theme = s.settings.theme(fluent.Theme { dark: s.system_dark, ..s.theme })
+    }
+}
+
+priv fn State.choice_text(mut s: State, group: u64, i: u64) -> str needs { win.Sys } {
+    if group == 0 {
+        return match i {
+            0u64 => s.words.get("SettingsMediaEncodingFormatNameAAC", "AAC (default)", "AAC (Standard)")
+            1u64 => s.words.get("SettingsMediaEncodingFormatNameMP3", "MP3", "MP3")
+            2u64 => s.words.get("SettingsMediaEncodingFormatNameASF", "WMA", "WMA")
+            3u64 => s.words.get("SettingsMediaEncodingFormatNameFLAC", "FLAC (lossless)", "FLAC (verlustfrei)")
+            _ => s.words.get("SettingsMediaEncodingFormatNameLPCM", "WAV (lossless)", "WAV (verlustfrei)")
+        }
+    }
+    if group == 1 {
+        return match i {
+            0u64 => s.words.get("SettingsAudioEncodingQualityNameAuto", "Auto", "Automatisch")
+            1u64 => s.words.get("SettingsAudioEncodingQualityNameHigh", "Best (highest quality, larger file size)", "Beste (höchste Qualität, größere Datei)")
+            2u64 => s.words.get("SettingsAudioEncodingQualityNameMedium", "High (recommended)", "Hoch (empfohlen)")
+            _ => s.words.get("SettingsAudioEncodingQualityNameLow", "Medium (smallest file size)", "Mittel (kleinste Datei)")
+        }
+    }
+    match i {
+        0u64 => s.words.get("SettingsAppThemeNameLight", "Light", "Hell")
+        1u64 => s.words.get("SettingsAppThemeNameDark", "Dark", "Dunkel")
+        _ => s.words.get("SettingsAppThemeNameSystemDefault", "Use system setting", "Systemeinstellung verwenden")
+    }
+}
+
+priv fn State.expose(mut s: State, mut p: pane.Pane<Spot>, id: Spot, at: pane.Rect) {
+    if !s.reveal || p.focus != .Some(id) { return }
+    let delta = if at.y < 53.0 { at.y - 53.0 } else { std.num.max(0.0, at.y + at.h - p.h + 20.0) }
+    if delta != 0.0 {
+        s.scroll.jump(s.scroll.to + delta, s.visible, s.content)
+        p.moves = true
+    }
+}
+
+priv fn item(mut p: pane.Pane<Spot>, at: pane.Rect, move control: win.Control, id: Option<Spot> = .None, parent: u64 = 0) -> u64 {
+    if at.y + at.h <= 33.0 || at.y >= p.h {
+        p.element(at, move control, id)
+        return 0
+    }
+    p.node(at, move control, parent, id)
+}
+
+priv fn label(mut p: pane.Pane<Spot>, at: pane.Rect, text: str, font: pane.Font, ink: u32, parent: u64 = 0, dy: f32 = 0.0) needs { pane.Ink } {
+    if p.reading { let _ = item(mut p, at, win.Control { role: .Text, name: text.clone() }, .None, parent) }
+    p.text(text, font, ink, pane.Rect { y: at.y + dy, ..at })
+}
+
+priv fn State.radio(mut s: State, mut p: pane.Pane<Spot>, at: pane.Rect, group: u64, i: u64) needs { pane.Ink } {
+    let c = s.theme
+    let text = s.choice_text(group, i)
+    let id = Spot.Pick(group, i)
+    let selected = [s.settings.format, s.settings.quality, s.settings.look][group] == i
+    let lit = p.spot(at, id, false)
+    let parent = 0u64
+    if p.reading {
+        parent = item(mut p, at, win.Control { role: .Radio, name: text.clone(), selectable: false, automation_id: text.clone() }, .Some(id))
+    }
+    if lit.over { p.fill(at, if lit.down { c.pressed() } else { c.hover() }) }
+    label(mut p, pane.rect(at.x + 48.0, at.y + 14.0, at.w - 124.0, 19.0), text, fluent.BODY, c.text_of(lit), parent)
+    let dot = pane.rect(at.x + at.w - 76.0, at.y + 14.0, 20.0, 20.0)
+    if p.reading {
+        let control = win.Control { role: .Radio, automation_id: "RadioButton", selected, focusable: false, invoke: false }
+        let _ = item(mut p, pane.rect(dot.x, dot.y - 6.0, 28.0, 32.0), move control, .Some(.Dot(group, i)), parent)
+    }
+    if selected {
+        p.round(dot, 10.0, c.accent_of(lit))
+        p.round(dot.within(if lit.down { 5.0 } else if lit.over { 3.0 } else { 4.0 }), 7.0, 0xFFFFFFFF)
+    } else {
+        p.inside(dot, 10.0, if lit.over { c.hover() } else { c.pick(0x06000000, 0x19000000) })
+        p.ring(dot, 10.0, c.strong())
+    }
+    if i != 0 { p.fill(pane.Rect { y: at.y - 1.0, h: 1.0, ..at }, c.pick(0xFFE6E6E6, 0xFF1D1D1D)) }
+    c.stop(mut p, at, id)
+    s.expose(mut p, id, at)
+}
+
+priv fn State.card(mut s: State, mut p: pane.Pane<Spot>, x: f32, top: f32, width: f32, group: u64, section: str) -> f32 needs { pane.Ink } {
+    let c = s.theme
+    let (text, icon) = match group {
+        0u64 => (s.words.get("SettingsRecordingFormat", "Recording format", "Aufzeichnungsformat"), "\u{E8B7}")
+        1u64 => (s.words.get("SettingsAudioQuality", "Audio quality", "Audioqualität"), "\u{E767}")
+        _ => (s.words.get("SettingsAppTheme", "App theme", "App-Design"), "\u{E790}")
+    }
+    let id = Spot.Fold(group)
+    let on = s.expanded[group]
+    let part = fluent.settled(p.turned(id, on, 0.0, 0.0, c.lasts(250.0)), on)
+    let header = if group == 2 { 64.0f32 } else { 48.0f32 }
+    let extra = group == 2 && s.changed_theme
+    let body = GROUPS[group].to_f32() * 48.0 - 1.0 + if extra { 48.0 } else { 0.0 }
+    let height = std.f32.round(body * part)
+    let base = top + header
+    let row = pane.rect(x, top, width, header)
+    let card = pane.Rect { h: header + height, ..row }
+    let lit = p.spot(row, id, false)
+    if p.reading {
+        let automation_id = if group == 2 { "AppThemeSettingsExpander" } else { "" }
+        p.element(card, win.Control { role: .Group, class_name: "NamedContainerAutomationPeer", automation_id, name: section.clone() })
+        p.element(card, win.Control { role: .Group, class_name: "Microsoft.UI.Xaml.Controls.Expander", name: text.clone(), expandable: true, expanded: on }, .Some(id))
+    }
+    if height > 0.0 { c.split_card(mut p, card, header) } else { c.card(mut p, row) }
+    if lit.over || p.focus == .Some(id) {
+        p.round(pane.rect(x + width - 41.0, top + header / 2.0 - 16.0, 32.0, 32.0), 3.0, if lit.down { c.pressed() } else { c.hover() })
+    }
+    glyph(mut p, icon, 16.0, c.text(), pane.rect(x, top, 49.0, header))
+    label(mut p, pane.rect(x + 49.0, top + 15.0, width - 110.0, 19.0), text, fluent.BODY, c.text())
+    if group == 2 {
+        let help = s.words.get("SettingsAppThemeDescription", "Select which app theme to display", "Auswählen des anzuzeigenden App-Designs")
+        label(mut p, pane.rect(x + 49.0, top + 34.0, width - 110.0, 16.0), help, fluent.CAPTION, c.pick(0xC8000000, 0xC8FFFFFF))
+    }
+    glyph(mut p, if on { "\u{E70E}" } else { "\u{E70D}" }, 10.0, c.text(), pane.rect(x + width - 49.0, top, 48.0, header))
+    c.stop(mut p, row, id)
+    s.expose(mut p, id, row)
+    if height > 0.0 {
+        p.within(pane.rect(x + 1.0, base, width - 2.0, height), { mut p =>
+            let y = base + height - body
+            for i in 0..GROUPS[group] {
+                let h = if i + 1 == GROUPS[group] && !extra { 47.0f32 } else { 48.0f32 }
+                s.radio(mut p, pane.rect(x + 1.0, y, width - 2.0, h), group, i)
+                y += 48.0
+            }
+            if extra {
+                p.fill(pane.rect(x + 1.0, y - 1.0, width - 2.0, 1.0), c.pick(0xFFE6E6E6, 0xFF1D1D1D))
+                let hint = s.words.get("SettingsAppRestartSuggestion", "You'll see your full changes the next time you start the app.", "Beim nächsten Starten der App werden Ihre vollständigen Änderungen angezeigt.")
+                label(mut p, pane.rect(x + 49.0, y + 13.0, width - 98.0, 19.0), hint, fluent.BODY, c.text_secondary())
+            }
+        })
+    }
+    base + height
+}
+
+priv fn State.about(mut s: State, mut p: pane.Pane<Spot>, x: f32, y: f32) needs { pane.Ink } {
+    let c = s.theme
+    let width = 269.0f32
+    let font = pane.Font { face: 0, size: 15.0 }
+    let heading = s.words.get("SettingsAboutThisApp", "About this app", "Informationen zu dieser App")
+    label(mut p, pane.rect(x, y, width, 22.0), heading, pane.Font { face: 0, size: 16.0 }, c.text(), 0, 1.0)
+    let product = "${suite.product(s.title)} ${s.words.version()}"
+    let ink = c.pick(0xC8000000, 0xC8FFFFFF)
+    label(mut p, pane.rect(x, y + 38.0, width, 19.0), product, fluent.BODY, ink)
+    label(mut p, pane.rect(x, y + 57.0, width, 19.0), suite.COPYRIGHT, fluent.BODY, ink)
+    let pages = s.words.links()
+    let links = [pages[0].clone(), pages[1].clone(), pages[2].clone(),
+        s.words.get("ThirdPartySoftwareAcknowledgements", "Third-Party Software Acknowledgements", "Bestätigungen von Drittanbietersoftware")
+    ]
+    for i in 0..4 {
+        let at = pane.rect(x, y + 92.0 + i.to_f32() * 32.0, std.num.min(width, std.f32.ceil(p.width(links[i], font))), 20.0)
+        let id = Spot.About(i)
+        let lit = p.spot(at, id, false)
+        if p.reading { p.element(at, win.Control { role: .Link, class_name: "Hyperlink", name: links[i].clone() }, .Some(id)) }
+        label(mut p, at, links[i], font, c.link(lit))
+        c.stop(mut p, at, id)
+        s.expose(mut p, id, at)
+    }
+    let feedback = s.words.get("SettingsSendFeedback", "Send feedback", "Feedback senden")
+    let button = std.f32.ceil(p.width(feedback, fluent.BODY)) + 24.0
+    let at = pane.rect(x, y + 240.0, button, 32.0)
+    let lit = p.spot(at, .Feedback, false)
+    c.control(mut p, at, lit)
+    let parent = if p.reading { item(mut p, at, win.Control { name: feedback.clone() }, .Some(.Feedback)) } else { 0u64 }
+    label(mut p, pane.rect(x + 12.0, y + 246.0, button - 24.0, 19.0), feedback, fluent.BODY, c.text_of(lit), parent)
+    c.stop(mut p, at, .Feedback)
+    s.expose(mut p, .Feedback, at)
+}
+
+fn State.preferences(mut s: State, mut p: pane.Pane<Spot>) needs { All } {
+    let c = s.theme
+    let margin = if p.w < 640.0 { 24.0f32 } else { 56.0f32 }
+    let wide = p.w >= 790.0
+    let area = pane.rect(0.0, 33.0, p.w, p.h - 33.0)
+    let all = p.w - 2.0 * margin
+    let width = if wide { all - 325.0 } else { all }
+    let offset = s.scroll.place(win.now())
+    let top = 57.0 - std.f32.round(offset)
+    s.visible = area.h
+    p.wheel(area, .List)
+    p.viewer(area, win.Control { role: .Pane, class_name: "ScrollViewer" }, { mut p =>
+        let title = s.words.get("SettingsPageTitle", "Settings", "Einstellungen")
+        label(mut p, pane.rect(margin, top, p.w - margin, 27.0), title, pane.Font { face: fluent.FACES, size: 20.0 }, c.text())
+        let y = top + 51.0
+        let text = s.words.get("SettingsRecording", "Recording", "Aufzeichnung")
+        let section = pane.Font { face: fluent.FACES, size: 14.0 }
+        let heading = pane.rect(margin, y, width, 19.0)
+        p.label(text, section, c.text(), heading, "RecordingLabel")
+        y = s.card(mut p, margin, y + 27.0, width, 0, text)
+        y = s.card(mut p, margin, y + 8.0, width, 1, text)
+        let appearance = s.words.get("SettingsAppearance", "Appearance", "Darstellung")
+        let row = pane.rect(margin, y + 24.0, width, 19.0)
+        p.label(appearance, section, c.text(), row, "AppearanceLabel")
+        y = s.card(mut p, margin, y + 51.0, width, 2, appearance)
+        if wide { s.about(mut p, margin + width + 56.0, top + 51.0); y = std.num.max(y, top + 323.0) }
+        else { s.about(mut p, margin, y + 24.0); y += 296.0 }
+        s.content = y - top + 48.0
+        s.reveal = false
+        s.scroll.fit(s.visible, s.content)
+        if offset != s.scroll.to { p.moves = true }
+        c.scroll_bar(mut p, area.within(1.0), s.content - 2.0, offset, { part => .Scroll(part) }, .Right, .Long, true)
+    })
+}

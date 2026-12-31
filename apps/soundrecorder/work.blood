@@ -1,0 +1,82 @@
+namespace soundrecorder
+
+/// Keep property handlers, file copies and decoding off the window thread.
+enum Work {
+    Record(Take), Devices, Scan, Check, Watch(u64), Read(u64, Recording)
+    Remember(Recording, Notes)
+    Rename(Recording, Option<Notes>, str)
+    Import(Vec<str>), Recorded(str, Vec<u64>), Delete(Recording)
+}
+
+enum Report {
+    Devices(Vec<record.Device>)
+    List(Vec<Recording>, str, bool)
+    Watching(u32)
+    Markers(u64, Notes)
+    Wave(u64, Option<Preview>)
+    Live(Update)
+    Done(Saved)
+    Error(Fault)
+}
+
+struct Library { folder: str, home: str, decimal: str }
+
+fn Library.work(l: Library, move job: Work, version: std.sync.Atomic<u64>, take: std.sync.Atomic<u64>, turn: std.sync.Channel<bool>, send: (move Report) -> ()) needs { Files, record.Api, record.Sound, std.sys.Clock, std.Unsafe } {
+    if job is .Scan | .Import(_) && !win.make_folder(l.folder) { send(.Error(.Load)); return }
+    let checking = job is .Check
+    let select = ""
+    match move job {
+        .Record(request) => {
+            let done = request.capture(take, turn, { move data => send(.Live(move data)) })
+            send(.Done(move done))
+            return
+        }
+        .Devices => { send(.Devices(record.devices())); return }
+        .Watch(hwnd) => { send(.Watching(win.watch_folder(hwnd, l.folder, true))); return }
+        .Read(id, file) => {
+            if version.load(.Relaxed) != id { return }
+            // Markers saved just before have changed the file.
+            let file = Recording { length: file.length, ..Recording.at(file.path) ?? file.clone() }
+            send(.Markers(id, file.notes(l.home)))
+            let preview = file.preview(l.home, { => version.load(.Relaxed) == id })
+            if version.load(.Relaxed) == id { send(.Wave(id, move preview)) }
+            return
+        }
+        .Remember(file, notes) => {
+            if !file.annotate(l.home, notes, l.decimal) { send(.Error(.Write)) }
+            return
+        }
+        .Import(paths) => {
+            for path in paths {
+                if copy_in(l.folder, path) is .Some(dest) {
+                    if select == "" { select = dest }
+                } else { send(.Error(.Import)) }
+            }
+        }
+        .Rename(file, changes, name) => match file.edit(l.home, l.decimal, changes, name) {
+            .Ok(path) => select = path
+            .Err(error) => send(.Error(error))
+        }
+        .Delete(file) => {
+            let removed = false
+            if file.current(true) && win.recycle(file.path) is .Some(item) {
+                item.close()
+                let _ = win.Sys.delete_file(win.wide(file.cache(l.home)))
+                let _ = win.Sys.delete_file(win.wide(file.notes_path(l.home)))
+                removed = true
+            }
+            if !removed { send(.Error(.Delete)) }
+        }
+        .Recorded(path, times) => {
+            if !times.is_empty() && Recording.at(path) is .Some(file) {
+                let notes = file.notes(l.home)
+                notes.times = move times
+                if !file.annotate(l.home, notes, l.decimal) { send(.Error(.Write)) }
+            }
+            select = path
+        }
+        .Scan | .Check => {}
+    }
+    let rows = Recording.list(l.folder, l.home) ?? { send(.Error(.Load)); return }
+    send(.List(move rows, move select, checking))
+}

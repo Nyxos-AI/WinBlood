@@ -1,0 +1,82 @@
+namespace soundrecorder
+
+const STOP: u64 = 0
+const LIVE: u64 = 1
+const PAUSED: u64 = 2
+const LIMIT: u64 = 3 * 60 * 60
+
+@derive(Copy, Eq)
+enum Fault { NoInput, Denied, Input, Disconnected, Write, Full, Limit, Import, Load, Changed, Decode, Rename, Delete, Share }
+
+struct Take { path: str, device: str, audio: record.Audio }
+struct Saved { path: str = "", error: Option<Fault> = .None }
+struct Update { elapsed: u64, peaks: Vec<Peak>, paused: bool }
+
+fn Levels.update(mut v: Levels, paused: bool) -> Update {
+    let columns: Vec<Peak> = []
+    std.mem.swap(mut columns, mut v.peaks)
+    Update { elapsed: v.frames * 1000 / v.rate, peaks: move columns, paused }
+}
+
+/// Why a microphone could not be opened.
+fn refusal(hr: i32) -> Fault {
+    match hr.to_u32() {
+        0x80070490 => .NoInput
+        0x80070005 => .Denied
+        _ => .Input
+    }
+}
+
+priv fn unwritten(folder: str) -> Fault needs { win.Sys } { if win.free_space(folder) < 1048576 { .Full } else { .Write } }
+
+/// This thread owns WASAPI and the encoder. `turn` tells that the state has changed. Device and disk failures still finalize any sound already written.
+fn Take.capture(t: Take, state: std.sync.Atomic<u64>, turn: std.sync.Channel<bool>, send: (move Update) -> ()) -> Saved needs { record.Recording, record.Sound, std.sys.Clock } {
+    let folder = win.folder_of(t.path)
+    if !win.make_folder(folder) { return Saved { error: .Some(.Write) } }
+    let writer = record.Writer.open(t.path, .None, true, t.audio) ?? { return Saved { error: .Some(unwritten(folder)) } }
+    let input = match record.Input.open(false, t.device, t.audio) {
+        .Ok(input) => input
+        .Err(hr) => { writer.discard(); return Saved { error: .Some(refusal(hr)) } }
+    }
+    let levels = Levels { rate: t.audio.rate.to_u64() }
+    let block = t.audio.bits.to_u64() / 4
+    let paused = false
+    while turn.try_recv() is .Ok(_) {}
+    let error: Option<Fault> = .None
+    // Each write wakes several threads of the encoder, so a tenth of a second is written at once.
+    let (bytes, written) = (Vec.new<u8>(), 0u64)
+    let batch = levels.rate / 10 * block
+    send(levels.update(false))
+    while true {
+        let next = state.load(.Relaxed)
+        if paused && next == STOP { break }
+        if paused && next == LIVE {
+            if !input.resume() { error = .Some(.Disconnected); break }
+            paused = false
+            send(levels.update(false))
+        }
+        if !paused {
+            let from = bytes.len()
+            let connected = input.packed(mut bytes)
+            bytes.truncate(from + std.num.min(bytes.len() - from, (levels.rate * LIMIT - levels.frames) * block))
+            levels.packed(bytes[from..bytes.len()], block)
+            if !bytes.is_empty() && (bytes.len() >= batch || !connected || next != LIVE || levels.frames >= levels.rate * LIMIT) {
+                if !writer.packed(bytes, written) { error = .Some(unwritten(folder)); break }
+                written = levels.frames
+                bytes.clear()
+            }
+            if !connected { error = .Some(.Disconnected); break }
+            if levels.frames >= levels.rate * LIMIT { error = .Some(.Limit); break }
+            if next == STOP { break }
+            if next == PAUSED { input.pause(); paused = true }
+            if paused || !levels.peaks.is_empty() { send(levels.update(paused)) }
+        }
+        if paused { let _ = turn.recv() ?? false } else { std.time.sleep(std.time.millis(1000 / PEAKS.to_i64())) }
+    }
+    input.close()
+    if written == 0 { writer.discard(); return Saved { error } }
+    levels.finish()
+    send(levels.update(false))
+    let path = writer.finish() ?? { return Saved { error: .Some(unwritten(folder)) } }
+    Saved { path, error }
+}

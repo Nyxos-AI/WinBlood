@@ -1,0 +1,242 @@
+namespace soundrecorder
+
+const FOOT: f32 = 81.0
+const NUMBERS: u8 = fluent.FACES + 1
+const RULER: pane.Font = pane.Font { face: fluent.FACES + 2, size: 12.0 }
+
+fn rail(width: f32) -> f32 { if width >= 1007.0 { 264.0 } else { 0.0 } }
+
+fn glyph(mut p: pane.Pane<Spot>, icon: str, size: f32, color: u32, at: pane.Rect) needs { pane.Ink } {
+    p.glyph(icon, fluent.glyphs(size), color, at)
+}
+
+fn Spot.dropdown(id: Spot) -> bool { id is .More | .Source | .Speed | .Overflow }
+
+fn State.hit(mut s: State, mut p: pane.Pane<Spot>, at: pane.Rect, id: Spot, enabled: bool = true) -> pane.Lit needs { pane.Ink } {
+    let lit = if enabled { p.spot(at, id, false) } else { pane.Lit { over: false, down: false } }
+    if p.reading {
+        let (automation_id, name) = s.description(id)
+        if id is .Import | .Restart {
+            let area = if p.marks(id) { at.within(-3.0) } else { at }
+            p.element(area, win.Control { role: .Group, class_name: "NamedContainerAutomationPeer", automation_id: automation_id.clone(), name: name.clone(), disabled: !enabled })
+        }
+        let child = !s.capturing && id is .Mark | .Markers
+        let control = win.Control { automation_id, name: if child && id == .Mark { "" } else { name }, access: s.access_label(id), disabled: !enabled, focusable: !child }
+        if id.dropdown() {
+            control.class_name = "Microsoft.UI.Xaml.Controls.DropDownButton"
+            control.expandable = true
+            control.expanded = s.owner == id && s.menus.is_open()
+        }
+        p.element(at, move control, if enabled { .Some(id) } else { .None })
+    }
+    lit
+}
+
+fn State.icon(mut s: State, mut p: pane.Pane<Spot>, at: pane.Rect, id: Spot, icon: str, enabled: bool = true, size: f32 = 16.0) needs { pane.Ink } {
+    let lit = s.hit(mut p, at, id, enabled)
+    s.theme.subtle_button(mut p, at, lit)
+    glyph(mut p, icon, size, if enabled { s.theme.text_of(lit) } else { s.theme.text_disabled() }, at)
+    if enabled { s.theme.stop(mut p, at, id) }
+}
+
+fn State.top(mut s: State, mut p: pane.Pane<Spot>) needs { All } {
+    let x = if s.options { 40.0f32 } else { 0.0f32 }
+    if s.options { s.icon(mut p, pane.rect(0.0, 1.0, 40.0, 32.0), .Back, "\u{E72B}", true, 12.0) }
+    p.image(LOGO, pane.rect(x + 13.0, 5.0, 24.0, 24.0))
+    let label = pane.rect(x + 50.0, 9.0, std.f32.ceil(p.width(s.title, fluent.CAPTION)), 16.0)
+    p.label(s.title, fluent.CAPTION, s.theme.text(), label, "AppName")
+}
+
+/// While a preview loads, two texts take turns, each sliding in and out.
+priv fn State.progress(mut s: State, mut p: pane.Pane<Spot>, right: f32) needs { All } {
+    let ms = p.age(.Seek) - PATIENCE
+    if ms < 0.0 { p.later((1.0 - ms).to_u32()); return }
+    p.moves = true
+    let texts = [s.words.get("LoadingPreview", "Loading preview...", "Vorschau wird geladen..."), s.words.get("PlaybackReady", "Playback ready...", "Wiedergabe bereit...")]
+    let width = std.f32.ceil(std.num.max(p.width(texts[0], fluent.CAPTION), p.width(texts[1], fluent.CAPTION)))
+    let t = ms.to_u64() % 3400
+    let part = if t < 200 { t.to_f32() / 200.0 } else { std.num.clamp((3200.0 - t.to_f32()) / 200.0, 0.0, 1.0) }
+    let slide = (1.0 - part) * if t < 200 { -8.0 } else { 8.0 }
+    let x = right - width
+    p.faded(part, { mut p => p.text(texts[ms.to_u64() / 3400 % 2], fluent.CAPTION, s.theme.text(), pane.rect(x + slide, 46.0, width, 16.0), .Left, true) })
+    s.theme.busy(mut p, x - 24.0, 46.0, ms.to_u64())
+}
+
+priv fn State.heading(mut s: State, mut p: pane.Pane<Spot>) needs { All } {
+    let x = if rail(p.w) == 0.0 { 56.0f32 } else { 288.0f32 }
+    if rail(p.w) == 0.0 {
+        let button = pane.rect(12.0, 39.0, 30.0, 30.0)
+        if !s.pane_open { s.icon(mut p, button, .Library, "\u{E700}") }
+        else if p.reading {
+            let (automation_id, name) = s.description(.Dismiss)
+            p.element(button, win.Control { automation_id, name }, .Some(.Dismiss))
+        }
+    }
+    let at = pane.rect(x, 41.0, p.w - x - 116.0, 27.0)
+    if p.reading { p.element(pane.rect(rail(p.w) + 24.0, 41.0, p.w - rail(p.w) - 140.0, 27.0), win.Control { role: .Text, automation_id: "Title", name: s.name.clone() }) }
+    p.text(s.name, fluent.SUBTITLE, s.theme.text(), at)
+    if s.loading { s.progress(mut p, p.w - 116.0) }
+    s.icon(mut p, pane.rect(p.w - 92.0, 39.0, 30.0, 30.0), .Share, "\u{E72D}", s.file.is_some() && !s.busy)
+    s.icon(mut p, pane.rect(p.w - 50.0, 39.0, 30.0, 30.0), .More, "\u{E712}")
+}
+
+priv fn duration(ms: u64) -> str {
+    if ms >= 3600000 { "${ms / 3600000}:${two(ms / 60000 % 60)}:${two(ms / 1000 % 60)}" }
+    else { "${ms / 60000}:${two(ms / 1000 % 60)}" }
+}
+
+priv fn title(mut p: pane.Pane<Spot>, file: Recording) -> Vec<str> needs { All } { p.wrap(win.stem(file.path), fluent.BODY_STRONG, 196.0) }
+
+fn State.lay(mut s: State, mut p: pane.Pane<Spot>) needs { All } {
+    if !s.tops.is_empty() { return }
+    let top = 0.0f32
+    for file in s.files {
+        s.tops.push(top)
+        top += 59.0 + std.f32.ceil(fluent.BODY_LINE * title(mut p, file).len().to_f32())
+    }
+    s.tops.push(top)
+}
+
+priv fn State.row(mut s: State, mut p: pane.Pane<Spot>, i: u64, y: f32, h: f32, invalid: Option<[str]>) needs { All } {
+    let c = s.theme
+    let at = pane.rect(12.0, y, 239.0, h)
+    let body = pane.rect(25.0, y + 13.0, 209.0, at.h - 30.0)
+    let id = Spot.Row(i)
+    let file = s.files[i]
+    let name = win.stem(file.path)
+    let selected = i == s.selected
+    let length = duration(file.length)
+    let calendar = win.calendar(file.created)
+    let date = win.date(calendar[0], calendar[1], calendar[3])
+    let when = s.words.get("TimeStringDateHour", "{0} at {1}", "{0} um {1}").replace("{0}", date).replace("{1}", win.clock(calendar))
+    let enabled = !s.busy
+    let lit = if enabled { p.spot(at, id) } else { pane.Lit { over: false, down: false } }
+    if p.reading {
+        let label = s.words.get("RecordingAutomationName", "{0} created on {1} with a length of {2} hours, {3} minutes, {4} seconds.", "{0} am {1} mit einer Länge von {2} Stunden, {3} Minuten und {4} Sekunden erstellt.")
+        let ms = file.length
+        let full = label.replace("{0}", name).replace("{1}", "$date ${win.clock(calendar, true)}").replace("{2}", "${ms / 3600000}").replace("{3}", "${ms / 60000 % 60}").replace("{4}", "${ms / 1000 % 60}")
+        let control = win.Control { role: .ListItem, name: full.clone(), selected, disabled: !enabled }
+        if enabled { p.describe(id, move control) } else { p.element(at, move control) }
+        p.element(body, win.Control { role: .Group, class_name: "NamedContainerAutomationPeer", automation_id: name.clone(), name: full })
+    }
+    p.ring(at, 8.0, c.pick(0xFFEBEBEB, 0xFF1C1C1C))
+    p.inside(at, 8.0, c.pick(0x80F6F6F6, 0x08FFFFFF))
+    let state = if invalid.is_some() && p.marks(.Field) { c.pick(0xB3FFFFFF, 0x0FFFFFFF) }
+        else if lit.over && invalid.is_none() { if lit.down { c.pick(0x4DF9F9F9, 0x08FFFFFF) } else { c.pick(0xB3FFFFFF, 0x0FFFFFFF) } }
+        else if selected { c.pick(0xFFFFFFFF, 0x15FFFFFF) } else { 0u32 }
+    p.round(at.within(1.0), 7.0, state)
+    if selected { p.round(pane.rect(13.0, y + (at.h - 48.0) / 2.0, 3.0, 48.0), 1.5, MARK) }
+    if invalid is .Some(lines) { s.rename_fields(mut p, body, lines); return }
+    let end = std.f32.ceil(p.width(length, fluent.BODY)) + 3.0
+    let lines = title(mut p, file)
+    for j in 0..lines.len() { p.text(lines[j], fluent.BODY_STRONG, c.text(), pane.rect(25.0, y + std.f32.round(h - 40.0 - fluent.BODY_LINE * (lines.len() - j).to_f32()), 213.0, 20.0)) }
+    let ink = c.pick(0x9E000000, 0x87FFFFFF)
+    p.text(when, fluent.BODY, ink, pane.rect(25.0, y + h - 36.0, 206.0 - end, 20.0))
+    p.text(length, fluent.BODY, ink, pane.rect(234.0 - end, y + h - 36.0, end, 20.0), .Right)
+    if enabled && selected { c.stop(mut p, at, id, 8.0) }
+}
+
+priv fn State.library(mut s: State, mut p: pane.Pane<Spot>, overlay: bool) needs { All } {
+    let c = s.theme
+    let panel = pane.rect(0.0, 0.0, 264.0, p.h - FOOT)
+    if overlay {
+        p.part()
+        let _ = p.spot(pane.rect(0.0, 32.0, p.w, panel.h - 32.0), .Dismiss)
+        let _ = p.spot(panel, .List, false)
+        if p.reading {
+            p.describe(.Dismiss, win.Control { class_name: "SplitViewLightDismiss", automation_id: "LightDismiss", name: s.words.get("Close", "Close", "Schließen"), focusable: false })
+            p.bounds(.Dismiss, pane.rect(0.0, 1.0, p.w, panel.h))
+        }
+        p.fill(pane.rect(0.0, 32.0, panel.w, panel.h - 32.0), c.base())
+    }
+    if p.reading { p.element(pane.Rect { y: 1.0, ..panel }, win.Control { role: .Window, class_name: "SplitViewPane", automation_id: "PaneRoot" }) }
+    if overlay { s.icon(mut p, pane.rect(12.0, 39.0, 30.0, 30.0), .Library, "\u{E700}") }
+    p.fill(pane.rect(263.0, 0.0, 1.0, panel.h), c.card_line())
+    let label = s.words.get("ImportFileButtonText", "Import file", "Datei importieren")
+    let width = std.num.min(if overlay { 200.0 } else { 238.0 }, std.f32.ceil(p.width(label, fluent.BODY)) + 48.0)
+    let at = pane.rect(if overlay { 251.0 - width } else { 12.0 }, 39.0, width, 29.0)
+    let enabled = !s.busy
+    let lit = s.hit(mut p, at, .Import, enabled)
+    let ink = if enabled { c.text_of(lit) } else { c.text_disabled() }
+    c.control(mut p, at, lit)
+    glyph(mut p, "\u{E710}", 16.0, ink, pane.rect(at.x + 12.0, at.y + 6.0, 16.0, 16.0))
+    p.text(label, fluent.BODY, ink, pane.rect(at.x + 36.0, 43.0, width - 42.0, 20.0))
+    if enabled { c.stop(mut p, at, .Import) }
+    let list = pane.rect(0.0, 83.0, 263.0, panel.h - 83.0)
+    if p.reading { p.element(list, win.Control { role: .List, automation_id: "MediaList" }) }
+    if s.files.is_empty() {
+        let text = s.words.get("EmptyStateText", "Start recording to create files", "Zum Erstellen von Dateien Aufzeichnung starten")
+        let lines = p.wrap(text, fluent.BODY, 194.0)
+        let height = lines.len().to_f32() * 20.0
+        let y = std.f32.round(list.y + (list.h - height) / 2.0) - 2.0
+        let reading = p.reading
+        if reading {
+            let width = 0.0f32
+            for line in lines { width = std.num.max(width, p.width(line, fluent.BODY)) }
+            width = std.f32.ceil(width)
+            let at = pane.rect(std.f32.round((panel.w - width) / 2.0), y, width, height)
+            p.element(at, win.Control { role: .Text, name: text.replace("\r", "").replace("\n", " ") })
+            p.reading = false
+        }
+        y += 1.0
+        for line in lines {
+            p.text(line, fluent.BODY, c.text(), pane.rect(16.0, y, 232.0, 19.0), .Middle)
+            y += 19.0
+        }
+        p.reading = reading
+        return
+    }
+    s.visible = list.h
+    let inline = s.rename is .Some(.Row(_))
+    let lines = if inline { p.wrap(s.invalid, fluent.BODY, 209.0) } else { [] }
+    s.lay(mut p)
+    let h = s.tops[s.selected + 1] - s.tops[s.selected] - 6.0
+    let extra = if inline { 133.0 + std.f32.round(lines.len().saturating_sub(1).to_f32() * 18.6) - h } else { 0.0f32 }
+    s.content = s.tops[s.files.len()] + extra
+    if s.reveal { s.scroll.show(s.tops[s.selected], h + extra, s.visible, s.content, 20.0); s.reveal = false }
+    s.scroll.fit(s.visible, s.content)
+    let scroll = s.scroll.place(win.now())
+    if scroll != s.scroll.to { p.moves = true }
+    p.wheel(list, .List)
+    p.within(list, { mut p =>
+        for i in 0..s.files.len() {
+            let selected = i == s.selected
+            let y = list.y + s.tops[i] - std.f32.round(scroll) + if i > s.selected { extra } else { 0.0 }
+            let h = s.tops[i + 1] - s.tops[i] - 6.0 + if selected { extra } else { 0.0 }
+            if y < list.y + list.h && y + h > list.y { s.row(mut p, i, y, h, if selected && inline { .Some(lines) } else { .None }) }
+            else if enabled && selected { let _ = p.stop(.Row(i)) }
+        }
+    })
+    c.scroll_bar(mut p, list, s.content, scroll, { part => .Scroll(part) })
+}
+
+fn State.draw(mut s: State, mut p: pane.Pane<Spot>) needs { All } {
+    if s.capturing { s.taking(mut p); s.overlays(mut p); return }
+    let c = s.theme
+    let x = if s.options { 0.0f32 } else { rail(p.w) }
+    let y = if s.options { 33.0f32 } else { 0.0f32 }
+    let h = p.h - y - if s.options { 0.0 } else { FOOT }
+    let panel = if s.pane_open && !s.options { 264.0f32 } else { x }
+    p.fill(pane.rect(panel, y, p.w - panel, h), c.pick(0x80FFFFFF, 0x403C3C3C))
+    s.top(mut p)
+    if s.options { s.preferences(mut p) }
+    else {
+        if x == 0.0 && !s.pane_open && p.focus is .Some(.Import | .Row(_)) { p.focus = .Some(.Library) }
+        if x != 0.0 && p.focus == .Some(.Library) { p.focus = .Some(if s.file.is_some() { .Row(s.selected) } else { .Import }) }
+        if x != 0.0 { s.pane_open = false; s.library(mut p, false) }
+        else if s.rename is .Some(.Row(_)) { s.pane_open = true }
+        s.heading(mut p)
+        s.wave(mut p)
+        s.controls(mut p)
+        if s.fault.is_some() { s.notice(mut p) }
+        if s.pane_open { s.library(mut p, true) }
+    }
+    s.overlays(mut p)
+    if s.player.is_some() && !s.ready { p.later(32) }
+    else if s.playing {
+        // Keep the timer legible on long recordings. A short one moves the cursor faster.
+        let pixels = (s.plot(p).box.w - 4.0) * p.scale
+        let step = s.length.to_f64() / pixels.to_f64() / SPEEDS[s.rate]
+        p.later(std.num.clamp(step, 24.0, 60.0).to_u32())
+    }
+}

@@ -1,0 +1,63 @@
+namespace soundrecorder
+
+/// Keep a private copy if a format has no writable comment or the user already put other notes there.
+@derive(win.Json)
+struct Notes {
+    created: u64 = 0
+    before: str = ""
+    times: Vec<u64> = []
+}
+
+fn Recording.notes_path(r: Recording, home: str) -> str {
+    let id = std.hash.xxh64(r.path.lower(), r.created)
+    "$home\\Markers\\$id.json"
+}
+
+fn Recording.notes(r: Recording, home: str) -> Notes needs { Files } {
+    if win.extension(r.path).lower() == ".wav" { return Notes {} }
+    let before = media.comment(r.path)
+    let copy: Option<Notes> = win.from_json<Notes>(win.file_text(r.notes_path(home), std.u32.MAX) ?? "")
+    if copy is .Some(local) {
+        if local.created == r.created && local.before == before { return local }
+    }
+    let times = markers(before) ?? []
+    Notes { created: r.created, before, times }
+}
+
+fn Recording.annotate(r: Recording, home: str, notes: Notes, decimal: str) -> bool needs { Files } {
+    if !r.current() || notes.created != r.created { return false }
+    let fallback = r.notes_path(home)
+    let next = comment(notes.times, decimal)
+    if markers(notes.before).is_some() && (next == notes.before ||
+            (r.current(true) && media.replace_comment(r.path, notes.before, next) && media.comment(r.path) == next)) {
+        let _ = win.Sys.delete_file(win.wide(fallback))
+        return true
+    }
+    win.write_text(fallback, win.to_json(notes))
+}
+
+/// Reopen after a tag commit. Windows can replace the file when making room for the new property.
+fn Recording.at(path: str) -> Option<Recording> needs { win.Sys } {
+    let file = win.Entry.at(path)?
+    .Some(Recording { path: path.clone(), created: file.created, changed: file.modified, size: file.size })
+}
+
+fn Recording.edit(r: Recording, home: str, decimal: str, changes: Option<Notes>, name: str) -> Result<str, Fault> needs { Files } {
+    let file = r.clone()
+    if changes is .Some(notes) {
+        if !file.annotate(home, notes, decimal) { return .Err(.Write) }
+        file = Recording.at(r.path) ?? { return .Err(.Write) }
+    }
+    if name == "" { return .Ok(file.path) }
+    let old = file.notes_path(home)
+    let fallback: Option<Notes> = if win.Sys.attributes(win.wide(old)) != std.u32.MAX { .Some(file.notes(home)) } else { .None }
+    let renamed = file.rename(name) ?? { return .Err(.Rename) }
+    if fallback is .Some(copy) {
+        let next = Recording.at(renamed) ?? { return .Err(.Write) }
+        copy.created = next.created
+        let path = next.notes_path(home)
+        if !win.write_text(path, win.to_json(copy)) { return .Err(.Write) }
+        if path != old { let _ = win.Sys.delete_file(win.wide(old)) }
+    }
+    .Ok(renamed)
+}

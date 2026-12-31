@@ -1,0 +1,88 @@
+namespace soundrecorder
+
+fn State.unload(mut s: State) needs { media.Media } {
+    if s.player.take() is .Some(engine) { engine.close() }
+    s.playing = false
+    s.ready = false
+    s.seeking = false
+}
+
+fn State.seek(mut s: State, ms: u64) needs { media.Media } {
+    if s.capturing { return }
+    s.elapsed = std.num.min(s.length, ms)
+    if s.ready && s.player is .Some(engine) { engine.seek(s.elapsed) }
+}
+
+fn State.tick(mut s: State) needs { media.Media } {
+    let engine = s.player ?? { return }
+    let position = engine.position()
+    if position.error != 0 {
+        s.unload()
+        s.fault = .Some(.Decode)
+    } else if position.ended {
+        s.unload()
+        s.elapsed = 0
+    } else if position.ready && !s.ready {
+        s.ready = true
+        if position.duration > 0 { s.length = position.duration }
+        if s.elapsed > 0 { engine.seek(s.elapsed) }
+        if s.playing && engine.play() < 0 { s.unload(); s.fault = .Some(.Decode); return }
+        engine.speed(SPEEDS[s.rate])
+    } else if s.ready && !s.seeking && s.playing { s.elapsed = position.elapsed }
+}
+
+fn State.toggle(mut s: State, hwnd: u64) needs { All } {
+    if s.capturing {
+        if s.phase != STOP && s.live { s.phase = if s.phase == PAUSED { LIVE } else { PAUSED } }
+        return
+    }
+    if s.busy || s.file.is_none() { return }
+    if s.playing {
+        if s.player is .Some(engine) { engine.pause() }
+        s.playing = false
+        return
+    }
+    if s.elapsed >= s.length { s.seek(0) }
+    if s.player.is_none() {
+        s.load_preview()
+        let file = s.file ?? { return }
+        let engine = media.Engine.new(hwnd) ?? { s.fault = .Some(.Decode); return }
+        if engine.open(file.path) < 0 { engine.close(); s.fault = .Some(.Decode); return }
+        s.player = .Some(move engine)
+    }
+    s.playing = true
+    if s.ready && s.player is .Some(engine) {
+        if engine.play() < 0 { s.unload(); s.fault = .Some(.Decode); return }
+        engine.speed(SPEEDS[s.rate])
+    }
+    s.tick()
+}
+
+fn State.record(mut s: State, mut p: pane.Pane<Spot>) needs { All } {
+    if s.capturing { s.phase = STOP; return }
+    if s.busy { return }
+    if s.devices.is_empty() { s.fault = .Some(.NoInput); return }
+    let name = s.words.get("DefaultRecordingName", "Recording", "Aufzeichnung")
+    let audio = profile(s.settings.format, s.settings.quality)
+    let path = available(s.folder, name, ".${audio.format.extension()}") ?? { s.fault = .Some(.Write); return }
+    let device = s.devices[s.source()].id.clone()
+    s.leave()
+    s.fault = .None
+    s.name = win.stem(path)
+    s.phase = LIVE
+    s.capturing = true
+    s.take = .Some(Take { path, device, audio })
+    s.pane_open = false
+    p.focus = .None
+}
+
+fn State.add_marker(mut s: State) {
+    if s.can_mark() && mark(mut s.notes.times, s.elapsed) { s.dirty = true }
+}
+
+fn State.erase(mut s: State, index: u64) {
+    if index < s.notes.times.len() {
+        let _ = s.notes.times.remove(index) ?? { return }
+        s.dirty = true
+    }
+}

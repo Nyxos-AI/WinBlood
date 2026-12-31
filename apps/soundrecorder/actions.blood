@@ -1,0 +1,290 @@
+namespace soundrecorder
+
+fn State.act(mut s: State, id: Spot, mut p: pane.Pane<Spot>, w: win.Window) needs { All } {
+    if s.rename.is_some() && id is .Row(_) | .Library | .Delete | .Record | .Markers { s.rename = .None }
+    match id {
+        .Import => s.pick(w.hwnd)
+        .Library => { s.pane_open = !s.pane_open; p.focus = .Some(.Library) }
+        .Row(i) => {
+            s.select(i)
+            p.focus = .Some(if s.pane_open { .Library } else { id })
+            s.pane_open = false
+        }
+        .Record => s.record(mut p)
+        .Play => s.toggle(w.hwnd)
+        .Restart => s.seek(0)
+        .More | .Source | .Speed | .Overflow => { p.focus = .Some(id); s.menu(id, p) }
+        .Rate(i) => {
+            s.rate = i
+            if s.player is .Some(engine) { engine.speed(SPEEDS[i]) }
+        }
+        .Device(i) => if i < s.devices.len() {
+            s.settings.device = if s.devices[i].preferred { "" } else { s.devices[i].id.clone() }
+        }
+        .SoundSettings => win.launch("ms-settings:sound")
+        .Mark | .Split => s.add_marker()
+        .Markers => if s.can_mark() {
+            s.markers = true
+            s.marker_scroll = fluent.Scroll {}
+            p.focus = .Some(.MarkerList)
+        }
+        .Jump(i) | .Marker(i) => if i < s.notes.times.len() {
+            s.seek(s.notes.times[i])
+            s.markers = false
+            p.focus = .Some(.Marker(i))
+        }
+        .Erase(i) => {
+            s.erase(i)
+            s.marker_scroll.jump(s.marker_scroll.to, s.marker_height(p.h), s.notes.times.len().to_f32() * 40.0)
+            p.focus = .Some(if s.notes.times.is_empty() { .MarkerList } else { .Erase(std.num.min(i, s.notes.times.len() - 1)) })
+        }
+        .Share => s.share(w.hwnd)
+        .Folder => if s.file is .Some(file) { suite.reveal(file.path) }
+        .Rename => if s.file.is_some() && !s.busy {
+            s.field.set(s.name)
+            s.field.select_all()
+            s.invalid = ""
+            s.reveal = p.focus is .Some(.Row(_))
+            s.rename = .Some(if s.reveal { .Row(s.selected) } else { .More })
+            p.focus = .Some(.Field)
+        }
+        .Edit(key) => s.edit(key, win.Keys { ctrl: true, ..win.NO_KEYS }, w.hwnd)
+        .Clear => { s.field.replace_all(""); s.edited(); p.focus = .Some(.Field) }
+        .Delete => if s.file.is_some() && !s.busy {
+            if s.playing { s.toggle(w.hwnd) }
+            s.delete = true
+            p.focus = .Some(.Accept)
+        }
+        .Accept => s.accept(mut p)
+        .Cancel | .Dismiss => s.dismiss(mut p)
+        .Settings | .Back => {
+            s.dismiss(mut p)
+            s.options = id == .Settings
+            s.scroll = fluent.Scroll {}
+            p.focus = .Some(if s.options { .Back } else { .More })
+        }
+        .Fold(i) => { s.expanded[i] = !s.expanded[i]; p.focus = .Some(id) }
+        .Pick(group, i) | .Dot(group, i) => { s.choose(group, i); p.focus = .Some(.Pick(group, i)) }
+        .About(i) => if i < suite.LINKS.len { win.launch(suite.LINKS[i]) } else {
+            s.credits = true
+            s.notices = fluent.DialogScroll {}
+            p.focus = .Some(.Cancel)
+        }
+        .Feedback => win.launch(suite.FEEDBACK)
+        .Refresh => {
+            match s.fault ?? { return } {
+                .NoInput | .Denied | .Input | .Disconnected => win.launch("ms-settings:privacy-microphone")
+                .Full => win.launch("ms-settings:storagesense")
+                _ => {
+                    if s.busy || s.capturing { return }
+                    s.leave()
+                    s.fault = .None
+                    s.busy = true
+                    s.selected = 0
+                    s.scroll = fluent.Scroll {}
+                    s.jobs.push(.Scan)
+                    p.focus = .Some(.Refresh)
+                }
+            }
+        }
+        .Close => s.fault = .None
+        _ => {}
+    }
+}
+
+priv fn State.edit(mut s: State, key: u32, keys: win.Keys, hwnd: u64) needs { win.Sys } {
+    let before = s.field.text.clone()
+    if s.field.press(key, keys, hwnd) && s.field.text != before { s.edited() }
+}
+
+priv fn State.command(mut s: State, choice: Spot, mut p: pane.Pane<Spot>, w: win.Window) needs { All } {
+    if s.owner is .Row(i) { s.rename = .None; s.select(i) }
+    p.focus = .Some(s.owner)
+    s.act(choice, mut p, w)
+}
+
+fn State.touch(mut s: State, t: pane.Touch<Spot>, mut p: pane.Pane<Spot>, w: win.Window) needs { All } {
+    let now = win.now()
+    if t.kind == .Press && !(t.id is .Menu(_, _) | .Scroll(_) | .NoticeBar(_) | .Notice | .MarkerList) {
+        p.focus = if s.pane_open { .Some(.Library) } else { .None }
+    }
+    match t.id {
+        .Menu(depth, part) => if s.menus.touch(depth, part, t.kind, now) is .Some(choice) { s.command(choice, mut p, w) }
+        .Field if t.kind == .Menu => s.edit_menu(mut p, false)
+        .Field => fluent.touch_text(mut s.field, mut p, t, win.Keys.now().shift)
+        .Scroll(part) => {
+            let inset = if s.options { 2.0f32 } else { 0.0f32 }
+            s.scroll.touch(part, t.kind, s.visible - inset, s.content - inset, now)
+        }
+        .List => if t.kind is .Wheel { .. } { s.scroll.touch(.Thumb, t.kind, s.visible, s.content, now) }
+        .NoticeBar(part) => s.notices.touch(part, t.kind, now)
+        .Notices => if t.kind == .Press { p.focus = .Some(.Notices) }
+        .MarkerScroll(part) => s.marker_scroll.touch(part, t.kind, s.marker_height(p.h), s.notes.times.len().to_f32() * 40.0, now)
+        .MarkerList => if t.kind is .Wheel { .. } { s.marker_scroll.touch(.Thumb, t.kind, s.marker_height(p.h), s.notes.times.len().to_f32() * 40.0, now) }
+        .Row(_) if t.kind == .Menu => { p.focus = .Some(t.id); s.menu(t.id, p) }
+        .Seek => {
+            if t.kind is .Press | .Twice | .Drag { .. } {
+                p.focus = .Some(.Seek)
+                s.seeking = true
+                s.elapsed = s.plot(p).time(t.x)
+            } else if t.kind is .Click | .Drop {
+                s.seeking = false
+                s.seek(s.elapsed)
+            }
+        }
+        _ => if t.kind == .Click { s.act(t.id, mut p, w) }
+    }
+}
+
+/// The farthest recording a page key can see from the selected one, or as far beyond as the list is high.
+priv fn State.page(s: State, back: bool) -> u64 {
+    let i = s.selected
+    let (from, top) = (s.scroll.to, s.tops[i])
+    for edge in if back { [from, top - s.visible] } else { [from + s.visible, top + 72.0 + s.visible] } {
+        while if back { i > 0 && s.tops[i - 1] >= edge } else { i + 1 < s.files.len() && s.tops[i + 2] - 6.0 <= edge } { i = if back { i - 1 } else { i + 1 } }
+        if i != s.selected { break }
+    }
+    i
+}
+
+priv fn State.move_row(mut s: State, code: u32, mut p: pane.Pane<Spot>) needs { All } {
+    if s.files.is_empty() || s.capturing || s.busy { return }
+    s.lay(mut p)
+    let last = s.files.len() - 1
+    let i = match code {
+        33u32 | 34u32 => s.page(code == 33)
+        35u32 => last
+        36u32 => 0u64
+        38u32 => s.selected.saturating_sub(1)
+        _ => std.num.min(last, s.selected + 1)
+    }
+    s.select(i)
+    s.reveal = true
+    p.focus = .Some(.Row(i))
+}
+
+/// Each marker has three Tab stops, including the row itself. Rows outside the flyout aren't painted.
+priv fn State.move_note(mut s: State, code: u32, back: bool, mut p: pane.Pane<Spot>) {
+    let rows = s.notes.times.len()
+    if rows == 0 { return }
+    let n = 3 * rows
+    let index = match p.focus {
+        .Some(.Note(i)) => 3 * i
+        .Some(.Jump(i)) => 3 * i + 1
+        .Some(.Erase(i)) => 3 * i + 2
+        _ => n
+    }
+    let at = if index >= n { if back { n - 1 } else { 0u64 } }
+        else if code == 9 { (index + if back { n - 1 } else { 1 }) % n }
+        else if code == 38 { (index / 3).saturating_sub(1) * 3 + index % 3 }
+        else { std.num.min(rows - 1, index / 3 + 1) * 3 + index % 3 }
+    let i = at / 3
+    p.focus = .Some(match at % 3 { 0u64 => .Note(i), 1u64 => .Jump(i), _ => .Erase(i) })
+    let top = i.to_f32() * 40.0
+    let h = s.marker_height(p.h)
+    s.marker_scroll.jump(std.num.clamp(s.marker_scroll.to, top + 40.0 - h, top), h, rows.to_f32() * 40.0)
+}
+
+fn State.key(mut s: State, code: u32, keys: win.Keys, mut p: pane.Pane<Spot>, w: win.Window) needs { All } {
+    if s.menus.is_open() {
+        if s.menus.key(code) is .Some(choice) { s.command(choice, mut p, w); s.skip_char = true }
+        return
+    }
+    if s.markers && (code == 9 || code == 38 || code == 40) { s.move_note(code, keys.shift, mut p); return }
+    if code == 9 {
+        // A radio group has one Tab stop, entered at the near end in either direction.
+        if p.focus is .Some(.Pick(group, _)) { p.focus = .Some(.Pick(group, if keys.shift { 0 } else { GROUPS[group] - 1 })) }
+        p.step(keys.shift)
+        s.reveal = s.options || p.focus is .Some(.Row(_))
+        return
+    }
+    if code == 27 {
+        if s.rename.is_some() || s.delete || s.credits || s.markers || s.pane_open || s.access { s.dismiss(mut p) }
+        else if s.options { s.act(.Back, mut p, w) }
+        else if s.capturing { s.record(mut p) }
+        else if s.playing { s.toggle(w.hwnd); s.seek(0) }
+        else { p.focus = .None }
+        return
+    }
+    if s.credits && p.focus == .Some(.Notices) {
+        let _ = s.notices.key(code, win.now())
+        return
+    }
+    if s.rename == .Some(.More) || s.rename.is_some() && p.focus is .Some(.Field | .Accept | .Cancel) || s.delete || s.credits {
+        let id = p.focus ?? .Accept
+        if code == 13 || code == 32 && id != .Field {
+            s.act(if id == .Field { .Accept } else { id }, mut p, w)
+        } else if id == .Field {
+            if code == 93 || code == 121 && keys.shift { s.edit_menu(mut p, true) }
+            else { s.edit(code, keys, w.hwnd) }
+        }
+        return
+    }
+    if s.markers {
+        if (code == 13 || code == 32) && p.focus is .Some(id) { s.act(id, mut p, w) }
+        return
+    }
+    if code == 121 && !keys.shift { s.access = !s.access; return }
+    if p.focus == .Some(.Split) && keys.alt && code == 40 { s.act(.Markers, mut p, w); return }
+    if (s.access || keys.alt) && code != 0 && code != 18 {
+        s.access = false
+        for i in 0..p.hits().len {
+            let id = p.hits()[i].id
+            if code == access_key(id, s.capturing) { s.act(id, mut p, w); return }
+        }
+    }
+    if (code == 13 || code == 32) && p.focus is .Some(id) && !(id is .Seek | .Row(_)) && p.place(id).is_some() {
+        s.act(id, mut p, w)
+        return
+    }
+    if s.options {
+        if p.focus is .Some(.Pick(group, i)) && (code == 38 || code == 40) {
+            let at = if code == 38 { i.saturating_sub(1) } else { std.num.min(i + 1, GROUPS[group] - 1) }
+            p.focus = .Some(.Pick(group, at))
+            s.reveal = true
+        } else if p.focus != .Some(.Back) { let _ = s.scroll.key(code, s.visible, s.content, win.now()) }
+        return
+    }
+    if keys.ctrl {
+        if code == 82 && !s.capturing { s.record(mut p) }
+        else if code == 77 { s.add_marker() }
+        return
+    }
+    if p.focus is .Some(.Row(_)) && code >= 33 && code <= 40 {
+        if code != 37 && code != 39 { s.move_row(code, mut p) }
+        return
+    }
+    if p.focus == .Some(.Seek) && code >= 37 && code <= 40 {
+        let snap = (s.elapsed + 499) / 1000 * 1000
+        s.seek(if code == 37 || code == 40 { snap.saturating_sub(1000) } else { snap + 1000 })
+        return
+    }
+    match code {
+        32 => s.toggle(w.hwnd)
+        36 => s.seek(0)
+        35 => s.seek(s.length)
+        37 | 39 => {
+            if p.focus is .Some(.Marker(i)) && !s.notes.times.is_empty() {
+                let at = if code == 37 { i.saturating_sub(1) } else { std.num.min(s.notes.times.len() - 1, i + 1) }
+                p.focus = .Some(.Marker(at))
+            } else {
+                let step = std.num.max(1u64, s.length / 100)
+                s.seek(if code == 37 { s.elapsed.saturating_sub(step) } else { s.elapsed + step })
+            }
+        }
+        38 | 40 => if rail(p.w) > 0.0 || s.pane_open { s.move_row(code, mut p) }
+        13 => if p.focus is .Some(.Row(i)) { s.act(.Row(i), mut p, w) }
+        113 if s.file.is_some() => {
+            p.lead()
+            if rail(p.w) > 0.0 || s.pane_open { p.focus = .Some(.Row(s.selected)) }
+            s.act(.Rename, mut p, w)
+        }
+        46 => s.act(.Delete, mut p, w)
+        93 | 121 => if s.file.is_some() {
+            p.focus = .Some(.Row(s.selected))
+            p.lead()
+            s.menu(.Row(s.selected), p)
+        }
+        _ => {}
+    }
+}

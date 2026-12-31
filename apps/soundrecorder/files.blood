@@ -1,0 +1,99 @@
+namespace soundrecorder
+
+bundle Files = { win.Sys, win.Ordinals, media.Api }
+
+const AUDIO: str = "*.m4a;*.mp3;*.wma;*.flac;*.wav;*.aac;*.mp4;*.mpa;*.mp2;*.ogg;*.opus;*.adts;*.amr"
+
+fn sound_file(path: str) -> bool {
+    let ext = win.extension(path).lower()
+    ext.len() > 1 && ext.len() <= 5 && "$AUDIO;".contains("*$ext;")
+}
+
+fn recordings(name: str) -> str needs { win.Sys } {
+    let docs = win.known_folder([0x46AF238FFDD39AD0, 0xC7690348856CB4AD])
+    if docs == "" || !win.valid_name(name) { return "" }
+    "$docs\\$name"
+}
+
+fn local() -> str needs { std.sys.Env } { suite.app_folder("SoundRecorder") }
+
+@derive(win.Json)
+struct Recording {
+    path: str
+    created: u64
+    changed: u64
+    size: u64
+    length: u64 = 0
+    @std.Json(omit_empty)
+    online_only: bool = false
+}
+
+fn Recording.stamp(r: Recording) -> win.FileStamp {
+    win.FileStamp { created: r.created, modified: r.changed, size: r.size }
+}
+
+fn same_rows(before: [Recording], after: [Recording]) -> bool {
+    if before.len != after.len { return false }
+    for i in 0..before.len { if before[i].path != after[i].path { return false } }
+    true
+}
+
+fn Recording.current(r: Recording, writing: bool = false) -> bool needs { win.Sys } {
+    r.stamp().current(r.path, writing)
+}
+
+fn Recording.list(folder: str, home: str) -> Option<Vec<Recording>> needs { Files } {
+    if folder == "" { return .None }
+    let files = win.Directory.open(folder)?
+    defer files.close()
+    let rows: Vec<Recording> = []
+    let index = "$home\\recordings.json"
+    let previous = win.from_json<Vec<Recording>>(win.file_text(index, std.u32.MAX) ?? "") ?? []
+    let names = win.Names.new()
+    for i in 0..previous.len() { names.insert(previous[i].path.clone(), i) }
+    let dirty = false
+    while files.next() is .Some(file) {
+        if file.attributes & 0x416 != 0 || !sound_file(file.name) { continue }
+        let path = "$folder\\${file.name}"
+        let online_only = win.in_cloud(file.attributes)
+        if names.get(path) is .Some(i) {
+            if previous[i].stamp() == file.stamp() && previous[i].online_only == online_only { rows.push(previous[i].clone()); continue }
+        }
+        let length = if online_only { 0 } else { media.tags(path).duration }
+        rows.push(Recording { path, created: file.created, changed: file.modified, size: file.size, length, online_only })
+        dirty = true
+    }
+    if dirty || rows.len() != previous.len() { let _ = win.write_text(index, win.to_json(rows)) }
+    let order = win.sorted(rows.len(), { a, b =>
+        if rows[a].created == rows[b].created { rows[a].path.cmp(rows[b].path) } else { rows[b].created.cmp(rows[a].created) }
+    })
+    .Some([rows[i].clone() for i in order])
+}
+
+fn available(folder: str, name: str, ext: str) -> Option<str> needs { win.Sys } {
+    if !win.valid_name(name) || !sound_file(ext) || win.extension_start(ext) != 0 { return .None }
+    win.unused_path(folder, "$name$ext")
+}
+
+fn copy_in(folder: str, path: str) -> Option<str> needs { win.Sys } {
+    if !sound_file(path) { return .None }
+    let (name, ext) = (win.stem(path), win.extension(path))
+    let again = win.system_text("shell32.dll", 4178)
+    if again.contains("%s") && win.Sys.attributes(win.wide("$folder\\$name$ext")) != std.u32.MAX { name = again.replace("%s", name) }
+    let dest = available(folder, name, ext) ?? { return .None }
+    if win.Sys.copy_file(win.wide(path), win.wide(dest), 1) == 0 { return .None }
+    .Some(dest)
+}
+
+fn Recording.rename(r: Recording, name: str) -> Option<str> needs { Files } {
+    let file = "$name${win.extension(r.path)}"
+    if !win.valid_name(name) || !win.valid_name(file) || !r.current(true) { return .None }
+    let dest = "${win.folder_of(r.path)}$file"
+    if dest == r.path { return .Some(dest) }
+    if win.Sys.move_file(win.wide(r.path), win.wide(dest), 8) == 0 { return .None }
+    let before = media.tags(dest)
+    if before.title != name && r.stamp().current(dest, true) {
+        let _ = media.update_tags(dest, before, media.Tags { title: name.clone(), ..before.clone() })
+    }
+    .Some(dest)
+}

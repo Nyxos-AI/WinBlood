@@ -1,0 +1,208 @@
+namespace soundrecorder
+
+const SHOW_SPEED: f32 = 997.0
+const SHOW_RESTART: f32 = 657.0
+
+const RATE_KEYS: [str; 6] = ["QuarterSpeed", "HalfSpeed", "FullSpeed", "OneAndAHalfSpeed", "DoubleSpeed", "QuadrupleSpeed"]
+const RATE_TEXT: [str; 6] = ["0.25", "0.5", "1", "1.5", "2", "4"]
+
+fn State.rate_text(mut s: State, i: u64) -> str needs { win.Sys } {
+    let n = RATE_TEXT[i].replace(".", s.decimal)
+    s.words.get("PlaybackSpeedButton", "{0} ×", "{0} ×").replace("{0}", n)
+}
+
+fn State.source_name(mut s: State) -> str needs { win.Sys } {
+    if !s.devices.is_empty() { s.devices[s.source()].name.clone() }
+    else { s.words.get("NoInputDeviceText", "No input device", "Kein Eingabegerät") }
+}
+
+fn State.description(mut s: State, id: Spot) -> (str, str) needs { win.Sys } {
+    match id {
+        .Import => ("ImportFileButton", s.words.get("ImportFile", "Import file", "Datei importieren"))
+        .Back => ("", s.words.get("GoBack", "Go back", "Zurück"))
+        .Library | .Dismiss => ("MediaListHamburgerButton", if id == .Library && s.pane_open { s.words.get("MediaListToggleExpanded", "Toggle recording list, expanded", "Aufzeichnungsliste umschalten, erweitert") }
+            else { s.words.get("MediaListToggleCollapsed", "Toggle recording list, collapsed", "Aufzeichnungsliste umschalten, reduziert") })
+        .Share => ("ShareButton", s.words.get("ShareMedia", "Share recording", "Aufzeichnung freigeben"))
+        .More => ("MoreMediaOptionsButton", s.words.get("MoreOptionsForRecording", "More options for recording", "Weitere Optionen für die Aufzeichnung"))
+        .Overflow => (if s.capturing { "OverflowMenuButton" } else { "PlaybackBarMoreOptionsButton" }, s.words.get("MoreOptionsForSoundRecorder", "More options for Sound Recorder", "Weitere Optionen für Audiorekorder"))
+        .Restart => ("RestartButton", s.words.get("JumpToStart", "Jump to start", "Zum Anfang springen"))
+        .Record => if s.capturing { ("StopRecordingButton", s.words.get("StopRecording", "Stop recording", "Aufzeichnung beenden")) }
+            else { ("RecordButton", s.words.get("StartRecording", "Start recording", "Aufzeichnung starten")) }
+        .Play => {
+            if s.capturing {
+                let name = if s.phase == PAUSED { s.words.get("ResumeRecording", "Resume recording", "Aufzeichnung fortsetzen") }
+                    else { s.words.get("PauseRecording", "Pause recording", "Aufzeichnung anhalten") }
+                return ("PauseResumeToggleButton", name)
+            }
+            ("PlayPauseButton", if s.playing { s.words.get("Pause", "Pause", "Pause") } else { s.words.get("Play", "Play", "Wiedergabe") })
+        }
+        .Split | .Mark => (if id == .Split { "MarkButton" } else if s.capturing { "AddMarkerButton" } else { "PrimaryButton" }, s.words.get("MarkRecording", "Mark recording", "Aufzeichnung markieren"))
+        .Markers => ("OpenMarkersFlyoutButton", s.words.get("", "More options", "Weitere Optionen"))
+        .Marker(i) => ("", if i < s.notes.times.len() {
+            let when = s.spoken(s.notes.times[i])
+            s.marker_name(when)
+        } else { "" })
+        .Source => {
+            let device = s.source_name()
+            ("RecordingSourceButton", s.words.get("DevicePickerFocusGained", "Select recording device. Selected device is: {0}", "Wählen Sie das Gerät zur Aufzeichnung aus. Das ausgewählte Gerät ist: {0}").replace("{0}", device))
+        }
+        .Speed => {
+            let change = s.words.get("PlaybackSpeedButtonName", "Change playback speed", "Wiedergabegeschwindigkeit ändern")
+            if s.file.is_none() { return ("PlaybackSpeedButton", change) }
+            let name = s.words.get("${RATE_KEYS[s.rate]}SelectedPlaybackSpeedButton", change, change)
+            ("PlaybackSpeedButton", name)
+        }
+        .Close => ("CloseButton", s.words.get("Close", "Close", "Schließen"))
+        _ => ("", "")
+    }
+}
+
+fn State.input(mut s: State, mut p: pane.Pane<Spot>, middle: f32) needs { pane.Ink } {
+    let c = s.theme
+    let label = s.source_name()
+    let named = p.w >= if s.capturing { 838.0 } else { 876.0 }
+    let width = if named { std.num.min(200.0, std.f32.ceil(p.width(label, fluent.BODY)) + 63.0) } else { 55.0f32 }
+    let at = pane.rect(16.0, middle - 16.0, width, 32.0)
+    let enabled = !s.capturing && !s.devices.is_empty()
+    let lit = s.hit(mut p, at, .Source, enabled)
+    c.subtle_button(mut p, at, lit)
+    let ink = if enabled { c.text_of(lit) } else { c.text_disabled() }
+    glyph(mut p, "\u{E720}", 16.0, ink, pane.rect(24.0, at.y, 24.0, 32.0))
+    if named {
+        let text = pane.rect(52.0, middle - 10.0, width - 63.0, 20.0)
+        if p.reading { p.element(pane.Rect { y: middle - 5.0, h: 10.0, ..text }, win.Control { role: .Text, automation_id: "SelectedRecordingDeviceName", name: label.clone() }) }
+        p.text(label, fluent.BODY, ink, text)
+    }
+    glyph(mut p, "\u{E70D}", 12.0, ink, pane.rect(at.x + width - 24.0, at.y, 14.0, 32.0))
+    if enabled { c.stop(mut p, at, .Source) }
+}
+
+/// A fill whose edge shows a little of the border it has no colour for.
+priv fn disc(mut p: pane.Pane<Spot>, at: pane.Rect, color: u32) {
+    p.ring(at, 28.0, fluent.fade(color, 0.35))
+    p.inside(at, 28.0, color)
+}
+
+fn State.round_button(mut s: State, mut p: pane.Pane<Spot>, at: pane.Rect, id: Spot, enabled: bool) needs { pane.Ink } {
+    let c = s.theme
+    let lit = s.hit(mut p, at, id, enabled)
+    let pause = "\u{E769}"
+    let record = id == .Record && !s.capturing
+    let icon = if record { "\u{E7C8}" }
+    else if id == .Record { "\u{E71A}" }
+    else if s.capturing { if s.phase == PAUSED { "\u{E7C8}" } else { pause } }
+    else if s.playing { pause } else { "\u{E768}" }
+    let ink = c.text_of(lit)
+    if record && (enabled || c.contrast.is_none()) {
+        disc(mut p, at, if enabled { c.turning(mut p, lit, { lit => c.accent_of(lit) }) } else { c.pick(0x38000000, 0x28FFFFFF) })
+        ink = if !enabled { c.pick(0x68FFFFFF, 0x5DFFFFFF) } else if lit.down { 0xC5FFFFFF } else { 0xFFFFFFFF }
+    } else if enabled {
+        disc(mut p, at, c.turning(mut p, lit, { lit => c.control_fill(lit) }))
+    } else {
+        p.ring(at, 28.0, if c.contrast is .Some(c) { c.grey } else { c.card_line() })
+        p.inside(at, 28.0, c.pick(0x4DF9F9F9, 0x0BFFFFFF))
+        ink = c.text_disabled()
+    }
+    glyph(mut p, icon, 20.0, ink, at)
+    if enabled { c.stop(mut p, at, id, 28.0) }
+}
+
+/// Each pair of digits keeps its place, so that a narrow 1 never moves the others: its unit, its middle, and the middle of the sign after it.
+const POSITION: [(u64, f32, f32); 4] = [(3600000, -93.4, -80.6), (60000, -65.6, -51.6), (1000, -36.6, -22.0), (10, -7.6, 0.0)]
+const LENGTH: [(u64, f32, f32); 3] = [(3600000, 37.0, 50.4), (60000, 65.3, 79.4), (1000, 94.3, 0.0)]
+
+priv fn State.digits(s: State, mut p: pane.Pane<Spot>, ms: u64, parts: [(u64, f32, f32)], size: f32, x: f32, top: f32, ink: u32, dim: u32) needs { pane.Ink } {
+    let font = pane.Font { face: NUMBERS, size, tabular: true }
+    let (colon, comma) = ("\u{2236}", s.decimal.clone())
+    let reading = p.reading
+    p.reading = false
+    for (unit, at, sign) in parts {
+        let color = if ms >= unit || unit <= 1000 && ms != 0 { ink } else { dim }
+        p.text(two(ms / unit % if unit == 10 || unit == 3600000 { 100 } else { 60 }), font, color, pane.rect(x + at - 20.0, top, 40.0, 32.0), .Middle, true)
+        if sign != 0.0 { p.text(if unit == 1000 { comma } else { colon }, font, color, pane.rect(x + sign - 5.0, top, 10.0, 32.0), .Middle, true) }
+    }
+    p.reading = reading
+}
+
+fn State.position_timer(mut s: State, mut p: pane.Pane<Spot>, parts: [(u64, f32, f32)], size: f32, at: pane.Rect, top: f32, dim: u32) needs { pane.Ink } {
+    if p.reading {
+        let elapsed = s.words.get("PlaybackPositionTimer", "Current time {0} hours {1} minutes {2} seconds {3} centiseconds", "Aktuelle Zeit {0} Stunden {1} Minuten {2} Sekunden {3} Centisekunden")
+        let name = elapsed.replace("{0}", "${s.elapsed / 3600000}").replace("{1}", "${s.elapsed / 60000 % 60}").replace("{2}", "${s.elapsed / 1000 % 60}").replace("{3}", "${s.elapsed / 10 % 100}")
+        p.element(at, win.Control { role: .Custom, class_name: "TimeSpanDisplay", automation_id: if s.capturing { "" } else { "PositionTimer" }, name })
+    }
+    s.digits(mut p, s.elapsed, parts, size, p.w / 2.0, top, s.theme.text(), dim)
+}
+
+priv fn State.timers(mut s: State, mut p: pane.Pane<Spot>, x: f32, middle: f32) needs { pane.Ink } {
+    let dim = s.theme.text_tertiary()
+    s.position_timer(mut p, POSITION, 20.0, pane.rect(x - 105.0, middle - 7.0, 110.0, 15.0), middle - 14.0, dim)
+    if p.reading {
+        let length = s.words.get("PlaybackDurationTimer", "Total time {0} hours {1} minutes and {2} seconds", "Gesamtzeit {0} Stunden {1} Minuten und {2} Sekunden")
+        let title = length.replace("{0}", "${s.length / 3600000}").replace("{1}", "${s.length / 60000 % 60}").replace("{2}", "${s.length / 1000 % 60}")
+        p.element(pane.rect(x + 27.0, middle - 5.0, 78.0, 13.0), win.Control { role: .Custom, class_name: "TimeSpanDisplay", automation_id: "DurationTimer", name: title })
+    }
+    let reading = p.reading
+    p.reading = false
+    p.text("/", pane.Font { face: 0, size: 18.0 }, dim, pane.rect(x + 6.0, middle - 12.0, 20.0, 26.0), .Middle)
+    p.reading = reading
+    s.digits(mut p, s.length, LENGTH, 18.0, x, middle - 11.0, dim, dim)
+}
+
+priv fn State.mark_button(mut s: State, mut p: pane.Pane<Spot>, middle: f32) needs { pane.Ink } {
+    let c = s.theme
+    let mark = pane.rect(p.w - 175.0, middle - 16.0, 115.0, 33.0)
+    let more = pane.rect(p.w - 59.0, middle - 16.0, 35.0, 33.0)
+    let area = pane.Rect { w: 151.0, ..mark }
+    let enabled = s.can_mark()
+    if enabled { let _ = p.spot(area, .Split) }
+    if p.reading {
+        let (automation_id, name) = s.description(.Split)
+        let control = win.Control { role: .SplitButton, class_name: "Microsoft.UI.Xaml.Controls.SplitButton", automation_id, name, access: s.access_label(.Split), expandable: true, expanded: s.markers, disabled: !enabled }
+        if enabled { p.describe(.Split, move control) } else { p.element(area, move control) }
+    }
+    let one = s.hit(mut p, mark, .Mark, enabled)
+    let label = s.words.get("MarkButtonText", "Mark", "Markieren")
+    let text = pane.rect(mark.x + 40.0, middle - 10.0, 72.0, 20.0)
+    if p.reading { p.element(pane.Rect { w: std.f32.ceil(p.width(label, fluent.BODY)), ..text }, win.Control { role: .Text, name: label.clone() }) }
+    let two = s.hit(mut p, more, .Markers, enabled)
+    let ink = if enabled { c.text_of(one) } else { c.text_disabled() }
+    c.subtle(mut p, mark, one)
+    c.subtle(mut p, more, two)
+    p.fill(pane.rect(more.x - 1.0, more.y + 2.0, 1.0, 30.0), c.divider())
+    glyph(mut p, "\u{ECAF}", 20.0, ink, pane.rect(mark.x + 11.0, mark.y - 1.0, 22.0, 33.0))
+    p.text(label, fluent.BODY, ink, text)
+    let arrow = more.x + 17.0
+    if enabled { c.fold_sign(mut p, arrow, middle, 0.0) } else { c.drop_sign(mut p, arrow, middle, two, false, false) }
+    if enabled { c.stop(mut p, area, .Split) }
+}
+
+fn State.controls(mut s: State, mut p: pane.Pane<Spot>) needs { All } {
+    let c = s.theme
+    let x = std.f32.floor(p.w / 2.0)
+    let y = p.h - 40.0
+    let play = s.file.is_some() && !s.busy
+    p.fill(pane.rect(0.0, p.h - FOOT, p.w, 1.0), c.card_line())
+    if p.reading {
+        let width = p.w - if p.w < SHOW_SPEED { 28.0 } else { 40.0 }
+        p.element(pane.rect(16.0, y - 28.0, width, 56.0), win.Control { role: .Group, class_name: "LandmarkTarget", automation_id: "PlaybackBar" })
+    }
+    s.input(mut p, y)
+    s.round_button(mut p, pane.rect(x - 174.0, y - 28.0, 56.0, 56.0), .Record, !s.busy && !s.devices.is_empty())
+    s.timers(mut p, x, y)
+    s.round_button(mut p, pane.rect(x + 119.0, y - 28.0, 56.0, 56.0), .Play, play)
+    if p.w >= SHOW_RESTART { s.icon(mut p, pane.rect(x + 203.0, y - 15.0, 30.0, 30.0), .Restart, "\u{E892}", play) }
+    if p.w < SHOW_SPEED {
+        s.icon(mut p, pane.rect(p.w - 42.0, y - 15.0, 30.0, 30.0), .Overflow, "\u{E712}")
+    } else {
+        let label = if play { s.rate_text(s.rate) } else { "0 ×" }
+        let width = std.num.max(63.0, std.f32.ceil(p.width(label, fluent.BODY)) + 44.0)
+        let at = pane.rect(p.w - 187.0 - width, y - 15.0, width, 32.0)
+        let lit = s.hit(mut p, at, .Speed, play)
+        let ink = if play { c.text_of(lit) } else { c.text_disabled() }
+        c.subtle_button(mut p, at, lit)
+        p.text(label, fluent.BODY, ink, pane.rect(at.x + 7.0, y - 9.0, width - 35.0, 20.0), .Middle)
+        c.drop_sign(mut p, at.x + at.w - 18.0, y + 1.0, lit, true, play)
+        if play { c.stop(mut p, at, .Speed) }
+        s.mark_button(mut p, y)
+    }
+}

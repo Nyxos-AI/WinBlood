@@ -1,0 +1,169 @@
+namespace soundrecorder
+
+/// For how many milliseconds a preview may load before that shows.
+const PATIENCE: f32 = 300.0
+
+/// The whole recording fits across the window.
+struct Plot { box: pane.Rect, span: u64 }
+
+fn State.plot(s: State, p: pane.Pane<Spot>) -> Plot {
+    let x = rail(p.w) + 20.0
+    Plot { box: pane.rect(x, 125.0, p.w - x - 20.0, p.h - 238.0), span: s.length }
+}
+
+/// The playhead moves two points inside each end. Markers use the full track.
+fn Plot.x(v: Plot, time: u64, marker: bool = false) -> f32 {
+    let part = time.to_f64() / std.num.max(1u64, v.span).to_f64()
+    let width = if marker { v.box.w } else { v.box.w - 4.0 }
+    v.box.x + 2.0 + width * std.num.min(1.0, part).to_f32()
+}
+
+fn Plot.time(v: Plot, x: f32) -> u64 {
+    (std.num.clamp((x - 2.0) / (v.box.w - 4.0), 0.0, 1.0).to_f64() * v.span.to_f64() + 0.5).to_u64()
+}
+
+/// How many columns of 25 ms share a bar, so that bars are at least three points apart.
+fn Plot.group(v: Plot, peaks: u64) -> u64 { std.num.max(1u64, std.f32.ceil(peaks.to_f32() * 3.0 / (v.box.w - 4.0)).to_u64()) }
+
+/// The waveform the markers were last laid out for: a recording, its columns, how many markers, how wide.
+@derive(Copy, Eq)
+struct Laid { version: u64 = 0, peaks: u64 = 0, marks: u64 = 0, width: i32 = 0 }
+
+/// How solid the markers are. The original takes them away and fades them in whenever it lays them out anew, a while after a change of the size.
+priv fn State.marks_in(mut s: State, mut p: pane.Pane<Spot>, v: Plot) -> f32 {
+    let time = win.now()
+    let laid = Laid { version: s.version, peaks: s.peaks.len(), marks: s.notes.times.len(), width: v.box.w.to_i32() }
+    if laid != s.laid {
+        s.laid_at = time + if laid == (Laid { width: laid.width, ..s.laid }) { 430 } else { 0 }
+        s.laid = laid
+    }
+    if !s.theme.animated { return 1.0 }
+    if time < s.laid_at {
+        p.moves = true
+        return if s.laid_at - time > 180 { 1.0 } else { 0.0 }
+    }
+    let part = (time - s.laid_at).to_f32() / 200.0
+    if part < 1.0 { p.moves = true }
+    std.num.min(1.0, part)
+}
+
+/// The original leaves out the hundredths in the second half of every minute.
+fn State.ruler_text(s: State, ms: u64) -> str {
+    time(ms, if ms >= 3600000 || ms / 1000 % 60 > 30 { "" } else { s.decimal })
+}
+
+fn tick(mut p: pane.Pane<Spot>, x: f32, top: f32, bottom: f32, ink: u32) {
+    p.shape([(x - 0.5, top), (x + 0.5, top), (x + 0.5, bottom), (x - 0.5, bottom)], ink)
+}
+
+priv fn State.ruler(s: State, mut p: pane.Pane<Spot>, v: Plot) needs { pane.Ink } {
+    let ink = s.theme.pick(0x99000000, 0x99FFFFFF)
+    let n = std.num.max(1u64, ((v.box.w - 4.0) / 100.0).to_u64())
+    for i in 0..n + 1 {
+        let x = v.box.x + if i == 0 { 2.0 } else if i == n { v.box.w - 2.0 } else { v.box.w * i.to_f32() / n.to_f32() }
+        let text = s.ruler_text(v.span * i / n)
+        let side: pane.Align = if i == 0 { .Left } else if i == n { .Right } else { .Middle }
+        let offset = if i == 0 { 0.0f32 } else if i == n { 99.0f32 } else { 49.2f32 }
+        p.text(text, RULER, ink, pane.rect(x - offset, 95.0, 100.0, 16.0), side, true)
+        tick(mut p, x, 117.5, 125.0, ink)
+        if i == 0 || i == n { p.fill(pane.rect(if i == 0 { x } else { x - 8.0 }, 117.0, 8.0, 1.0), ink) }
+    }
+}
+
+priv fn State.signal(mut s: State, mut p: pane.Pane<Spot>, v: Plot, middle: f32) {
+    let left = v.box.x + 2.0
+    let width = v.box.w - 4.0
+    let base = middle - 1.0
+    let end = v.box.x + v.box.w
+    p.shape([(left, base), (end, base), (end, base + 2.0), (left, base + 2.0)], s.theme.pick(0x08000000, 0x0FFFFFFF))
+    let grown = p.turned(.Seek, !s.peaks.is_empty(), 0.0, 0.0, s.theme.lasts(80.0))
+    if s.peaks.is_empty() {
+        if s.loading && p.age(.Seek) >= PATIENCE {
+            for i in 0..(width / 3.0).to_u64() {
+                let x = i.to_f32() * 3.0
+                let high = v.box.h * (0.02 + 0.3 * std.f32.abs(std.f32.sin(x / 9.0) * std.f32.sin(x / 53.0)))
+                p.fill(pane.rect(left + x, middle - high, 1.5, 2.0 * high), s.theme.pick(0x17000000, 0x12FFFFFF))
+            }
+        }
+        return
+    }
+    let group = v.group(s.peaks.len())
+    if s.bars.is_empty() || s.group != group { s.bars = columns(s.peaks, group); s.group = group }
+    let size = grown * ((v.box.h + 32.0) / 2.0 - 1.0) / 32768.0
+    let quiet = Peak {}
+    if !s.bars.any({ bar => bar != quiet }) { return }
+    size *= gain(s.bars)
+    let step = v.box.w * group.to_f32() / s.peaks.len().to_f32()
+    let played = v.x(s.elapsed)
+    let future = s.theme.pick(0x38000000, 0x40FFFFFF)
+    let past = s.theme.pick(0x99000000, 0x99FFFFFF)
+    for i in 0..s.bars.len() {
+        let bar = s.bars[i]
+        let x = v.box.x + 0.15 + i.to_f32() * step
+        let top = middle - bar.high.to_f32() * size - 0.5
+        let bottom = middle - bar.low.to_f32() * size + 0.5
+        p.shape([(x - 0.75, top), (x + 0.75, top), (x + 0.75, bottom), (x - 0.75, bottom)], if x <= played { past } else { future })
+    }
+}
+
+priv fn State.position(mut s: State) -> str needs { win.Sys } {
+    if s.length == 0 { return "" }
+    let format = s.words.get("ScrubBarSliderDuration", "{0} minutes {1} seconds and {2} centiseconds of {3} minutes and {4} seconds",
+        "{0} Minuten {1} Sekunden und {2} Centisekunden von {3} Minuten und {4} Sekunden")
+    format.replace("{0}", "${s.elapsed / 60000}").replace("{1}", "${s.elapsed / 1000 % 60}").replace("{2}", "${s.elapsed / 10 % 100}")
+        .replace("{3}", "${s.length / 60000}").replace("{4}", "${s.length / 1000 % 60}")
+}
+
+fn State.wave(mut s: State, mut p: pane.Pane<Spot>) needs { All } {
+    let v = s.plot(p)
+    let c = s.theme
+    let middle = v.box.y + (v.box.h + 32.0) / 2.0
+    let reading = p.reading
+    p.reading = false
+    s.ruler(mut p, v)
+    p.reading = reading
+    s.signal(mut p, v, middle)
+    let x = std.f32.round(v.x(s.elapsed))
+    let left = std.num.min(x - 6.0, v.box.x)
+    let right = std.num.max(x + 6.0, v.box.x + v.box.w)
+    let bounds = pane.Rect { x: left, w: right - left, ..v.box }
+    let enabled = !s.busy
+    let area = pane.rect(rail(p.w), 95.0, p.w - rail(p.w), p.h - FOOT - 95.0)
+    if p.reading { p.element(area, win.Control { role: .Pane, automation_id: "ScrollViewer", class_name: "ScrollViewer" }) }
+    let track = if enabled { p.spot(v.box, .Seek) } else { pane.Lit { over: false, down: false } }
+    if p.reading {
+        let name = s.words.get("PlaybackSliderAutomationName", "Playback", "Wiedergabe")
+        let range = win.Range { value: s.elapsed.to_f64(), max: if s.length == 0 { 100.0 } else { s.length.to_f64() }, inset: 2.0, small: 1000.0, large: 15000.0 }
+        let control = win.Control { role: .Slider, automation_id: "ScrubSlider", class_name: "ScrubBarSlider", name, disabled: !enabled, invoke: false, value: s.position(), empty_value: true, range }
+        if enabled { p.describe(.Seek, move control); p.bounds(.Seek, bounds) } else { p.element(bounds, move control) }
+    }
+    if enabled { c.stop(mut p, bounds, .Seek) }
+    let stop = if p.focus is .Some(.Marker(i)) && i < s.notes.times.len() { i } else { 0u64 }
+    let solid = s.marks_in(mut p, v)
+    for i in 0..s.notes.times.len() {
+        let ms = s.notes.times[i]
+        if ms > s.length + 5 { continue }
+        let id = Spot.Marker(i)
+        let at = pane.rect(std.f32.round(v.x(ms, true)), middle - 8.0, 5.0, 16.0)
+        let lit = if enabled { p.spot(at, id) } else { pane.Lit { over: false, down: false } }
+        if enabled && p.reading {
+            let when = s.spoken(ms)
+            let label = s.marker_name(when)
+            let name = s.words.get("MarkerAtAutomationNameFormat", "Marker at {0}. Use left and right arrow to access other markers", "Markierung bei {0}. Verwenden Sie die Links- und Rechtspfeile, um auf andere Markierungen zuzugreifen").replace("{0}", when)
+            p.identify(id, label, name)
+        }
+        p.faded(solid, { mut p =>
+            p.ring(at, 2.5, c.pick(0x0F000000, 0x12FFFFFF))
+            p.inside(at, 2.5, if lit.over { c.accent_of(lit) } else { MARK })
+        })
+        if enabled && i == stop { c.stop(mut p, at, id) }
+    }
+    if track.over && !track.down {
+        let (at, _) = p.mouse()
+        p.round(pane.rect(at - 2.0, v.box.y, 4.0, v.box.h), 2.0, c.pick(0x4D000000, 0x4DFFFFFF))
+    }
+    let ink = c.ink()
+    p.shape([(x - 6.0, 125.0), (x + 6.0, 125.0), (x + 6.0, 137.0), (x, 143.0), (x - 6.0, 137.0)], ink)
+    p.round(pane.rect(x - 2.0, 149.0, 4.0, v.box.h - 24.0), 2.0, ink)
+    c.scroll_bar(mut p, area.within(1.0), area.h - 2.0, 0.0, { part => .WaveScroll(part) }, .Right, .Long, true)
+}

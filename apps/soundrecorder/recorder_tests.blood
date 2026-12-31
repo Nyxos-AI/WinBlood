@@ -1,0 +1,188 @@
+namespace soundrecorder
+
+test "scrubbing includes both endpoints and preserves the same time at every width" {
+    for (width, group) in [(794.0f32, 2u64), (818.0f32, 2u64), (460.0f32, 4u64)] {
+        let plot = Plot { box: pane.rect(284.0, 125.0, width, 501.0), span: 121140 }
+        assert plot.time(-22.0) == 0 && plot.time(width + 102.0) == 121140
+        assert plot.group(480) == group && plot.group(1) == 1 && plot.group(0) == 1
+        for at in [0u64, 38800u64, 64250u64, 76660u64, 121140u64] {
+            assert plot.time(plot.x(at) - plot.box.x) == at
+        }
+    }
+    let plot = Plot { box: pane.rect(284.0, 125.0, 794.0, 501.0), span: 121140 }
+    assert plot.time(10.0) == 1227 && plot.time(405.0) == 61797 && plot.time(784.0) == 119913
+    assert std.f32.round(plot.x(38800, true)) == 540.0 && std.f32.round(plot.x(76660, true)) == 788.0
+}
+
+test "markers round to centiseconds, stay ordered and do not consume unrelated comments" {
+    let positions: Vec<u64> = []
+    assert mark(mut positions, 76663) && mark(mut positions, 38795)
+    assert !mark(mut positions, 38802)
+    assert comment(positions, ",") == "38,8;76,66;"
+    assert markers("76.66;38.80;76.66;") == .Some(positions.clone())
+    assert markers("0;0,03;12;") == .Some([0, 30, 12000])
+    assert markers("") == .Some([])
+    for bad in ["12", "Notes;12;", "1..2;", "1,23,4;", "-7;", "1;2;;", "0.001;", "1e2;", "999999999999999;"] {
+        assert markers(bad).is_none()
+    }
+    assert time(76669, ",") == "01:16,66" && time(3661000) == "01:01:01"
+    assert time(0, ".", true) == "00:00:00.00"
+}
+
+test "the waveform shows how loud both channels are above and below the middle, across packets" {
+    let levels = Levels { rate: 8000 }
+    for _ in 0..150 { levels.samples([100, 500]) }
+    assert levels.peaks.is_empty()
+    for _ in 0..25 { levels.packed([1, 216, 255, 1, 216, 255], 6); levels.packed([216, 255, 216, 255], 4) }
+    assert levels.peaks == [Peak { high: 256, low: -256 }]
+    levels.samples(Vec.filled(200, 32767i16))
+    levels.finish()
+    assert levels.peaks.len() == 2 && levels.peaks[1] == Peak { high: 31457 }
+    assert columns(levels.peaks, 2) == [Peak { high: 22244, low: -181 }] && columns([], 2).is_empty()
+    let quiet = Levels { rate: 8000 }
+    quiet.samples([if i < 200 { 1024i16 } else { 0i16 } for i in 0..400])
+    assert quiet.peaks == [Peak { high: 724 }]
+    let odd = Levels { rate: 44100 }
+    odd.samples(Vec.filled(2206, 0i16))
+    assert odd.peaks.len() == 1
+    odd.samples(Vec.filled(2204, 0i16))
+    assert odd.peaks.len() == 2 && odd.column == 0
+}
+
+test "a quiet recording is drawn higher, a loud or silent one as it is" {
+    for (part, wanted) in [(0.005f32, 0.0333f32), (0.0724, 0.2), (0.099, 0.2), (0.1003, 0.5), (0.29, 0.5), (0.31, 0.31), (0.9, 0.9)] {
+        assert std.f32.abs(gain([Peak { high: 1 }, Peak { low: -(part * 32768.0).to_i16() }]) * part - wanted) < 0.001
+    }
+    assert gain([Peak {}]) == 1.0
+}
+
+test "Windows recording presets choose the matching converter, sample rate and depth" {
+    assert profile(0, 3).bitrate == 96000 && profile(1, 2).rate == 44100 && profile(2, 1).bitrate == 192000
+    assert profile(3, 1).bits == 24 && profile(3, 2).bits == 16
+    assert profile(4, 3).mono && profile(4, 3).rate == 16000 && !profile(4, 1).mono
+    assert profile(27, 21).format == .Aac
+}
+
+@tag("import")
+test "import leaves both the original and an existing namesake untouched" {
+    provide { std.Unsafe } { provide { win.Sys, win.Ordinals, std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("soundrecorder")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let src = dir.join("Änderung.WAV")?
+        let folder = dir.join("Takes")?
+        let first = "$folder\\Änderung.WAV"
+        let _ = std.sys.Fs.make_dir_all(folder)?
+        let _ = std.sys.write_text(src, "outside")?
+        let _ = std.sys.write_text(first, "inside")?
+        let imported = copy_in(folder, src) ?? { assert false; return }
+        let name = win.system_text("shell32.dll", 4178).replace("%s", "Änderung")
+        assert imported == "$folder\\$name.WAV" && copy_in(folder, src) == .Some("$folder\\$name (2).WAV")
+        assert std.sys.Fs.read_text(imported)? == "outside" && std.sys.Fs.read_text(src)? == "outside"
+        assert std.sys.Fs.read_text(first)? == "inside"
+        assert !sound_file("Music.mp3\\word.doc") && !sound_file("a.mp3.exe")
+        assert available(folder, "A", "\\more.wav").is_none() && available(folder, "..", ".mp3").is_none()
+    } }
+}
+
+test "a folder notification asks for a refresh only when the recording rows change" {
+    let first = Recording { path: "One.mp3", created: 1, changed: 1, size: 1 }
+    let annotated = Recording { changed: 2, size: 10, ..first.clone() }
+    let second = Recording { path: "Two.mp3", ..first.clone() }
+    assert same_rows([first.clone()], [annotated])
+    assert !same_rows([first.clone()], [second.clone()])
+    assert !same_rows([first.clone()], [second, first.clone()])
+    assert !same_rows([first], [])
+}
+
+test "refresh can create a previously blocked recording folder without overwriting its namesake" {
+    provide { std.Unsafe } { provide { win.Sys, win.Ordinals, media.Api, record.Api, record.Sound, std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("soundrecorder")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let folder = dir.join("Takes")?
+        let _ = std.sys.write_text(folder, "keep")?
+        let library = Library { folder: folder.clone(), home: dir.path().clone(), decimal: "." }
+        let version = std.sync.Atomic.new(1u64)
+        let turn: std.sync.Channel<bool> = std.sync.Channel.new(0)
+        defer std.sync.Channel.release(move turn)
+        let reply: Option<Report> = .None
+        library.work(.Scan, version, version, turn, { move message => reply = .Some(move message) })
+        assert reply is .Some(.Error(.Load)) && std.sys.Fs.read_text(folder)? == "keep"
+        assert win.Sys.delete_file(win.wide(folder)) != 0
+        library.work(.Scan, version, version, turn, { move message => reply = .Some(move message) })
+        assert reply is .Some(.List(rows, _, false)) && rows.is_empty()
+    } }
+}
+
+test "a saved recording reopens with its peaks until a different file takes its place" {
+    provide { std.Unsafe } { provide { win.Sys, win.Ordinals, media.Api, record.Api, std.sys.Host } {
+        let com = win.Apartment.new()
+        defer com.close()
+        let dir = std.r#test.TempDir.with_prefix("soundrecorder")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("Voice.wav")?
+        let writer = record.Writer.open(path, .None, true, profile(4, 1)) ?? { assert false; return }
+        let pcm = Vec.filled(4800, 0i16)
+        for i in 0..1200 { pcm[i * 2] = -16000; pcm[2401 + i * 2] = 8000 }
+        assert writer.sound(pcm, 0) && writer.finish() == .Some(path.clone())
+        let rows = Recording.list(dir.path(), dir.path()) ?? { assert false; return }
+        assert rows.len() == 1 && rows[0].length == 50
+        assert rows[0].preview(dir.path(), { => false }).is_none()
+        let v = rows[0].preview(dir.path(), { => true }) ?? { assert false; return }
+        assert v.peaks == [Peak { low: -8192 }, Peak { high: 3840 }]
+        let bytes = std.sys.Fs.read(rows[0].cache(dir.path()))?
+        for i in 0..bytes.len() { assert rows[0].decode(bytes[0..i]).is_none() }
+        let cached = rows[0].decode(bytes) ?? { assert false; return }
+        assert cached.peaks == v.peaks
+        let other = rows[0].clone()
+        other.size += 1
+        assert other.decode(bytes).is_none() && !other.current()
+    } }
+}
+
+test "rename keeps the extension and refuses both collisions and a stale selection" {
+    provide { std.Unsafe } { provide { win.Sys, win.Ordinals, media.Api, std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("soundrecorder")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("First.WAV")?
+        let other = dir.join("Second.wav")?
+        let _ = std.sys.write_text(path, "first")?
+        let _ = std.sys.write_text(other, "second")?
+        let file = Recording.at(path) ?? { assert false; return }
+        let settings = Settings {}
+        let words = suite.Labels.open("WinBlood.Test", dir.path())
+        let s = State { title: "", theme: settings.theme(fluent.Theme.load()), settings, words, folder: dir.path().clone(), decimal: ".", field: pane.Field.new(), menus: fluent.Menus.new<Spot>(), file: .Some(file.clone()) }
+        for name in ["", "  ", "?", "CON", "COM²", "name.", "a\\b", "second"] {
+            assert s.validate(name) != "" && file.rename(name).is_none()
+        }
+        assert s.validate("first") == "" && s.validate("Änderung") == ""
+        let _ = std.sys.write_text(path, "replacement")?
+        assert file.rename("Änderung").is_none()
+        assert std.sys.Fs.read_text(path)? == "replacement" && std.sys.Fs.read_text(other)? == "second"
+    } }
+}
+
+test "a marker follows a rename without overwriting an existing comment or another file" {
+    provide { std.Unsafe } { provide { win.Sys, win.Ordinals, media.Api, record.Api, std.sys.Host } {
+        let com = win.Apartment.new()
+        defer com.close()
+        let dir = std.r#test.TempDir.with_prefix("soundrecorder")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("Notes.m4a")?
+        let writer = record.Writer.open(path, .None, true, profile(0, 0)) ?? { assert false; return }
+        assert writer.sound(Vec.filled(24000, 0i16), 0) && writer.finish().is_some()
+        let before = media.comment(path)
+        assert media.replace_comment(path, before, "draft")
+        let original = Recording.at(path) ?? { assert false; return }
+        let notes = original.notes(dir.path())
+        assert mark(mut notes.times, 160)
+        let renamed = match original.edit(dir.path(), ",", .Some(notes.clone()), "Interview") {
+            .Ok(file) => file
+            .Err(_) => { assert false; return }
+        }
+        let next = Recording.at(renamed) ?? { assert false; return }
+        assert media.comment(renamed) == "draft" && next.notes(dir.path()).times == [160]
+        assert !original.annotate(dir.path(), notes, ",")
+        assert media.replace_comment(renamed, "draft", "0,12;")
+        assert next.notes(dir.path()).times == [120]
+    } }
+}

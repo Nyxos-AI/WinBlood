@@ -1,0 +1,98 @@
+namespace soundrecorder
+
+const PEAKS: u64 = 40
+/// So many samples a second are enough for a picture. What is higher than half of that doesn't show.
+const SAMPLES: u64 = 8000
+/// No bar gets higher than 96 percent.
+const LOUDEST: f64 = 31457.0
+
+/// How far a waveform reaches up and down.
+@derive(Copy, Eq)
+struct Peak { high: i16 = 0, low: i16 = 0 }
+
+@derive(Copy)
+struct Power { squares: f64 = 0.0, count: f64 = 0.0 }
+
+fn Power.level(p: Power) -> i16 { std.num.min(LOUDEST, 256.0 * std.f64.sqrt(p.squares / std.num.max(1.0, p.count))).to_i16() }
+
+/// The root mean square of both channels together in 8 bits, above and below the middle, where silence counts for both. A column and a sample can go on in the next packet: at 44.1 kHz each pair of columns spans 2205 frames.
+struct Levels {
+    rate: u64 = 48000
+    frames: u64 = 0
+    peaks: Vec<Peak> = []
+    column: u64 = 0
+    sample: u64 = 0
+    sum: i64 = 0
+    count: i64 = 0
+    above: Power = Power {}
+    below: Power = Power {}
+}
+
+priv fn Levels.settle(mut v: Levels) {
+    if v.count == 0 { return }
+    let level = std.f64.floor(v.sum.to_f64() / v.count.to_f64() / 256.0)
+    let square = level * level
+    if level >= 0.0 { v.above = Power { squares: v.above.squares + square, count: v.above.count + 1.0 } }
+    if level <= 0.0 { v.below = Power { squares: v.below.squares + square, count: v.below.count + 1.0 } }
+    v.sum = 0
+    v.count = 0
+}
+
+priv fn Levels.push(mut v: Levels) {
+    v.peaks.push(Peak { high: v.above.level(), low: -v.below.level() })
+    v.above = Power {}
+    v.below = Power {}
+}
+
+priv fn Levels.add(mut v: Levels, left: i16, right: i16) {
+    v.sum += left.to_i64() + right.to_i64()
+    v.count += 2
+    v.frames += 1
+    v.sample += SAMPLES
+    if v.sample >= v.rate { v.sample -= v.rate; v.settle() }
+    v.column += PEAKS
+    if v.column >= v.rate { v.column -= v.rate; v.push() }
+}
+
+fn Levels.finish(mut v: Levels) {
+    v.settle()
+    if v.column != 0 { v.push(); v.column = 0 }
+}
+
+fn Levels.samples(mut v: Levels, pcm: [i16]) {
+    for i in 0..pcm.len / 2 { v.add(pcm[i * 2], pcm[i * 2 + 1]) }
+}
+
+/// Use the most significant 16 bits for the picture. The writer receives all the bytes.
+fn Levels.packed(mut v: Levels, pcm: [u8], block: u64) {
+    for i in 0..pcm.len / block {
+        let b = (i + 1) * block
+        let a = b - block / 2
+        let left = pcm[a - 2].to_u16() | pcm[a - 1].to_u16() << 8
+        let right = pcm[b - 2].to_u16() | pcm[b - 1].to_u16() << 8
+        v.add(left.to_i16(), right.to_i16())
+    }
+}
+
+/// What one bar shows of several columns.
+fn mean(peaks: [Peak]) -> Peak {
+    let (high, low) = (0.0f64, 0.0f64)
+    for peak in peaks {
+        high += peak.high.to_f64() * peak.high.to_f64()
+        low += peak.low.to_f64() * peak.low.to_f64()
+    }
+    let n = std.num.max(1u64, peaks.len).to_f64()
+    Peak { high: std.f64.sqrt(high / n).to_i16(), low: -std.f64.sqrt(low / n).to_i16() }
+}
+
+/// How many times as high bars are drawn when none of them is loud.
+fn gain(bars: [Peak]) -> f32 {
+    let loudest = 0i32
+    for bar in bars { loudest = std.num.max(loudest, std.num.max(bar.high.to_i32(), -bar.low.to_i32())) }
+    let part = loudest.to_f32() / 32768.0
+    if part == 0.0 || part > 0.3 { 1.0 } else { (if part <= 0.01 { 1.0 / 30.0 } else if part <= 0.1 { 0.2 } else { 0.5 }) / part }
+}
+
+fn columns(peaks: [Peak], group: u64) -> Vec<Peak> {
+    [mean(peaks[i * group..std.num.min(peaks.len, (i + 1) * group)]) for i in 0..(peaks.len + group - 1) / group]
+}
