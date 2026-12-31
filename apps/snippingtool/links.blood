@@ -1,0 +1,91 @@
+/// The buttons on the QR codes of a picture that was searched for text.
+namespace snippingtool
+
+@derive(Copy, Eq)
+enum Content { Link, Phone, Mail, Words }
+
+/// What the text of a code is for, and where the part of it that a menu shows begins.
+fn content(text: str) -> (Content, u64) {
+    for (start, content) in [("https://", Content.Link), ("http://", .Link), ("tel:", .Phone), ("mailto:", .Mail)] {
+        if text.lower().starts_with(start) { return (content, if text.starts_with(start) { start.len() } else { 0 }) }
+    }
+    (.Words, 0)
+}
+
+/// The codes in a picture, whose upper left corner is that of `at`, and where they are.
+fn find_codes(pic: win.Image, at: pane.Box) -> Vec<(str, pane.Box)> needs { win.Sys } {
+    let found: Vec<(str, pane.Box)> = []
+    for code in codes.find(codes.Gray.of(pic, 1)) {
+        let area = spot_of(code.at.a)
+        for i in 1..4u64 { area = area.join(spot_of(code.at.corner(i))) }
+        found.push((code.text.clone(), area.moved(at.l, at.t)))
+    }
+    found
+}
+
+fn spot_of(c: codes.Point) -> pane.Box { pane.Box.new(std.f64.round(c.x).to_i32(), std.f64.round(c.y).to_i32(), 0, 0) }
+
+fn State.code_buttons(mut s: State, mut p: pane.Pane<Spot>) needs { pane.Ink } {
+    let t = s.theme
+    for i in 0..s.editor.codes.len() {
+        let (text, area) = s.editor.codes[i].clone()
+        let id = Spot.Code(i)
+        let (key, icon) = match content(text).0 {
+            .Link => ("URL", 0xE71Bu32)
+            .Phone => ("PhoneNumber", 0xE717u32)
+            .Mail => ("Email", 0xE715u32)
+            .Words => ("Default", 0xED14u32)
+        }
+        let at = s.editor.view.rect(pane.Box.new((area.l + area.r) / 2 - 20, (area.t + area.b) / 2 - 20, 40, 40))
+        let k = at.w / 40.0
+        let lit = p.spot(at, id)
+        p.round(at, 4.0 * k, t.pick(0xFFFCFCFC, 0xFF2C2C2C))
+        p.ring(at, 4.0 * k, t.pick(0x0F000000, 0x33000000))
+        fluent.Theme { round: 4.0 * k, ..t }.accent_control(mut p, at.within(9.0 * k), lit)
+        glyph(mut p, icon, at, t.text_on_accent(lit.down), 12.0 * k)
+        t.stop(mut p, at, id, fluent.SQUARE)
+        if p.reading { p.describe(id, win.Control { role: .Link, class_name: "Hyperlink", automation_id: "${key}QRCodeButton", name: text.clone() }) }
+        if s.editor.copied is .Some((which, since)) && which == i {
+            let left = since + 2000 - std.num.min(win.now(), since + 2000)
+            if left > 167 { p.later((left - 167).to_u32()) } else if left > 0 { p.moves = true } else { s.editor.copied = .None }
+            let near = pane.Near { x: at.x + at.w / 2.0, y: at.y, along: 10.0, part: std.f32.min(left.to_f32() / 167.0, 1.0) }
+            t.tip(mut p, id, near, .Above, s.labels.get("QRCodeTextCopiedPopup", "Text copied", "Text kopiert"))
+        } else if !s.popped() && p.explains(id) is .Some(near) { t.tip(mut p, id, near, .Above, text) }
+    }
+}
+
+fn State.code_menu(mut s: State, mut p: pane.Pane<Spot>, i: u64, keys: bool) needs { win.Sys } {
+    let text = s.editor.codes[i].0.clone()
+    let (content, start) = content(text)
+    let rest = text[start..].clone()
+    let open = Spot.OpenCode(i)
+    let items: Vec<fluent.Item<Spot>> = match content {
+        .Link => [
+            item(open, "OpenQRLinkFlyoutItem", 0xE71B, s.labels.get("OpenQRLinkWithPreview", "Open {0}", "{0} öffnen").replace("{0}", rest))
+            item(.CopyCode(i), "CopyQRLinkFlyoutItem", 0xE8C8, s.labels.get("CopyQRLink", "Copy link", "Link kopieren"))
+        ]
+        .Phone => [
+            item(open, "CallQRPhoneFlyoutItem", 0xE717, s.labels.get("CallQRPhoneWithPreview", "Call {0}", "{0} anrufen").replace("{0}", rest))
+            item(.CopyCode(i), "CopyQRPhoneFlyoutItem", 0xE8C8, s.labels.get("CopyQRPhone", "Copy phone number", "Telefonnummer kopieren"))
+        ]
+        .Mail => [
+            item(open, "SendQREmailFlyoutItem", 0xE715, s.labels.get("SendQREmailWithPreview", "Email {0}", "E-Mail an {0}").replace("{0}", rest))
+            item(.CopyCode(i), "CopyQREmailFlyoutItem", 0xE8C8, s.labels.get("CopyQREmail", "Copy email", "E-Mail kopieren"))
+        ]
+        .Words => [item(.CopyCode(i), "CopyQRTextFlyoutItem", 0xE8C8, s.labels.get("CopyQRText", "Copy text", "Text kopieren"))]
+    }
+    let (x, y) = p.mouse()
+    let anchor = if keys && p.place(.Code(i)) is .Some(b) { fluent.Anchor { rises: true, ..fluent.beside(b, 4.0, .Middle) } }
+        else { fluent.Anchor { x, below: y, above: y } }
+    s.menus.show(move items, anchor, 96.0, 0.0, keys)
+}
+
+fn item(id: Spot, key: str, icon: u32, move text: str) -> fluent.Item<Spot> { fluent.Item { text, automation_id: key.clone(), icon, choice: .Some(id) } }
+
+fn State.code_action(mut s: State, w: win.Window, id: Spot) needs { win.Sys } {
+    let i = match id { .Code(i) | .OpenCode(i) | .CopyCode(i) => i, _ => return }
+    let text = s.editor.codes[i].0.clone()
+    if id is .CopyCode(_) { win.copy(w.hwnd, text) }
+    else if content(text).0 != .Words { win.launch(text) }
+    else if win.try_copy(w.hwnd, text) { s.editor.copied = .Some((i, win.now())) }
+}

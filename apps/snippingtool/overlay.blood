@@ -1,0 +1,460 @@
+namespace snippingtool
+
+const EMPTY: pane.Box = pane.Box { l: 0, t: 0, r: 0, b: 0 }
+
+pub struct Capture {
+    req: Request = Request {}
+    due: u64 = 0
+    direct: bool = false
+    maximized: bool = false
+    frame: Option<win.Frame> = .None
+    base: pane.Box = EMPTY
+    monitor: Monitor = Monitor { at: EMPTY, free: EMPTY, scale: 1.0 }
+    stack: Vec<Candidate> = []
+    x: i32 = 0
+    y: i32 = 0
+    pointer: [i32; 2] = [0, 0]
+    first: Option<(i32, i32)> = .None
+    area: pane.Box = EMPTY
+    path: Vec<(f32, f32)> = []
+    previous: Request = Request {}
+    keyboard: bool = false
+    lens: Lens = Lens {}
+    /// Where the toolbar for selected words was opened.
+    tools: [f32; 2] = [0.0, 0.0]
+    ready: bool = false
+    /// Only the banner about a copy is left on the screen.
+    told: bool = false
+    held: Option<Editor> = .None
+    picture: Option<win.Image> = .None
+}
+
+fn Capture.busy(c: Capture) -> bool { c.active() || c.due != 0 }
+fn Capture.active(c: Capture) -> bool { c.frame.is_some() }
+fn Capture.quick(c: Capture) -> bool { c.held.is_some() }
+fn Capture.full(c: Capture) -> pane.Box { pane.Box.new(0, 0, c.base.w(), c.base.h()) }
+
+fn State.begin(mut s: State, mut p: pane.Pane<Spot>, w: win.Window, req: Request, delay: u32, direct: bool) needs { App } {
+    if s.capture.busy() { return }
+    s.cancel_transfer()
+    if s.movie.take() is .Some(m) {
+        m.engine.pause()
+        m.engine.place(win.NO_RECT)
+        m.at = win.NO_RECT
+        s.movie = .Some(move m)
+    }
+    s.recorder = Recorder { mic: s.settings.microphone, speakers: s.settings.sound }
+    s.reader.clear()
+    s.scan.told = 0
+    s.menus.close()
+    s.list.close()
+    s.capture = Capture { req, direct, previous: s.settings.next(), maximized: w.zoomed() }
+    p.held = .None
+    p.focus = .None
+    if !direct {
+        w.vanish()
+        if delay == 0 { let _ = win.Sys.wait_for_frame() }
+    }
+    if delay != 0 { s.capture.due = win.now() + delay.to_u64() * 1000 }
+    else { s.freeze(mut p, w) }
+}
+
+fn State.freeze(mut s: State, mut p: pane.Pane<Spot>, w: win.Window) needs { App } {
+    s.capture.due = 0
+    let base = desktop()
+    let ready = p.take(SCREEN)
+    let pic = if ready is .Some(frame) && frame.w == base.w() && frame.h == base.h() { move frame }
+        else { snapshot(base) ?? { s.cancel(mut p, w); return } }
+    if s.settings.hdr { correct_hdr(mut pic, base) }
+    s.capture.base = base
+    s.capture.stack = windows(base, w.hwnd)
+    let point = win.Point { x: 0, y: 0 }
+    let _ = win.Sys.cursor(mut point)
+    let _ = s.capture.mouse(point.x - base.l, point.y - base.t)
+    let _ = s.capture.follow()
+    p.keep(SCREEN, move pic)
+    let full = s.capture.req.kind == .Image && s.capture.req.mode == .Full
+    if full {
+        s.capture.area = s.capture.full()
+        s.snip(mut p, w)
+        return
+    }
+    s.capture.frame = .Some(w.cover(base.pixels()))
+    w.stay_on_top(true)
+    w.layout(0, [])
+    if s.capture.req.kind is .Image | .Video {
+        p.focus = .Some(if s.capture.req.switchable() { .Switch } else { .Area })
+    }
+    w.reveal({ => s.overlay(mut p, w) })
+}
+
+fn State.restore(mut s: State, mut p: pane.Pane<Spot>, w: win.Window) needs { App } {
+    s.reader.clear()
+    s.scan.told = 0
+    s.menus.close()
+    s.list.close()
+    s.flyout = .None
+    if s.capture.held.take() is .Some(previous) {
+        s.editor = move previous
+        let _ = p.take(PICTURE)
+        if s.capture.picture.take() is .Some(pic) { p.keep(PICTURE, move pic) }
+    }
+    if s.capture.told { let _ = Desk.exclude(w.hwnd, 0) }
+    if s.capture.frame is .Some(frame) {
+        win.hide(w.hwnd)
+        w.stay_on_top(false)
+        w.uncover(frame)
+    }
+    s.capture = Capture {}
+    let _ = p.take(SCREEN)
+    p.held = .None
+    p.hand_back(.New)
+    w.point_with(32512)
+}
+
+fn State.cancel(mut s: State, mut p: pane.Pane<Spot>, w: win.Window) needs { App } {
+    let (direct, maximized) = (s.capture.direct, s.capture.maximized)
+    s.restore(mut p, w)
+    if direct { s.over = true; return }
+    w.reveal({ => s.show(mut p, w) }, maximized)
+}
+
+/// Whether a snip stays on the desktop to be drawn on.
+fn State.marks(s: State) -> bool { s.settings.markup && s.capture.req.kind == .Image && s.capture.req.mode == .Rectangle }
+
+fn State.selection(s: State, mut p: pane.Pane<Spot>) -> Option<win.Image> needs { pane.Ink } {
+    if !s.capture.path.is_empty() { return cut_along(mut p, p.take(SCREEN)?, s.capture.smoothed()) }
+    if !s.marks() && s.capture.area == s.capture.full() { p.take(SCREEN) } else { cut(p.kept(SCREEN)?, s.capture.area) }
+}
+
+fn State.snip(mut s: State, mut p: pane.Pane<Spot>, w: win.Window) needs { App } {
+    if s.capture.area.is_empty() { return }
+    let result = s.selection(mut p) ?? { s.capture.path.clear(); s.capture.area = EMPTY; return }
+    if s.marks() {
+        let previous = Editor { open: true, name: title_for(mut s.labels, false), sheet: markup.Sheet.new(result.w, result.h) }
+        std.mem.swap(mut s.editor, mut previous)
+        s.capture.held = .Some(move previous)
+        s.capture.picture = p.take(PICTURE)
+        p.keep(PICTURE, move result)
+        p.focus = .Some(.Accept)
+        p.stale = true
+        return
+    }
+    s.finish(mut p, w, move result)
+}
+
+fn State.finish(mut s: State, mut p: pane.Pane<Spot>, w: win.Window, move result: win.Image) needs { App } {
+    if s.settings.border { result = framed(result, s.settings.outline, s.settings.thickness) }
+    // After quick markup the window stays away, too.
+    let told_only = s.capture.direct || s.capture.quick()
+    s.capture.held = .None
+    let save = s.capture.req.save && s.settings.shots.save
+    let maximized = s.capture.maximized
+    s.restore(mut p, w)
+    let copied = image.copy(w.hwnd, result)
+    let name = title_for(mut s.labels, false)
+    let folder = s.settings.directory(mut s.labels, false)
+    let file = if save { autosave(folder, name, result) } else { "" }
+    let told: Option<(Outcome, bool)> = if !save { .None } else if file != "" { .Some((.Done, false)) } else { .Some((refusal(folder, (result.w * result.h).to_u64() * 4), false)) }
+    if file != "" { win.recent(file, CLASS) }
+    s.set_picture(mut p, w, move result, file, name)
+    s.told = told
+    if !copied { s.ask(mut p, .Message(s.title.clone(), s.labels.get("ErrorCopyToClipboard", "Couldn't copy that image.", "Das Bild konnte nicht kopiert werden."))) }
+    if told_only && s.dialog.is_none() && s.notify(w) { return }
+    w.reveal({ => s.show(mut p, w) }, maximized)
+}
+
+fn State.notify(mut s: State, w: win.Window) -> bool needs { App } {
+    let file = s.editor.file
+    let failed = file == "" && s.told.is_some()
+    let first = if failed { s.labels.get("AutoSaveToastFirstLineError", "Screenshot wasn't automatically saved", "Der Screenshot wurde nicht automatisch gespeichert.") }
+        else { s.labels.get("ToastFirstLine", "Screenshot copied to clipboard", "Screenshot in die Zwischenablage kopiert") }
+    let second = if failed { s.labels.get("AutoSaveToastSecondLineError", "Your screenshot was still copied to the clipboard.", "Ihr Screenshot wurde dennoch in die Zwischenablage kopiert.") }
+        else if file == "" { s.labels.get("ToastSecondLine", "Automatic save is turned off.", "Automatisches Speichern ist deaktiviert.") }
+        else { s.labels.get("AutoSaveToastSecondLine", "Automatically saved to screenshots folder.", "Automatisch im Ordner „Screenshots“ gespeichert.") }
+    // Keep an unsaved snip in memory. A saved one can reopen from Notification Center after exit.
+    let linked = win.valid_local_path(file) && win.association("ms-screensketch", 2, 0x1000).lower() == win.program().lower()
+    let launch = if linked { edit_link(file) } else if file == "" { "/clipboard" } else { file.clone() }
+    s.toast = winrt.Toast.show(w.hwnd, CLASS, first, second, file, launch, linked, s.labels.get("MarkupAndShareToast", "Markup and share", "Markup und Freigabe"))
+    if linked && s.toast.is_some() { s.over = true }
+    s.expiry = win.now() + 60000
+    s.toast.is_some()
+}
+
+fn State.notification(mut s: State, mut p: pane.Pane<Spot>, w: win.Window, e: win.Event) needs { App } {
+    if e is .Given(files) { let _ = win.given(files) }
+    if e is .Close | .End { s.over = true; return }
+    if e is .Signal(n) {
+        if n == winrt.DISMISSED { s.over = true; return }
+        if n != winrt.ACTIVATED && n != winrt.FAILED { return }
+        if s.toast.take() is .Some(toast) { toast.close() }
+        w.reveal({ => s.show(mut p, w) })
+    }
+}
+
+/// The desktop stays in physical pixels. Only the controls change scale between screens.
+fn Capture.follow(mut c: Capture) -> bool needs { Desk, win.Sys } {
+    if c.first.is_some() && c.req.kind != .Video { return false }
+    let area = if c.ready || c.quick() { c.area } else { pane.Box.new(c.x, c.y, 1, 1) }
+    if c.monitor.at.meet(area) == area { return false }
+    let previous = c.monitor.at
+    c.monitor = monitor_at(c.base, area)
+    c.monitor.at != previous
+}
+
+/// If the input desktop refuses to move its pointer, retain our crosshair
+/// until a real pointer movement arrives.
+fn Capture.mouse(mut c: Capture, x: i32, y: i32) -> bool {
+    if c.keyboard && c.pointer == [x, y] { return false }
+    c.pointer = [x, y]
+    c.keyboard = false
+    c.point(x, y)
+    true
+}
+
+fn Capture.point(mut c: Capture, x: i32, y: i32) {
+    let last = if c.first.is_some() { 0i32 } else { 1i32 }
+    c.x = std.num.clamp(x, 0, c.base.w() - last)
+    c.y = std.num.clamp(y, 0, c.base.h() - last)
+    if c.ready { return }
+    if c.req.kind == .Color { c.lens.leave(c.x, c.y, c.monitor.scale); return }
+    if c.req.mode == .Window {
+        c.area = if under(c.stack, c.x, c.y) is .Some(item) { item.at } else { EMPTY }
+        return
+    }
+    let (a, b) = c.first ?? { return }
+    let (u, v) = (c.x, c.y)
+    if c.req.mode == .Free {
+        let at = (u.to_f32(), v.to_f32())
+        if c.path.is_empty() || c.path[c.path.len() - 1] != at { c.path.push(at) }
+        c.area = c.area.join(between(u, v, u, v))
+    } else { c.area = between(a, b, u, v) }
+}
+
+fn Capture.start(mut c: Capture, x: i32, y: i32) {
+    c.first = .Some((x, y))
+    c.ready = false
+    c.path.clear()
+    c.area = between(x, y, x, y)
+    c.point(x, y)
+}
+
+/// The line drawn by hand as Windows' ink draws it.
+fn Capture.smoothed(c: Capture) -> Vec<(f32, f32)> { markup.Mark { tool: .Pen, points: c.path.clone() }.smoothed().points }
+
+fn State.selected(mut s: State, mut p: pane.Pane<Spot>, w: win.Window) needs { App } {
+    s.capture.first = .None
+    s.capture.keyboard = false
+    let area = s.capture.area
+    if area.is_empty() {
+        s.capture.path.clear()
+        if s.capture.req.mode == .Window && s.capture.stack.is_empty() {
+            let note = s.labels.get("WindowSelectionFailed/ErrorMessage", "There are no windows to select", "Es sind keine Fenster zum Auswählen vorhanden")
+            s.scan = Scan { note, told: win.now() }
+            p.stale = true
+        }
+        return
+    }
+    s.capture.monitor = monitor_at(s.capture.base, area)
+    match s.capture.req.kind {
+        .Image => s.snip(mut p, w)
+        .Video => {
+            s.recorder.devices()
+            s.capture.ready = true
+            if p.focus != .Some(.Desktop) { p.focus = .Some(.Handle(.Centre)) }
+        }
+        .Text => {
+            let pic = cut(p.kept(SCREEN) ?? { return }, area) ?? { return }
+            s.capture.ready = true
+            s.search_text(pic, area)
+        }
+        .Color => {}
+    }
+}
+
+fn State.overlay_key(mut s: State, mut p: pane.Pane<Spot>, w: win.Window, code: u32, keys: win.Keys) -> bool needs { App } {
+    p.stale = true
+    if keys.ctrl && code == 69 { s.run(mut p, w, .Quick); return true }
+    if code == 9 {
+        if s.capture.first.is_some() {
+            s.capture.first = .None
+            s.capture.area = EMPTY
+            s.capture.path.clear()
+        }
+        s.capture.keyboard = false
+        p.step(keys.shift)
+        return true
+    }
+    if p.focus == .Some(.Area) {
+        if fluent.Choices.toggle(code, keys) { s.open_list(mut p, .Area); return true }
+        if !keys.alt && !keys.ctrl && s.capture.req.area_key(code) is .Some(action) {
+            s.run(mut p, w, action)
+            return true
+        }
+    }
+    if p.focus == .Some(.Switch) && code == 13 { return true }
+    if !s.capture.ready && !(p.focus is .None | .Some(.Desktop)) { return code != 13 && code != 32 }
+    if code >= 37 && code <= 40 {
+        let (dx, dy) = arrows(code)
+        if s.capture.ready && p.focus is .Some(.Handle(g)) {
+            s.reader.clear()
+            s.capture.area = drag(s.capture.area, s.capture.full(), g, dx * 5, dy * 5)
+        } else if p.focus is .None | .Some(.Desktop) {
+            let step = if keys.ctrl { 4i32 } else { 1i32 }
+            s.capture.point(s.capture.x + dx * step, s.capture.y + dy * step)
+            let base = s.capture.base
+            s.capture.keyboard = Desk.move_pointer(base.l + s.capture.x, base.t + s.capture.y) == 0
+        }
+        let _ = s.capture.follow()
+        return true
+    }
+    if code != 13 && code != 32 { return true }
+    if p.focus.is_some() && !(p.focus is .Some(.Handle(_)) | .Some(.Desktop)) { return false }
+    if s.capture.req.kind == .Color {
+        s.pick(mut p, w)
+    } else if s.capture.ready && code == 32 {
+        s.reader.clear()
+        s.capture.ready = false
+        s.capture.area = EMPTY
+        s.capture.keyboard = true
+        p.focus = .None
+    } else if s.capture.ready && !s.reader.area.is_empty() {
+        s.text_action(mut p, w, .CopyAll)
+    } else if s.capture.ready && s.capture.req.kind == .Video {
+        s.run(mut p, w, .Start)
+    } else if s.capture.first.is_some() || s.capture.req.mode == .Window || s.capture.ready {
+        s.selected(mut p, w)
+    } else {
+        s.capture.start(s.capture.x, s.capture.y)
+    }
+    true
+}
+
+fn State.capture_event(mut s: State, mut p: pane.Pane<Spot>, w: win.Window, e: win.Event, touch: Option<pane.Touch<Spot>>) -> bool needs { App } {
+    if s.capture.quick() { return s.quick_event(mut p, w, e, touch) }
+    if s.recorder.denied && e is .Key { code: 27, .. } {
+        s.recorder.denied = false
+        p.hand_back(.Mic)
+        p.stale = true
+        return true
+    }
+    if s.flyout.is_some() {
+        let beside = touch is .Some(a) && a.id == .Outside && a.kind is .Press | .Right | .Twice
+        if !beside && !(e is .Key { code: 27, .. }) { return false }
+        s.flyout = .None
+        p.stale = true
+        return true
+    }
+    match e {
+        .Close | .Key { code: 27, .. } => { s.cancel(mut p, w); return true }
+        .Wheel { by, sideways: false, .. } if s.capture.req.kind == .Color => {
+            s.capture.lens.turn(s.capture.x, s.capture.y, by)
+            p.stale = true
+            return true
+        }
+        .Move { x, y } => {
+            let keyboard = s.capture.keyboard
+            if !s.capture.mouse(x, y) { return true }
+            if keyboard { p.stale = true }
+            if !s.capture.ready && s.capture.follow() || s.capture.first.is_some() || s.capture.req.mode == .Window || s.capture.req.kind == .Color { p.stale = true }
+        }
+        .Key { code, keys } => return s.overlay_key(mut p, w, code, keys)
+        .Down { button: .Right, .. } if s.reader.area.is_empty() && !p.finger => { s.cancel(mut p, w); return true }
+        _ => {}
+    }
+    let a = touch ?? { return false }
+    if a.id is .Handle(g) {
+        if s.capture.req.kind == .Text {
+            let (mx, my) = p.mouse()
+            if g == .Centre && s.touch_words(mut p, mx, my, a.kind) { return true }
+            if a.kind is .Press | .Twice { s.reader.clear() }
+        }
+        s.move_handle(mut p, g, a.kind)
+        if a.kind is .Drop | .Click {
+            if s.capture.req.kind == .Text { s.selected(mut p, w) } else { let _ = s.capture.follow() }
+        }
+        return true
+    }
+    if a.id != .Desktop { return false }
+    if e is .Access { .. } && s.capture.req.mode == .Window && !s.capture.ready {
+        if a.kind == .Click { s.selected(mut p, w) }
+        return true
+    }
+    let (x, y) = (win.px(a.x, p.scale), win.px(a.y, p.scale))
+    if s.touch_words(mut p, a.x, a.y, a.kind) { return true }
+    if a.kind is .Press | .Twice {
+        if s.capture.req.kind == .Color {
+            s.capture.point(x, y)
+            s.pick(mut p, w)
+            return true
+        }
+        p.focus = .None
+        s.capture.start(x, y)
+    }
+    s.capture.point(x, y)
+    if a.kind is .Drop | .Click { s.selected(mut p, w) }
+    p.stale = true
+    true
+}
+
+fn State.overlay_action(mut s: State, mut p: pane.Pane<Spot>, w: win.Window, id: Spot) -> bool needs { App } {
+    if s.capture.quick() { return s.quick_action(mut p, w, id) }
+    if id is .Still | .Record | .Switch | .Choose(_) | .Picker | .Extract | .Back {
+        s.scan.told = 0
+        s.capture.ready = false
+        s.capture.keyboard = false
+        s.capture.lens = Lens {}
+        s.capture.path.clear()
+        p.focus = .None
+    }
+    match id {
+        .Close => s.cancel(mut p, w)
+        .Remedy(.MicDenied) => { s.cancel(mut p, w); return false }
+        .Start | .Mic | .Audio => s.record_action(mut p, w, id)
+        .Still | .Record | .Switch => {
+            if !s.capture.req.switchable() { return true }
+            p.focus = .Some(.Switch)
+            s.settings.recording = s.capture.req.kind != .Video
+            let next = s.settings.next()
+            s.capture.req.kind = next.kind
+            s.capture.req.mode = if s.capture.req.offers(next.kind, next.mode) { next.mode } else { s.capture.req.modes()[0] }
+            s.capture.area = EMPTY
+        }
+        .Choose(mode) => {
+            p.focus = .Some(.Area)
+            s.capture.req.mode = mode
+            if s.capture.req.kind == .Video { s.settings.record_window = mode == .Window } else if mode != .Full { s.settings.mode = mode }
+            s.capture.area = EMPTY
+            if mode == .Full { s.capture.area = s.capture.full(); s.snip(mut p, w) }
+        }
+        .Picker | .Extract => {
+            s.capture.previous = s.capture.req
+            s.settings.known |= if id == .Picker { Notice.Picker.bit() } else { Notice.Extractor.bit() }
+            s.capture.req = Request { kind: if id == .Picker { .Color } else { .Text } }
+            s.capture.area = EMPTY
+        }
+        .Back => { s.reader.clear(); s.capture.req = s.capture.previous; s.capture.area = EMPTY }
+        .Quick => if s.capture.req.kind == .Image && s.capture.req.mode == .Rectangle { s.settings.markup = !s.settings.markup }
+        .Use(f) => s.settings.format = f
+        .Format | .Area => s.open_list(mut p, id)
+        _ => return false
+    }
+    true
+}
+
+/// The color to be seen under the pointer.
+fn Capture.color(c: Capture, p: pane.Pane<Spot>) -> u32 {
+    let pic = p.kept(SCREEN) ?? { return 0 }
+    let (x, y) = c.lens.pixel(c.x, c.y)
+    let (u, v) = (std.num.clamp(x, 0, pic.w - 1), std.num.clamp(y, 0, pic.h - 1))
+    pic.pixels[v.to_u64() * pic.w.to_u64() + u.to_u64()]
+}
+
+fn State.pick(mut s: State, mut p: pane.Pane<Spot>, w: win.Window) needs { App } {
+    if win.try_copy(w.hwnd, s.settings.format.color(s.capture.color(p))) {
+        s.confirm(mut p, w, s.labels.get("ColorPicker/ConfirmationMessage", "Color copied", "Farbe kopiert"))
+        return
+    }
+    let text = s.labels.get("ColorPicker/FailureMessage", "Couldn't copy that color.", "Diese Farbe konnte nicht kopiert werden.")
+    s.ask(mut p, .Message(s.title.clone(), text))
+}

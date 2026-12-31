@@ -1,0 +1,459 @@
+namespace snippingtool
+
+@derive(Copy, Eq)
+pub enum Pref { Copy(bool), Save(bool), Ask(bool), Separate, Border, Hdr, Microphone, Audio, Print, Theme }
+
+pub struct Options {
+    open: bool = false
+    scroll: fluent.Scroll = fluent.Scroll {}
+    height: f32 = 0.0
+    shots: bool = true
+    movies: bool = true
+    border: bool = false
+    theme: bool = false
+    first: u32 = 0
+    changed: bool = false
+    reveal: Option<Spot> = .None
+    notices: fluent.DialogScroll = fluent.DialogScroll {}
+    /// Whether a key opened them, which shows the way back afterwards.
+    led: bool = false
+}
+
+fn Pref.on(id: Pref, s: Settings) -> bool {
+    match id {
+        .Copy(video) => if video { s.movies.copy } else { s.shots.copy }
+        .Save(video) => if video { s.movies.save } else { s.shots.save }
+        .Ask(video) => if video { s.movies.ask } else { s.shots.ask }
+        .Separate => s.separate
+        .Border => s.border
+        .Hdr => s.hdr
+        .Microphone => s.microphone
+        .Audio => s.sound
+        .Theme | .Print => false
+    }
+}
+
+fn Pref.label(id: Pref, mut l: suite.Labels) -> str needs { win.Sys } {
+    match id {
+        .Copy(_) => l.get("SettingTitle_AutoCopyChanges/Text", "Automatically copy changes", "Änderungen automatisch kopieren")
+        .Save(false) => l.get("SettingTitle_AutoSaveScreenshots", "Automatically save original screenshots", "Original-Screenshots automatisch speichern")
+        .Save(true) => l.get("SettingTitle_AutoSaveRecordings", "Automatically save original screen recordings", "Original-Bildschirmaufzeichnungen automatisch speichern")
+        .Ask(false) => l.get("SettingTitle_AskToSaveScreenshots/Text", "Ask to save edited screenshots", "Zum Speichern bearbeiteter Screenshots auffordern")
+        .Ask(true) => l.get("SettingTitle_AskToSaveRecordings/Text", "Ask to save edited screen recordings", "Zum Speichern bearbeiteter Bildschirmaufzeichnungen auffordern")
+        .Separate => l.get("SettingTitle_Windowing/Text", "Multiple windows", "Mehrere Fenster")
+        .Border => l.get("SettingTitle_AddBorder/Text", "Add border to each screenshot", "Jedem Screenshot Rahmen hinzufügen")
+        .Hdr => l.get("HDRToneMapping", "HDR screenshot color corrector", "HDR-Bildschirmfoto-Farbkorrektur")
+        .Microphone => l.get("RecordingWithMicrophoneByDefault", "Include microphone input by default when a screen recording starts", "Mikrofoneingabe standardmäßig einschließen, wenn eine Bildschirmaufzeichnung gestartet wird")
+        .Audio => l.get("RecordingWithSystemAudioByDefault", "Include system audio by default when a screen recording starts", "Systemaudio standardmäßig einschließen, wenn eine Bildschirmaufzeichnung gestartet wird")
+        .Print => l.get("SettingTitle_PrintScreenBehavior/Text", "Use the Print screen key to open Snipping Tool", "Verwenden Sie die Drucktaste, um das Snipping Tool zu öffnen.")
+        .Theme => l.get("SettingTitle_AppTheme/Text", "App theme", "App-Design")
+    }
+}
+
+fn Pref.detail(id: Pref, mut l: suite.Labels) -> str needs { win.Sys } {
+    match id {
+        .Copy(false) => l.get("SettingTitle_AutoCopyScreenshotChangesSub", "Edits to your screenshot are automatically copied to your clipboard", "Änderungen an Ihrem Screenshot werden automatisch in Ihre Zwischenablage kopiert")
+        .Copy(true) => l.get("SettingTitle_AutoCopyRecordingChangesSub", "Edits to your screen recording are automatically copied to your clipboard", "Änderungen an Ihrer Bildschirmaufzeichnung werden automatisch in die Zwischenablage kopiert.")
+        .Separate => l.get("SettingDescription_Windowing/Text", "Open new screenshots in different windows", "Neue Screenshots in verschiedenen Fenstern öffnen")
+        .Hdr => l.get("HDRToneMappingDesc", "Adjusts colors for screenshots taken on HDR monitors", "Passt die Farben für Bildschirmfotos an, die auf HDR-Monitoren aufgenommen wurden")
+        _ => ""
+    }
+}
+
+fn Options.folded(o: Options, id: Pref) -> bool {
+    match id { .Save(false) => o.shots, .Save(true) => o.movies, .Border => o.border, .Theme => o.theme, _ => false }
+}
+
+/// A tab stop scrolls into view only when the keyboard or automation moves to it.
+fn Options.expose(mut o: Options, id: Spot, at: pane.Rect, view: f32) {
+    if o.reveal != .Some(id) { return }
+    let inset: f32 = match id { .Back => at.y, .PickDir(_) => 0.0, _ => 20.0 }
+    o.scroll.show(at.y - inset, at.h + 2.0 * inset, view, o.height)
+}
+
+priv fn caption(mut p: pane.Pane<Spot>, at: pane.Rect, name: str, id: str = "") {
+    if p.reading { p.element(at, win.Control { role: .Text, name: name.clone(), automation_id: id.clone() }) }
+}
+
+fn State.preferences(mut s: State, mut p: pane.Pane<Spot>) needs { pane.Ink } {
+    let t = s.theme
+    let at = pane.rect(0.0, TOP, p.w, p.h - TOP)
+    p.fill(at, t.base())
+    let _ = p.spot(at, .Page, false)
+    p.wheel(at, .Page)
+    let position = s.options.scroll.place(win.now())
+    let offset = std.f32.round(position)
+    // Wide windows have what tells about the app in a column of its own.
+    let wide = p.w >= 1200.0
+    let (left, width) = (56.0f32, p.w - if wide { 493.0 } else { 112.0 })
+    let head: f32 = if wide { 33.0 } else { 25.0 }
+    let y = head + 52.0
+    p.viewer(at, win.Control { role: .Pane, class_name: "ScrollViewer" }, { mut p =>
+        p.shift(0.0, TOP - offset, { mut p =>
+            let back = pane.rect(0.0, head, 48.0, 28.0)
+            s.button(mut p, .Back, back, 0xE72B)
+            if p.reading { p.describe(.Back, win.Control { class_name: "AppBarButton", automation_id: "SettingsBackButton", name: s.labels.get("", "Back", "Zurück") }) }
+            s.options.expose(.Back, back, at.h)
+            let title = s.labels.get("SettingsSectionHeader_Settings/Text", "Settings", "Einstellungen")
+            let top = pane.rect(left, head, text_width(mut p, title, fluent.SUBTITLE), 28.0)
+            p.text(title, fluent.SUBTITLE, t.text(), pane.Rect { x: left - p.letters.lead(title, fluent.SUBTITLE), ..top }, .Left, true)
+            caption(mut p, top, title, "SettingsSectionHeader")
+            for group in 0..4u32 {
+                let (name, id) = match group {
+                    0u32 => (s.labels.get("SettingTitle_Snipping/Text", "Snipping", "Ausschneiden"), "SnippingSectionHeader")
+                    1u32 => (s.labels.get("SettingTitle_ScreenRecording", "Screen recording", "Bildschirmaufnahme"), "ScreenRecordingHeader")
+                    2u32 => (s.labels.get("SettingTitle_Shortcuts/Text", "Shortcuts", "Verknüpfungen"), "ShortcutsSectionHeader")
+                    _ => (s.labels.get("SettingTitle_Appearance/Text", "Appearance", "Darstellung"), "AppearanceSectionHeader")
+                }
+                let heading = pane.rect(left, y, width, 20.0)
+                y += if group == 1 { 32.0 } else { 28.0 }
+                let rows: Vec<Pref> = match group {
+                    0u32 => [.Copy(false), .Save(false), .Ask(false), .Separate, .Border, .Hdr]
+                    1u32 => [.Copy(true), .Save(true), .Ask(true), .Microphone, .Audio]
+                    2u32 => [.Print]
+                    _ => [.Theme]
+                }
+                let cards: Vec<Card> = []
+                for row in rows {
+                    let card = s.measure_card(mut p, row, pane.rect(left, y, width, 64.0))
+                    y += card.row.h + card.extra + 4.0
+                    cards.push(move card)
+                }
+                if p.reading {
+                    let key = if group == 1 { "ScreenRecordingSettings" } else { "" }
+                    p.element(pane.Rect { h: y - 4.0 - heading.y, ..heading }, win.Control {
+                        role: .Group, class_name: "NamedContainerAutomationPeer", name: name.clone(), automation_id: key
+                    })
+                    caption(mut p, heading, name, id)
+                }
+                p.text(name, fluent.BODY, t.text(), heading)
+                for card in cards { s.card(mut p, card, offset) }
+                y += 20.0
+            }
+            if wide {
+                s.about(mut p, pane.rect(p.w - 381.0, 105.0, 269.0, 316.0))
+                y = std.num.max(y - 24.0, 421.0)
+            } else {
+                s.about(mut p, pane.rect(left + 32.0, y, width - 64.0, 316.0))
+                y += 348.0
+            }
+        })
+        s.options.reveal = .None
+        s.options.height = y
+        s.options.scroll.fit(at.h, y)
+        if position != s.options.scroll.to { p.moves = true }
+        t.scroll_bar(mut p, at.within(1.0), y - 2.0, position, { part => .PageBar(part) }, .Right, .Long, true)
+    })
+}
+
+/// Measure the cards first so the section also includes its wrapped and expanded rows.
+priv struct Card {
+    id: Pref
+    row: pane.Rect
+    text: pane.Rect
+    title: str
+    detail: str
+    lines: Vec<str>
+    captions: Vec<str>
+    icon: u32
+    link: str
+    link_w: f32
+    turn: f32
+    below: f32
+    extra: f32
+    folder: Option<Folder>
+    warning: Vec<str>
+}
+
+priv fn State.measure_card(mut s: State, mut p: pane.Pane<Spot>, id: Pref, base: pane.Rect) -> Card needs { pane.Ink } {
+    let t = s.theme
+    let (x, y, w) = (base.x, base.y, base.w)
+    let icon = match id { .Microphone => 0xE720u32, .Audio => 0xE7F3, _ => 0 }
+    let left = x + if icon != 0 { 49.0 } else { 17.0 }
+    let fold = id is .Save(_) | .Border | .Theme
+    let opened = s.options.folded(id)
+    let title = id.label(mut s.labels)
+    let detail = id.detail(mut s.labels)
+    let link = if id == .Print { s.labels.get("SettingLink_PrintScreenSettings/Content", "Change in Windows settings", "Ändern Sie die Windows-Einstellungen") } else { "" }
+    let link_w = text_width(mut p, link, fluent.BODY) + 24.0
+    let right = if id == .Print { 73.0 + link_w } else if id == .Theme { 57.0 } else if fold { 132.0 } else { 148.0 }
+    let room = std.num.max(x + w - right - left, 1.0)
+    let lines = p.wrap(title, fluent.BODY, room)
+    let captions = p.wrap(detail, fluent.CAPTION, room - 24.0)
+    let words = lines.len().to_f32() * 20.0 + captions.len().to_f32() * 16.0
+    let padding = if id is .Print | .Ask(true) || icon != 0 { 2.0 } else if fold || !captions.is_empty() { 26.0 } else { 24.0 }
+    let high = std.num.max(if fold { 66.0 } else { 64.0 }, words + padding)
+    let turn = if fold { p.turned(.Fold(id), opened, 0.0, 0.0, t.lasts(167.0)) } else { 0.0 }
+    let part = fluent.settled(turn, opened)
+    let folder: Option<Folder> = .None
+    let warning: Vec<str> = []
+    let below: f32 = match id {
+        .Save(video) if part > 0.0 => {
+            let item = s.location(mut p, video, w)
+            let h = item.height()
+            folder = .Some(move item)
+            h
+        }
+        .Border => 309.0
+        .Theme => {
+            if s.options.changed {
+                let text = s.labels.get("RestartWarningText/Text", "You’ll see your changes the next time you start the app.", "Die Änderungen werden beim nächsten Starten der App wirksam.")
+                warning = p.wrap(text, fluent.BODY, w - 42.0)
+            }
+            149.0 + warning.len().to_f32() * 20.0
+        }
+        _ => 0.0
+    }
+    let extra = std.f32.round(below * part)
+    let row = pane.Rect { h: high, ..base }
+    let top = y + std.f32.floor((high - words) / 2.0) - if high == 64.0 && !captions.is_empty() { 1.0 } else { 0.0 }
+    let text = pane.rect(left, top, room, lines.len().to_f32() * 20.0)
+    Card { id, row, text, title, detail, lines, captions, icon, link, link_w, turn, below, extra, folder, warning }
+}
+
+priv fn State.card(mut s: State, mut p: pane.Pane<Spot>, c: Card, offset: f32) needs { pane.Ink } {
+    let (t, id, row) = (s.theme, c.id, c.row)
+    let (x, y, w, high) = (row.x, row.y, row.w, row.h)
+    let (left, v, room) = (c.text.x, c.text.y, c.text.w)
+    if id is .Save(_) | .Border | .Theme {
+        let (key, name) = if p.reading { id.expander(mut s.labels) } else { ("", "") }
+        t.expander(mut p, row, c.extra, .Fold(id), name, s.options.folded(id), c.turn, key, false)
+        s.options.expose(.Fold(id), row, p.h - TOP)
+    } else {
+        t.card(mut p, row)
+        if p.reading && id == .Print { p.element(row, win.Control { class_name: "NamedContainerAutomationPeer", role: .Group, name: c.title.clone() }) }
+    }
+    if c.icon != 0 { glyph(mut p, c.icon, pane.rect(x + 17.0, y, 16.0, high), t.text()) }
+    caption(mut p, c.text, c.title, if id == .Print { "PrintScreenSettingLabel" } else { "" })
+    for text in c.lines { p.text(text, fluent.BODY, t.text(), pane.rect(left, v, room, 20.0)); v += 20.0 }
+    if !c.captions.is_empty() { caption(mut p, pane.rect(left, v, room - 24.0, c.captions.len().to_f32() * 16.0), c.detail) }
+    for text in c.captions { p.text(text, fluent.CAPTION, t.pick(0x99000000, 0x99FFFFFF), pane.rect(left, v, room - 24.0, 16.0)); v += 16.0 }
+    if id == .Print {
+        s.link(mut p, pane.rect(x + w - c.link_w - 57.0, y + high / 2.0 - 16.0, c.link_w, 32.0), .Keyboard, c.link, id.automation_id())
+    } else if id != .Theme {
+        let on = id.on(s.settings)
+        let toggle = pane.rect(x + w - 132.0, y + high / 2.0 - 20.0, 75.0, 40.0)
+        t.toggle(mut p, toggle.x, toggle.y + 10.0, .Toggle(id), on, s.labels.get("", "On", "Ein"), false, true, s.labels.get("", "Off", "Aus"))
+        if p.reading {
+            p.identify(.Toggle(id), id.automation_id(), id.switch_name(mut s.labels, c.title))
+            let top = std.num.max(toggle.y, offset)
+            let bottom = std.num.min(toggle.y + toggle.h, offset + p.h - TOP)
+            if bottom > top { p.bounds(.Toggle(id), pane.Rect { y: top, h: bottom - top, ..toggle }) }
+        }
+        s.options.expose(.Toggle(id), toggle, p.h - TOP)
+    }
+    if c.extra > 0.0 {
+        p.within(pane.rect(x, y + high, w, c.extra), { mut p =>
+            let r = pane.rect(x, y + high, w, c.below)
+            if c.folder is .Some(item) { s.draw_location(mut p, r, item) }
+            else if id == .Theme { s.appearance(mut p, r, c.warning) }
+            else if id == .Border { s.outline(mut p, r) }
+        })
+    }
+}
+
+/// The path and its inline Change link wrap together to the left of the folder button.
+priv struct Folder {
+    video: bool
+    label: str
+    lines: Vec<str>
+    path: str
+    parts: Vec<str>
+    change: str
+    link: f32
+    start: f32
+    open: str
+    button: f32
+}
+
+priv fn Folder.height(f: Folder) -> f32 { 27.0 + f.lines.len().to_f32() * 20.0 + f.parts.len().to_f32() * 16.0 }
+
+priv fn State.location(mut s: State, mut p: pane.Pane<Spot>, video: bool, width: f32) -> Folder needs { pane.Ink } {
+    let label = if video { s.labels.get("SettingTitle_AutoSaveRecordingsLocation", "Screen recordings are saved to", "Bildschirmaufzeichnungen werden gespeichert in") }
+        else { s.labels.get("SettingTitle_AutoSaveScreenshotsLocation", "Screenshots are saved to", "Screenshots werden gespeichert in") }
+    let open = s.labels.get("OpenAutoSaveFolderSettingsButton", "Open folder", "Ordner öffnen")
+    let button = text_width(mut p, open, fluent.BODY) + 24.0
+    let room = std.num.max(1.0, width - button - 122.0)
+    let lines = p.wrap(label, fluent.BODY, room)
+    let path = s.settings.directory(mut s.labels, video).replace("/", "\\")
+    let parts = p.wrap(path, fluent.CAPTION, room)
+    let change = s.labels.get("AutoSaveLocationButton/Text", "Change", "Ändern")
+    let link = p.width(change, fluent.CAPTION)
+    let start = if parts.is_empty() { 0.0 } else { p.width("${parts[parts.len() - 1]} ", fluent.CAPTION) }
+    if parts.is_empty() || start + link > room { parts.push(""); start = 0.0 }
+    Folder { video, label, lines, path, parts, change, link, start, open, button }
+}
+
+priv fn State.draw_location(mut s: State, mut p: pane.Pane<Spot>, r: pane.Rect, f: Folder) needs { pane.Ink } {
+    let t = s.theme
+    let (x, y, w) = (r.x + 33.0, r.y + 12.0, r.w - f.button - 122.0)
+    caption(mut p, pane.rect(x, y, w, f.lines.len().to_f32() * 20.0), f.label)
+    for line in f.lines { p.text(line, fluent.BODY, t.text(), pane.rect(x, y, w, 20.0)); y += 20.0 }
+    if p.reading {
+        let id = if f.video { "AutoSaveRecordingsFolderTextBlock" } else { "AutoSaveScreenshotsFolderTextBlock" }
+        caption(mut p, pane.rect(x, y, w, f.parts.len().to_f32() * 16.0), "${f.path} ${f.change}", id)
+    }
+    for line in f.parts { p.text(line, fluent.CAPTION, t.pick(0x99000000, 0x99FFFFFF), pane.rect(x, y, w, 16.0)); y += 16.0 }
+    let link = pane.rect(x + std.f32.floor(f.start), y - 16.0, std.f32.floor(f.link), 16.0)
+    let over = p.spot(link, .PickDir(f.video))
+    p.text(f.change, fluent.CAPTION, t.link(over), pane.Rect { x: x + f.start, w: f.link + 1.0, ..link }, .Left, true)
+    p.fill(pane.rect(x + f.start, link.y + 14.0, f.link, 1.0), t.link(over))
+    t.stop(mut p, link, .PickDir(f.video))
+    let button = pane.rect(r.x + r.w - f.button - 73.0, r.y + std.f32.ceil((r.h - 32.0) / 2.0), f.button, 32.0)
+    t.button(mut p, button, f.open, .OpenDir(f.video))
+    if p.reading {
+        let key = if f.video { "AutoSaveRecordingsFolderPickerButton" } else { "AutoSaveScreenshotsFolderPickerButton" }
+        p.describe(.PickDir(f.video), win.Control { class_name: "Hyperlink", role: .Link, automation_id: key, name: f.change.clone() })
+        p.identify(.OpenDir(f.video), if f.video { "OpenAutoSaveRecordingsFolderSettingsButton" } else { "OpenAutoSaveScreenshotsFolderSettingsButton" }, f.open)
+    }
+    s.options.expose(.PickDir(f.video), link, p.h - TOP)
+    s.options.expose(.OpenDir(f.video), button, p.h - TOP)
+}
+
+priv fn State.appearance(mut s: State, mut p: pane.Pane<Spot>, r: pane.Rect, warning: [str]) needs { pane.Ink } {
+    let (t, x, y) = (s.theme, r.x, r.y)
+    let light = s.labels.get("LightThemeRadioButton/Content", "Light", "Hell")
+    let dark = s.labels.get("DarkThemeRadioButton/Content", "Dark", "Dunkel")
+    let system = s.labels.get("SystemThemeRadioButton/Content", "Use system setting", "Systemeinstellung verwenden")
+    for (i, label, dy) in [(1u32, light, 18.0f32), (2, dark, 58.0), (0, system, 98.0)] {
+        t.dot(mut p, x + 21.0, y + dy, .Appearance(i), s.settings.theme == i, label, .None, true)
+        if p.reading { p.identify(.Appearance(i), if i == 1 { "LightThemeRadioButton" } else if i == 2 { "DarkThemeRadioButton" } else { "SystemThemeRadioButton" }, label) }
+        s.options.expose(.Appearance(i), pane.rect(x + 21.0, y + dy - 6.0, 120.0, 32.0), p.h - TOP)
+    }
+    let top = y + 132.0
+    for line in warning {
+        p.text(line, fluent.BODY, t.text(), pane.rect(x + 21.0, top, r.w - 42.0, 20.0))
+        top += 20.0
+    }
+}
+
+priv fn State.outline(mut s: State, mut p: pane.Pane<Spot>, r: pane.Rect) needs { pane.Ink } {
+    let t = s.theme
+    let (x, y, w) = (r.x, r.y, r.w)
+    let preview = pane.rect(x + std.f32.round((w - 232.0) / 2.0), y + 42.0, 232.0, 132.0)
+    p.fill(preview, t.base())
+    p.round(preview.within(20.0), 8.0, t.layer())
+    glyph(mut p, 0xF406, preview, t.accent(), 44.0)
+    if p.reading { p.element(preview, win.Control { role: .Image, class_name: "Image", automation_id: "OutlineSampleImage" }) }
+    let thickness = s.settings.thickness.to_f32()
+    p.ring(preview.within(-thickness), 0.0, s.settings.outline, thickness)
+    let color = s.labels.get("ColorButtonLabel/Text", "Color", "Farbe")
+    let weight = s.labels.get("ThicknessSliderLabel/Text", "Thickness", "Stärke")
+    for (label, id, line) in [(color.clone(), "ColorButtonLabel", 227.0f32), (weight, "ThicknessSliderLabel", 275.0)] {
+        let at = pane.rect(x + 17.0, y + line, w / 2.0 - 17.0, 20.0)
+        caption(mut p, at, label, id)
+        p.text(label, fluent.BODY, t.text(), at)
+    }
+    for line in [212.0f32, 260.0] { p.fill(pane.rect(x + 5.0, y + line, w - 10.0, 1.0), t.pick(0x14000000, 0x14FFFFFF)) }
+    let button = pane.rect(x + w - 57.0, y + 216.0, 40.0, 40.0)
+    let lit = p.spot(button, .BorderColor)
+    p.identify(.BorderColor, "OutlineColorButton", color.clone())
+    // Under the pointer it looks like any button.
+    if lit.over || lit.down { t.control(mut p, button, lit) }
+    else { p.round(button, 4.0, 0xFF767676); p.round(button.within(1.0), 3.0, s.settings.outline) }
+    t.stop(mut p, button, .BorderColor)
+    let name = s.labels.get("BorderThicknessSlider/AutomationProperties/Name", "Snip outline thickness", "Stärke der Ausschnittkontur")
+    let bar = pane.rect(x + w - 157.0, y + 268.0, 140.0, 32.0)
+    slider(mut p, t, .StrokeSize, bar, s.settings.thickness, 1, 24, name, "ThicknessSlider")
+    s.options.expose(.BorderColor, button, p.h - TOP)
+    s.options.expose(.StrokeSize, bar, p.h - TOP)
+}
+
+fn State.link(mut s: State, mut p: pane.Pane<Spot>, at: pane.Rect, id: Spot, label: str, key: str = "") needs { pane.Ink } {
+    let t = s.theme
+    let line = pane.rect(at.x + 12.0, at.y + 6.0, at.w - 24.0, 20.0)
+    if id == .About(3) && s.dialog.is_some() { p.text(label, fluent.BODY, t.text_disabled(), line); return }
+    let lit = p.spot(at, id)
+    if p.reading { p.describe(id, win.Control { class_name: "Hyperlink", role: .Link, automation_id: key.clone(), name: label.clone() }) }
+    t.subtle(mut p, at, lit)
+    p.text(label, fluent.BODY, t.link(lit), line)
+    t.stop(mut p, at, id)
+    s.options.expose(id, at, p.h - TOP)
+}
+
+priv fn State.about(mut s: State, mut p: pane.Pane<Spot>, r: pane.Rect) needs { pane.Ink } {
+    let t = s.theme
+    let heading = s.labels.get("SettingsSectionHeader_AboutApp/Text", "About this app", "Info zu dieser App")
+    if p.reading { p.element(r, win.Control { role: .Group, class_name: "NamedContainerAutomationPeer", automation_id: "PrivacyPanel", name: heading.clone() }) }
+    let product = "${suite.product(s.title)} ${s.labels.version()}"
+    let y = r.y
+    for (name, id, font) in [(heading, "AboutThisAppHeader", fluent.BODY_STRONG), (product, "AboutVersionTextBlock", fluent.BODY), (suite.COPYRIGHT, "AboutCopyrightTextBlock", fluent.BODY)] {
+        let line = pane.rect(r.x, y, r.w, 20.0)
+        if name != "" {
+            caption(mut p, line, name, id)
+            let x = if id == "AboutThisAppHeader" { r.x - p.letters.lead(name, font) } else { r.x }
+            p.text(name, font, t.text(), pane.Rect { x, ..line }, .Left, true)
+        }
+        y += 32.0
+    }
+    let pages = s.labels.links()
+    let links = [pages[0].clone(), pages[1].clone(), pages[2].clone(),
+        s.labels.get("ThirdPartySoftwareAcknowledgments", "Third-Party Software Acknowledgments", "Bestätigungen für Drittanbietersoftware")
+    ]
+    for i in 0..links.len {
+        let width = std.num.min(r.w, 24.0 + text_width(mut p, links[i], fluent.BODY))
+        s.link(mut p, pane.rect(r.x, y, width, 32.0), .About(i), links[i])
+        y += 44.0
+    }
+    let feedback = s.labels.get("SendFeedbackButton/Content", "Send feedback", "Feedback senden")
+    let at = pane.rect(r.x, y + 12.0, 34.0 + text_width(mut p, feedback, fluent.BODY), 32.0)
+    t.button(mut p, at, feedback, .Feedback)
+    if p.reading { p.identify(.Feedback, "LaunchFeedbackHubButton", feedback) }
+    s.options.expose(.Feedback, at, p.h - TOP)
+}
+
+fn State.preference(mut s: State, mut p: pane.Pane<Spot>, w: win.Window, id: Spot) needs { App } {
+    match id {
+        .Settings => {
+            s.options = Options { open: true, shots: s.settings.shots.save, movies: s.settings.movies.save, first: s.options.first, changed: s.options.changed }
+            s.reader.clear()
+            p.focus = .Some(.Back)
+        }
+        .Back => { s.options.open = false; p.focus = .Some(if s.movie.is_some() { .Play } else if s.editor.open { .Picture } else { .New }) }
+        .Appearance(theme) => {
+            if s.settings.theme != theme { s.options.changed = true; s.settings.theme = theme }
+            p.focus = .Some(id)
+        }
+        .Fold(setting) => match setting {
+            .Save(false) => s.options.shots = !s.options.shots
+            .Save(true) => s.options.movies = !s.options.movies
+            .Border => s.options.border = !s.options.border
+            .Theme => s.options.theme = !s.options.theme
+            _ => {}
+        }
+        .Toggle(setting) => match setting {
+            .Copy(false) => s.settings.shots.copy = !s.settings.shots.copy
+            .Copy(true) => s.settings.movies.copy = !s.settings.movies.copy
+            .Save(false) => { s.settings.shots.save = !s.settings.shots.save; s.options.shots = s.settings.shots.save }
+            .Save(true) => { s.settings.movies.save = !s.settings.movies.save; s.options.movies = s.settings.movies.save }
+            .Ask(false) => s.settings.shots.ask = !s.settings.shots.ask
+            .Ask(true) => s.settings.movies.ask = !s.settings.movies.ask
+            .Separate => s.settings.separate = !s.settings.separate
+            .Border => s.settings.border = !s.settings.border
+            .Hdr => s.settings.hdr = !s.settings.hdr
+            .Microphone => s.settings.microphone = !s.settings.microphone
+            .Audio => s.settings.sound = !s.settings.sound
+            _ => {}
+        }
+        .OpenDir(video) => {
+            let path = s.settings.directory(mut s.labels, video)
+            if path != "" && win.Sys.attributes(win.wide(path)) != std.u32.MAX { win.launch(path, "") }
+        }
+        .PickDir(video) => {
+            let folder = s.settings.directory(mut s.labels, video)
+            let d = win.FileDialog { folders: true, many: false, folder }
+            let path = s.pick_file(mut p, w, d) ?? { return }
+            if video { s.settings.movies.folder = path } else { s.settings.shots.folder = path }
+        }
+        .About(i) if i < suite.LINKS.len => win.launch(suite.LINKS[i])
+        .About(3) => {
+            s.options.notices = fluent.DialogScroll { caption: TOP - 1.0, fixed_title: true, automation_id: "ThirdPartyScrollViewer" }
+            s.options.led = p.marks(id)
+            s.ask(mut p, .Notices)
+        }
+        .Feedback => win.launch(suite.FEEDBACK)
+        .Keyboard => win.launch("ms-settings:easeofaccess-keyboard", "")
+        .BorderColor => s.ask(mut p, .Border(Tone.from_color(s.settings.outline)))
+        _ => {}
+    }
+}

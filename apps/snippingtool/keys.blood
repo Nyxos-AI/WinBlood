@@ -1,0 +1,284 @@
+namespace snippingtool
+
+/// One Tab stop per command bar. The video player instead tabs through each command.
+priv fn Spot.bar(id: Spot) -> Option<Spot> {
+    match id {
+        .New | .Switch | .Area | .Delay | .Extract => .Some(.New)
+        .Finger | .Pen | .Highlighter | .Eraser | .Shapes => .Some(.Pen)
+        .Crop | .Text => .Some(.Crop)
+        .Undo | .Redo => .Some(.Undo)
+        .Paint | .Clipchamp | .Save | .Copy | .Share | .More | .Gif => .Some(.Paint)
+        .Picture | .Code(_) => .Some(id)
+        .Smile | .Design(_) | .Fill | .Outline => .Some(.Smile)
+        .CopyAll | .Table | .Redact | .RedactOptions => .Some(.CopyAll)
+        _ => .None
+    }
+}
+
+/// Walk the enabled commands in paint order. Shift+Tab enters at the other end.
+fn command_key(hits: [pane.Spot<Spot>], id: Spot, code: u32, shift: bool, movie: bool) -> Option<Spot> {
+    let bar = id.bar() ?? { return .None }
+    let tab = code == 9
+    if movie && (tab || bar != .Paint) { return .None }
+    if !tab {
+        if bar is .Picture | .Code(_) { return .None }
+        if code == 40 && bar == .Paint && !movie {
+            for hit in hits { if hit.id == .Picture { return .Some(.Picture) } }
+        }
+        if !(code is 37 | 39) && (!(code is 38 | 40) || !(bar is .Pen | .Crop)) { return .None }
+    }
+    let back = if tab { shift } else { code == 37 || code == 38 }
+    let n = hits.len
+    for i in 0..n {
+        if hits[i].id != id { continue }
+        for step in 1..n {
+            let j = (i + if back { n - step } else { step }) % n
+            let next = hits[j].id
+            let group = next.bar() ?? { continue }
+            if movie && group != bar { return .Some(id) }
+            if (group != bar) == tab { return .Some(next) }
+            if !tab && bar == .Smile && !back && group == .Paint { return .Some(next) }
+        }
+        return .Some(id)
+    }
+    .None
+}
+
+const DELAYS: [u32; 4] = [0, 3, 5, 10]
+
+fn Request.area_key(req: Request, code: u32) -> Option<Spot> {
+    let order = req.modes()
+    for i in 0..order.len() {
+        if order[i] == req.mode {
+            let next = fluent.choice_step(code, i, order.len()) ?? { return .None }
+            return .Some(.Choose(order[next]))
+        }
+    }
+    .None
+}
+
+fn Settings.choice(s: Settings, id: Spot, code: u32) -> Option<Spot> {
+    let req = s.next()
+    if id == .Area { return req.area_key(code) }
+    if id == .Delay && s.waits() {
+        for i in 0..DELAYS.len {
+            if s.delay == DELAYS[i] {
+                let next = fluent.choice_step(code, i, DELAYS.len) ?? { return .None }
+                return .Some(.Seconds(DELAYS[next]))
+            }
+        }
+    }
+    .None
+}
+
+fn State.toolbar_key(mut s: State, mut p: pane.Pane<Spot>, w: win.Window, code: u32, keys: win.Keys) -> bool needs { App } {
+    if keys.ctrl || s.options.open || s.capture.active() || s.flyout.is_some() || p.place(.New).is_none() { return false }
+    let id = p.focus ?? { return false }
+    if id is .Area | .Delay && fluent.Choices.toggle(code, keys) {
+        s.open_list(mut p, id)
+        return true
+    }
+    if keys.alt { return false }
+    if id is .Area | .Delay && s.settings.choice(id, code) is .Some(action) {
+        s.run(mut p, w, action)
+        return true
+    }
+    if !(code is 9 | 37 | 38 | 39 | 40) { return false }
+    let next = command_key(p.hits(), id, code, keys.shift, s.movie.is_some()) ?? { return false }
+    p.focus = .Some(next)
+    p.stale = true
+    true
+}
+
+/// Arrow keys move the ring around the group. Only the space bar selects a choice.
+fn radio_step(id: Spot, code: u32) -> Option<Spot> {
+    match id {
+        .Appearance(theme) => {
+            let order = [1u32, 2, 0]
+            for i in 0..order.len {
+                if order[i] == theme && fluent.dot_step(code, i, order.len) is .Some(next) { return .Some(.Appearance(order[next])) }
+            }
+        }
+        .Quality(high) => if fluent.dot_step(code, if high { 1 } else { 0 }, 2) is .Some(next) { return .Some(.Quality(next == 1)) }
+        _ => {}
+    }
+    .None
+}
+
+/// Disabled controls don't have a spot. Look up only the keys on the current toolbar.
+fn State.access_keys(mut s: State, p: pane.Pane<Spot>) -> Vec<(Spot, str)> needs { win.Sys } {
+    let active = s.capture.active()
+    let keys: Vec<(Spot, str)> = []
+    for (id, name, key) in [
+        (Spot.New, "NewCaptureButton", "N")
+        (.Switch, if active { "OverlayCaptureModeSwitch" } else { "CaptureModeSwitch" }, if active { "S" } else { "SR" })
+        (.Area, "snippingModeDropdown", "A"), (.Delay, "SnipDelayButton", "D")
+        (.Extract, if active { "OverlayTextExtractorButton" } else { "TextExtractor" }, if active { "T" } else { "TE" })
+        (.More, "MoreToolsButton", "M"), (.Picker, "ColorPickerButton", "CP"), (.Quick, "LiveAnnotationButton", "Q")
+        (.Close, "CloseButton", "X"), (.Pen, "BallpointButton", "B"), (.Highlighter, "HighlighterButton", "H")
+        (.Eraser, "EraserButton", "ER"), (.Shapes, "ShapesButton", "P"), (.Crop, "CropButton", "K")
+        (.Finger, "TouchButton", "TW")
+        (.Paint, "EditInPaint", "EP"), (.Clipchamp, "EditInClipchamp", "EC"), (.Save, "SaveButton", "SA"), (.Copy, "CopyButton", "C")
+        (.Undo, "UndoButton", "U"), (.Redo, "RedoButton", "R"), (.Share, "ShareButton", "SH"), (.Search, "VisualSearch", "V")
+        (.Apply, "ConfirmButton", "A"), (.Discard, "IgnoreButton", "C"), (.ZoomMenu, "ZoomButton", "Z")
+        (.CopyAll, "CopyAllTextFromOCRButton", "TC"), (.Table, "CopyTableFromOCRButton", "TT")
+        (.Redact, "QuickRedactButton", "TQ"), (.RedactOptions, "QuickRedactOptionsButton", "TY")
+        (.Trim, "TrimButton", "T"), (.Gif, "CreateGifButton", "G"), (.Play, "PlayPauseButton", "P")
+        (.Mute, "VolumeMuteButton", "V"), (.TrimEdge(false), "LeftTrimSlider", "B"), (.TrimEdge(true), "RightTrimSlider", "E")
+        (.Smile, "ShapesEmojiButton", "PE"), (.Fill, "ShapesFillButton", "PF"), (.Outline, "ShapesOutlineButton", "PT")
+        (.Design(.Rectangle), "ShapesSquareButton", "PS"), (.Design(.Ellipse), "ShapesOvalButton", "PC")
+        (.Design(.Line), "ShapesLineButton", "PL"), (.Design(.Arrow), "ShapesArrowButton", "PA")
+    ] {
+        if p.place(id).is_none() { continue }
+        if active && s.capture.req.kind == .Text && id is .CopyAll | .Close { continue }
+        let de = if id == .Eraser { "RA" } else if id == .Gif { "H" } else { key.clone() }
+        keys.push((id, s.labels.get("$name/AccessKey", key, de)))
+    }
+    keys
+}
+
+fn spoken_key(key: str) -> str needs { win.Sys } {
+    let letters = [c.to_u16() for c in key.chars()]
+    if letters.len() == 2 { win.narrow([letters[0], 44, 32, letters[1]]) } else { key.clone() }
+}
+
+fn State.hints(mut s: State, mut p: pane.Pane<Spot>) needs { pane.Ink } {
+    if s.tips.is_none() && !p.reading { return }
+    for (id, key) in s.access_keys(p) {
+        if p.reading { p.unlock(id, spoken_key(key)) }
+        if s.tips.is_none() || !key.starts_with(s.tips ?? "") { continue }
+        let at = p.place(id) ?? { continue }
+        // The lists have a margin that belongs to them.
+        if id is .Area | .Delay | .Format { at = at.within(-4.0) }
+        s.theme.key_label(mut p, at, key, if at.y + at.h + 25.0 > p.h { .Above } else { .Below })
+    }
+}
+
+fn State.access(mut s: State, mut p: pane.Pane<Spot>, w: win.Window, code: u32, keys: win.Keys) -> bool needs { App } {
+    if keys.ctrl || !keys.alt && s.tips.is_none() || code == 18 || code == 16 { return false }
+    let sequence = s.tips.take() ?? ""
+    p.stale = true
+    if code == 27 { return true }
+    if code != 13 {
+        if code < 48 || code > 90 { return false }
+        sequence.push(win.key_name(code))
+    }
+    let exact: Option<Spot> = .None
+    let more = false
+    for (id, key) in s.access_keys(p) {
+        if key == sequence { exact = .Some(id) }
+        else if key.starts_with(sequence) { more = true }
+    }
+    if more && code != 13 { s.tips = .Some(sequence); return true }
+    if exact is .Some(id) {
+        p.focus = .Some(id)
+        s.run(mut p, w, id)
+        if id == .Shapes && s.editor.tool == .Shapes { s.tips = .Some(sequence) }
+        if s.menus.is_open() { s.menus.tips = true }
+        return true
+    }
+    false
+}
+
+/// A key that nothing open for a moment has taken.
+fn State.key(mut s: State, mut p: pane.Pane<Spot>, w: win.Window, code: u32, keys: win.Keys) -> bool needs { App } {
+    p.stale = true
+    if s.list.is_open() {
+        p.lead()
+        match s.list.key(code, keys) {
+            .Cancel => {
+                s.close_list(mut p, w, .None)
+                if code == 9 && !s.toolbar_key(mut p, w, code, keys) { p.step(keys.shift) }
+            }
+            .Take(i) => s.close_list(mut p, w, .Some(i))
+            .Stay => {}
+        }
+        return true
+    }
+    if s.menus.is_open() {
+        if code >= 38 && code <= 40 { s.steered = true }
+        let action = s.menus.key(code)
+        // A command bar gives the keyboard back as it was, unless keys have moved in its menu.
+        if !s.menus.is_open() && (s.steered || p.focus != .Some(.More)) { p.lead() }
+        if action is .Some(id) { s.run(mut p, w, id) }
+        return true
+    }
+    if code == 9 {
+        p.step(keys.shift)
+        if s.options.open { s.options.reveal = p.focus }
+        return true
+    }
+    if !keys.alt && (s.flyout.is_some() || s.options.open) && s.tune_key(mut p, w, code) { return true }
+    if s.flyout.is_some() {
+        if code == 27 { p.focus = s.flyout; s.flyout = .None; p.lead(); return true }
+        if code >= 35 && code <= 40 {
+            if p.focus is .Some(.Swatch(i)) {
+                let n: u64 = if s.flyout == .Some(.Highlighter) { 6 } else { 30 }
+                p.focus = .Some(.Swatch(next_cell(i, n, code)))
+            } else if p.focus is .Some(.Sticker(i)) { p.focus = .Some(.Sticker(next_cell(i, STICKERS.len, code))) }
+            else { p.step(code == 37 || code == 38) }
+            return true
+        }
+        if code != 13 && code != 32 { return true }
+    }
+    if s.options.open && s.flyout.is_none() {
+        if keys.alt && code == 37 { s.preference(mut p, w, .Back); return true }
+        if code != 13 && code != 32 {
+            let _ = s.options.scroll.key(code, p.h - TOP, s.options.height, win.now(), true)
+            return true
+        }
+    }
+    if keys.ctrl && s.editor.open {
+        let zoom: Option<i32> = match code {
+            187u32 | 107u32 => .Some(1)
+            189u32 | 109u32 => .Some(-1)
+            48u32 => .Some(100)
+            49u32 => .Some(0)
+            _ => .None
+        }
+        if zoom is .Some(step) { s.run(mut p, w, .Zoom(step)); return true }
+    }
+    if !s.editor.crop.is_empty() {
+        if code == 13 && p.focus == .Some(.ZoomMenu) { s.open_menu(mut p, .ZoomMenu); return true }
+        if code == 13 || code == 27 { s.crop(mut p, w, if code == 27 || p.focus == .Some(.Discard) { .Discard } else { .Apply }); return true }
+        if code >= 37 && code <= 40 {
+            let grip = if p.focus is .Some(.Handle(g)) { g } else { Grip.Centre }
+            let (dx, dy) = arrows(code, 5)
+            s.editor.crop = drag(s.editor.crop, s.editor.sheet.area, grip, dx, dy)
+            return true
+        }
+        if code != 32 { return true }
+    }
+    if code == 27 {
+        s.editor.cancel_mark()
+        s.editor.selected = .None
+        s.reader.clear()
+        return true
+    }
+    if s.editor.open && (code == 93 || code == 121 && keys.shift) {
+        if p.focus is .Some(.Code(i)) { s.code_menu(mut p, i, true) }
+        else if s.reader.area.is_empty() { s.context_menu(p, true) } else { s.text_menu(mut p, .TextContext) }
+        return true
+    }
+    if s.editor.selected.is_some() && s.reader.area.is_empty() && (code == 46 || code >= 37 && code <= 40) {
+        s.editor.cancel_mark()
+        s.transform(mut p, w, code, keys)
+        return true
+    }
+    if keys.ctrl {
+        let id: Option<Spot> = match code {
+            78u32 => .Some(.New)
+            79u32 => .Some(.Open)
+            84u32 if s.editor.open => .Some(.Text)
+            82u32 if s.rules() => .Some(.Ruler)
+            83u32 if s.editor.open => .Some(.Save)
+            80u32 if s.editor.open => .Some(.Print)
+            67u32 if s.editor.open => .Some(.Copy)
+            90u32 if s.editor.open => .Some(.Undo)
+            89u32 if s.editor.open => .Some(.Redo)
+            _ => .None
+        }
+        if id is .Some(target) { s.run(mut p, w, target); return true }
+    }
+    false
+}

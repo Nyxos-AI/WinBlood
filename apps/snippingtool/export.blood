@@ -1,0 +1,85 @@
+namespace snippingtool
+
+pub enum Target { Video(record.Writer), Gif(image.Gif, str, bool, GifInfo) }
+
+pub struct Export {
+    stream: record.Clip
+    target: Target
+    before: Option<win.FileStamp> = .None
+    frames: u64 = 0
+}
+
+fn Export.cancel(move job: Export) needs { record.Recording, image.Imaging } {
+    job.stream.close()
+    match move job.target {
+        .Video(writer) => writer.discard()
+        .Gif(gif, _, _, _) => gif.discard()
+    }
+}
+
+fn State.start_trim(mut s: State, mut p: pane.Pane<Spot>, path: str, cut: record.Trim) needs { App } {
+    let dest = s.record_file(true)
+    let stream = cut.clip(path) ?? { s.movie_error(mut p); return }
+    let writer = record.Writer.open(dest, stream.video, stream.audio) ?? { stream.close(); s.movie_error(mut p); return }
+    s.export = .Some(Export { stream, target: .Video(writer) })
+    p.focus = .Some(.Discard)
+}
+
+fn State.progress(mut s: State, mut p: pane.Pane<Spot>) needs { pane.Ink } {
+    let job = s.export ?? { return }
+    let value = job.stream.progress()
+    let title = match job.target {
+        .Video(_) => s.labels.get("Trim/Label", "Trim", "Kürzen")
+        .Gif(_, _, true, _) => s.labels.get("CreateGif/CopyGifLoadingMessage", "Copying GIF", "GIF wird kopiert")
+        .Gif(_, _, false, _) => s.labels.get("CreateGif/ExportGifLoadingMessage", "Exporting GIF", "GIF wird exportiert")
+    }
+    let cancel = s.labels.get("CancelTrimButton/AutomationProperties/Name", "Cancel", "Abbrechen")
+    s.theme.progress_dialog(mut p, title, (cancel, .Discard), value, { smoke => .Dialog(smoke) })
+}
+
+/// Leave time between batches for painting and cancellation, even on a long recording.
+fn State.write(mut s: State, mut p: pane.Pane<Spot>, w: win.Window) needs { App } {
+    let job = s.export.take() ?? { return }
+    let end = win.now() + 12
+    let done = false
+    while true {
+        let part = job.stream.read()
+        if part == .Done { done = true; break }
+        if part == .Failed { break }
+        match job.target {
+            .Video(writer) => {
+                if !job.stream.send(part, writer) { break }
+                if part == .Frame { job.frames += 1 }
+            }
+            .Gif(gif, _, _, info) => if part == .Frame {
+                let (n, delay) = info.time(job.stream.at + job.stream.ticks, job.frames)
+                if delay != 0 && !gif.frame(job.stream.pixels, delay) { break }
+                job.frames = n
+            }
+        }
+        if win.now() >= end {
+            s.export = .Some(move job)
+            p.stale = true
+            return
+        }
+    }
+    p.stale = true
+    p.focus = .Some(.Play)
+    if !done || job.frames == 0 {
+        if job.target is .Video(_) { s.movie_error(mut p) } else { s.gif_error(mut p) }
+        job.cancel()
+        return
+    }
+    job.stream.close()
+    match move job.target {
+        .Video(writer) => {
+            let file = writer.finish() ?? { s.movie_error(mut p); return }
+            s.open_movie(mut p, w, file, true)
+            if s.settings.movies.copy { let _ = win.copy_files(w.hwnd, [file.clone()]) }
+        }
+        .Gif(gif, file, copy, _) => {
+            if !gif.finish(win.can_replace(file, job.before)) || copy && !win.copy_files(w.hwnd, [file.clone()]) { s.gif_error(mut p) }
+            p.focus = .Some(.Gif)
+        }
+    }
+}

@@ -1,0 +1,126 @@
+namespace snippingtool
+
+pub enum Next { Exit, Paste, Load(str), New(Request, u32, bool) }
+pub enum Dialog { Confirm(Next), Message(str, str), Gif(GifInfo), Limit(GifInfo), Border(Tone), Notices }
+
+fn State.ask(mut s: State, mut p: pane.Pane<Spot>, move q: Dialog) {
+    s.menus.close()
+    s.list.close()
+    s.flyout = .None
+    s.dialog = .Some(move q)
+    s.focus = match s.dialog {
+        .Some(.Gif(_)) => .Some(.Play)
+        .Some(.Notices) => .Some(.Back)
+        _ => p.focus
+    }
+    p.focus = match s.dialog {
+        .Some(.Border(_)) => .Some(.Spectrum)
+        .Some(.Gif(info)) => .Some(.Quality(info.high))
+        .Some(.Notices) => .Some(.NoticeView)
+        _ => .Some(.Answer(0))
+    }
+    p.stale = true
+}
+
+fn State.question(mut s: State, mut p: pane.Pane<Spot>) needs { pane.Ink } {
+    let q = s.dialog ?? { return }
+    s.theme.fades = s.options.open
+    let ask = match q {
+        .Border(tone) => { s.border_dialog(mut p, tone); return }
+        .Gif(info) => { s.gif_dialog(mut p, info); return }
+        .Notices => {
+            let close = s.labels.get("ContentDialogCloseButtonText", "Close", "Schließen")
+            let ask = fluent.Ask<Spot> { title: "", text: suite.NOTICES, wide: 494.0, first: .Plain, buttons: [(close, .Answer(0))] }
+            s.theme.scroll_dialog(mut p, ask, { smoke => .Dialog(smoke) }, mut s.options.notices, { part => .NoticeBar(part) }, .Some(.NoticeView))
+            return
+        }
+        .Limit(_) => {
+            let title = s.labels.get("CreateGif/VideoTooLongTitle", "Export the first 30 seconds to GIF", "Die ersten 30 Sekunden als GIF exportieren")
+            let text = s.labels.get("CreateGif/VideoTooLongMessage", "A GIF can be at most 30 seconds long.", "Ein GIF darf höchstens 30 Sekunden lang sein.")
+            let yes = s.labels.get("CreateGif/ContinueButton", "Continue", "Weiter")
+            let cancel = s.labels.get("CreateGif/CancelButton", "Cancel", "Abbrechen")
+            fluent.Ask<Spot> { title, text, buttons: [(yes, .Answer(0)), (cancel, .Answer(1))] }
+        }
+        .Confirm(_) => {
+            let yes = s.labels.get("UnsavedContentConfirmationDialogPrimaryAction", "Save", "Speichern")
+            let no = s.labels.get("UnsavedContentConfirmationDialogSecondaryAction", "Don’t save", "Nicht speichern")
+            let cancel = s.labels.get("UnsavedContentConfirmationDialogCloseAction", "Cancel", "Abbrechen")
+            let title = s.labels.get("UnsavedContentConfirmationDialogTitle", "Do you want to save your work?", "Möchten Sie Ihre Arbeit speichern?")
+            let text = s.labels.get("UnsavedContentConfirmationDialogSubtitle", "There are unsaved changes.", "Es gibt nicht gespeicherte Änderungen.")
+            fluent.Ask<Spot> { title, text, buttons: [(yes, .Answer(0)), (no, .Answer(1)), (cancel, .Answer(2))], wide: 344.0 }
+        }
+        .Message(title, text) => fluent.Ask<Spot> { title: title.clone(), text: text.clone(), buttons: [(s.labels.get("OkButtonLabel", "OK", "OK"), .Answer(0))] }
+    }
+    s.theme.dialog_box(mut p, ask, { smoke => .Dialog(smoke) }, { _, _ => })
+}
+
+fn State.answer(mut s: State, mut p: pane.Pane<Spot>, w: win.Window, index: u32) needs { App } {
+    let q = s.dialog.take() ?? { return }
+    p.focus = s.focus
+    p.stale = true
+    if q is .Notices && s.options.led { s.options.reveal = .Some(.Back) }
+    if q is .Border(tone) && index == 0 { s.settings.outline = tone.color(); return }
+    if q is .Limit(info) && index == 0 { s.ask(mut p, .Gif(info)); return }
+    if q is .Gif(info) && index < 2 { s.start_gif(mut p, w, info, index == 1); return }
+    if q is .Confirm(next) && index < 2 {
+        if index == 0 && !s.save_as(mut p, w) { return }
+        s.proceed(mut p, w, next, false)
+    }
+}
+
+fn State.open_error(mut s: State, mut p: pane.Pane<Spot>) needs { win.Sys } {
+    let title = s.labels.get("ErrorUnsupportedFileTypeTitle", "Couldn't open this file", "Diese Datei konnte nicht geöffnet werden")
+    let text = s.labels.get("ErrorOpeningFile", "Failed to open the file.", "Fehler beim Öffnen der Datei.")
+    s.ask(mut p, .Message(title, text))
+}
+
+fn State.proceed(mut s: State, mut p: pane.Pane<Spot>, w: win.Window, move next: Next, confirm: bool = true) needs { App } {
+    let ask = if s.movie is .Some(m) { s.settings.movies.ask && m.changed } else { s.settings.shots.ask && s.editor.sheet.changed() }
+    if confirm && ask {
+        s.ask(mut p, .Confirm(move next))
+        win.show_window(w.hwnd)
+        return
+    }
+    match next {
+        .Exit => {
+            let r = w.restored()
+            s.settings.place = [r.left, r.top]
+            s.over = true
+        }
+        .Paste => {
+            let pic = image.paste(w.hwnd) ?? { s.open_error(mut p); return }
+            let name = title_for(mut s.labels, false)
+            s.set_picture(mut p, w, move pic, "", name)
+        }
+        .Load(file) => {
+            if is_movie(file) { s.open_movie(mut p, w, file); return }
+            let pic = image.read(file) ?? { s.open_error(mut p); return }
+            s.set_picture(mut p, w, move pic, file, win.name_on_disk(file))
+        }
+        .New(req, delay, direct) => s.begin(mut p, w, req, delay, direct)
+    }
+}
+
+/// While a dialog is open, everything goes to it.
+fn State.dialog_event(mut s: State, mut p: pane.Pane<Spot>, w: win.Window, event: win.Event, touch: Option<pane.Touch<Spot>>) needs { App } {
+    if s.dialog is .Some(.Notices) {
+        if event is .Key { code, .. } && s.options.notices.key(code, win.now()) { p.stale = true; return }
+        if touch is .Some(a) && a.id is .NoticeBar(part) { s.options.notices.touch(part, a.kind, win.now()); p.stale = true; return }
+    }
+    if s.dialog is .Some(.Border(tone)) {
+        if event is .Key { code: 13, .. } && p.focus != .Some(.Answer(1)) { s.answer(mut p, w, 0); return }
+        if s.border_event(mut p, tone, event, touch) { return }
+    }
+    if s.dialog is .Some(.Gif(info)) && touch is .Some(a) && a.kind == .Click && a.id is .Quality(high) {
+        s.dialog = .Some(.Gif(GifInfo { high, ..info }))
+        p.focus = .Some(a.id)
+        p.stale = true
+        return
+    }
+    if event is .Close { s.answer(mut p, w, 2) }
+    if event is .Key { code, keys } {
+        if code == 9 || code == 37 || code == 39 { p.step(keys.shift || code == 37) }
+        if code == 27 { s.answer(mut p, w, 2) }
+    }
+    if touch is .Some(a) && a.kind == .Click && a.id is .Answer(index) { s.answer(mut p, w, index) }
+}

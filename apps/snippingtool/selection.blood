@@ -1,0 +1,67 @@
+namespace snippingtool
+
+@derive(Copy, Eq)
+pub enum Grip { Centre, Left, Top, Right, Bottom, TopLeft, TopRight, BottomLeft, BottomRight }
+
+/// Desktop pixels, up to but excluding the right and bottom edges.
+pub fn between(x: i32, y: i32, u: i32, v: i32) -> pane.Box {
+    pane.Box { l: std.num.min(x, u), t: std.num.min(y, v), r: std.num.max(x, u), b: std.num.max(y, v) }
+}
+
+pub fn drag(at: pane.Box, limit: pane.Box, grip: Grip, dx: i32, dy: i32, least: i32 = 1) -> pane.Box {
+    if grip == .Centre { return at.moved(std.num.clamp(dx, limit.l - at.l, limit.r - at.r), std.num.clamp(dy, limit.t - at.t, limit.b - at.b)) }
+    let r = at
+    if grip == .Left || grip == .TopLeft || grip == .BottomLeft { r.l = std.num.clamp(at.l + dx, limit.l, at.r - least) }
+    if grip == .Right || grip == .TopRight || grip == .BottomRight { r.r = std.num.clamp(at.r + dx, at.l + least, limit.r) }
+    if grip == .Top || grip == .TopLeft || grip == .TopRight { r.t = std.num.clamp(at.t + dy, limit.t, at.b - least) }
+    if grip == .Bottom || grip == .BottomLeft || grip == .BottomRight { r.b = std.num.clamp(at.b + dy, at.t + least, limit.b) }
+    r
+}
+
+/// The part of a picture that lies in an area.
+fn cut(pic: win.Image, area: pane.Box) -> Option<win.Image> {
+    let box = area.meet(pane.Box.new(0, 0, pic.w, pic.h))
+    if box.is_empty() { return .None }
+    let pixels = Vec.filled(box.w().to_u64() * box.h().to_u64(), 0u32)
+    for y in box.t..box.b {
+        let (from, to) = (y.to_u64() * pic.w.to_u64() + box.l.to_u64(), (y - box.t).to_u64() * box.w().to_u64())
+        for x in 0..box.w().to_u64() { pixels[to + x] = pic.pixels[from + x] }
+    }
+    .Some(win.Image { w: box.w(), h: box.h(), pixels })
+}
+
+/// The part of a picture inside a closed line, whose edge is smooth.
+fn cut_along<S: std.Copy + std.Eq + std.Storable>(mut p: pane.Pane<S>, pic: win.Image, line: [(f32, f32)]) -> Option<win.Image> needs { pane.Ink } {
+    if line.len < 3 { return .None }
+    let (l, t) = line[0]
+    let (r, b) = (l, t)
+    for (x, y) in line {
+        l = std.num.min(l, x); r = std.num.max(r, x)
+        t = std.num.min(t, y); b = std.num.max(b, y)
+    }
+    let box = pane.Box { l: std.f32.floor(l).to_i32(), t: std.f32.floor(t).to_i32(), r: std.f32.ceil(r).to_i32(), b: std.f32.ceil(b).to_i32() }
+    let out = cut(pic, box)?
+    let shifted = [(x - box.l.to_f32(), y - box.t.to_f32()) for (x, y) in line]
+    let mask = p.render(out.w, out.h, { mut p => p.shape(shifted, 0xFFFFFFFF, .EvenOdd) })
+    let any = false
+    for i in 0..out.pixels.len() {
+        let part = mask.pixels[i] >> 24
+        if part != 0 { any = true }
+        out.pixels[i] = pane.mix(0, out.pixels[i], part)
+    }
+    if any { .Some(out) } else { .None }
+}
+
+/// Puts a frame around a picture, of which what is transparent at the edge shows as much again.
+fn framed(pic: win.Image, color: u32, thickness: u32) -> win.Image {
+    let d = thickness.to_i32()
+    let (w, h) = (pic.w + 2 * d, pic.h + 2 * d)
+    let pixels = Vec.filled(w.to_u64() * h.to_u64(), 0u32)
+    for y in 0..h { for x in 0..w {
+        let (u, v) = (x - d, y - d)
+        let under = if u < d || v < d || u >= pic.w - d || v >= pic.h - d { color } else { 0 }
+        let over = if u >= 0 && v >= 0 && u < pic.w && v < pic.h { pic.pixels[(v * pic.w + u).to_u64()] } else { 0 }
+        pixels[(y * w + x).to_u64()] = if under == 0 { over } else { over + pane.mix(0, under, 255 - (over >> 24)) }
+    } }
+    win.Image { w, h, pixels }
+}

@@ -1,0 +1,292 @@
+namespace snippingtool
+
+fn State.reading(mut s: State, mut p: pane.Pane<Spot>, w: win.Window) needs { App } {
+    if s.reader.job.is_some() && !s.reader.advance() { return }
+    p.stale = true
+    if !s.capture.active() { s.scan.over = win.now() }
+    if s.reader.words.is_empty() && (s.capture.active() || s.editor.codes.is_empty()) { s.nothing_found() }
+    else if s.capture.active() && s.settings.copy_text { s.text_action(mut p, w, .CopyAll) }
+    s.reader.unavailable = false
+}
+
+fn mask_area(m: markup.Mark) -> pane.Box {
+    let r = m.frame()
+    pane.Box.new(r.x.to_i32(), r.y.to_i32(), r.w.to_i32(), r.h.to_i32())
+}
+
+fn Editor.redactions(e: Editor) -> Vec<pane.Box> {
+    let boxes: Vec<pane.Box> = []
+    for i in 0..e.sheet.count {
+        let m = e.sheet.marks[i]
+        if m.tool != .Mask || m.hidden { continue }
+        boxes.push(mask_area(m))
+    }
+    boxes
+}
+
+/// A selection within a redaction removes that redaction. A mixed selection covers more text.
+fn Editor.selected_masks(e: Editor, words: [ocr.Word]) -> Vec<u64> {
+    if words.len == 0 { return [] }
+    let ids: Vec<u64> = []
+    let covered = [false for _ in 0..words.len]
+    for i in 0..e.sheet.count {
+        let m = e.sheet.marks[i]
+        if m.tool != .Mask || m.hidden { continue }
+        let area = mask_area(m)
+        let touches = false
+        for j in 0..words.len {
+            if words[j].at.meet(area).is_empty() { continue }
+            covered[j] = true
+            touches = true
+        }
+        if touches { ids.push(i) }
+    }
+    for hit in covered { if !hit { return [] } }
+    ids
+}
+
+fn table_html(text: str) -> str {
+    let html = "<html><head><style>table{border-collapse:collapse}td{border:1px solid black;padding:4px;font-family:Arial,Helvetica,sans-serif}tr:nth-child(even){background:#D6EEEE}</style></head><body><table>"
+    for row in text.split("\r\n") {
+        html.push("<tr>")
+        for value in row.split("\t") { html.push("<td>${winrt.escape(value)}</td>") }
+        html.push("</tr>")
+    }
+    html.push("</table></body></html>")
+    html
+}
+
+fn copy_scan(hwnd: u64, text: str, table: bool) -> bool needs { winrt.Runtime, win.Sys, win.Ordinals } {
+    if table && winrt.html_format(table_html(text)) is .Some(html) {
+        return win.copy_forms(hwnd, text, [("HTML Format", win.byte_form(winrt.text(html)))])
+    }
+    win.try_copy(hwnd, text)
+}
+
+fn State.text_action(mut s: State, mut p: pane.Pane<Spot>, w: win.Window, id: Spot) needs { App } {
+    p.stale = true
+    let overlay = s.capture.active()
+    let (a, b) = s.reader.range()
+    match id {
+        .Text => {
+            if s.editor.textless { return }
+            if s.reader.area.is_empty() { s.search_text(s.editor.sheet.render(mut p, PICTURE, EMOJI), s.editor.sheet.extent()) } else { s.reader.clear() }
+            p.focus = .Some(.Text)
+        }
+        .AllWords => if !s.reader.words.is_empty() { s.reader.first = .Some(0); s.reader.last = s.reader.words.len() - 1 }
+        .CopyAll | .CopyWords | .Table => {
+            if id == .Table && !s.reader.tabular { return }
+            let layout: ocr.Layout = if id == .Table { ocr.Layout.Table } else if overlay && s.settings.one_line { .Single } else { .Lines }
+            let hidden: Vec<pane.Box> = if overlay { [] } else { s.editor.redactions() }
+            let marker = if hidden.is_empty() { "" } else { s.labels.get("OcrRedactedText", "[REDACTED]", "[BEARBEITET]") }
+            let text = if id == .CopyWords && a < b { ocr.text(s.reader.words[a..b], layout, hidden, marker) }
+                else { ocr.text(s.reader.words, layout, hidden, marker) }
+            if text == "" { return }
+            if !copy_scan(w.hwnd, text, id == .Table) {
+                let message = s.labels.get("", "Couldn't copy the text.", "Der Text konnte nicht kopiert werden.")
+                s.ask(mut p, .Message(s.title.clone(), message))
+            } else if overlay { s.confirm(mut p, w, s.labels.get("TextExtractor/ConfirmationMessage", "Text copied", "Text kopiert")) }
+        }
+        .Mask | .Redact => {
+            if overlay { return }
+            let remove: Vec<u64> = if id == .Mask { s.editor.selected_masks(s.reader.words[a..b]) } else { [] }
+            let boxes = if !remove.is_empty() { [] } else if id == .Mask { ocr.lines(s.reader.words[a..b]) }
+                else { quick_redact(s.reader.words, s.settings.emails, s.settings.phones) }
+            let hidden = s.editor.redactions()
+            let add: Vec<markup.Mark> = []
+            for box in boxes { if !hidden.contains(box) { add.push(markup.Mark.mask(box)) } }
+            if id == .Redact {
+                let message = if add.is_empty() {
+                    s.labels.get("OcrRedactNoTextToQuickRedact", "There was no text to quick redact", "Kein Text für die schnelle Maskierung gefunden")
+                } else {
+                    s.labels.get("OcrExtractionDisclaimerLabel", "Make sure all sensitive info has been redacted.", "Stellen Sie sicher, dass alle vertraulichen Informationen bearbeitet wurden.")
+                }
+                s.editor.review = .Some((win.now() + 5000, message))
+            }
+            if add.is_empty() && remove.is_empty() { return }
+            s.editor.sheet.edit(move add, remove)
+            s.reader.first = .None
+            if s.settings.shots.copy { s.edit(mut p, w, .Copy) }
+        }
+        .Unmask => {
+            let ids: Vec<u64> = []
+            for i in 0..s.editor.sheet.count {
+                let m = s.editor.sheet.marks[i]
+                if m.tool == .Mask && !m.hidden { ids.push(i) }
+            }
+            s.editor.sheet.edit([], ids)
+            if s.settings.shots.copy { s.edit(mut p, w, .Copy) }
+        }
+        .RedactOptions | .ExtractOptions | .TextContext => s.text_menu(mut p, id)
+        .Emails => s.settings.emails = !s.settings.emails
+        .Phones => s.settings.phones = !s.settings.phones
+        .AutoText => s.settings.copy_text = !s.settings.copy_text
+        .SingleLine => s.settings.one_line = !s.settings.one_line
+        _ => {}
+    }
+}
+
+fn option(move text: str, id: Spot, on: bool) -> fluent.Item<Spot> { fluent.Item { text, choice: .Some(id), mark: if on { .Tick } else { .Off } } }
+
+/// The small toolbar that the text extractor shows at the pointer.
+fn State.word_tools(mut s: State, mut p: pane.Pane<Spot>) needs { pane.Ink } {
+    let t = s.theme
+    let (x, y) = (s.capture.tools[0], s.capture.tools[1])
+    let area = pane.rect(std.num.min(x, p.room.x + p.room.w - 89.0), std.num.min(y, p.room.y + p.room.h - 48.0), 89.0, 48.0)
+    p.cover()
+    let _ = p.spot(pane.rect(0.0, 0.0, p.w, p.h), .Outside, false)
+    p.float(area, { mut p =>
+        t.hovering(mut p, area, true)
+        let _ = p.spot(area, .Background, false)
+        for (id, icon, dx) in [(Spot.CopyWords, 0xE8C8u32, 6.0f32), (.AllWords, 0xE8B3, 46.0)] {
+            let at = pane.rect(area.x + dx, area.y + 6.0, 36.0, 36.0)
+            if id == .CopyWords && s.reader.first.is_none() { glyph(mut p, icon, at, t.text_disabled()) }
+            else { s.button(mut p, id, at, icon) }
+        }
+    })
+    for id in [Spot.CopyWords, .AllWords] { s.explain(mut p, id) }
+}
+
+/// What a touch does with the words the text extractor has found. Returns whether that was meant for them.
+fn State.touch_words(mut s: State, mut p: pane.Pane<Spot>, x: f32, y: f32, kind: pane.TouchKind) -> bool needs { App } {
+    if s.reader.area.is_empty() { return false }
+    let on = s.reader.select(s.capture.monitor.view(), x, y, kind)
+    if kind is .Menu || kind is .Drop | .Click && s.reader.first.is_some() { s.text_menu(mut p, .TextContext) }
+    else if !on && kind is .Press | .Twice { s.reader.clear() }
+    p.stale = true
+    on || kind is .Menu
+}
+
+fn State.text_menu(mut s: State, mut p: pane.Pane<Spot>, id: Spot) needs { pane.Ink } {
+    if id == .TextContext && s.capture.active() {
+        let (x, y) = p.mouse()
+        s.capture.tools = [x, y]
+        s.flyout = .Some(id)
+        return
+    }
+    let items: Vec<fluent.Item<Spot>> = []
+    if id == .ExtractOptions {
+        items.push(option(s.labels.get("TextExtractor/AutoCopyTextOption/Label", "Automatically copy text", "Text automatisch kopieren"), .AutoText, s.settings.copy_text))
+        items.push(option(s.labels.get("TextExtractor/RemoveLineBreaksOption/Label", "Remove line breaks", "Zeilenumbrüche entfernen"), .SingleLine, s.settings.one_line))
+        items[0].automation_id = "AutoCopyTextMenuItem"
+        items[1].automation_id = "RemoveLineBreaksMenuItem"
+    } else if id == .RedactOptions {
+        let email = option(s.labels.get("OcrRedactEMailAddressesText", "Email addresses", "E-Mail-Adressen"), .Emails, s.settings.emails)
+        email.automation_id = "RedactEmailAddressesMenuItem"
+        email.name = s.labels.get("OcrRedactEMailAddressesNarrator", "Redact email addresses", "E-Mail-Adressen bearbeiten")
+        items.push(move email)
+        let phone = option(s.labels.get("OcrRedactPhoneNumbersText", "Phone numbers", "Telefonnummern"), .Phones, s.settings.phones)
+        phone.automation_id = "RedactPhoneNumbersMenuItem"
+        phone.name = s.labels.get("OcrRedactPhoneNumbersNarrator", "Redact phone numbers", "Telefonnummern bearbeiten")
+        items.push(move phone)
+        items.push(fluent.Item { text: s.labels.get("OcrRedactRemoveRedationsText", "Remove all redactions", "Alle Bearbeitungen entfernen"), automation_id: "RemoveAllRedactionsMenuItem",
+            name: s.labels.get("OcrRedactRemoveRedactionsNarrator", "Remove all applied redactions", "Alle angewendeten Bearbeitungen entfernen"),
+            choice: .Some(.Unmask), apart: true, usable: !s.editor.redactions().is_empty() })
+    } else {
+        let (a, b) = s.reader.range()
+        items.push(fluent.Item { text: s.labels.get("OcrCopyText", "Copy text", "Text kopieren"), automation_id: "TextActionsCopyTextMenuFlyoutItem", choice: .Some(.CopyWords), icon: 0xE8C8, keys: s.labels.get("", "Ctrl+C", "Strg+C"), usable: a < b })
+        items.push(fluent.Item { text: s.labels.get("OcrSelectAll", "Select all", "Alle wählen"), automation_id: "TextActionsSelectAllTextMenuFlyoutItem", choice: .Some(.AllWords), icon: 0xE8B3, keys: s.labels.get("", "Ctrl+A", "Strg+A") })
+        let (mx, my) = p.mouse()
+        if a < b || s.reader.word(s.editor.view, mx, my) is .Some((_, true)) {
+            let remove = !s.editor.selected_masks(s.reader.words[a..b]).is_empty()
+            let text = if remove { s.labels.get("OcrUnredactText", "Remove redaction", "Bearbeitung entfernen") }
+                else { s.labels.get("OcrRedactText", "Redact text", "Text maskieren") }
+            items.push(fluent.Item { text, automation_id: "TextActionsRedactTextMenuFlyoutItem", choice: .Some(.Mask),
+                icon: if remove { 0xE74D } else { 0xEF1E }, keys: s.labels.get("", "Ctrl+R", "Strg+R"), apart: true, usable: a < b })
+        }
+    }
+    let (x, y) = p.mouse()
+    if p.place(id) is .Some(at) {
+        x = if id == .RedactOptions { at.x + at.w + 2.0 } else { at.x + at.w / 2.0 }
+        y = at.y + at.h + if id == .RedactOptions { 6.0 } else { 10.0 }
+    }
+    let side: pane.Align = if id == .TextContext { .Left } else if id == .RedactOptions { .Right } else { .Middle }
+    s.menus.show(move items, fluent.Anchor { x, below: y, above: y, side }, 96.0)
+}
+
+fn State.text_tools(mut s: State, mut p: pane.Pane<Spot>) needs { pane.Ink } {
+    let t = s.theme
+    let actions = [
+        (Spot.CopyAll, 0xE8C8u32, s.labels.get("OcrCopyAllTextLabel", "Copy all text", "Gesamten Text kopieren"))
+        (.Table, 0xF6D9, s.labels.get("OcrCopyTableLabel", "Copy as table", "Als Tabelle kopieren"))
+        (.Redact, 0xEF1E, s.labels.get("OcrQuickRedactLabel", "Quick redact", "Schnelle Maskierung"))
+        (.RedactOptions, 0xE70D, "")
+    ]
+    let widths: [f32; 4] = [36.0; 4]
+    let width = 69.0f32
+    for i in 0..3u64 {
+        let room = if p.w < 570.0 { 88.0f32 } else if p.w < 620.0 { if i == 0 { 103.0 } else { 110.0 } }
+            else if p.w < 660.0 || p.w < 702.0 && i == 2 { 125.0 } else { (p.w - 240.0) / 3.0 }
+        let run = p.letters.run(actions[i].2, fluent.BODY, win.px(room, p.scale))
+        widths[i] = std.f32.ceil(p.letters.runs[run.to_u64()].w / p.scale) + 47.0
+        width += widths[i]
+    }
+    let x = std.f32.ceil((p.w - width) / 2.0)
+    let bar = pane.rect(x, 86.0, width, 48.0)
+    let _ = p.spot(bar, .Background, false)
+    p.ring(bar, 8.0, t.pick(0x0F000000, 0x12FFFFFF))
+    p.glass(bar.within(1.0), 7.5, t.flyout_acrylic())
+    if p.reading { p.element(bar, win.Control { role: .Menu, class_name: "ApplicationBar", automation_id: "RedactionToolbar" }) }
+    x += 6.0
+    for i in 0..actions.len() {
+        let (id, icon, text) = actions[i]
+        let w = widths[i]
+        let at = pane.rect(x, 92.0, w, 36.0)
+        let enabled = !s.reader.words.is_empty() && (id != .Table || s.reader.tabular)
+        let ink = t.text_disabled()
+        if enabled {
+            let lit = p.spot(at, id)
+            t.subtle(mut p, at, lit)
+            ink = t.text_of(lit)
+        }
+        glyph(mut p, icon, pane.rect(x, 92.0, 36.0, 36.0), ink)
+        if text != "" { p.text(text, fluent.BODY, ink, pane.rect(x + 37.0, 100.0, w - 47.0, 20.0)) }
+        if enabled { t.stop(mut p, at, id) }
+        if p.reading {
+            let (key, name) = match id {
+                .CopyAll => ("CopyAllTextFromOCRButton", s.labels.get("OcrCopyAllTextNarrator", "Copy all text detected by OCR", "Gesamten von OCR erkannten Text kopieren"))
+                .Table => ("CopyTableFromOCRButton", s.labels.get("OcrCopyTableTextNarrator", "Copy all text as a table", "Gesamten Text als Tabelle kopieren"))
+                .Redact => ("QuickRedactButton", s.labels.get("OcrQuickRedactNarrator", "Quick redact", "Schnelle Maskierung"))
+                _ => ("QuickRedactOptionsButton", s.labels.get("OcrQuickRedactOptionsNarrator", "Quick redact options", "Optionen für schnelle Bearbeitung"))
+            }
+            let control = win.Control { role: .MenuItem, class_name: "AppBarButton", automation_id: key, name, disabled: !enabled }
+            if enabled { p.describe(id, move control) } else {
+                let fallback = ["TC", "TT", "TQ", "TY"][i]
+                let keys = s.labels.get("${control.automation_id}/AccessKey", fallback, fallback)
+                control.access = "Alt, ${spoken_key(keys)}"
+                p.element(at, move control)
+            }
+        }
+        x += w + 4.0
+        if id == .Table {
+            p.fill(pane.rect(x + 2.0, 98.0, 1.0, 24.0), t.divider())
+            x += 9.0
+        }
+    }
+}
+
+fn State.review_note(mut s: State, mut p: pane.Pane<Spot>) needs { pane.Ink } {
+    let (until, text) = s.editor.review ?? { return }
+    let time = win.now()
+    if time >= until { s.editor.review = .None; return }
+    let button = p.place(.Redact) ?? { return }
+    let mid = std.f32.round(button.x + button.w / 2.0)
+    let lines = p.wrap(text, fluent.BODY, 250.0)
+    let x = std.num.clamp(mid - 152.0, 8.0, p.w - 312.0)
+    let at = pane.rect(x, 142.0, 304.0, 28.0 + 18.0 * lines.len().to_f32())
+    let t = s.theme
+    let fill = t.flyout()
+    let border = t.pick(0x33000000, 0x33FFFFFF)
+    p.later((until - time).to_u32())
+    p.shadow(at, 8.0, 10.0, 8.0, 0.125)
+    p.round(at, 8.0, fill)
+    p.ring(at, 8.0, border)
+    let tip = [(mid - 9.0, at.y + 1.0), (mid, at.y - 8.0), (mid + 9.0, at.y + 1.0)]
+    p.shape(tip, fill)
+    p.line(tip, 1.0, border)
+    glyph(mut p, 0xE946, pane.rect(x + 12.0, at.y, 16.0, at.h), t.text())
+    for i in 0..lines.len() {
+        p.text(lines[i], fluent.BODY, t.text(), pane.rect(x + 41.0, at.y + 14.0 + i.to_f32() * 18.0, 250.0, 20.0))
+    }
+    if p.reading { p.element(at, win.Control { role: .Text, name: text.clone() }) }
+}

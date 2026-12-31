@@ -1,0 +1,58 @@
+namespace snippingtool
+
+const TRIM_BAR: trim.Bar<Spot> = trim.Bar { track: .Seek, head: .Playhead, left: .TrimEdge(false), right: .TrimEdge(true) }
+
+fn trim_time(ms: u64) -> str {
+    let prefix = if ms >= 3600000 { "${two((ms / 3600000).to_u16())}:" } else { "" }
+    "$prefix${two((ms / 60000 % 60).to_u16())}:${two((ms / 1000 % 60).to_u16())}.${two((ms / 10 % 100).to_u16())}"
+}
+
+fn trim_width(w: f32) -> f32 { std.num.min(736.0, w - 32.0) }
+
+fn State.trim_bar(mut s: State, mut p: pane.Pane<Spot>, cut: record.Trim, pos: media.Position, muted: bool) needs { pane.Ink } {
+    let t = s.theme
+    p.fill(pane.rect(0.0, BAR + 8.0, p.w, p.h - BAR - 8.0), t.content())
+    if s.movie is .Some(m) { m.still(mut p) }
+    let width = trim_width(p.w)
+    let x = std.f32.floor((p.w - width) / 2.0)
+    let line = p.h - 52.0
+    let bar = pane.rect(x, line - 24.0, width, 48.0)
+    p.ring(bar, 8.0, t.pick(0x24000000, 0x5C000000))
+    p.inside(bar, 8.0, t.pick(0, 0x08FFFFFF))
+    s.media_button(mut p, .Mute, pane.rect(x + width - 40.0, line - 20.0, 32.0, 40.0), if muted { 0xE74F } else { 0xE767 })
+    s.apply_bar(mut p, true)
+    let elapsed = std.num.clamp(pos.elapsed, cut.left, cut.right) - cut.left
+    let (now, length) = (trim_time(elapsed), trim_time(cut.right - cut.left))
+    let places = trim.time(mut p, t, p.h - 173.0, now, length)
+    s.media_button(mut p, .Play, pane.rect(x + 8.0, line - 20.0, 32.0, 40.0), if pos.paused || pos.ended { 0xF5B0 } else { 0xE62E })
+    TRIM_BAR.draw(mut p, t, x + 59.0, line, width - 118.0, cut, pos.elapsed, { ms => trim_time(ms) })
+    s.explain(mut p, .Play, !pos.paused && !pos.ended)
+    s.explain(mut p, .Mute)
+    if p.reading {
+        for (at, automation_id, name) in [(places[0], "TrimPlayTimeText", now), (places[1], "TrimTextDivider", "/"), (places[2], "TrimDurationText", length)] {
+            p.element(at, win.Control { role: .Text, automation_id: automation_id.clone(), name: name.clone() })
+        }
+        p.identify(.Seek, "TrimProgressSlider", s.labels.get("TrimProgressSlider/AutomationProperties/Name", "Play video", "Video abspielen"))
+        p.identify(.TrimEdge(false), "LeftTrimSlider", s.labels.get("LeftTrimSlider/AutomationProperties/Name", "Start trim handle", "Handle „Anfang kürzen“"))
+        p.identify(.TrimEdge(true), "RightTrimSlider", s.labels.get("RightTrimSlider/AutomationProperties/Name", "End trim handle", "Handle „Ende kürzen“"))
+    }
+    if !pos.paused && !pos.ended { p.later(33) }
+}
+
+fn State.trim_event(mut s: State, mut p: pane.Pane<Spot>, w: win.Window, e: win.Event, touch: Option<pane.Touch<Spot>>) -> bool needs { App } {
+    if e is .Key { code, keys } {
+        if s.flyout.is_some() { return false }
+        if code == 13 || code == 27 { s.run(mut p, w, if code == 27 || p.focus == .Some(.Discard) { .Discard } else { .Apply }); return true }
+        if keys.ctrl || keys.alt { return true }
+    }
+    let m = s.movie.take() ?? { return false }
+    let c = m.trim
+    let pos = m.engine.position()
+    let span = trim_width(p.w) - 118.0
+    if e is .Wake && !pos.paused && !pos.seeking && pos.elapsed >= c.right { m.engine.pause() }
+    let target = TRIM_BAR.input(mut c, pos.elapsed, span, mut p.focus, e, touch)
+    if target is .Some(at) { m.engine.pause(); m.engine.seek(at); p.stale = true }
+    m.trim = c
+    s.movie = .Some(move m)
+    target.is_some()
+}

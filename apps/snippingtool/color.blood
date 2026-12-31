@@ -1,0 +1,108 @@
+namespace snippingtool
+
+@derive(Copy, Eq, win.Json)
+pub enum Format { Hex, Rgb, Hsl }
+
+pub fn Format.color(f: Format, c: u32) -> str {
+    if f == .Hex {
+        let digits = "0123456789ABCDEF"
+        let s = "#"
+        for i in 0..6u64 {
+            let at = (c.to_u64() >> ((5 - i) * 4)) & 15
+            s.push(digits[at..at + 1])
+        }
+        return s
+    }
+    if f == .Rgb { return "rgb(${c >> 16 & 255}, ${c >> 8 & 255}, ${c & 255})" }
+    let (hue, saturation, light) = hsl(c)
+    "hsl($hue, $saturation%, $light%)"
+}
+
+fn bands(c: u32) -> (i32, i32, i32) {
+    let (r, g, b) = ((c >> 16 & 255).to_i32(), (c >> 8 & 255).to_i32(), (c & 255).to_i32())
+    let hi = std.num.max(r, std.num.max(g, b))
+    let lo = std.num.min(r, std.num.min(g, b))
+    let span = hi - lo
+    let part = if hi == r { 6 * span + g - b } else if hi == g { 2 * span + b - r } else { 4 * span + r - g }
+    (lo, hi, part)
+}
+
+fn hsl(c: u32) -> (i32, i32, i32) {
+    let (lo, hi, part) = bands(c)
+    let (sum, span) = (hi + lo, hi - lo)
+    let light = (100 * sum + 255) / 510
+    if span == 0 { return (0, 0, light) }
+    let hue = ((part * 60 + span / 2) / span) % 360
+    let range = std.num.min(sum, 510 - sum)
+    let saturation = (100 * span + range / 2) / range
+    (hue, saturation, light)
+}
+
+/// Which texts of Windows.UI.Xaml.dll name a light, a middle and a dark color, the most lightness out of 255 that a dark and a middle one has, and up to which hue out of 255 this is in each of five levels of saturation.
+const SHADES: [([u32; 3], [i32; 2], [i32; 5]); 22] = [
+    ([5119, 5137, 5137], [100, 130], [8, 0, 0, 0, 0]),
+    ([5120, 5135, 5149], [100, 170], [0, 10, 8, 11, 13]),
+    ([5121, 5136, 5137], [115, 170], [0, 0, 0, 26, 27]),
+    ([5122, 5137, 5137], [100, 155], [44, 32, 0, 0, 0]),
+    ([5122, 5122, 5137], [100, 170], [0, 46, 39, 0, 0]),
+    ([5123, 5138, 5150], [100, 170], [0, 0, 46, 38, 36]),
+    ([5123, 5139, 5150], [110, 170], [0, 0, 0, 45, 45]),
+    ([5122, 5140, 5137], [75, 170], [63, 0, 0, 0, 0]),
+    ([5124, 5140, 5151], [100, 170], [0, 61, 0, 0, 0]),
+    ([5125, 5141, 5151], [90, 115], [0, 0, 71, 56, 59]),
+    ([5124, 5141, 5151], [100, 170], [122, 106, 120, 100, 118]),
+    ([5124, 5142, 5151], [100, 170], [0, 0, 0, 121, 0]),
+    ([5126, 5143, 5152], [100, 170], [134, 136, 131, 129, 127]),
+    ([5127, 5126, 5152], [100, 170], [0, 144, 144, 0, 136]),
+    ([5128, 5144, 5152], [80, 170], [0, 0, 0, 140, 142]),
+    ([5131, 5146, 5146], [100, 170], [166, 158, 0, 0, 0]),
+    ([5130, 5145, 5153], [100, 170], [0, 0, 163, 180, 185]),
+    ([5132, 5147, 5147], [100, 150], [176, 166, 177, 0, 0]),
+    ([5133, 5148, 5154], [100, 150], [241, 241, 211, 224, 216]),
+    ([5134, 5134, 5155], [100, 170], [0, 0, 249, 241, 239]),
+    ([5122, 5137, 5137], [100, 140], [256, 0, 0, 0, 0]),
+    ([5120, 5135, 5149], [100, 165], [0, 256, 256, 256, 256])
+]
+
+fn shade(c: u32) -> u32 {
+    let (lo, hi, part) = bands(c)
+    let (sum, span) = (hi + lo, hi - lo)
+    if sum > 480 { return 5114 }
+    if sum < 40 { return 5118 }
+    let (names, limits) = ([5115u32, 5116, 5117], [100i32, 170])
+    let saturation = 255.0 * span.to_f32() / std.num.min(sum, 510 - sum).to_f32()
+    if saturation > 20.0 {
+        let hue = 42.5 * (part % (6 * span)).to_f32() / span.to_f32()
+        let level = if saturation <= 75.0 { 0u64 } else if saturation <= 115.0 { 1 } else if saturation <= 150.0 { 2 } else if saturation <= 240.0 { 3 } else { 4 }
+        let row = 0u64
+        while hue >= SHADES[row].2[level].to_f32() { row += 1 }
+        names = SHADES[row].0
+        limits = SHADES[row].1
+    }
+    let light = if sum > 2 * limits[1] { 0u64 } else if sum > 2 * limits[0] { 1 } else { 2 }
+    names[light]
+}
+
+fn color_name(color: u32) -> str needs { win.Sys } { win.system_text("Windows.UI.Xaml.dll", shade(color)) }
+
+/// How many points of the screen the color picker enlarges.
+const LENS: f32 = 64.0
+
+@derive(Copy)
+struct Lens { x: i32 = 0, y: i32 = 0, zoom: f32 = 1.0 }
+
+/// Every notch of the wheel enlarges what lies around the first place by a quarter.
+fn Lens.turn(mut l: Lens, x: i32, y: i32, by: i32) {
+    if l.zoom == 1.0 { l.x = x; l.y = y }
+    l.zoom = std.f32.clamp(l.zoom * std.f32.pow(1.25, by.to_f32() / 120.0), 1.0, 6.0)
+    if l.zoom < 1.01 { l.zoom = 1.0 }
+}
+
+fn Lens.leave(mut l: Lens, x: i32, y: i32, scale: f32) {
+    if std.f32.max(std.f32.abs((x - l.x).to_f32()), std.f32.abs((y - l.y).to_f32())) > LENS / 2.0 * l.zoom * scale { l.zoom = 1.0 }
+}
+
+/// The pixel of the screen that is to be seen at a place.
+fn Lens.pixel(l: Lens, x: i32, y: i32) -> (i32, i32) {
+    (l.x + std.f32.round((x - l.x).to_f32() / l.zoom).to_i32(), l.y + std.f32.round((y - l.y).to_f32() / l.zoom).to_i32())
+}

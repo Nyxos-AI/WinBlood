@@ -1,0 +1,181 @@
+namespace snippingtool
+
+/// The ink surface can scroll past the picture. Zoom and pan move both together.
+@derive(Copy)
+struct Viewport {
+    at: pane.Rect = pane.rect(0.0, 0.0, 0.0, 0.0)
+    image: pane.Box = EMPTY
+    /// What of that is in the middle, as large as it fits.
+    part: pane.Box = EMPTY
+    dpi: f32 = 1.0
+    fit: f32 = 1.0
+    zoom: f32 = 1.0
+    x: fluent.Scroll = fluent.Scroll {}
+    y: fluent.Scroll = fluent.Scroll {}
+    transition: Option<(u64, f32, f32, f32)> = .None
+    /// When the user scrolled last.
+    scrolled: u64 = 0
+}
+
+fn Viewport.extent(v: Viewport) -> (f32, f32) {
+    (std.num.max(1920.0, 192.0 + v.image.w().to_f32() / v.dpi) * v.zoom,
+     std.num.max(960.0, 192.0 + v.image.h().to_f32() / v.dpi) * v.zoom)
+}
+
+fn Viewport.pan(mut v: Viewport, x: f32, y: f32) {
+    v.transition = .None
+    let (w, h) = v.extent()
+    v.x.jump(x, v.at.w, w)
+    v.y.jump(y, v.at.h, h)
+}
+
+fn Viewport.resize(mut v: Viewport, at: pane.Rect, image: pane.Box, dpi: f32, part: Option<pane.Box> = .None) {
+    let part = part ?? image
+    if v.at == at && v.image == image && v.dpi == dpi && v.part == part { return }
+    v.at = at
+    v.image = image
+    v.dpi = dpi
+    v.part = part
+    v.fit = v.fitting(image)
+    v.zoom = v.fitting(part)
+    let (w, h) = v.extent()
+    let k = v.zoom / dpi / 2.0
+    v.pan((w - at.w) / 2.0 + (part.l + part.r - image.l - image.r).to_f32() * k, (h - at.h) / 2.0 + (part.t + part.b - image.t - image.b).to_f32() * k)
+}
+
+priv fn Viewport.fitting(v: Viewport, part: pane.Box) -> f32 { pane.View.fit(part, v.at.within(24.0), v.dpi).scale * v.dpi }
+
+/// The surface scrolls by whole pixels, before the picture on it settles on one.
+fn Viewport.view(v: Viewport, x: f32, y: f32) -> pane.View {
+    let (w, h) = v.extent()
+    let k = v.zoom / v.dpi
+    let left = v.at.x + (std.num.max(w, v.at.w) - v.image.w().to_f32() * k) / 2.0 - std.f32.floor(x * v.dpi) / v.dpi
+    let top = v.at.y + (std.num.max(h, v.at.h) - v.image.h().to_f32() * k) / 2.0 - std.f32.floor(y * v.dpi) / v.dpi
+    pane.View {
+        x: std.f32.round(left * v.dpi) / v.dpi - v.image.l.to_f32() * k
+        y: std.f32.round(top * v.dpi) / v.dpi - v.image.t.to_f32() * k
+        scale: k
+    }
+}
+
+/// Sample the last zoom before another key can interrupt it.
+fn Viewport.frame(v: Viewport, time: u64) -> Viewport {
+    let (start, from, x, y) = v.transition ?? { return v }
+    if time >= start + 190 { return v }
+    let left = 1.0 - (std.num.max(start, time) - start).to_f32() / 190.0
+    let rest = left * left * left
+    let frame = Viewport { zoom: v.zoom + (from - v.zoom) * rest, ..v }
+    frame.pan(v.x.to + (x - v.x.to) * rest, v.y.to + (y - v.y.to) * rest)
+    frame
+}
+
+fn Viewport.zoom_at(mut v: Viewport, ratio: f32, x: f32, y: f32, time: u64 = 0) {
+    let next = std.num.clamp(ratio, v.fit, 4.0)
+    if next == v.zoom { return }
+    let before = v.frame(time)
+    let factor = next / v.zoom
+    v.zoom = next
+    v.pan((v.x.to + x) * factor - x, (v.y.to + y) * factor - y)
+    if time != 0 { v.transition = .Some((time, before.zoom, before.x.place(time), before.y.place(time))) }
+}
+
+fn Viewport.zoom_by(mut v: Viewport, step: i32, time: u64 = 0) {
+    let next = match step {
+        0i32 => v.fit
+        100i32 => 1.0
+        _ => (std.f32.floor(v.zoom * 100.0) + step.to_f32() * 10.0) / 100.0
+    }
+    v.zoom_at(next, v.at.w / 2.0, v.at.h / 2.0, time)
+}
+
+fn Viewport.wheel(mut v: Viewport, dx: f32, dy: f32, ctrl: bool, x: f32, y: f32, time: u64) {
+    if ctrl {
+        v.zoom_at(v.zoom * std.f32.pow(1.1, -dy), x - v.at.x, y - v.at.y, time)
+        return
+    }
+    v.scrolled = time
+    v.pan(v.x.to + dx * 0.15 * v.at.w, v.y.to + dy * 0.15 * v.at.h)
+}
+
+fn Viewport.bars(v: Viewport, mut p: pane.Pane<Spot>, t: fluent.Theme, x: f32, y: f32) needs { pane.Ink } {
+    let (w, h) = v.extent()
+    let inner = v.at.within(1.0)
+    // The tracks stop at the corner, but both axes cover the full viewport.
+    let right = if w > v.at.w { 16.0f32 } else { 2.0f32 }
+    let bottom = if h > v.at.h { 16.0f32 } else { 2.0f32 }
+    let stay = fluent.Stay.Scrolled((win.now() - v.scrolled).to_f32())
+    t.scroll_bar(mut p, pane.Rect { h: v.at.h - right, ..inner }, h - right, y, { part => .ImageBar(false, part) }, .Right, stay, true)
+    t.scroll_bar(mut p, pane.Rect { w: v.at.w - bottom, ..inner }, w - bottom, x, { part => .ImageBar(true, part) }, .Bottom, stay, true)
+}
+
+fn Viewport.scroll(mut v: Viewport, horizontal: bool, part: fluent.BarPart, kind: pane.TouchKind, time: u64) {
+    v.transition = .None
+    v.scrolled = time
+    let (w, h) = v.extent()
+    if horizontal { v.x.touch(part, kind, v.at.w, w, time, .Bottom) }
+    else { v.y.touch(part, kind, v.at.h, h, time) }
+}
+
+test "zoom targets the pointer for a wheel and the viewport centre for a shortcut" {
+    let v = Viewport {}
+    let area = pane.Box.new(0, 0, 640, 360)
+    v.resize(pane.rect(0.0, 80.0, 1118.0, 659.0), area, 1.0)
+    assert v.extent() == (1920.0, 960.0)
+    assert v.x.to == 401.0 && v.y.to == 150.5
+    let frame = v.view(v.x.to, v.y.to).rect(area)
+    assert frame == pane.rect(239.0, 230.0, 640.0, 360.0)
+    v.wheel(0.0, -1.0, true, 734.0, 535.0, 300)
+    assert v.zoom == 1.1 && std.f32.abs(v.x.to - 514.5) < 0.001 && std.f32.abs(v.y.to - 211.05) < 0.001
+    v.wheel(0.0, -1.0, true, 734.0, 535.0, 600)
+    assert std.f32.abs(v.zoom - 1.21) < 0.0001
+    v.wheel(0.0, 2.0, true, 734.0, 535.0, 700)
+    assert std.f32.abs(v.x.to - 401.0) < 0.001 && std.f32.abs(v.y.to - 150.5) < 0.001
+    assert v.frame(720).zoom > 1.1
+    v.zoom_by(1, 900)
+    assert std.f32.abs(v.frame(995).zoom - 1.0875) < 0.0001 && v.frame(1090).zoom == 1.1
+    assert v.zoom == 1.1 && std.f32.abs(v.x.to - 497.0) < 0.001 && std.f32.abs(v.y.to - 198.5) < 0.001
+    v.scroll(false, .Thumb, .Position(0.375), 1190)
+    assert std.f32.abs(v.y.to - 148.875) < 0.001
+    v.zoom_at(8.0, 0.0, 0.0)
+    assert v.zoom == 4.0
+    v.resize(pane.rect(0.0, 80.0, 500.0, 401.0), area, 1.0)
+    assert v.zoom == 452.0 / 640.0
+    v.zoom_by(-1)
+    assert v.zoom == v.fit
+    v.zoom_by(1)
+    assert v.zoom == 0.8
+    v.zoom_by(100)
+    assert v.zoom == 1.0 && std.f32.abs(v.x.to - 710.0) < 0.001 && std.f32.abs(v.y.to - 279.5) < 0.001
+}
+
+test "what is cropped is brought to the middle, enlarged only up to its own size" {
+    let v = Viewport {}
+    let (at, image) = (pane.rect(0.0, 80.0, 900.0, 560.0), pane.Box.new(0, 0, 1350, 740))
+    let part = pane.Box.new(0, 0, 1250, 670)
+    v.resize(at, image, 1.0, .Some(part))
+    assert std.f32.abs(v.zoom - 852.0 / 1250.0) < 0.0001 && v.fit < v.zoom
+    let shown = v.view(v.x.to, v.y.to).rect(part)
+    assert std.f32.abs(shown.x + shown.w / 2.0 - 450.0) < 1.0 && std.f32.abs(shown.y + shown.h / 2.0 - 360.0) < 1.0
+    v.resize(at, image, 1.0, .Some(pane.Box.new(100, 100, 300, 200)))
+    assert v.zoom == 1.0
+    v.resize(at, image, 1.0)
+    assert v.zoom == v.fit
+}
+
+test "cropping, resizing and per-monitor scale recenter the virtual surface on the original pixels" {
+    let v = Viewport {}
+    for (w, h) in [(640i32, 360i32), (2048, 310), (400, 1750), (1920, 1080)] {
+        let area = pane.Box.new(5, 33, w + 5, h + 33)
+        let at = pane.rect(0.0, 80.0, 1118.0, 659.0)
+        for dpi in [1.0f32, 1.25, 1.5, 2.0] {
+            v.resize(at, area, dpi)
+            let actual = v.view(v.x.to, v.y.to).rect(area)
+            let fit = pane.View.fit(area, at.within(24.0), dpi).rect(area)
+            // Half a pixel of the way it scrolls is left out, which can move the picture by one.
+            assert std.num.max(std.f32.abs(actual.x - fit.x), std.f32.abs(actual.y - fit.y)) * dpi < 1.001
+            assert std.f32.abs(actual.w - fit.w) < 0.001 && std.f32.abs(actual.h - fit.h) < 0.001
+            v.pan(1.0e6, -8.0)
+            assert v.y.to == 0.0
+        }
+    }
+}

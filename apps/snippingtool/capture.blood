@@ -1,0 +1,112 @@
+namespace snippingtool
+
+pub shareable extern service Desk {
+    fn metric(index: i32) -> i32 = "GetSystemMetrics";
+    fn move_pointer(x: i32, y: i32) -> i32 = "SetCursorPos";
+    fn dpi(screen: u64, kind: u32, mut x: u32, mut y: u32) -> i32 = "GetDpiForMonitor";
+    fn exclude(hwnd: u64, mode: u32) -> i32 = "SetWindowDisplayAffinity";
+    fn delete_dc(dc: u64) -> i32 = "DeleteDC";
+}
+
+/// Physical pixels. The desktop origin need not be the origin of the primary monitor.
+pub fn desktop() -> pane.Box needs { Desk } { pane.Box.new(Desk.metric(76), Desk.metric(77), Desk.metric(78), Desk.metric(79)) }
+
+fn relative(r: win.Rect, base: pane.Box) -> pane.Box {
+    pane.Box { l: r.left - base.l, r: r.right - base.l, t: r.top - base.t, b: r.bottom - base.t }
+}
+
+@derive(Copy)
+pub struct Monitor {
+    at: pane.Box
+    /// Without the taskbar.
+    free: pane.Box
+    scale: f32
+}
+
+fn monitor_at(base: pane.Box, area: pane.Box) -> Monitor needs { Desk, win.Sys } {
+    let id = win.Sys.screen_at(area.moved(base.l, base.t).pixels(), 2)
+    let screen = win.Screen { size: 40, all: base.pixels(), free: base.pixels(), flags: 0 }
+    let _ = win.Sys.screen_info(id, mut screen)
+    let x = 96u32
+    let y = 96u32
+    let scale = if Desk.dpi(id, 0, mut x, mut y) == 0 && x > 0 { x.to_f32() / 96.0 } else { 1.0 }
+    Monitor { at: relative(screen.all, base), free: relative(screen.free, base), scale }
+}
+
+fn Monitor.view(m: Monitor) -> pane.View { pane.View { x: 0.0, y: 0.0, scale: 1.0 / m.scale } }
+
+@derive(Copy, Eq)
+pub struct Candidate { hwnd: u64, at: pane.Box }
+
+/// Take the stacking order before the overlay appears. Only a reader needs the hovered window's title.
+pub fn windows(base: pane.Box, skip: u64) -> Vec<Candidate> needs { win.Sys } {
+    let out: Vec<Candidate> = []
+    for (hwnd, frame) in win.stack(skip) {
+        if hwnd == skip { continue }
+        let at = relative(frame, base).meet(pane.Box.new(0, 0, base.w(), base.h()))
+        if at.is_empty() { continue }
+        let class = [0u16; 64]
+        let _ = win.Sys.class_name(hwnd, mut class, 64)
+        if win.narrow(class) is "Progman" | "WorkerW" | "Shell_TrayWnd" | "Shell_SecondaryTrayWnd" { continue }
+        out.push(Candidate { hwnd, at })
+    }
+    out
+}
+
+pub fn under(list: [Candidate], x: i32, y: i32) -> Option<Candidate> {
+    for item in list {
+        let b = item.at
+        if x >= b.l && x < b.r && y >= b.t && y < b.b { return .Some(item) }
+    }
+    .None
+}
+
+/// A reusable top-down BGRA surface. The video encoder can read it directly.
+pub struct Grab {
+    at: pane.Box
+    bits: u64
+    priv dc: u64
+    priv bitmap: u64
+    priv before: u64
+}
+
+pub fn Grab.open(at: pane.Box) -> Option<Grab> needs { Desk, pane.Gdi } {
+    if at.is_empty() { return .None }
+    let dc = pane.Gdi.memory_dc(0)
+    if dc == 0 { return .None }
+    let bits = 0u64
+    let bitmap = pane.Gdi.section(dc, [40, at.w(), -at.h(), 1 | 32 << 16, 0, 0, 0, 0, 0, 0], 0, mut bits, 0, 0)
+    if bitmap == 0 { let _ = Desk.delete_dc(dc); return .None }
+    let before = pane.Gdi.select(dc, bitmap)
+    if before == 0 {
+        let _ = pane.Gdi.delete(bitmap)
+        let _ = Desk.delete_dc(dc)
+        return .None
+    }
+    .Some(Grab { at, dc, bits, bitmap, before })
+}
+
+pub fn Grab.close(g: Grab) needs { Desk, pane.Gdi } {
+    let _ = pane.Gdi.select(g.dc, g.before)
+    let _ = pane.Gdi.delete(g.bitmap)
+    let _ = Desk.delete_dc(g.dc)
+}
+
+pub fn Grab.next(g: Grab) -> bool needs { pane.Gdi } {
+    let screen = pane.Gdi.window_dc(0)
+    if screen == 0 { return false }
+    let ok = pane.Gdi.copy(g.dc, 0, 0, g.at.w(), g.at.h(), screen, g.at.l, g.at.t, 0x40CC0020)
+    let _ = pane.Gdi.release_dc(0, screen)
+    ok != 0 && pane.Gdi.flush() != 0
+}
+
+pub fn snapshot(at: pane.Box) -> Option<win.Image> needs { Desk, pane.Gdi } {
+    let grab = Grab.open(at) ?? { return .None }
+    defer grab.close()
+    if !grab.next() { return .None }
+    let n = at.w().to_u64() * at.h().to_u64()
+    let pixels = Vec.filled(n, 0u32)
+    let _ = pane.Gdi.read_pixels(mut pixels, grab.bits, n * 4)
+    for i in 0..n { pixels[i] |= 0xFF000000 }
+    .Some(win.Image { w: at.w(), h: at.h(), pixels })
+}

@@ -1,0 +1,182 @@
+namespace snippingtool
+
+/// Frame size for the encoder. Subsampled H.264 needs even dimensions. Stay inside the selection.
+fn recording_area(base: pane.Box, area: pane.Box) -> pane.Box {
+    let w = area.w() / 2 * 2
+    let h = area.h() / 2 * 2
+    pane.Box.new(base.l + area.l, base.t + area.t, w, h)
+}
+
+fn clock(ms: u64) -> str {
+    let n = ms / 1000
+    "${two((n / 3600).to_u16())}∶${two((n / 60 % 60).to_u16())}∶${two((n % 60).to_u16())}"
+}
+
+pub struct Session {
+    surface: Grab
+    movie: record.Movie
+    folder: str
+    next: u64 = 0
+}
+
+fn Session.step(mut r: Session, time: u64) -> bool needs { App } {
+    if r.movie.timing.paused != 0 { return true }
+    let elapsed = r.movie.timing.elapsed(time)
+    if !r.movie.sound(elapsed) { return false }
+    if elapsed < r.next { return true }
+    let at = if r.next == 0 { 0u64 } else { elapsed * 10000 }
+    r.next = ((elapsed * 30 / 1000 + 1) * 1000 + 29) / 30
+    r.surface.next() && r.movie.writer.dib(r.surface.bits, at, record.SECOND / 30)
+}
+
+fn Session.end(move r: Session, keep: bool) -> Option<str> needs { App } {
+    let path = r.movie.finish(win.now(), keep)
+    r.surface.close()
+    path
+}
+
+pub struct Recorder {
+    mic: bool = false
+    denied: bool = false
+    speakers: bool = false
+    has_mic: bool = false
+    has_speakers: bool = false
+    countdown: u64 = 0
+    live: Option<Session> = .None
+}
+
+/// Query the audio capture class without opening an endpoint or requesting consent.
+priv fn microphone_denied() -> bool needs { winrt.Runtime, win.Sys, win.Ordinals } {
+    let access = winrt.factory("Windows.Devices.Enumeration.DeviceAccessInformation", [0x45CD5F30574BD3D3, 0x843097E54F72948A]) ?? { return false }
+    defer access.release()
+    let at = 0u64
+    if access.ask(8, 1, mut at) != 0 { return false }
+    let device = win.Object { at }
+    defer device.release()
+    let status = 0u64
+    device.get(8, mut status) == 0 && status is 2 | 3
+}
+
+fn Recorder.microphone(mut r: Recorder, on: bool) needs { winrt.Runtime, win.Sys, win.Ordinals } {
+    r.denied = on && r.has_mic && microphone_denied()
+    r.mic = on && r.has_mic && !r.denied
+}
+
+/// Enumerate endpoints only after selection. Opening a device belongs to an explicit recording.
+fn Recorder.devices(mut r: Recorder) needs { winrt.Runtime, win.Sys, win.Ordinals, record.Sound } {
+    r.has_mic = !record.devices().is_empty()
+    r.has_speakers = !record.devices(true).is_empty()
+    r.microphone(r.mic)
+    r.speakers = r.has_speakers && r.speakers
+}
+
+fn Recorder.active(r: Recorder) -> bool { r.countdown != 0 || r.live.is_some() }
+
+fn State.record_file(mut s: State, edited: bool = false, extension: str = "mp4") -> str needs { App } {
+    let dir = if !edited && s.settings.movies.save && s.capture.req.save { s.settings.directory(mut s.labels, true) }
+        else { std.path.join(std.sys.Env.var("TEMP") ?? { return "" }, "WinBlood\\SnippingTool") }
+    if !win.make_folder(dir) { return "" }
+    let name = title_for(mut s.labels, true)
+    (win.unused_path(dir, "$name.$extension") ?? "").replace("/", "\\")
+}
+
+fn State.start_recording(mut s: State, mut p: pane.Pane<Spot>, w: win.Window) needs { App } {
+    s.recorder.countdown = 0
+    let at = recording_area(s.capture.base, s.capture.area)
+    let surface = Grab.open(at) ?? { s.stop_recording(mut p, w, true); return }
+    let video = record.Video { width: at.w(), height: at.h() }
+    let path = s.record_file()
+    let movie = record.Movie.open(path, video) ?? {
+        path = s.record_file(true)
+        record.Movie.open(path, video) ?? {
+            surface.close()
+            let fault: Outcome = if win.function("mfplat.dll", "MFStartup") == 0 || win.function("mfreadwrite.dll", "MFCreateSinkWriterFromURL") == 0 { .NoMedia }
+                else if path != "" && win.free_space(win.folder_of(path)) < 1048576 { .Disk }
+                else { .Write }
+            s.stop_recording(mut p, w, true, .Some(fault))
+            return
+        }
+    }
+    let r = Session { surface, movie, folder: win.folder_of(path) }
+    let _ = p.take(SCREEN)
+    let screen = s.capture.monitor.at.moved(s.capture.base.l, s.capture.base.t)
+    let k = s.capture.monitor.scale
+    let (width, height) = (win.px(266.0, k), win.px(48.0, k))
+    let x = screen.l + (screen.w() - width) / 2
+    let y = screen.t + win.px(12.0, k)
+    if y + height > at.t && at.b < screen.b - height - win.px(12.0, k) { y = screen.b - height - win.px(12.0, k) }
+    let _ = win.Sys.place_window(w.hwnd, 0, x, y, width, height, 0x14)
+    let _ = Desk.exclude(w.hwnd, 0x11)
+    let _ = win.Sys.set_dwm(w.hwnd, 33, [2], 4)
+    if s.recorder.mic && !r.movie.switch(false) { s.recorder.mic = false }
+    if s.recorder.speakers && !r.movie.switch(true) { s.recorder.speakers = false }
+    let _ = win.Sys.wait_for_frame()
+    r.movie.timing.start = win.now()
+    s.recorder.live = .Some(move r)
+    p.focus = .Some(.Stop)
+    p.stale = true
+}
+
+/// An input that opened successfully but can no longer be read was disconnected during recording.
+fn sound_failure(mic: u32, output: u32, audio: bool) -> Outcome {
+    if mic == 0x80070005 { .MicDenied }
+    else if output == 0x80070490 { .NoOutput }
+    else if mic == 0x8889000A || output == 0x8889000A { .Busy }
+    else if audio && mic == 0 && output == 0 { .AudioLost }
+    else { .NoAudio }
+}
+
+fn State.stop_recording(mut s: State, mut p: pane.Pane<Spot>, w: win.Window, keep: bool, failure: Option<Outcome> = .None) needs { App } {
+    let (path, fault) = ("", failure)
+    if s.recorder.live.take() is .Some(r) {
+        let folder = r.folder.clone()
+        if fault.is_none() && r.movie.unavailable {
+            fault = .Some(sound_failure(r.movie.input_error(false).to_u32(), r.movie.input_error(true).to_u32(), r.movie.audio))
+        }
+        path = r.end(keep) ?? ""
+        if keep && (path == "" || failure.is_some()) && win.free_space(folder) < 1048576 { fault = .Some(.Disk) }
+        else if path == "" && failure.is_none() { fault = .Some(.Write) }
+        let _ = Desk.exclude(w.hwnd, 0)
+    }
+    s.recorder = Recorder {}
+    if !keep { s.cancel(mut p, w); return }
+    let maximized = s.capture.maximized
+    let at = recording_area(s.capture.base, s.capture.area)
+    let kept = s.settings.movies.save && s.capture.req.save
+    s.restore(mut p, w)
+    if path != "" {
+        let _ = win.copy_files(w.hwnd, [path.clone()])
+        s.open_movie(mut p, w, path)
+        hold_movie(w, at.w(), at.h())
+        if kept {
+            let folder = s.settings.directory(mut s.labels, true).replace("/", "\\")
+            s.told = .Some((if folder != "" && path.starts_with(folder) { .Done } else { refusal(folder, 1048576) }, true))
+        }
+    }
+    if path == "" || fault.is_some() {
+        let reason = fault ?? .Video(false)
+        s.told = .Some((if reason is .Video(_) { .Video(path != "") } else { reason }, true))
+    }
+    w.reveal({ => s.show(mut p, w) }, maximized)
+}
+
+fn State.advance(mut s: State, mut p: pane.Pane<Spot>, w: win.Window) needs { App } {
+    let time = win.now()
+    if s.recorder.countdown != 0 {
+        if time >= s.recorder.countdown { s.start_recording(mut p, w) }
+        p.stale = true
+    }
+    if s.recorder.live.take() is .Some(r) {
+        let second = r.next / 1000
+        let ok = r.step(time)
+        let tick = r.next / 1000 != second
+        let lost = tick && desktop().meet(r.surface.at) != r.surface.at
+        if tick || s.recorder.mic != r.movie.hearing(false) || s.recorder.speakers != r.movie.hearing(true) {
+            s.recorder.mic = r.movie.hearing(false)
+            s.recorder.speakers = r.movie.hearing(true)
+            p.stale = true
+        }
+        s.recorder.live = .Some(move r)
+        if lost || !ok { s.stop_recording(mut p, w, true, .Some(if lost { .DisplayLost } else { .Video(false) })) }
+    }
+}

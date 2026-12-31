@@ -1,0 +1,419 @@
+namespace snippingtool
+
+const CLASS: str = "WinBlood.SnippingTool"
+const FAMILY: str = "Microsoft.ScreenSketch_8wekyb3d8bbwe"
+const ICON: u32 = 1
+const PICTURE: u32 = 2
+const SCREEN: u32 = 3
+const PAINT: u32 = 4
+const CHAMP: u32 = 10
+const POSTER: u32 = 6
+const GRADIENT: u32 = 7
+const SPECTRUM: u32 = 8
+const BRIGHTNESS: u32 = 9
+const TOP: f32 = 31.0
+const BAR: f32 = 79.0
+const EMOJI: u8 = fluent.FACES + 1
+
+pub bundle App = { pane.Ink, image.Imaging, win.Printer, image.Plate, winrt.Sharing, winrt.Events, ocr.Reading, Desk, Display, std.sys.Env, record.Recording, record.Sound, media.Media, web.Client, std.tasks.Tasks }
+
+@derive(Copy, Eq)
+pub enum Spot {
+    New, Switch, Still, Record, Area, Delay, Extract, More, Open, Settings, Back
+    Choose(Mode), Seconds(u32), Listed(fluent.ChoicePart), Menu(u64, fluent.MenuPart)
+    Desktop, Background, Close, Quick, Accept, CaptureMenu, OnlyCopy, Picker, Format, Use(Format), CopyAll, ExtractOptions
+    Picture, Save, Copy, Undo, Redo, Pen, Highlighter, Eraser, Shapes, Finger, Crop, Text, Paint, Clipchamp, Share, Search, Print, Zoom(i32)
+    Handle(Grip), Apply, Discard, ZoomMenu, ImageBar(bool, fluent.BarPart), Screenshots, Ruler
+    StrokeSize, Opacity, Thumb(bool), Swatch(u64), Fill, Outline, ClearInk, Outside, Smile, Sticker(u64), Design(Shape), Erase, Turned(i32), Known(Notice), Told, Remedy(Outcome)
+    Page, PageBar(fluent.BarPart), Fold(Pref), Toggle(Pref), OpenDir(bool), PickDir(bool), Appearance(u32), Keyboard, BorderColor
+    About(u64), Feedback, NoticeView, NoticeBar(fluent.BarPart)
+    AllWords, CopyWords, Table, Mask, Redact, Unmask, RedactOptions, TextContext, Emails, Phones, AutoText, SingleLine, Code(u64), OpenCode(u64), CopyCode(u64)
+    Dialog(bool), Answer(u32), Spectrum, Brightness
+    Start, Stop, Pause, Mic, Audio, Play, Mute, Silence, Volume, Seek, Playhead, Trim, TrimEdge(bool), Gif, Quality(bool)
+}
+
+pub struct State {
+    theme: fluent.Theme
+    labels: suite.Labels
+    title: str
+    /// Which display the icon in the title is for.
+    icon_dpi: u32 = 0
+    touch: bool = false
+    settings: Settings
+    saved: Settings = Settings {}
+    menus: fluent.Menus<Spot>
+    /// Whether arrow keys have moved in the open menu.
+    steered: bool = false
+    list: fluent.Choices
+    tips: Option<str> = .None
+    over: bool = false
+    search: Option<Vec<u8>> = .None
+    capture: Capture = Capture {}
+    editor: Editor = Editor {}
+    reader: ocr.Reader = ocr.Reader {}
+    scan: Scan = Scan {}
+    before: pane.Box = EMPTY
+    flyout: Option<Spot> = .None
+    options: Options = Options {}
+    dialog: Option<Dialog> = .None
+    focus: Option<Spot> = .None
+    slider: fluent.Slider = fluent.Slider {}
+    gradient: u32 = 0
+    sharing: Option<winrt.Share> = .None
+    transfer: Option<(winrt.Operation, FileTask)> = .None
+    toast: Option<winrt.Toast> = .None
+    /// Whether what was just made was saved, and whether it is a recording.
+    told: Option<(Outcome, bool)> = .None
+    expiry: u64 = 0
+    recorder: Recorder = Recorder {}
+    movie: Option<Movie> = .None
+    export: Option<Export> = .None
+}
+
+fn theme(mode: u32) -> fluent.Theme needs { win.Sys } {
+    let t = fluent.Theme.load(.All)
+    if mode == 1 || mode == 2 { t.dark = mode == 2 }
+    t
+}
+
+fn window(move settings: Settings) -> (State, pane.Pane<Spot>, win.Window) needs { App } {
+    let _ = win.Sys.app_id(win.wide(CLASS))
+    let labels = suite.Labels.open(FAMILY, folder())
+    let title = labels.get("AppName/Text", "Snipping Tool", "Snipping Tool")
+    let faces = fluent.faces()
+    faces.push(pane.Face { family: "Segoe UI" })
+    faces.push(pane.Face { family: "Segoe UI Emoji" })
+    let t = theme(settings.theme)
+    let s = State { theme: t, labels, title, saved: settings.clone(), settings, touch: Desk.metric(95) > 0, menus: fluent.Menus.new<Spot>(), list: fluent.Choices.new() }
+    s.options.first = s.settings.theme
+    let p: pane.Pane<Spot> = pane.Pane.new(move faces)
+    let w = win.Window.open(win.Start { class: CLASS, title: s.title.clone(), w: 516.0, h: 239.0, dark: t.dark, takes_files: true, titled: true })
+    (move s, move p, w)
+}
+
+/// Whether somebody already chooses what to capture, which a second press of the keys leaves as it is.
+fn chooses() -> bool needs { win.Sys, Desk } {
+    let all = desktop().pixels()
+    for hwnd in win.siblings(CLASS) {
+        let at = win.NO_RECT
+        if win.Sys.is_visible(hwnd) == 0 || win.Sys.window_rect(hwnd, mut at) == 0 || at != all { continue }
+        let _ = win.Sys.focus(hwnd)
+        return true
+    }
+    false
+}
+
+pub fn main() {
+    provide { std.Unsafe } { provide { win.Sys, win.Ordinals, pane.Gdi, pane.Write, winrt.Runtime, winrt.Transfer, winrt.Events, image.Wic, win.Printer, image.Plate, ocr.Api, web.Client, Desk, Display, record.Api, record.Sound, media.Api, std.sys.Host, std.tasks.PoolTasks } {
+        if suite.passes_on("snippingtool", "${FAMILY}\\SnippingTool.exe") { return }
+        let settings = Settings.load()
+        let args = suite.arguments()
+        let asked: Option<Request> = if args.is_empty() { .None } else { request(args[0]) }
+        let direct = asked.is_some()
+        let launch: Option<win.Launch> = if direct { .Some(suite.launch(CLASS)) } else { .None }
+        if direct && chooses() { return }
+        let other: Vec<u64> = if direct { [] } else { [h for h in win.siblings(CLASS) if win.Sys.is_visible(h) != 0] }
+        if !settings.separate && !other.is_empty() {
+            if !args.is_empty() { win.give(other[0], args[0]) }
+            else {
+                if win.Sys.is_iconic(other[0]) != 0 { let _ = win.Sys.show(other[0], 9) }
+                let _ = win.Sys.focus(other[0])
+            }
+            return
+        }
+        let (s, p, w) = if asked is .Some(r) && r.delay == 0 {
+            let base = desktop()
+            scope {
+                let grab = fork { snapshot(base) }
+                let (s, p, w) = window(move settings)
+                if std.tasks.Task.join_ok(move grab) is .Some(pic) { p.keep(SCREEN, move pic) }
+                (move s, move p, w)
+            }
+        } else { window(move settings) }
+        let started = winrt.Runtime.start(0)
+        defer { if started >= 0 { winrt.Runtime.stop() } }
+        defer w.close()
+        if other.is_empty() {
+            let place = s.settings.place
+            let screen = w.screen().free
+            let k = w.scale()
+            let seen = place.len() == 2 && win.Sys.screen_at(win.Rect { left: place[0], top: place[1], right: place[0] + 48, bottom: place[1] + 48 }, 0) != 0
+            let (x, y) = if seen { (place[0], place[1]) } else { ((screen.left + screen.right - win.px(516.0, k)) / 2, (screen.top + screen.bottom - win.px(232.0, k)) / 2) }
+            let _ = win.Sys.place_window(w.hwnd, 0, x, y, 0, 0, 0x15)
+        }
+        p.focus = .Some(.New)
+        if !args.is_empty() { s.activate(mut p, w, args[0], true) }
+        if launch.take() is .Some(one) { one.done() }
+        if !direct && !s.capture.busy() && !s.over { w.reveal({ => s.show(mut p, w) }) }
+        s.labels.resources.save()
+        while !s.over { if s.search.take() is .Some(jpeg) { s.visit(mut p, mut w, jpeg) } else { s.turn(mut p, mut w) } }
+        s.reader.clear()
+        if s.export.take() is .Some(job) { job.cancel() }
+        if s.recorder.live.take() is .Some(r) { let _ = r.end(true) }
+        s.close_movie()
+        if s.toast is .Some(toast) { toast.close() }
+        if s.sharing is .Some(share) { share.close() }
+        s.labels.resources.save()
+    } }
+}
+
+fn State.turn(mut s: State, mut p: pane.Pane<Spot>, mut w: win.Window) needs { App } {
+    if s.toast.is_some() {
+        if win.now() >= s.expiry { s.over = true; return }
+        w.wake_in(60000)
+        s.notification(mut p, w, w.next())
+        return
+    }
+    if s.reader.job.is_some() || s.reader.unavailable { s.reading(mut p, w) }
+    if s.transfer.is_some() && s.dialog.is_none() { s.receive(mut p, w) }
+    if s.export.is_some() { s.write(mut p, w) }
+    if s.recorder.active() { s.advance(mut p, w) }
+    if s.capture.due != 0 && win.now() >= s.capture.due { if s.capture.told { s.cancel(mut p, w) } else { s.freeze(mut p, w) } }
+    if s.over { return }
+    if s.capture.due == 0 && p.stale && !w.has_next() && !w.minimized() { s.show(mut p, w) }
+    w.wake_in(if s.export.is_some() { 1 } else if s.capture.due != 0 { 40 } else if s.recorder.countdown != 0 { 50 } else if s.recorder.live.is_some() || s.reader.job.is_some() || s.transfer.is_some() && s.dialog.is_none() { 16 } else { p.blink(w) })
+    s.event(mut p, w, w.next())
+    if s.saved != s.settings && p.held.is_none() {
+        s.settings.save()
+        s.saved = s.settings.clone()
+    }
+}
+
+fn State.show(mut s: State, mut p: pane.Pane<Spot>, w: win.Window) needs { App } {
+    if s.recorder.live.is_some() { return s.live_bar(mut p, w) }
+    if s.capture.active() { return s.overlay(mut p, w) }
+    let dpi = win.Sys.dpi(w.hwnd)
+    if s.icon_dpi != dpi {
+        s.icon_dpi = dpi
+        if win.Resources.current().icon(1, true, dpi) is .Some(icon) { p.keep(ICON, move icon) }
+    }
+    let modal = s.modal()
+    if modal && s.movie is .Some(m) && m.at != win.NO_RECT { m.poster(mut p) }
+    else if !modal { let _ = p.take(POSTER) }
+    w.keep_above(500.0, if s.movie.is_some() { 531.0 } else if s.editor.open { 321.0 } else { 231.0 })
+    w.layout(if s.popped() || modal { 0 } else { win.px(TOP, w.scale()) }, [])
+    p.frame(w, s.theme.dark, { mut p =>
+        s.caption(mut p)
+        if s.options.open { s.preferences(mut p) }
+        else if s.movie.is_some() { s.player(mut p) }
+        else if s.editor.open { s.picture(mut p) } else { s.home(mut p) }
+        if !s.options.open && s.movie.is_none() { let _ = s.saving_notice(mut p, BAR + 6.0) }
+        if !modal { s.hints(mut p) }
+        if s.flyout.is_some() { s.palette(mut p) }
+        s.menus.draw(mut p, s.theme, { depth, part => .Menu(depth, part) }, { mut p, item, at, ink => glyph(mut p, item.icon, at, ink) })
+        if p.reading && !s.editor.crop.is_empty() && s.menus.is_open() {
+            let name = s.labels.get("ZoomFlyout", "Zoom flyout", "Zoom-Flyout")
+            p.describe(.Menu(0, .Back), win.Control { role: .Menu, class_name: "MenuFlyout", name, invoke: false })
+        }
+        s.draw_list(mut p)
+        if modal {
+            p.within(pane.rect(0.0, TOP, p.w, p.h - TOP), { mut p =>
+                let dy = if s.dialog is .Some(.Notices) { 0.0 } else { std.f32.floor(TOP / 2.0) }
+                p.shift(0.0, dy, { mut p =>
+                    if s.dialog.is_some() { s.question(mut p) } else { s.progress(mut p) }
+                })
+            })
+        }
+    })
+    s.video_area(p, w)
+    w.point_with(match p.held ?? p.hot ?? Spot.Background {
+        .Handle(g) => g.cursor()
+        .TrimEdge(_) => 32644
+        .PickDir(_) | .Keyboard | .About(_) => 32649
+        .Picture => s.editor.shape_cursor(p, 32512)
+        _ => 32512
+    })
+}
+
+fn State.event(mut s: State, mut p: pane.Pane<Spot>, w: win.Window, event: win.Event) needs { App } {
+    let from = p.focus
+    // Ink goes to the picture without moving the keyboard away from the toolbar.
+    let marked = event is .Down { button: .Left, .. } && from is .Some(id) && p.marks(id)
+    let touch = p.on(event)
+    if marked && touch is .Some(a) && a.id == .Picture && !s.capture.active() && s.movie.is_none() { p.lead() }
+    if s.options.open && event is .Access { action: .Focus, key } { s.options.reveal = p.access_id(key) }
+    if event is .Access { action: .Expand(open), .. } && touch is .Some(a) && a.id is .Fold(setting) && s.options.folded(setting) == open { return }
+    if s.editor.review.is_some() && event is .Key { .. } | .Down { .. } | .Access { .. } | .Alt | .Close {
+        s.editor.review = .None
+        p.stale = true
+    }
+    if event is .Access { action: .Expand(open), .. } && touch is .Some(a) && a.id is .Area | .Delay | .Format {
+        let expanded = s.list.is_open() && from == .Some(a.id)
+        if open == expanded { return }
+        if !open { s.close_list(mut p, w, .None); return }
+    }
+    if event is .Access { action: .Expand(open), .. } && touch is .Some(a) && a.id is .Pen | .Highlighter | .Eraser {
+        if open && (s.editor.tool != a.id || !s.reader.area.is_empty()) { s.run(mut p, w, a.id) }
+        s.flyout = if open { .Some(a.id) } else { .None }
+        return
+    }
+    if event is .Down { .. } && !s.touch && w.pointer() == .Touch { s.touch = true; p.stale = true }
+    if event is .End { s.over = true; return }
+    if event is .Idle { offer_tasks(mut s.labels) }
+    if s.export.is_some() {
+        if event is .Close | .Key { code: 27, .. } || touch is .Some(a) && a.id == .Discard && a.kind == .Click {
+            if s.export.take() is .Some(job) { job.cancel() }
+            p.focus = .Some(.Play)
+            p.stale = true
+        }
+        return
+    }
+    if s.recorder.active() { s.record_event(mut p, w, event, touch); return }
+    if event is .Key { code, keys } && !keys.alt && p.focus is .Some(id) && id is .Quality(_) | .Appearance(_) {
+        if code == 13 { return }
+        if radio_step(id, code) is .Some(next) {
+            p.focus = .Some(next)
+            if s.options.open { s.options.reveal = p.focus }
+            p.stale = true
+            return
+        }
+    }
+    if s.dialog.is_some() { s.dialog_event(mut p, w, event, touch); return }
+    if event is .Given(files) {
+        let paths = win.given(files)
+        if !paths.is_empty() && !s.capture.busy() { s.activate(mut p, w, paths[0], false) }
+        return
+    }
+    if !s.popped() {
+        if event is .Key { code, keys } && s.flyout.is_none() && s.access(mut p, w, code, keys) { return }
+        if event is .Down { .. } && s.tips.is_some() { s.tips = .None; p.stale = true }
+        if event is .Key { code, keys } && keys.ctrl && !s.options.open && !s.reader.area.is_empty() {
+            if code == 65 { s.text_action(mut p, w, .AllWords); return }
+            if code == 67 { s.text_action(mut p, w, .CopyWords); return }
+            if code == 82 && !s.capture.active() { s.text_action(mut p, w, .Mask); return }
+        }
+        if s.capture.active() && s.capture_event(mut p, w, event, touch) { return }
+        if event is .Key { code, keys } && s.toolbar_key(mut p, w, code, keys) { return }
+        if s.movie.is_some() && !s.options.open && !s.capture.active() && s.movie_event(mut p, w, event, touch) { return }
+    }
+    match event {
+        .Close => { s.proceed(mut p, w, .Exit); return }
+        .Look => { s.theme = theme(s.options.first); w.dress(s.theme.dark); p.stale = true }
+        .Changed => if !w.focused() { s.menus.close(); s.list.close(); s.flyout = .None; s.tips = .None }
+        .Alt => {
+            if s.popped() { s.menus.close(); s.list.close(); p.lead() }
+            else if !s.options.open && s.flyout.is_none() { s.tips = if s.tips.is_some() { .None } else { .Some("") } }
+            p.stale = true
+        }
+        .Key { code, keys } => if s.key(mut p, w, code, keys) { return }
+        _ => {}
+    }
+    if touch is .Some(a) { s.touched(mut p, w, a, event is .Key { .. }) }
+}
+
+/// What the pointer did to a part, or the key that stands for a click on it.
+fn State.touched(mut s: State, mut p: pane.Pane<Spot>, w: win.Window, a: pane.Touch<Spot>, keyed: bool) needs { App } {
+    if a.id is .PageBar(_) | .Page {
+        let part = if a.id is .PageBar(b) { b } else { fluent.BarPart.Thumb }
+        if a.id != .Page || a.kind is .Wheel { .. } { s.options.scroll.touch(part, a.kind, p.h - TOP, s.options.height, win.now()); p.stale = true }
+        return
+    }
+    if a.id == .Outside && a.kind is .Press | .Right | .Twice { p.focus = s.flyout; s.flyout = .None; return }
+    if a.id is .StrokeSize | .Opacity | .Volume | .Thumb(_) {
+        let track = if s.flyout == .Some(.Mute) { Spot.Volume } else if a.id == .Opacity || a.id == .Thumb(true) { Spot.Opacity } else { Spot.StrokeSize }
+        p.focus = .Some(track)
+        if a.kind is .Wheel { dy, .. } { s.tune(p, track, -dy) }
+        else { s.tune(p, track, 0.0, .Some(a)) }
+        if s.flyout is .Some(.Outline) | .Some(.Fill) && a.kind is .Drop | .Click | .Wheel { .. } { s.restyle(mut p, w) }
+        p.stale = true
+        return
+    }
+    if a.id is .ImageBar(horizontal, part) {
+        s.editor.viewport.scroll(horizontal, part, a.kind, win.now())
+        p.stale = true
+        return
+    }
+    if a.id is .Handle(g) { s.move_handle(mut p, g, a.kind); return }
+    if a.id == .Picture { s.draw_on(mut p, w, a); return }
+    if a.id is .Code(i) && a.kind is .Menu { s.code_menu(mut p, i, false); return }
+    if a.id is .Listed(part) {
+        if part == .Around { if a.kind is .Press | .Twice | .Right { s.close_list(mut p, w, .None) } }
+        else if s.list.touch(part, a.kind, win.now()) is .Some(i) { s.close_list(mut p, w, .Some(i)) }
+        p.stale = true
+    } else if a.id is .Menu(depth, part) {
+        if s.menus.touch(depth, part, a.kind, win.now()) is .Some(id) { s.run(mut p, w, id) }
+    } else if a.kind is .Click {
+        let from = s.flyout
+        s.run(mut p, w, a.id)
+        if keyed && from.is_some() && s.flyout.is_none() { p.focus = from; p.lead() }
+    }
+}
+
+fn State.run(mut s: State, mut p: pane.Pane<Spot>, w: win.Window, id: Spot) needs { App } {
+    p.stale = true
+    s.tips = .None
+    if id is .Copy | .Save | .Share | .Search | .Text | .Print | .Crop { s.editor.selected = .None }
+    if s.editor.draft.is_some() || !s.editor.erase.is_empty() { s.editor.cancel_mark() }
+    if s.capture.active() && s.overlay_action(mut p, w, id) { return }
+    if !s.capture.active() && s.movie.is_some() && s.movie_action(mut p, w, id) { return }
+    match id {
+        .Settings | .Back | .Fold(_) | .Toggle(_) | .Appearance(_) | .PickDir(_) | .OpenDir(_) | .Keyboard | .BorderColor | .About(_) | .Feedback => s.preference(mut p, w, id)
+        .AllWords | .CopyWords | .CopyAll | .Table | .Mask | .Redact | .Unmask | .RedactOptions | .TextContext | .Emails | .Phones | .AutoText | .SingleLine | .Text | .ExtractOptions => s.text_action(mut p, w, id)
+        .Code(_) | .OpenCode(_) | .CopyCode(_) => s.code_action(w, id)
+        .New => {
+            let (req, delay) = (s.settings.next(), if s.settings.waits() { s.settings.delay } else { 0u32 })
+            s.proceed(mut p, w, .New(req, delay, false))
+        }
+        .Extract => s.begin(mut p, w, Request { kind: .Text }, 0, false)
+        .Open => s.choose(mut p, w)
+        .Fill | .Outline | .Smile | .ClearInk | .Swatch(_) | .Sticker(_) | .Design(_) | .Erase | .Turned(_) => s.customize(mut p, w, id)
+        .Screenshots => {
+            let folder = s.settings.directory(mut s.labels, s.movie.is_some())
+            if folder != "" { win.launch(folder, "") }
+        }
+        .Crop | .Apply | .Discard => s.crop(mut p, w, id)
+        .Ruler => s.editor.ruler.on = !s.editor.ruler.on
+        .Finger => s.settings.writing = !s.settings.writing
+        .Print | .Paint | .Share | .Search => s.output(mut p, w, id)
+        .Save | .Copy | .Undo | .Redo | .Pen | .Highlighter | .Eraser | .Shapes | .Zoom(_) => s.edit(mut p, w, id)
+        .Still | .Record | .Switch => {
+            s.settings.recording = !s.settings.recording
+            p.focus = .Some(.Switch)
+        }
+        .Area | .Delay => s.open_list(mut p, id)
+        .Known(notice) => s.settings.known |= notice.bit()
+        .Told => {
+            if s.told is .Some((.Done, video)) { s.settings.known |= if video { Notice.Movies.bit() } else { Notice.Shots.bit() } }
+            s.told = .None
+        }
+        .Remedy(reason) => match reason {
+            .Done | .Write => s.preference(mut p, w, .Settings)
+            .Full | .Disk => win.launch("ms-settings:storagesense")
+            .MicDenied => win.launch("ms-settings:privacy-microphone")
+            .NoAudio | .AudioLost | .Busy | .NoOutput => win.launch("ms-settings:sound")
+            .DisplayLost => win.launch("ms-settings:display")
+            .NoMedia => win.launch("ms-settings:optionalfeatures")
+            .Unopened => s.preference(mut p, w, .Feedback)
+            _ => {}
+        }
+        .More | .ZoomMenu => s.open_menu(mut p, id)
+        .Choose(mode) => if s.settings.recording { s.settings.record_window = mode == .Window } else { s.settings.mode = mode }
+        .Seconds(n) => s.settings.delay = n
+        _ => {}
+    }
+}
+
+fn State.activate(mut s: State, mut p: pane.Pane<Spot>, w: win.Window, arg: str, fresh: bool) needs { App } {
+    if arg.lower().starts_with("ms-screensketch:") {
+        let source = sketch(arg) ?? { return }
+        s.cancel_transfer()
+        match source {
+            .File(path) => s.proceed(mut p, w, .Load(path))
+            .Token(token) => if winrt.redeem(token) is .Some(op) { s.transfer = .Some((op, .Edit)) }
+                else { s.open_error(mut p) }
+        }
+        if !fresh { win.show_window(w.hwnd) }
+        return
+    }
+    if request(arg) is .Some(r) {
+        let req = r
+        if arg == "/clip" || arg == "ms-screenclip:" || arg.starts_with("new-snip") { req.mode = s.settings.mode }
+        if req.kind == .Text || req.kind == .Color { s.begin(mut p, w, req, 0, fresh) }
+        // Pressing the keys again leaves a selection that is open as it is.
+        else if !s.capture.active() { s.proceed(mut p, w, .New(req, req.delay, fresh)) }
+        return
+    }
+    if arg == "/clipboard" { s.proceed(mut p, w, .Paste) }
+    else if arg != "" { s.proceed(mut p, w, .Load(arg.clone())) }
+    if !fresh { win.show_window(w.hwnd) }
+}

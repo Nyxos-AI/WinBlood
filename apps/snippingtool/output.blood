@@ -1,0 +1,100 @@
+namespace snippingtool
+
+pub enum FileTask { Edit, Share, Clipchamp }
+
+fn State.cancel_transfer(mut s: State) needs { win.Sys, win.Ordinals } {
+    if s.transfer.take() is .Some((job, _)) { job.close() }
+}
+
+fn State.share_error(mut s: State, mut p: pane.Pane<Spot>) needs { win.Sys } {
+    let text = s.labels.get("", "Couldn't share this recording.", "Die Aufzeichnung konnte nicht geteilt werden.")
+    s.ask(mut p, .Message(s.title.clone(), text))
+}
+
+fn State.receive(mut s: State, mut p: pane.Pane<Spot>, w: win.Window) needs { App } {
+    let (op, task) = s.transfer ?? { return }
+    if op.busy() { return }
+    s.transfer = .None
+    defer op.close()
+    if task is .Edit {
+        let item = op.result() ?? { s.open_error(mut p); return }
+        defer item.release()
+        let path = winrt.path(item) ?? { s.open_error(mut p); return }
+        s.proceed(mut p, w, .Load(path))
+        return
+    }
+    if task is .Clipchamp {
+        let token = if op.result() is .Some(file) { defer file.release(); winrt.lend(file) } else { "" }
+        if token == "" || !win.try_launch("$CLIPCHAMP:/activations/snippingtool/open?file=$token") { s.told = .Some((.Unopened, true)) }
+        p.stale = true
+        return
+    }
+    let file = op.result() ?? { s.share_error(mut p); return }
+    defer file.release()
+    let description = s.labels.get("RecordingShareDescription", "Share this recording", "Diese Aufzeichnung teilen")
+    if s.sharing.take() is .Some(old) { old.close() }
+    s.sharing = winrt.share_file(w.hwnd, file, s.title, description)
+    if s.sharing.is_none() { s.share_error(mut p) }
+}
+
+fn State.share(mut s: State, w: win.Window, pic: win.Image) -> bool needs { App } {
+    if s.sharing.take() is .Some(old) { old.close() }
+    let stream = image.png_stream(pic) ?? { return false }
+    defer stream.release()
+    let description = s.labels.get("ShareDescription", "Share this snip", "Diesen Ausschnitt teilen")
+    let data = winrt.data(s.title, description) ?? { return false }
+    defer data.release()
+    if !winrt.set_bitmap(data, stream) { return false }
+    s.sharing = winrt.share(w.hwnd, data)
+    s.sharing.is_some()
+}
+
+/// Paint gets its own copy, including the current crop and annotations.
+fn State.paint(mut s: State, w: win.Window, pic: win.Image) -> bool needs { App } {
+    let dir = std.sys.Env.var("TEMP") ?? { return false }
+    let path = autosave(std.path.join(dir, "WinBlood\\SnippingTool"), title_for(mut s.labels, false), pic)
+    if path == "" { return false }
+    win.Sys.execute(w.hwnd, 0, win.wide("mspaint.exe"), win.wide("\"$path\""), 0, 1) > 32
+}
+
+fn State.output(mut s: State, mut p: pane.Pane<Spot>, w: win.Window, id: Spot) needs { App } {
+    let pic = s.editor.sheet.render(mut p, PICTURE, EMOJI)
+    if id == .Search { s.search = .Some(image.encoded(".jpg", pic) ?? []); return }
+    let ok = match id {
+        .Share => s.share(w, pic)
+        .Print => image.print(w.hwnd, s.editor.name, pic)
+        .Paint => s.paint(w, pic)
+        _ => image.copy(w.hwnd, pic)
+    }
+    if ok { return }
+    let text = match id {
+        .Share => s.labels.get("", "Couldn't share this picture.", "Das Bild konnte nicht geteilt werden.")
+        .Print => s.labels.get("ErrorPrintFailed", "Failed to print.", "Fehler beim Drucken.")
+        .Paint => s.labels.get("EditInPaintErrorTitle", "Couldn't open image in Paint", "Das Bild konnte nicht in Paint geöffnet werden")
+        _ => s.labels.get("ErrorCopyToClipboard", "Couldn't copy that image.", "Das Bild konnte nicht kopiert werden.")
+    }
+    s.ask(mut p, .Message(s.title.clone(), text))
+}
+
+fn State.shape_menu(mut s: State, p: pane.Pane<Spot>) needs { win.Sys } {
+    let delete = s.labels.get("DeleteMenuItem/Text", "Delete", "Entf")
+    let items: Vec<fluent.Item<Spot>> = [
+        fluent.Item { text: delete.clone(), icon: 0xE74D, choice: .Some(.Erase), keys: delete }
+        fluent.Item { text: s.labels.get("RotateRightMenuItem/Text", "Rotate right 90°", "Rechtsdrehung 90°"), icon: 0xE7A6, choice: .Some(.Turned(1)), apart: true }
+        fluent.Item { text: s.labels.get("RotateLeftMenuItem/Text", "Rotate left 90°", "Linksdrehung 90°"), icon: 0xE7A7, choice: .Some(.Turned(-1)) }
+        fluent.Item { text: s.labels.get("Rotate180MenuItem/Text", "Rotate 180°", "Um 180° drehen"), icon: 0xE7AD, choice: .Some(.Turned(2)) }
+    ]
+    let (x, y) = p.mouse()
+    s.menus.show(move items, fluent.Anchor { x, below: y, above: y }, 202.0, 33.0, false, fluent.MenuOptions { uwp: .Some(.Window) })
+}
+
+fn State.context_menu(mut s: State, p: pane.Pane<Spot>, keys: bool) needs { win.Sys } {
+    let items: Vec<fluent.Item<Spot>> = [
+        fluent.Item { text: s.labels.get("SaveMenuItem/Text", "Save as", "Speichern unter"), automation_id: "SaveMenuItem", icon: 0xE74E, choice: .Some(.Save), keys: "Ctrl+S" }
+        fluent.Item { text: s.labels.get("CopyMenuItem/Text", "Copy", "Kopieren"), automation_id: "CopyMenuItem", icon: 0xE8C8, choice: .Some(.Copy), keys: "Ctrl+C" }
+        fluent.Item { text: s.labels.get("ShareMenuItem/Text", "Share", "Teilen"), automation_id: "ShareMenuItem", icon: 0xE72D, choice: .Some(.Share) }
+        fluent.Item { text: s.labels.get("VisualSearchMenuItem/Text", "Visual Search with Bing", "Thematische Suche mit Bing"), automation_id: "VisualSearchMenuItem", icon: 0xE312, choice: .Some(.Search), apart: true }
+    ]
+    let (x, y) = if keys { (p.w / 2.0, p.h / 2.0) } else { p.mouse() }
+    s.menus.show(move items, fluent.Anchor { x, below: y, above: y }, 258.0, 33.0, keys, fluent.MenuOptions { uwp: .Some(.Window) })
+}

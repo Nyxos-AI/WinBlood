@@ -1,0 +1,125 @@
+namespace snippingtool
+
+@derive(Copy, Eq)
+enum ShapeHandle { Move, Turn, End(u64), Edge(i32, i32) }
+
+@derive(Copy)
+struct ShapeDrag { handle: ShapeHandle, x: f32, y: f32 }
+
+/// Shift keeps circles and squares regular, and snaps lines to eighths of a turn.
+fn constrained(tool: markup.Tool, start: (f32, f32), x: f32, y: f32) -> (f32, f32) {
+    let (a, b) = start
+    let (w, h) = (std.f32.abs(x - a), std.f32.abs(y - b))
+    if tool is .Line | .Arrow {
+        if h < w * 0.41421356 { return (x, b) }
+        if w < h * 0.41421356 { return (a, y) }
+    }
+    let size = std.num.max(w, h)
+    (if x < a { a - size } else { a + size }, if y < b { b - size } else { b + size })
+}
+
+fn Editor.shape_cursor(e: Editor, p: pane.Pane<Spot>, normal: u64) -> u64 {
+    let i = e.selected ?? { return normal }
+    let m = e.sheet.marks[i]
+    let (a, b) = p.mouse()
+    let (x, y) = e.view.pixel(a, b)
+    let handle = if e.moving is .Some(d) { d.handle } else { handle_at(m, x, y, e.view.scale) ?? { return normal } }
+    if handle is .Edge(sx, sy) {
+        let angle = std.f32.atan2(sy.to_f32(), sx.to_f32()) + m.angle
+        let step = std.f32.round(angle / 0.78539816).to_i32() & 3
+        return [32644u64, 32642, 32645, 32643][step.to_u64()]
+    }
+    normal
+}
+
+fn handle_at(m: markup.Mark, x: f32, y: f32, scale: f32) -> Option<ShapeHandle> {
+    let (a, b) = m.turn(x, y, true)
+    let reach = 9.0 / scale
+    if m.tool is .Line | .Arrow {
+        for i in 0..2u64 {
+            let (u, v) = m.points[i]
+            if (u - a) * (u - a) + (v - b) * (v - b) <= reach * reach { return .Some(.End(i)) }
+        }
+        return if m.hit(x, y, 5.0 / scale) { .Some(.Move) } else { .None }
+    }
+    let r = m.frame()
+    let (dx, dy) = ((a - r.x - r.w * 0.5) * scale, (b - r.y) * scale + 40.0)
+    if dx * dx + dy * dy <= 256.0 { return .Some(.Turn) }
+    if !r.within(-reach).contains(a, b) { return .None }
+    let sx = side(a - r.x, r.w, reach)
+    let sy = side(b - r.y, r.h, reach)
+    if sx != 0 || sy != 0 { return .Some(.Edge(sx, sy)) }
+    if m.hit(x, y, 5.0 / scale) { .Some(.Move) } else { .None }
+}
+
+priv fn side(at: f32, length: f32, reach: f32) -> i32 {
+    if at < length * 0.5 && at <= reach { -1 }
+    else if at >= length - reach { 1 } else { 0 }
+}
+
+/// Work in the unturned frame. Its centre shifts by half the growth along each dragged axis,
+/// leaving the opposite corner (or the middle of the opposite edge) fixed in image coordinates.
+fn stretch(mut m: markup.Mark, sx: i32, sy: i32, dw: f32, dh: f32) {
+    let r = m.frame()
+    let (w, h) = (std.num.max(1.0, r.w + dw), std.num.max(1.0, r.h + dh))
+    if m.tool == .Emoji {
+        w = if sx == 0 { h } else if sy == 0 { w } else { (w + h) * 0.5 }
+        h = w
+    }
+    let x = r.x + (r.w + sx.to_f32() * (w - r.w)) * 0.5
+    let y = r.y + (r.h + sy.to_f32() * (h - r.h)) * 0.5
+    let (cx, cy) = m.turn(x, y)
+    m.points = [(cx - w * 0.5, cy - h * 0.5), (cx + w * 0.5, cy + h * 0.5)]
+}
+
+fn ShapeDrag.apply(d: ShapeDrag, original: markup.Mark, x: f32, y: f32) -> markup.Mark {
+    let m = original.clone()
+    let (dx, dy) = (x - d.x, y - d.y)
+    if dx == 0.0 && dy == 0.0 { return m }
+    match d.handle {
+        .Move => for i in 0..m.points.len() {
+            let (u, v) = m.points[i]
+            m.points[i] = (u + dx, v + dy)
+        }
+        .End(i) => {
+            for j in 0..2u64 {
+                let (u, v) = original.points[j]
+                let (a, b) = original.turn(u, v)
+                m.points[j] = if i == j { (a + dx, b + dy) } else { (a, b) }
+            }
+            m.angle = 0.0
+        }
+        .Turn => {
+            let r = m.frame()
+            let (cx, cy) = (r.x + r.w * 0.5, r.y + r.h * 0.5)
+            let (u, v, a, b) = (d.x - cx, d.y - cy, x - cx, y - cy)
+            if a != 0.0 || b != 0.0 { m.angle += std.f32.atan2(u * b - v * a, u * a + v * b) }
+        }
+        .Edge(sx, sy) => {
+            let (c, s) = (std.f32.cos(m.angle), std.f32.sin(m.angle))
+            stretch(mut m, sx, sy, sx.to_f32() * (dx * c + dy * s), sy.to_f32() * (dy * c - dx * s))
+        }
+    }
+    m
+}
+
+fn change_shape(mut m: markup.Mark, code: u32, shift: bool, alt: bool) {
+    let (a, b) = arrows(code)
+    let (dx, dy) = (a.to_f32(), b.to_f32())
+    if alt && a != 0 { m.angle += dx * 0.2617994; return }
+    if shift {
+        let (dw, dh) = (dx * 10.0, -dy * 10.0)
+        if m.tool == .Emoji { stretch(mut m, 0, 0, dw + dh, dw + dh) }
+        else if m.tool is .Arrow | .Line {
+            let ((x, y), (u, v)) = (m.points[0], m.points[1])
+            let w = std.num.max(-std.f32.abs(u - x), dw) * if x > u { -0.5 } else { 0.5 }
+            let h = std.num.max(-std.f32.abs(v - y), dh) * if y > v { -0.5 } else { 0.5 }
+            if x - w != u + w || y - h != v + h { m.points = [(x - w, y - h), (u + w, v + h)] }
+        } else { stretch(mut m, 0, 0, dw, dh) }
+        return
+    }
+    for j in 0..m.points.len() {
+        let (x, y) = m.points[j]
+        m.points[j] = (x + dx, y + dy)
+    }
+}

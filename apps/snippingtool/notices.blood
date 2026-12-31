@@ -1,0 +1,215 @@
+/// What the app tells once.
+namespace snippingtool
+
+@derive(Copy, Eq)
+pub enum Notice { Markup, Picker, Extractor, Shots, Movies }
+
+fn Notice.bit(n: Notice) -> u32 { match n { .Markup => 1, .Picker => 2, .Extractor => 4, .Shots => 8, .Movies => 16 } }
+fn Settings.knows(s: Settings, n: Notice) -> bool { s.known & n.bit() != 0 }
+
+/// Takes the overlay away and tells at the top of the screen for a moment what was copied.
+fn State.confirm(mut s: State, mut p: pane.Pane<Spot>, w: win.Window, text: str) needs { App } {
+    let screen = s.capture.monitor.at.moved(s.capture.base.l, s.capture.base.t)
+    let k = s.capture.monitor.scale
+    let width = win.px(text_width(mut p, text, fluent.BODY) + 64.0, k)
+    s.capture.told = true
+    s.capture.due = win.now() + 2000
+    w.vanish()
+    let _ = win.Sys.place_window(w.hwnd, 0, screen.l + (screen.w() - width) / 2, screen.t + win.px(9.0, k), width, win.px(53.0, k), 0x14)
+    let _ = win.Sys.set_dwm(w.hwnd, 33, [3], 4)
+    let _ = Desk.exclude(w.hwnd, 0x11)
+    w.prepare()
+    let t = s.theme
+    p.frame(w, t.dark, { mut p =>
+        let at = pane.rect(0.0, 0.0, p.w, p.h)
+        p.fill(at, t.status_fill(.Success))
+        t.status_icon(mut p, pane.rect(17.0, 17.0, 16.0, 16.0), .Success)
+        p.text(text, fluent.BODY, t.text(), pane.rect(47.0, 15.0, p.w - 47.0, 20.0))
+        if p.reading { p.element(at, win.Control { role: .StatusBar, automation_id: "OverlayConfirmationInfoBar", name: text.clone() }) }
+    })
+    w.point_with(32512)
+    // An app that was in front stays there.
+    if s.capture.direct { let _ = win.Sys.set_dwm(w.hwnd, 13, [0], 4) } else { w.present() }
+}
+
+/// Paints a text that is broken into lines.
+priv fn fluent.Theme.lines(t: fluent.Theme, mut p: pane.Pane<Spot>, text: str, lines: Vec<str>, font: pane.Font, x: f32, y: f32, w: f32, id: str) needs { pane.Ink } {
+    let h = height(lines)
+    let from = y + h - lines.len().to_f32() * fluent.BODY_LINE + 0.5
+    for i in 0..lines.len() { p.text(lines[i], font, t.text(), pane.rect(x, std.f32.floor(from + i.to_f32() * fluent.BODY_LINE), w, 20.0)) }
+    if p.reading { p.element(pane.rect(x, y, w, h), win.Control { role: .Text, automation_id: id.clone(), name: text.clone() }) }
+}
+
+priv fn height(lines: Vec<str>) -> f32 { std.f32.ceil(lines.len().to_f32() * fluent.BODY_LINE) }
+
+/// Below the button for quick markup until it is answered.
+fn State.markup_notice(mut s: State, mut p: pane.Pane<Spot>, button: pane.Rect) needs { pane.Ink } {
+    if s.settings.knows(.Markup) { return }
+    let title = s.labels.get("LiveAnnotationModeTeachingTipTitle", "Annotate live on your screen", "Livekommentieren auf dem Bildschirm")
+    let text = s.labels.get("LiveAnnotationModeTeachingTipSubtitle", "Quick markup lets you draw on your screen in real time.", "Mit schnellem Markup können Sie in Echtzeit auf dem Bildschirm zeichnen.")
+    let close = s.labels.get("TeachingTipCloseButtonText", "Got it", "Alles klar")
+    s.teaching_tip(mut p, button, .Known(.Markup), (title, text, close))
+}
+
+fn State.teaching_tip(s: State, mut p: pane.Pane<Spot>, button: pane.Rect, id: Spot, words: (str, str, str)) needs { pane.Ink } {
+    let t = s.theme
+    let (title, text, action) = words
+    let width = std.num.max(278.0, text_width(mut p, action, fluent.BODY) + 32.0)
+    let lines = p.wrap(text, fluent.BODY, width)
+    let (mid, fill) = (button.x + button.w / 2.0, t.pick(0xFFF9F9F9, 0xFF282828))
+    let at = pane.rect(mid - 12.0 - std.f32.floor(width / 2.0), button.y + 41.0, width + 24.0, 87.0 + height(lines))
+    let _ = p.spot(at, .Background, false)
+    if p.reading { p.element(at, win.Control { role: .Group, class_name: "LandmarkTarget", automation_id: "ContentRootGrid", name: title.clone() }) }
+    p.shadow(at, 8.0, 10.0, 8.0, if t.dark { 0.23 } else { 0.125 })
+    p.ring(at.within(-1.0), 9.0, 0x66757575)
+    p.round(at, 8.0, fill)
+    for (out, ink) in [(2.0f32, 0x66757575u32), (1.0, fill), (1.0, t.pick(0x0F000000, 0x0BFFFFFF)), (0.0, fill)] {
+        p.shape([(mid, at.y - 7.5 - out), (mid + 7.5 + out, at.y), (mid - 7.5 - out, at.y)], ink)
+    }
+    t.lines(mut p, title, [title.clone()], fluent.BODY_STRONG, at.x + 12.0, at.y + 12.0, width, "TitleTextBlock")
+    t.lines(mut p, text, lines, fluent.BODY, at.x + 12.0, at.y + 31.0, width, "SubtitleTextBlock")
+    t.button(mut p, pane.rect(at.x + 12.0, at.y + at.h - 44.0, width, 32.0), action, id)
+    if p.reading && id == .Remedy(.MicDenied) { p.identify(id, "NoAccessTeachingTip", action) }
+}
+
+/// A dot on the icon of a tool that hasn't been used yet.
+fn State.novelty(s: State, mut p: pane.Pane<Spot>, button: pane.Rect, notice: Notice) {
+    if !s.settings.knows(notice) { fluent.oval(mut p, pane.rect(button.x + 24.0, button.y + 6.0, 4.0, 4.0), 2.0, 2.0, s.theme.pick(s.theme.accents[3], s.theme.accents[1])) }
+}
+
+/// What happened to a capture and which settings may help.
+@derive(Copy, Eq)
+pub enum Outcome {
+    Done, Denied, Full, Missing, Unopened
+    MicDenied, NoAudio, AudioLost, Busy, NoOutput, DisplayLost, Write, Disk, NoMedia, Video(bool)
+}
+
+/// Why a folder took no file with this many bytes.
+fn refusal(folder: str, bytes: u64) -> Outcome needs { win.Sys } {
+    if win.Sys.attributes(win.wide(folder)) == std.u32.MAX { .Missing } else if win.free_space(folder) < bytes { .Full } else { .Denied }
+}
+
+/// The heading, the text and the link of the bar about it.
+fn State.saving_text(mut s: State, saving: Outcome, video: bool) -> (str, str, str) needs { win.Sys } {
+    let stopped = ("RecordingError_UnknownFailureWithoutSave_Title", "Recording stopped", "Aufzeichnung beendet")
+    let audio = ("RecordingError_AudioRecordingFailed_Title", "Problem with recording audio", "Problem bei der Audioaufzeichnung")
+    let sound = ("RecordingError_AudioSettings_Action", "Open sound settings", "Sound-Einstellungen öffnen")
+    let (title, text, link) = match saving {
+        .Done => (
+            if video { ("AutoSaveRecordingsMessage", "Screen recordings are automatically saved to your Screen Recordings folder", "Bildschirmaufzeichnungen werden automatisch im Ordner \"Bildschirmaufzeichnungen\" gespeichert.") }
+            else { ("AutoSaveScreenshotsMessage", "Screenshots are automatically saved to your Screenshots folder", "Screenshots werden automatisch in Ihrem Ordner „Screenshots“ gespeichert.") },
+            ("AutoSaveSettingsMessage", "You can turn it off in the app settings.", "Sie können sie in den App-Einstellungen deaktivieren."),
+            ("AutoSaveSettingsHyperlink", "Open Snipping Tool Settings", "Snipping Tool-Einstellungen öffnen")
+        )
+        .Denied => (
+            if video { ("AutoSaveScreenRecordingErrorAccessDeniedTitle", "Can't save to screen recordings folder", "Speichern im Ordner für Bildschirmaufzeichnungen nicht möglich") }
+            else { ("AutoSaveScreenShotErrorAccessDeniedTitle", "Can’t save to screenshots folder", "Speichern im Ordner für Screenshots nicht möglich") },
+            ("AutoSaveErrorAccessDeniedMessage", "You don’t have permission to save to this folder. For help, contact your admin or support person.", "Sie sind nicht berechtigt, in diesem Ordner zu speichern. Wenden Sie sich an Ihren Administrator oder supportmitarbeiter, um Hilfe zu erhalten."),
+            ("", "", "")
+        )
+        .Full => (
+            if video { ("AutoSaveScreenRecordingErrorDiskSpaceTitle", "Couldn't automatically save screen recording", "Bildschirmaufzeichnung konnte nicht automatisch gespeichert werden") }
+            else { ("AutoSaveScreenshotErrorDiskSpaceTitle", "Couldn't automatically save screenshot", "Screenshot konnte nicht automatisch gespeichert werden") },
+            ("AutoSaveErrorDiskSpaceMessage", "Free up some disk space, then try again.", "Geben Sie Speicherplatz auf dem Datenträger frei, und versuchen Sie es erneut."),
+            ("AutoSaveErrorDiskSpaceAction", "Open Storage settings", "Speichereinstellungen öffnen")
+        )
+        .Missing => (
+            if video { ("AutoSaveErrorVideoFolderNotFoundTitle", "Can't find your screen recordings folder", "Der Ordner für Bildschirmaufzeichnungen wurde nicht gefunden.") }
+            else { ("AutoSaveErrorPictureFolderNotFoundTitle", "Can't find your screenshots folder", "Der Ordner für Screenshots wurde nicht gefunden.") },
+            if video { ("AutoSaveErrorVideoFolderNotFoundMessage", "Your screen recording wasn't saved, check your automatic save folder preferences in app settings.", "Ihre Bildschirmaufzeichnung wurde nicht gespeichert. Überprüfen Sie die Ordnereinstellungen für das automatische Speichern in den App-Einstellungen.") }
+            else { ("AutoSaveErrorPictureFolderNotFoundMessage", "Your screenshot wasn't saved, check your automatic save folder preferences in app settings.", "Ihr Screenshot wurde nicht gespeichert. Überprüfen Sie die Ordnereinstellungen für das automatische Speichern in den App-Einstellungen.") },
+            ("", "", "")
+        )
+        .Unopened => (
+            ("EditInClipchampErrorTitle", "Couldn't open video in Clipchamp", "Video kann in Clipchamp nicht geöffnet werden"),
+            ("EditInClipchampErrorMessage", "Wait a bit, then try again. If this continues, send us your feedback.", "Warten Sie einen Moment, und versuchen Sie es dann noch mal. Wenn das Problem weiterhin besteht, senden Sie uns Ihr Feedback."),
+            ("SendFeedbackButton/Content", "Send feedback", "Feedback senden")
+        )
+        .MicDenied => (
+            audio,
+            ("MicrophoneAccessDeniedError", "We don't have access to your microphone.", "Wir haben keinen Zugriff auf Ihr Mikrofon."),
+            ("OpenMicrophonePrivacySettings", "Open Microphone privacy settings", "Datenschutzeinstellungen für Mikrofon öffnen")
+        )
+        .NoAudio => (
+            ("RecordingError_AudioDeviceUnavailable_Title", "Your video was saved without sound", "Ihr Video wurde ohne Ton gespeichert"),
+            ("RecordingError_AudioDeviceUnavailable_Message", "Make sure your audio device is on and available.", "Überprüfen Sie, ob Ihr Audiogerät eingeschaltet und verfügbar ist."),
+            sound
+        )
+        .AudioLost => (
+            ("RecordingError_AudioStoppedDuringRecording_Title", "Audio stopped during recording", "Audio während der Aufzeichnung unterbrochen"),
+            ("RecordingError_AudioStoppedDuringRecording_Message", "Check your sound settings and reconnect your audio device.", "Überprüfen Sie die Soundeinstellungen, und schließen Sie das Audiogerät wieder an."),
+            sound
+        )
+        .Busy => (
+            audio,
+            ("RecordingError_AudioRecordingFailed_Message", "If an open app is using WASAPI exclusive mode, change it to shared mode.", "Wenn eine App WASAPI im exklusiven Modus verwendet, wechseln Sie zum freigegebenen Modus."),
+            sound
+        )
+        .NoOutput => (
+            audio,
+            ("RecordingError_AudioOutputDeviceNotFound_Message", "Choose an available sound output device.", "Wählen Sie ein verfügbares Audioausgabegerät aus."),
+            sound
+        )
+        .DisplayLost => (
+            stopped,
+            ("RecordingError_DisplayLost_Message", "A display has been disconnected. Check the connection, then try again.", "Eine Anzeige wurde getrennt. Überprüfen Sie die Verbindung, und wiederholen Sie den Vorgang."),
+            ("RecordingError_DisplayLost_Action", "Open Display settings", "Anzeigeeinstellungen öffnen")
+        )
+        .Write => (
+            stopped,
+            ("RecordingError_FileIOFailure_Message", "Change the save location and try again.", "Ändern Sie den Speicherort, und versuchen Sie es erneut."),
+            ("RecordingError_FileIOFailure_Action", "Open Snipping Tool settings", "Snipping Tool-Einstellungen öffnen")
+        )
+        .Disk => (
+            stopped,
+            ("RecordingError_StorageFull_Message", "Free up some disk space, then try again.", "Geben Sie Speicherplatz auf dem Datenträger frei, und versuchen Sie es erneut."),
+            ("RecordingError_StorageFull_Action", "Open Storage settings", "Speichereinstellungen öffnen")
+        )
+        .NoMedia => (
+            stopped,
+            ("RecordingError_MediaFeaturesNotSupported_Message", "Install the Media Feature Pack to record your screen.", "Installieren Sie das Media Feature Pack, um den Bildschirm aufzuzeichnen."),
+            ("RecordingError_MediaFeaturesNotSupported_Action", "Open optional features", "Optionale Features öffnen")
+        )
+        .Video(saved) => (
+            stopped,
+            if saved { ("RecordingError_VideoFailureWithSave_Message", "Your progress was saved.", "Ihr Fortschritt wurde gespeichert.") }
+            else { ("RecordingError_VideoFailureWithoutSave_Message", "Wait a bit, then try again.", "Warten Sie einen Moment, und versuchen Sie es dann noch mal.") },
+            ("", "", "")
+        )
+    }
+    (s.labels.get(title.0, title.1, title.2), s.labels.get(text.0, text.1, text.2), s.labels.get(link.0, link.1, link.2))
+}
+
+/// Above what was just made. That it was saved is told until somebody closes the bar. Returns the height it takes.
+fn State.saving_notice(mut s: State, mut p: pane.Pane<Spot>, top: f32) -> f32 needs { pane.Ink } {
+    let (saving, video) = s.told ?? { return 0.0 }
+    if saving == .Done && s.settings.knows(if video { .Movies } else { .Shots }) { return 0.0 }
+    let t = s.theme
+    let (title, text, link) = s.saving_text(saving, video)
+    let across = p.width(title, fluent.BODY_STRONG)
+    let wide = if link == "" { 0.0 } else { text_width(mut p, link, fluent.BODY) + 24.0 }
+    let action = if link == "" { 0.0f32 } else { wide + 16.0 }
+    let room = p.w - 106.0
+    let row = across + p.width(text, fluent.BODY) + action + 28.0 <= room
+    let titles: Vec<str> = if row { [title.clone()] } else { p.wrap(title, fluent.BODY_STRONG, room) }
+    let texts: Vec<str> = if row { [text.clone()] } else { p.wrap(text, fluent.BODY, room) }
+    let below = 19.0 + height(titles)
+    let end = below + height(texts)
+    let at = pane.rect(5.0, top, p.w - 10.0, if row { 50.0 } else if link == "" { end + 19.0 } else { end + 63.0 })
+    let _ = p.spot(at, .Background, false)
+    if p.reading { p.element(at, win.Control { role: .StatusBar, class_name: "Microsoft.UI.Xaml.Controls.InfoBar", automation_id: if s.movie.is_some() { "PlaybackViewInfoBar" } else { "AutoSaveInfoBar" } }) }
+    let kind: fluent.Severity = if saving == .Done { .Info } else { .Error }
+    p.ring(at, t.round, t.pick(0x0F000000, 0x1A000000))
+    p.inside(at, t.round, t.status_fill(kind))
+    t.status_icon(mut p, pane.rect(at.x + 17.0, at.y + 17.0, 16.0, 16.0), kind, if kind == .Info { s.labels.get("", "Information icon", "Informationssymbol") } else { s.labels.get("", "Error icon", "Fehlersymbol") })
+    let (x, y) = if row { (59.0f32 + across, 15.0f32) } else { (47.0f32, below) }
+    t.lines(mut p, title, titles, fluent.BODY_STRONG, at.x + 47.0, at.y + 15.0, room, "Title")
+    t.lines(mut p, text, texts, fluent.BODY, at.x + x, at.y + y, room, "Message")
+    if link != "" {
+        let place = if row { pane.rect(at.x + at.w - 65.0 - wide, at.y + 9.0, wide, 32.0) } else { pane.rect(at.x + 35.0, at.y + end + 12.0, wide, 32.0) }
+        s.link(mut p, place, .Remedy(saving), link)
+    }
+    s.button(mut p, .Told, pane.rect(at.x + at.w - 44.0, at.y + 6.0, 38.0, 38.0), 0xE711)
+    s.explain(mut p, .Told)
+    at.h + 6.0
+}

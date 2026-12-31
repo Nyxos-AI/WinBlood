@@ -1,0 +1,146 @@
+namespace snippingtool
+
+fn State.sound_buttons(mut s: State, mut p: pane.Pane<Spot>, x: f32, y: f32, recording: bool) needs { pane.Ink } {
+    for (id, offset, enabled, icon) in [
+        (Spot.Mic, 0.0f32, s.recorder.has_mic, if s.recorder.mic { 0xE720u32 } else { 0xF781u32 })
+        (.Audio, 32.0, s.recorder.has_speakers, if s.recorder.speakers { 0xE7F3u32 } else { 0xE9E4u32 })
+    ] {
+        let at = pane.rect(x + offset, y, 32.0, 32.0)
+        if enabled { s.button(mut p, id, at, icon) }
+        else {
+            glyph(mut p, icon, at, s.theme.text_disabled())
+            if p.reading {
+                let name = if id == .Mic { s.labels.get("", "No microphone available", "Kein Mikrofon verfügbar") }
+                    else { s.labels.get("", "System audio unavailable", "Kein Systemaudio verfügbar") }
+                let key = if id == .Mic { "MicrophoneToggleButton" } else { "SystemAudioToggleButton" }
+                p.element(at, win.Control { name, automation_id: key, disabled: true })
+            }
+        }
+    }
+    p.fill(pane.rect(x + 68.0, y + 4.0, 1.0, 24.0), s.theme.divider())
+    s.button(mut p, .Close, pane.rect(x + 72.0 + p.snap(1.0), y, 32.0, 32.0), if recording { 0xE74D } else { 0xE711 })
+}
+
+fn timer_width(mut p: pane.Pane<Spot>) -> f32 needs { pane.Ink } { 3.0 * text_width(mut p, "00", fluent.BODY) + 2.0 * text_width(mut p, "∶", fluent.BODY) }
+
+fn timer(mut p: pane.Pane<Spot>, x: f32, y: f32, color: u32, ms: u64) needs { pane.Ink } {
+    let (field_w, dots) = (text_width(mut p, "00", fluent.BODY), text_width(mut p, "∶", fluent.BODY))
+    let seconds = ms / 1000
+    for (i, n, key) in [(0.0f32, seconds / 3600, "HoursText"), (1.0, seconds / 60 % 60, "MinutesText"), (2.0, seconds % 60, "SecondsText")] {
+        let field = pane.rect(x + i * (field_w + dots), y, field_w, 20.0)
+        let name = two(n.to_u16())
+        p.label(name, fluent.BODY, color, field, key)
+        if i < 2.0 {
+            let separator = pane.rect(field.x + field_w, y, dots, 20.0)
+            p.label("∶", fluent.BODY, color, separator)
+        }
+    }
+}
+
+fn State.record_bar(mut s: State, mut p: pane.Pane<Spot>, mid: f32, top: f32, area: pane.Rect) needs { pane.Ink } {
+    if s.recorder.countdown != 0 {
+        let time = win.now()
+        let n = (std.num.max(time, s.recorder.countdown) - time + 999) / 1000
+        let circle = pane.rect(area.x + area.w / 2.0 - 42.0, area.y + area.h / 2.0 - 42.0, 84.0, 84.0)
+        p.round(circle, 42.0, 0x99000000)
+        p.text("$n", pane.Font { size: 44.0, ..fluent.BODY_STRONG }, 0xFFFFFFFF, circle.within(11.0), .Middle)
+        return
+    }
+    let text = s.labels.get("StartRecordingButtonText", "Start", "Start")
+    let width = text_width(mut p, text, fluent.BODY) + 65.0
+    let all = width + 133.0 + p.snap(1.0) + timer_width(mut p)
+    let edge = 1.0 / p.scale
+    let at = pane.rect(mid - std.f32.floor(all / 2.0), top + edge, all, 44.0)
+    let t = s.theme
+    panel(t, mut p, at.within(-edge), { mut p => s.record_controls(mut p, pane.rect(at.x + 5.0, at.y + 6.0, width, 32.0), text) })
+}
+
+fn State.record_controls(mut s: State, mut p: pane.Pane<Spot>, start: pane.Rect, text: str) needs { pane.Ink } {
+    let t = s.theme
+    let (x, y) = (start.x, start.y)
+    let enabled = s.capture.area.w() >= 16 && s.capture.area.h() >= 16
+    if enabled {
+        let over = p.spot(start, .Start)
+        p.round(start, 4.0, t.accent())
+        if over.over { p.round(start, 4.0, t.hover()) }
+        t.stop(mut p, start, .Start)
+    } else {
+        p.round(start, 4.0, t.hover())
+        if p.reading {
+            let name = s.labels.get("StartRecordingButtonAutomationName", "Start recording", "Aufnahme starten")
+            p.element(start, win.Control { name, automation_id: "StartButton", disabled: true })
+        }
+    }
+    let color = if enabled { t.text_on_accent() } else { t.text_disabled() }
+    let dot = pane.rect(x + 21.0, y + 8.0, 16.0, 16.0)
+    glyph(mut p, 0xE7C8, dot, color)
+    let label = pane.rect(x + 45.0, y + 6.0, start.w - 65.0, 19.0)
+    p.label(text, fluent.BODY, color, label)
+    timer(mut p, x + start.w + 12.0, y + 6.0, t.text_secondary(), 0)
+    let time = timer_width(mut p)
+    let mic = x + start.w + 20.0 + time
+    s.sound_buttons(mut p, mic, y, false)
+    if s.recorder.denied {
+        let words = s.saving_text(.MicDenied, true)
+        s.teaching_tip(mut p, pane.rect(mic, y, 32.0, 32.0), .Remedy(.MicDenied), words)
+    }
+    for id in [Spot.Start, .Mic, .Audio, .Close] { s.explain(mut p, id) }
+}
+
+fn State.live_bar(mut s: State, mut p: pane.Pane<Spot>, w: win.Window) needs { App } {
+    let timing = if s.recorder.live is .Some(r) { r.movie.timing } else { return }
+    let (elapsed, paused) = (timing.elapsed(win.now()), timing.paused != 0)
+    let t = s.theme
+    p.frame(w, t.dark, { mut p =>
+        let y = (p.h - 32.0) / 2.0
+        let time = timer_width(mut p)
+        let x = (p.w - 210.0 - time) / 2.0
+        p.fill(pane.rect(0.0, 0.0, p.w, p.h), t.pick(0xFFF9F9F9, 0xFF252525))
+        s.button(mut p, .Pause, pane.rect(x + 9.0, y, 32.0, 32.0), if paused { 0xE768 } else { 0xE769 })
+        let stop = pane.rect(x + 49.0, y, 32.0, 32.0)
+        let over = p.spot(stop, .Stop)
+        t.subtle(mut p, stop, over)
+        p.round(stop.within(9.0), 2.0, t.pick(0xFFC42B1C, 0xFFFF99A4))
+        t.stop(mut p, stop, .Stop)
+        timer(mut p, x + 89.0, y + 6.0, t.text(), elapsed)
+        s.sound_buttons(mut p, x + 97.0 + time, y, true)
+        for id in [Spot.Pause, .Stop, .Mic, .Audio, .Close] { s.explain(mut p, id) }
+    })
+    w.point_with(32512)
+}
+
+fn State.record_action(mut s: State, mut p: pane.Pane<Spot>, w: win.Window, id: Spot) needs { App } {
+    p.stale = true
+    match id {
+        .Start => {
+            if s.capture.area.w() < 16 || s.capture.area.h() < 16 { return }
+            s.recorder.countdown = win.now() + 3000
+            p.held = .None
+            p.focus = .None
+        }
+        .Stop => s.stop_recording(mut p, w, true)
+        .Close => s.stop_recording(mut p, w, false)
+        .Pause | .Mic | .Audio => {
+            if s.recorder.live.take() is .Some(r) {
+                if id == .Pause { r.movie.pause(win.now()) }
+                else { let _ = r.movie.switch(id == .Audio) }
+                s.recorder.mic = r.movie.hearing(false)
+                s.recorder.speakers = r.movie.hearing(true)
+                s.recorder.live = .Some(move r)
+            } else if id == .Mic { s.recorder.microphone(!s.recorder.mic) }
+            else if id == .Audio { s.recorder.speakers = !s.recorder.speakers }
+        }
+        _ => {}
+    }
+}
+
+fn State.record_event(mut s: State, mut p: pane.Pane<Spot>, w: win.Window, e: win.Event, touch: Option<pane.Touch<Spot>>) needs { App } {
+    if e is .Close | .Key { code: 27, .. } { s.stop_recording(mut p, w, false); return }
+    if s.recorder.countdown != 0 { return }
+    if e is .Key { code, keys } {
+        if code == 9 { p.step(keys.shift); return }
+        if code == 32 && p.focus == .Some(.Stop) { s.record_action(mut p, w, .Pause); return }
+        if code == 77 && s.recorder.has_mic { s.record_action(mut p, w, .Mic); return }
+    }
+    if touch is .Some(a) && a.kind == .Click { s.record_action(mut p, w, a.id) }
+}

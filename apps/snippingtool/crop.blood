@@ -1,0 +1,143 @@
+namespace snippingtool
+
+fn Grip.cursor(g: Grip) -> u64 {
+    match g {
+        .Centre => 32646, .Left | .Right => 32644, .Top | .Bottom => 32645
+        .TopLeft | .BottomRight => 32642, .TopRight | .BottomLeft => 32643
+    }
+}
+
+fn Grip.describe(g: Grip, mut p: pane.Pane<Spot>, mut labels: suite.Labels, selection: bool) needs { win.Sys } {
+    let (side, en, de) = match g {
+        .Centre => ("Center", "Move", "Verschieben")
+        .Top => ("Top", "Top edge", "Obere Kante")
+        .Right => ("Right", "Right edge", "Rechte Kante")
+        .Bottom => ("Bottom", "Bottom edge", "Untere Kante")
+        .Left => ("Left", "Left edge", "Linke Kante")
+        .TopLeft => ("TopLeft", "Top-left corner", "Obere linke Ecke")
+        .TopRight => ("TopRight", "Top-right corner", "Obere rechte Ecke")
+        .BottomRight => ("BottomRight", "Bottom-right corner", "Untere rechte Ecke")
+        .BottomLeft => ("BottomLeft", "Bottom-left corner", "Untere linke Ecke")
+    }
+    let key = if g is .Centre | .TopLeft | .BottomRight {
+        if selection { "${side}SelectionAutomationName" } else { "${side}AutomationName" }
+    } else { "" }
+    let name = if key == "" { "" } else { labels.get(key, "$en. Use the arrow keys.", "$de. Verwenden Sie die Pfeiltasten.") }
+    let id = if selection { "${side}Handle" } else { "${side}CropHandle" }
+    let class = if selection { "" } else { "CropRectangleHandle" }
+    p.describe(.Handle(g), win.Control { role: .Custom, class_name: class, automation_id: id, name, invoke: false,
+        focusable: key != "" })
+}
+
+/// Automation describes the visible grip, inside the larger pointer target.
+priv fn handle_bounds(r: pane.Rect, x: f32, y: f32, length: f32) -> pane.Rect {
+    let (a, b) = (r.x + x * r.w, r.y + y * r.h)
+    if x == 0.5 { return pane.rect(a - length / 2.0, b - 4.0 + y * 3.0, length, 5.0) }
+    if y == 0.5 { return pane.rect(a - 4.0, b - length / 2.0 - 1.0, 8.0, length + 1.0) }
+    pane.rect(a - 4.0 - x * (length - 7.0), b - 8.0 - y * (length - 10.0), length, length + 5.0 + y)
+}
+
+/// One hit target per handle, including the corner where the two white bars meet.
+fn State.handles(mut s: State, mut p: pane.Pane<Spot>, at: pane.Rect, video: bool) needs { win.Sys } {
+    let (left, top, right, bottom) = (at.x, at.y, at.x + at.w, at.y + at.h)
+    let w: f32 = if video { 6.0 } else { 4.0 }
+    let long = if video { 32.0f32 } else { std.num.min(24.0, std.num.min(at.w, at.h) / 3.0) }
+    let _ = p.spot(at, .Handle(.Centre))
+    let _ = p.stop(.Handle(.Centre))
+    let frame = if !video && win.px(p.h - at.h, p.scale) % 2 != 0 { pane.Rect { y: at.y - 1.0 / p.scale, ..at } } else { at }
+    if p.reading {
+        Grip.Centre.describe(mut p, mut s.labels, video)
+        if !video { p.bounds(.Handle(.Centre), frame, true) }
+    }
+    if video { outline(mut p, at) }
+    else { p.ring(at, 0.0, 0xFFFFFFFF) }
+    for (x, y, id) in [(0.0f32, 0.0f32, Grip.TopLeft), (0.5, 0.0, .Top), (1.0, 0.0, .TopRight), (1.0, 0.5, .Right), (1.0, 1.0, .BottomRight), (0.5, 1.0, .Bottom), (0.0, 1.0, .BottomLeft), (0.0, 0.5, .Left)] {
+        let (ax, ay) = (left + x * at.w, top + y * at.h)
+        let (l, t) = (ax - x * long, ay - y * long)
+        let hit = if x == 0.5 { pane.rect(l - 1.0, ay - 7.0, long + 2.0, 13.0) }
+            else if y == 0.5 { pane.rect(ax - 7.0, t - 1.0, 13.0, long + 2.0) }
+            else { pane.rect(l - 7.0 + x * 6.0, t - 7.0 + y * 6.0, long + 7.0, long + 7.0) }
+        let _ = p.spot(hit, .Handle(id))
+        if p.reading {
+            id.describe(mut p, mut s.labels, video)
+            if !video { p.bounds(.Handle(id), handle_bounds(frame, x, y, long), true) }
+        }
+        if id is .TopLeft | .BottomRight { let _ = p.stop(.Handle(id)) }
+        if p.marks(.Handle(id)) { p.dots(hit, 0xFF000000) }
+        if !video && x != 0.5 && y != 0.5 {
+            // An angle around the corner, whose upright arm is a bit thinner.
+            let (across, down, cut) = (long + 0.5, long + 1.0, 0.75f32)
+            let edge = [(0.0f32, cut), (cut, 0.0), (across - cut, 0.0), (across, cut), (across, w - cut), (across - cut, w), (3.5, w), (3.5, down - cut), (3.5 - cut, down), (cut, down), (0.0, down - cut)]
+            p.shape([(ax + (1.0 - 2.0 * x) * (dx - 3.5), ay + (1.0 - 2.0 * y) * (dy - w)) for (dx, dy) in edge], 0xFFFFFFFF)
+            continue
+        }
+        let radius: f32 = if video { w / 2.0 } else { 0.5 }
+        let start = if video { std.f32.round(l + (2.0 * x - 1.0) * w) } else { l }
+        let down = if video { std.f32.round(t + (2.0 * y - 1.0) * w) } else { t - 1.0 }
+        if y != 0.5 { p.round(pane.rect(start, if y == 0.0 { top - w } else { bottom }, long, w), radius, 0xFFFFFFFF) }
+        if x != 0.5 { p.round(pane.rect(if x == 0.0 { left - w } else { right }, down, w, long), radius, 0xFFFFFFFF) }
+    }
+}
+
+fn State.apply_bar(mut s: State, mut p: pane.Pane<Spot>, video: bool = false) needs { pane.Ink } {
+    let apply = s.labels.get(if video { "ConfirmTrimButton/AutomationProperties/Name" } else { "ConfirmButton/AutomationProperties/Name" }, "Apply", "Anwenden")
+    let cancel = s.labels.get(if video { "CancelTrimButton/AutomationProperties/Name" } else { "IgnoreButton/AutomationProperties/Name" }, "Cancel", "Abbrechen")
+    let total = text_width(mut p, apply, fluent.BODY) + text_width(mut p, cancel, fluent.BODY) + 84.0
+    let x = std.f32.floor((p.w - total) / 2.0) - 1.0
+    let t = s.theme
+    for (id, icon, text) in [(Spot.Apply, 0xE73Eu32, apply), (.Discard, 0xE711, cancel)] {
+        let width = text_width(mut p, text, fluent.BODY) + 42.0
+        let r = pane.rect(x, TOP + 8.0, width, 32.0)
+        let lit = p.spot(r, id)
+        t.subtle(mut p, r, lit)
+        glyph(mut p, icon, pane.rect(x + 10.0, r.y + 1.0, 14.0, r.h), t.text_of(lit), 14.0)
+        p.text(text, fluent.BODY, t.text_of(lit), pane.rect(x + 33.0, r.y + 6.0, width - 33.0, 20.0))
+        if !video && p.reading {
+            p.element(pane.rect(x + 33.0, r.y + 6.0, width - 42.0, 19.0), win.Control { role: .Text, name: text.clone() })
+        }
+        t.stop(mut p, r, id)
+        s.explain(mut p, id)
+        x += width
+    }
+    if !video {
+        s.dropdown(mut p, p.w - 66.0, TOP + 8.0, .ZoomMenu, 0xE8A3, true)
+        if p.reading {
+            p.describe(.ZoomMenu, win.Control { automation_id: "CropZoomBarButton", class_name: "AppBarButton", name: s.labels.get("ZoomButton/Text", "Zoom", "Zoom") })
+            p.bounds(.ZoomMenu, pane.rect(p.w - 66.0, TOP, 60.0, 48.0))
+        }
+    }
+}
+
+fn State.crop(mut s: State, mut p: pane.Pane<Spot>, w: win.Window, id: Spot) needs { App } {
+    if id == .Crop {
+        s.reader.clear()
+        s.editor.crop = s.editor.sheet.area
+        p.focus = .Some(.Handle(.Centre))
+        return
+    }
+    let area = s.editor.crop
+    s.editor.crop = EMPTY
+    p.focus = .Some(.Crop)
+    if id == .Apply && !area.is_empty() && area != s.editor.sheet.area {
+        s.editor.sheet.crop(area)
+        s.editor.textless = false
+        if s.settings.shots.copy { s.edit(mut p, w, .Copy) }
+    }
+}
+
+fn arrows(code: u32, step: i32 = 1) -> (i32, i32) {
+    match code { 37u32 => (-step, 0), 38u32 => (0, -step), 39u32 => (step, 0), 40u32 => (0, step), _ => (0, 0) }
+}
+
+fn State.move_handle(mut s: State, mut p: pane.Pane<Spot>, grip: Grip, change: pane.TouchKind) {
+    let overlay = s.capture.active()
+    let v = if overlay { pane.View { x: 0.0, y: 0.0, scale: 1.0 / p.scale } } else { s.editor.view }
+    let limit = if overlay { s.capture.full() } else { s.editor.sheet.area }
+    let area = if overlay { s.capture.area } else { s.editor.crop }
+    if change is .Press | .Twice { s.before = area; p.focus = .Some(.Handle(grip)) }
+    if change is .Drag { dx, dy } {
+        let next = drag(s.before, limit, grip, std.f32.round(dx / v.scale).to_i32(), std.f32.round(dy / v.scale).to_i32())
+        if overlay { s.capture.area = next } else { s.editor.crop = next }
+    }
+    p.stale = true
+}

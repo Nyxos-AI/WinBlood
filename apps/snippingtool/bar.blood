@@ -1,0 +1,267 @@
+namespace snippingtool
+
+fn State.overlay(mut s: State, mut p: pane.Pane<Spot>, w: win.Window) needs { App } {
+    p.frame_at(w, s.theme.dark, s.capture.monitor.scale, { mut p =>
+        let at = pane.rect(0.0, 0.0, p.w, p.h)
+        let _ = p.spot(at, .Desktop, false)
+        p.image(SCREEN, at)
+        if p.reading { p.element(at, win.Control { role: .Image }) }
+        let v = s.capture.monitor.view()
+        p.room = v.rect(s.capture.monitor.at)
+        let area = v.rect(s.capture.area)
+        let req = s.capture.req
+        if p.reading && req.kind is .Image | .Video && (req.mode != .Window || s.capture.ready) && !s.capture.quick() {
+            let name = s.labels.get("SelectionPane", "Snip capture window", "Fenster für Ausschnittaufnahme")
+            let id = if req.kind == .Video { "RecordingSelectionRect" } else { "SelectionRectangle" }
+            let bounds = if s.capture.ready || s.capture.first.is_some() { at } else { pane.rect(0.0, 0.0, 0.0, 0.0) }
+            p.element(bounds, win.Control { role: .Group, class_name: "NamedContainerAutomationPeer", automation_id: id, name, invoke: false, focusable: true }, .Some(.Desktop), true)
+        }
+        if p.reading && req.kind == .Text && !s.capture.area.is_empty() {
+            let name = s.labels.get("TextExtractor/SelectionPane/AutomationProperties/Name", "Text extractor capture window", "Erfassungsfenster zur Textextraktion")
+            p.element(at, win.Control { role: .Group, class_name: "NamedContainerAutomationPeer", automation_id: "TextExtractorSelectionRect", name })
+        }
+        if req.kind != .Color {
+            if req.mode == .Free { p.fill(at, DIM); s.capture.freehand(mut p, v) }
+            else {
+                dim(mut p, at, area)
+                if req.kind == .Text && s.reader.job.is_some() { s.scan_frame(mut p, area, 15000.0) }
+                else if s.capture.ready || s.capture.quick() {
+                    p.as_is({ mut p => s.handles(mut p, area, true) })
+                } else if !s.capture.area.is_empty() {
+                    if req.mode != .Window { outline(mut p, area) }
+                    else if p.reading && under(s.capture.stack, s.capture.x, s.capture.y) is .Some(item) {
+                        let title = [0u16; 512]
+                        let _ = win.Sys.window_text(item.hwnd, mut title, 512)
+                        let name = if title[0] == 0 { req.mode.name(mut s.labels) } else { win.narrow(title) }
+                        p.element(area.within(-1.0), win.Control { automation_id: "WindowPlaceholder", name }, .Some(.Desktop))
+                    }
+                }
+            }
+        }
+        if req.kind == .Video && s.capture.first is .Some((x, y)) {
+            let a = s.capture.area
+            let label = "${a.w()} x ${a.h()}"
+            let (left, top) = v.point(x.to_f32(), y.to_f32())
+            let (mx, my) = if p.focus == .Some(.Desktop) { (left, top) } else { v.point(s.capture.x.to_f32(), s.capture.y.to_f32()) }
+            dimensions(mut p, s.theme, label, mx, my, left, top)
+        }
+        if s.capture.keyboard {
+            let (x, y) = v.point(s.capture.x.to_f32(), s.capture.y.to_f32())
+            for (size, color) in [(3.0f32, 0xD0000000u32), (1.0, 0xFFFFFFFF)] {
+                p.line([(x - 11.0, y), (x + 11.0, y)], size, color)
+                p.line([(x, y - 11.0), (x, y + 11.0)], size, color)
+            }
+        }
+        if s.capture.quick() { s.quick_bar(mut p, area) }
+        else if s.capture.first.is_none() || req.mode == .Free {
+            let (mid, y) = (std.f32.floor(p.room.x + p.room.w / 2.0), p.room.y + 12.0)
+            match req.kind {
+                .Color => s.picker(mut p, mid, y)
+                .Text => {
+                    s.reader.highlight(mut p, v, 0x4D0078D4, DIM, 4)
+                    s.text_bar(mut p, mid, y)
+                    s.scan_note(mut p, p.room, y + 60.0, 80.0)
+                }
+                .Video if s.capture.ready => s.record_bar(mut p, mid, y, area)
+                .Image | .Video => {
+                    s.capture_bar(mut p, mid, y)
+                    if req.mode == .Window { s.scan_note(mut p, p.room, y + 60.0, 80.0) }
+                }
+            }
+        }
+        if req.kind is .Image | .Video && !s.capture.quick() { let _ = p.stop(.Desktop) }
+        s.hints(mut p)
+        s.menus.draw(mut p, s.theme, { depth, part => .Menu(depth, part) }, { mut p, item, at, ink => glyph(mut p, item.icon, at, ink) })
+        s.draw_list(mut p)
+        if s.flyout == .Some(.TextContext) { s.word_tools(mut p) }
+        if s.dialog.is_some() { s.question(mut p) }
+    })
+    let active = p.held ?? p.hot ?? Spot.Background
+    w.point_with(if s.capture.keyboard { 0 } else { match active {
+        .Handle(g) => g.cursor()
+        .Desktop => 32515
+        .Picture => s.editor.shape_cursor(p, 32515)
+        _ => 32512
+    } })
+}
+
+const DIM: u32 = 0x98000000
+
+/// Keep the recording size beyond the moving corner and on the current monitor.
+fn dimensions(mut p: pane.Pane<Spot>, t: fluent.Theme, label: str, x: f32, y: f32, start_x: f32, start_y: f32) needs { pane.Ink } {
+    let w = text_width(mut p, label, fluent.CAPTION) + 18.0
+    let room = p.room
+    let left = if x < start_x { x - w - 16.0 } else { x + 16.0 }
+    let top = if y == start_y { y - 14.0 } else if y < start_y { y - 46.0 } else { y + 16.0 }
+    if left < room.x { left = x + 16.0 }
+    if left + w > room.x + room.w { left = x - w - 16.0 }
+    if top < room.y { top = y + 16.0 }
+    if top + 30.0 > room.y + room.h { top = y - 46.0 }
+    let box = pane.rect(left, top, w, 30.0)
+    let text = pane.rect(left + 9.0, top + 6.0, w - 18.0, 16.0)
+    p.shadow(box, 4.0, 8.0, 2.0, 0.14)
+    p.round(box.within(1.0), 4.0, t.pick(0xD6F9F9F9, 0xDE282828))
+    p.ring(box, 4.0, t.pick(0x26000000, 0x39FFFFFF))
+    p.text(label, fluent.CAPTION, t.text(), text)
+    if p.reading {
+        p.element(box, win.Control { role: .Window, class_name: "Popup", automation_id: "RectDimensionsPopup", name: "Popup" })
+        p.element(text, win.Control { role: .Text, automation_id: "RectDimensionsValue", name: label.clone() })
+    }
+}
+
+fn dim(mut p: pane.Pane<Spot>, at: pane.Rect, area: pane.Rect) {
+    if area.w <= 0.0 || area.h <= 0.0 { p.fill(at, DIM); return }
+    let (b, r) = (area.y + area.h, area.x + area.w)
+    p.fill(pane.rect(at.x, at.y, at.w, area.y - at.y), DIM)
+    p.fill(pane.rect(at.x, b, at.w, at.y + at.h - b), DIM)
+    p.fill(pane.rect(at.x, area.y, area.x - at.x, area.h), DIM)
+    p.fill(pane.rect(r, area.y, at.x + at.w - r, area.h), DIM)
+}
+
+fn outline(mut p: pane.Pane<Spot>, r: pane.Rect) {
+    let (l, t, right, bottom) = (r.x - 0.5, r.y - 0.5, r.x + r.w + 0.5, r.y + r.h + 0.5)
+    for y in [t, bottom] { p.dashes([(l + 2.0, y), (right, y)], 1.0, 3.0, 4.0, 0xFFFFFFFF) }
+    for x in [l, right] { p.dashes([(x, t + 2.0), (x, bottom)], 1.0, 3.0, 4.0, 0xFFFFFFFF) }
+}
+
+/// The way of the pointer, and the line that the snip gets cut along.
+fn Capture.freehand(c: Capture, mut p: pane.Pane<Spot>, v: pane.View) {
+    p.line([v.point(x, y) for (x, y) in c.path], 1.0, 0xFFFFFFFF)
+    p.line([v.point(x, y) for (x, y) in c.smoothed()], 2.0, 0xFFFFFFFF)
+}
+
+/// The glass of a bar over the desktop, with its edge inside of `at`.
+fn panel(t: fluent.Theme, mut p: pane.Pane<Spot>, at: pane.Rect, draw: (mut pane.Pane<Spot>) -> ()) {
+    let _ = p.spot(at, .Background, false)
+    p.ring(at, 8.0, t.pick(0x33000000, 0x33FFFFFF))
+    p.glass(at.within(1.0), 7.5, t.page_acrylic())
+    draw(mut p)
+}
+
+fn State.capture_bar(mut s: State, mut p: pane.Pane<Spot>, mid: f32, top: f32) needs { pane.Ink } {
+    let t = s.theme
+    panel(t, mut p, pane.rect(mid - 166.0, top, 332.0, 50.0), { mut p =>
+        let (x, y) = (mid - 157.0, top + 9.0)
+        let req = s.capture.req
+        s.switch(mut p, x, y, req)
+        s.dropdown(mut p, x + 84.0, y, .Area, req.mode.icon(), true)
+        let quick = pane.rect(x + 144.0, y, 32.0, 32.0)
+        if req.kind == .Image && req.mode == .Rectangle {
+            if s.settings.markup {
+                let lit = p.spot(quick, .Quick)
+                p.round(quick, 4.0, t.accent_of(lit))
+                glyph(mut p, 0xEF77, quick, t.text_on_accent(lit.down))
+                t.stop(mut p, quick, .Quick)
+            } else { s.button(mut p, .Quick, quick, 0xEF77) }
+        } else {
+            if s.settings.markup { p.round(quick, 4.0, t.pick(0x37000000, 0x28FFFFFF)) }
+            glyph(mut p, 0xEF77, quick, if s.settings.markup { t.pick(0xFFFFFFFF, 0x87FFFFFF) } else { t.text_disabled() })
+            if p.reading {
+                let name = s.labels.get("LiveAnnotationModeToggleButton/AutomationProperties/Name", "Quick markup", "Schnellmarkup")
+                p.element(quick, win.Control { role: .Toggle, class_name: "AppBarToggleButton", name, automation_id: "LiveAnnotationModeToggleButton", disabled: true })
+            }
+        }
+        for dx in [184.0f32, 273.0] { p.fill(pane.rect(x + dx, y + 4.0, 1.0, 24.0), t.divider()) }
+        if req.enabled == 63 {
+            s.button(mut p, .Picker, pane.rect(x + 193.0, y, 32.0, 32.0), 0xEF3C)
+            s.button(mut p, .Extract, pane.rect(x + 233.0, y, 32.0, 32.0), 0xEA9C)
+            for (notice, dx) in [(Notice.Picker, 193.0f32), (.Extractor, 233.0)] { s.novelty(mut p, pane.rect(x + dx, y, 32.0, 32.0), notice) }
+        }
+        s.button(mut p, .Close, pane.rect(x + 282.0, y, 32.0, 32.0), 0xE711)
+        for id in [Spot.Still, .Record, .Area, .Quick, .Picker, .Extract, .Close] { s.explain(mut p, id) }
+    })
+    if s.capture.req.kind == .Image && s.capture.req.mode == .Rectangle {
+        s.markup_notice(mut p, pane.rect(mid - 13.0, top + 9.0, 32.0, 32.0))
+    }
+}
+
+fn Format.name(f: Format) -> str { match f { .Hex => "HEX", .Rgb => "RGB", .Hsl => "HSL" } }
+
+fn State.picker(mut s: State, mut p: pane.Pane<Spot>, mid: f32, top: f32) needs { pane.Ink } {
+    let t = s.theme
+    let y = top + 6.0
+    panel(t, mut p, pane.rect(mid - 88.0, top, 176.0, 44.0), { mut p =>
+        s.button(mut p, .Back, pane.rect(mid - 78.0, y, 32.0, 32.0), 0xE72B)
+        let at = pane.rect(mid - 33.0, y, 66.0, 32.0)
+        let lit = p.spot(at, .Format, true, 4.0)
+        t.choice_box(mut p, at, .Format, lit, true)
+        p.text(s.settings.format.name(), fluent.BODY, t.text_of(lit), pane.rect(mid - 21.0, y + 6.0, 34.0, 20.0))
+        t.drop_sign(mut p, mid + 15.0, y + 16.0, lit, true)
+        for dx in [-38.0f32, 37.0] { p.fill(pane.rect(mid + dx, y + 4.0, 1.0, 24.0), t.divider()) }
+        s.button(mut p, .Close, pane.rect(mid + 46.0, y, 32.0, 32.0), 0xE711)
+        if p.reading {
+            p.element(pane.rect(mid - 88.0, top, 176.0, 44.0), win.Control { role: .Group, class_name: "NamedContainerAutomationPeer", automation_id: "ColorPickerToolbar", name: s.labels.get("ColorPickerToolbar/AutomationProperties/Name", "Color picker toolbar", "Farbwähler-Symbolleiste") })
+            chosen(mut p, pane.rect(mid - 21.0, y + 6.0, 26.0, 19.0), s.settings.format.name())
+        }
+        for id in [Spot.Back, .Format, .Close] { s.explain(mut p, id) }
+    })
+    if p.hot != .Some(.Desktop) && !s.capture.keyboard || s.popped() { return }
+    let color = s.capture.color(p)
+    let label = s.settings.format.color(color)
+    let name = color_name(color)
+    let width = std.f32.ceil(std.num.max(p.width(label, fluent.BODY_STRONG), p.width(name, fluent.CAPTION))) + 56.0
+    let (mx, my) = (s.capture.x.to_f32() / p.scale, s.capture.y.to_f32() / p.scale)
+    let zoom = s.capture.lens.zoom
+    if zoom > 1.0 {
+        let (cx, cy, half) = (s.capture.lens.x.to_f32() / p.scale, s.capture.lens.y.to_f32() / p.scale, 0.5 / p.scale)
+        let side = LENS * zoom
+        let lens = pane.rect(cx - side / 2.0, cy - side / 2.0, side, side)
+        let source = pane.rect((cx + half) * (1.0 - zoom), (cy + half) * (1.0 - zoom), p.w * zoom, p.h * zoom)
+        p.within(pane.rect(lens.x, lens.y + 8.0, lens.w, lens.h - 16.0), { mut p => p.image(SCREEN, source) })
+        for i in 0..8 {
+            let d = 7.5 - i.to_f32()
+            let inset = 8.0 - std.f32.sqrt(64.0 - d * d)
+            for y in [lens.y + i.to_f32(), lens.y + lens.h - 1.0 - i.to_f32()] {
+                p.within(pane.rect(lens.x + inset, y, lens.w - inset * 2.0, 1.0), { mut p => p.image(SCREEN, source) })
+            }
+        }
+        p.ring(lens, 8.0, t.pick(0x0F000000, 0x33000000))
+    }
+    let x = std.num.clamp(std.f32.round(mx - width / 2.0), p.room.x + 1.0, p.room.x + p.room.w - width - 1.0)
+    let v = if my + 74.0 <= p.room.y + p.room.h { my + 25.0 } else { my - 75.0 }
+    let r = pane.rect(x, v, width, 48.0)
+    p.ring(r.within(-1.0), 8.0, t.pick(0x0F000000, 0x33000000))
+    p.glass(r, 7.5, t.flyout_acrylic())
+    let swatch = pane.rect(x + 9.0, v + 9.0, 30.0, 30.0)
+    p.ring(swatch.within(-1.0), 4.0, t.pick(0x0F000000, 0x12FFFFFF))
+    p.round(swatch, 3.5, color)
+    if p.reading { p.element(r.within(-1.0), win.Control { role: .Window, class_name: "Popup", automation_id: "ColorPickerInspector", name: "Popup" }) }
+    for (text, id, font, line, high) in [(label, "ColorPreviewTextBlock", fluent.BODY_STRONG, 7.0f32, 20.0f32), (name, "ColorPreviewDisplayName", fluent.CAPTION, 26.0, 16.0)] {
+        let at = pane.rect(x + 48.0, v + line, width - 56.0, high)
+        caption(mut p, at, text, id)
+        p.text(text, font, t.text(), at)
+    }
+}
+
+fn State.text_bar(mut s: State, mut p: pane.Pane<Spot>, mid: f32, top: f32) needs { pane.Ink } {
+    let t = s.theme
+    let y = top + 10.0
+    let text = s.labels.get("CopyAllTextButtonLabel", "Copy all text", "Gesamten Text kopieren")
+    let width = text_width(mut p, text, fluent.BODY) + 46.0
+    let x = mid - std.f32.floor((width + 158.0) / 2.0)
+    panel(t, mut p, pane.rect(x, top, width + 158.0, 52.0), { mut p =>
+        s.button(mut p, .Back, pane.rect(x + 10.0, y, 32.0, 32.0), 0xE72B)
+        for dx in [50.0f32, width + 107.0] { p.fill(pane.rect(x + dx, y + 4.0, 1.0, 24.0), t.divider()) }
+        let at = pane.rect(x + 59.0, y, width, 32.0)
+        let enabled = !s.reader.words.is_empty()
+        let ink = t.text_disabled()
+        if enabled {
+            let lit = p.spot(at, .CopyAll)
+            t.subtle(mut p, at, lit)
+            ink = t.text_of(lit)
+        }
+        glyph(mut p, 0xE8C8, pane.rect(at.x + 10.0, y, 16.0, 32.0), ink)
+        p.text(text, fluent.BODY, ink, pane.rect(at.x + 35.0, y + 6.0, width - 35.0, 20.0))
+        if enabled { t.stop(mut p, at, .CopyAll) }
+        if p.reading {
+            let control = win.Control { name: text.clone(), automation_id: "TextExtractorCopyAllTextButton", disabled: !enabled }
+            if enabled { p.describe(.CopyAll, move control) } else { p.element(at, move control) }
+        }
+        let more = pane.rect(x + width + 67.0, y, 32.0, 32.0)
+        // Its menu doesn't take the light from it.
+        if s.menus.is_open() && p.is_over(more) { p.round(more, t.round, t.hover()) }
+        s.button(mut p, .ExtractOptions, more, 0xE712)
+        s.button(mut p, .Close, pane.rect(x + width + 116.0, y, 32.0, 32.0), 0xE711)
+        for id in [Spot.Back, .ExtractOptions, .Close] { s.explain(mut p, id) }
+    })
+}

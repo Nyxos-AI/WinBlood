@@ -1,0 +1,153 @@
+namespace snippingtool
+
+/// DXGI_OUTPUT_DESC1. HMONITOR is aligned to eight bytes.
+@repr(C) @derive(Copy)
+pub struct Output {
+    name: [u16; 32] = [0; 32]
+    rect: win.Rect = win.NO_RECT
+    active: u32 = 0
+    rotation: u32 = 0
+    monitor: u64 = 0
+    bits: u32 = 0
+    space: u32 = 0
+    primaries: [f32; 11] = [0.0; 11]
+}
+
+pub shareable extern service Display {
+    @indirect fn factory(f: u64, @ptr iid: [u64], mut at: u64) -> i32;
+    @indirect fn desc(f: u64, this: u64, mut out: Output) -> i32;
+    @indirect fn create(f: u64, adapter: u64, driver: u32, software: u64, flags: u32, levels: u64, n: u32, sdk: u32, mut device: u64, level: u64, mut context: u64) -> i32;
+    @indirect fn duplicate(f: u64, this: u64, device: u64, flags: u32, n: u32, @ptr formats: [u32], mut at: u64) -> i32;
+    @indirect fn acquire(f: u64, this: u64, ms: u32, @ptr mut info: [u64], mut at: u64) -> i32;
+    @indirect fn describe(f: u64, this: u64, @ptr mut desc: [u32]);
+    @indirect fn texture(f: u64, this: u64, @ptr desc: [u32], initial: u64, mut at: u64) -> i32;
+    @indirect fn copy(f: u64, this: u64, to: u64, from: u64);
+    @indirect fn map(f: u64, this: u64, data: u64, index: u32, kind: u32, flags: u32, @ptr mut out: [u64]) -> i32;
+    @indirect fn unmap(f: u64, this: u64, data: u64, index: u32);
+}
+
+/// Match the GDI name to the source of the path, then ask its target for the SDR white level.
+fn Output.white(o: Output) -> u32 needs { win.Sys } {
+    let name = win.narrow(o.name)
+    for path in win.display_paths() {
+        if path.source != name { continue }
+        let level: [u32; 6] = [11, 24, path.target[0], path.target[1], path.target[2], 0]
+        if win.Sys.display_info(mut level) == 0 && level[5] > 0 { return level[5] }
+    }
+    1000
+}
+
+bundle Duplication = { Display, win.Sys, win.Ordinals }
+
+/// Keep the GDI capture for SDR screens and for drivers that don't offer floating point duplication.
+fn correct_hdr(mut pic: win.Image, base: pane.Box) needs { Duplication } {
+    let create = win.function("dxgi.dll", "CreateDXGIFactory1")
+    let at = 0u64
+    if create == 0 || Display.factory(create, [0x4DBAF26F770AAE78, 0x87B3D1833C2529A8], mut at) != 0 { return }
+    let factory = win.Object { at }
+    defer factory.release()
+    for index in 0..64u64 {
+        if factory.ask(12, index, mut at) != 0 { break }
+        let adapter = win.Object { at }
+        defer adapter.release()
+        for i in 0..64u64 {
+            if adapter.ask(7, i, mut at) != 0 { break }
+            let output = win.Object { at }
+            defer output.release()
+            let screen = output.cast([0x4B84AAEC068346E8, 0xA1773F517F13D7AD]) ?? { continue }
+            defer screen.release()
+            let desc = Output {}
+            if Display.desc(screen.method(27), screen.at, mut desc) != 0 || desc.active == 0 || desc.space != 12 { continue }
+            let area = relative(desc.rect, base)
+            if area.is_empty() || area.meet(pane.Box.new(0, 0, pic.w, pic.h)) != area { continue }
+            desc.duplicate(mut pic, area, adapter, screen)
+        }
+    }
+}
+
+fn Output.duplicate(o: Output, mut pic: win.Image, area: pane.Box, adapter: win.Object, screen: win.Object) needs { Duplication } {
+    let create = win.function("d3d11.dll", "D3D11CreateDevice")
+    let (at, ctx) = (0u64, 0u64)
+    if create == 0 || Display.create(create, adapter.at, 0, 0, 0, 0, 0, 7, mut at, 0, mut ctx) != 0 { return }
+    let device = win.Object { at }
+    defer device.release()
+    let context = win.Object { at: ctx }
+    defer context.release()
+    // IDXGIOutput5.DuplicateOutput1, preferring R16G16B16A16_FLOAT to the usual BGRA8.
+    if Display.duplicate(screen.method(26), screen.at, device.at, 0, 2, [10, 87], mut at) != 0 { return }
+    let source = win.Object { at }
+    defer source.release()
+    for _ in 0..2 {
+        let frame: [u64; 6] = [0; 6]
+        if Display.acquire(source.method(8), source.at, 50, mut frame, mut at) != 0 { return }
+        defer { let _ = source.call(14) }
+        let resource = win.Object { at }
+        defer resource.release()
+        // A pointer update can arrive first, with zero LastPresentTime and a blank texture.
+        if frame[0] == 0 { continue }
+        let texture = resource.cast([0x4E89D2086F15AAF2, 0x9C4FD3359548B49A]) ?? { return }
+        defer texture.release()
+        o.store(mut pic, area, device, context, texture, o.white())
+        return
+    }
+}
+
+fn Output.store(o: Output, mut pic: win.Image, area: pane.Box, device: win.Object, context: win.Object, texture: win.Object, white: u32) needs { Duplication } {
+    let (at, ctx) = (0u64, context.at)
+    let desc: [u32; 11] = [0; 11]
+    Display.describe(texture.method(10), texture.at, mut desc)
+    let (w, h) = if o.rotation == 2 || o.rotation == 4 { (area.h(), area.w()) } else { (area.w(), area.h()) }
+    if desc[4] != 10 || desc[0] != w.to_u32() || desc[1] != h.to_u32() { return }
+    // A CPU-readable staging texture with the same dimensions and format.
+    desc[7] = 3
+    desc[8] = 0
+    desc[9] = 0x20000
+    desc[10] = 0
+    if Display.texture(device.method(5), device.at, desc, 0, mut at) != 0 { return }
+    let staging = win.Object { at }
+    defer staging.release()
+    Display.copy(context.method(47), ctx, staging.at, texture.at)
+    let memory: [u64; 2] = [0; 2]
+    if Display.map(context.method(14), ctx, staging.at, 0, 1, 0, mut memory) != 0 { return }
+    defer Display.unmap(context.method(15), ctx, staging.at, 0)
+    let pitch = memory[1] & 0xFFFFFFFF
+    let bytes = w.to_u64() * 8
+    if memory[0] == 0 || pitch < bytes { return }
+    let table = srgb(white)
+    let line = Vec.filled(w.to_u64(), 0u64)
+    for y in 0..h {
+        let _ = win.Sys.read(mut line, memory[0] + y.to_u64() * pitch, bytes)
+        hdr_row(mut pic, area, o.rotation, y, line, table)
+    }
+}
+
+/// One scRGB unit is 80 nits. Windows supplies the display's SDR white in thousandths of that unit.
+fn srgb(white: u32) -> Vec<u8> {
+    let scale = 1000.0f32 / std.num.max(white, 1).to_f32()
+    let table = Vec.filled(65536, 0u8)
+    // Negative, subnormal and NaN half-floats stay black.
+    for i in 0x400u32..0x7C01u32 {
+        let linear = std.f32.from_bits((i << 13) + 0x38000000) * scale
+        let v = if linear >= 1.0 { 1.0 } else if linear <= 0.0031308 { 12.92 * linear } else { 1.055 * std.f32.pow(linear, 1.0 / 2.4) - 0.055 }
+        table[i.to_u64()] = (v * 255.0 + 0.5).to_u8()
+    }
+    table
+}
+
+/// DXGI duplicates the unrotated surface. Turn each row into a row or column on the desktop.
+fn hdr_row(mut pic: win.Image, area: pane.Box, rotation: u32, y: i32, pixels: [u64], table: [u8]) {
+    let (left, top, step) = match rotation {
+        2 => (area.r - 1 - y, area.t, pic.w)
+        3 => (area.r - 1, area.b - 1 - y, -1i32)
+        4 => (area.l + y, area.b - 1, -pic.w)
+        _ => (area.l, area.t + y, 1i32)
+    }
+    let i = top * pic.w + left
+    for c in pixels {
+        let r = table[c & 65535].to_u32()
+        let g = table[c >> 16 & 65535].to_u32()
+        let b = table[c >> 32 & 65535].to_u32()
+        pic.pixels[i.to_u64()] = 0xFF000000 | r << 16 | g << 8 | b
+        i += step
+    }
+}

@@ -1,0 +1,90 @@
+namespace snippingtool
+
+test "a rotated corner holds the opposite one still, a side moves only its own edge" {
+    let m = markup.Mark { tool: .Rectangle, points: [(10.0, 20.0), (110.0, 80.0)] }
+    assert handle_at(m, 60.0, 19.0, 1.0) == .Some(.Edge(0, -1))
+    assert handle_at(m, 60.0, 40.0, 1.0).is_none()
+    m.fill = 0xFFFF0000
+    assert handle_at(m, 60.0, 40.0, 1.0) == .Some(.Move)
+    let edge = ShapeDrag { handle: .Edge(0, -1), x: 60.0, y: 19.0 }
+    let lower = edge.apply(m, 90.0, 29.0)
+    assert lower.points == [(10.0, 30.0), (110.0, 80.0)]
+    m.angle = 0.78539816
+    let (a, b) = m.turn(10.0, 20.0)
+    let (x, y) = m.turn(110.0, 80.0)
+    assert handle_at(m, x, y, 0.7) == .Some(.Edge(1, 1))
+    let drag = ShapeDrag { handle: .Edge(1, 1), x, y }
+    let bigger = drag.apply(m, x + 20.0, y + 30.0)
+    let ((l, t), (r, d)) = (bigger.points[0], bigger.points[1])
+    let (u, v) = bigger.turn(l, t)
+    let (i, j) = bigger.turn(r, d)
+    assert std.f32.abs(u - a) < 0.001 && std.f32.abs(v - b) < 0.001
+    assert std.f32.abs(i - x - 20.0) < 0.001 && std.f32.abs(j - y - 30.0) < 0.001
+}
+
+test "a turned arrow has only two handles and moving one leaves the other fixed" {
+    let m = markup.Mark { tool: .Arrow, points: [(10.0, 20.0), (110.0, 20.0)], angle: 1.57079633 }
+    assert handle_at(m, 60.0, -30.0, 1.0) == .Some(.End(0))
+    assert handle_at(m, 60.0, 70.0, 1.0) == .Some(.End(1))
+    assert handle_at(m, 100.0, 20.0, 1.0).is_none()
+    let drag = ShapeDrag { handle: .End(1), x: 60.0, y: 70.0 }
+    let q = drag.apply(m, 140.0, 90.0)
+    let ((x, y), (a, b)) = (q.points[0], q.points[1])
+    assert q.angle == 0.0 && std.f32.abs(x - 60.0) < 0.001 && y == -30.0
+    assert std.f32.abs(a - 140.0) < 0.001 && b == 90.0
+}
+
+test "an emoji starts centred on the crop and a turn outside the crop is one undo step" {
+    let e = Editor { sheet: markup.Sheet.new(320, 240) }
+    e.sheet.crop(pane.Box.new(10, 20, 200, 80))
+    e.view.scale = 0.5
+    e.insert_emoji("❤")
+    assert e.selected == .Some(0)
+    assert e.sheet.marks[0].points == [(78.0, 28.0), (142.0, 92.0)]
+    assert e.pick(110.0, 60.0)
+    e.update_mark(166.0, 45.0)
+    e.update_mark(110.0, 60.0)
+    assert !e.commit_mark() && e.erase.is_empty() && e.moving.is_none()
+    assert e.pick(110.0, -52.0)
+    e.update_mark(160.0, 10.0)
+    e.update_mark(200.0, 60.0)
+    assert e.commit_mark() && e.selected == .Some(0)
+    assert std.f32.abs(e.sheet.marks[0].angle - 1.57079633) < 0.001
+    assert !e.pick(183.0, 70.0) && !e.pick(110.0, 60.0)
+    e.sheet.undo()
+    assert e.sheet.count == 0
+    e.sheet.redo()
+    assert e.sheet.count == 1 && std.f32.abs(e.sheet.marks[0].angle - 1.57079633) < 0.001
+}
+
+test "only the adjustable shape can extend into the margin" {
+    provide { std.Unsafe } { provide { pane.Gdi, pane.Write, win.Sys, win.Ordinals } {
+        let p: pane.Pane<Spot> = pane.Pane.new([])
+        let e = Editor { sheet: markup.Sheet.new(60, 60), selected: .Some(0), view: pane.View { x: 20.0, y: 20.0, scale: 1.0 } }
+        p.keep(PICTURE, win.Image { w: 60, h: 60, pixels: Vec.filled(3600, 0xFFFFFFFFu32) })
+        let line = markup.Mark { tool: .Line, points: [(-20.0, 30.0), (40.0, 30.0)], size: 4.0, color: 0xFFFF0000 }
+        e.sheet.edit([line], [])
+        let selected = p.render(100, 100, { mut p => e.canvas(mut p, true) })
+        e.selected = .None
+        let done = p.render(100, 100, { mut p => e.canvas(mut p, true) })
+        let out = e.sheet.render(mut p, PICTURE, EMOJI)
+        assert selected.pixels[5014] == 0xFFFF0000 && done.pixels[5014] == 0
+        assert done.pixels[5020] == 0xFFFF0000 && out.w == 60 && out.pixels[1800] == 0xFFFF0000
+    } }
+}
+
+test "keyboard resizing holds the centre still and Alt turns in fifteen degree steps" {
+    assert constrained(.Ellipse, (347.0, 332.0), 600.0, 456.0) == (600.0, 585.0)
+    assert constrained(.Line, (346.0, 342.0), 621.0, 418.0) == (621.0, 342.0)
+    let m = markup.Mark { tool: .Rectangle, points: [(10.0, 20.0), (110.0, 80.0)] }
+    change_shape(mut m, 39, false, false)
+    change_shape(mut m, 37, true, false)
+    change_shape(mut m, 40, true, false)
+    assert m.points == [(16.0, 25.0), (106.0, 75.0)]
+    change_shape(mut m, 39, false, true)
+    assert std.f32.abs(m.angle - 0.26179939) < 0.001
+    let e = markup.Mark { tool: .Emoji, text: "❤", points: [(78.0, 28.0), (142.0, 92.0)] }
+    change_shape(mut e, 39, true, false)
+    change_shape(mut e, 38, true, false)
+    assert e.points == [(68.0, 18.0), (152.0, 102.0)]
+}

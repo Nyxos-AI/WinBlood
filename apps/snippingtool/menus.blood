@@ -1,0 +1,151 @@
+namespace snippingtool
+
+fn Mode.icon(mode: Mode) -> u32 {
+    match mode { .Rectangle => 0xF407, .Window => 0xF7ED, .Full => 0xE9A6, .Free => 0xF408 }
+}
+
+fn Mode.name(mode: Mode, mut l: suite.Labels) -> str needs { win.Sys } {
+    match mode {
+        .Rectangle => l.get("snippingModeRectangleDropDownOption/Text", "Rectangle", "Rechteck")
+        .Window => l.get("snippingModeWindowDropDownOption/Text", "Window", "Fenster")
+        .Full => l.get("snippingModeFullscreenDropDownOption/Text", "Full screen", "Vollbild")
+        .Free => l.get("snippingModeFreeformDropDownOption/Text", "Freeform", "Freihandform")
+    }
+}
+
+fn clock_icon(n: u32) -> u32 { match n { 3u32 => 0xE64A, 5u32 => 0xF087, 10u32 => 0xF088, _ => 0xF086 } }
+
+fn wait_label(mut l: suite.Labels, n: u32, spoken: bool = false) -> str needs { win.Sys } {
+    if spoken {
+        let key = match n { 3u32 => "DelayedSnipThreeSeconds", 5u32 => "DelayedSnipFiveSeconds", 10u32 => "DelayedSnipTenSeconds", _ => "SnipDelayNoDelay" }
+        return l.get("${key}ForNarrator", if n == 0 { "No delay" } else { "$n second delay" }, if n == 0 { "Keine Verzögerung" } else { "$n Sekunden Verzögerung" })
+    }
+    match n {
+        3u32 => l.get("DelayedSnipThreeSeconds/Text", "3-second delay", "3-sekündige Verzögerung")
+        5u32 => l.get("DelayedSnipFiveSeconds/Text", "5-second delay", "5-sekündige Verzögerung")
+        10u32 => l.get("DelayedSnipTenSeconds/Text", "10-second delay", "10-sekündige Verzögerung")
+        _ => l.get("SnipDelayNoDelay/Text", "No delay", "Keine Verzögerung")
+    }
+}
+
+const FORMATS: [Format; 3] = [.Hex, .Rgb, .Hsl]
+
+fn State.popped(s: State) -> bool { s.menus.is_open() || s.list.is_open() }
+
+/// Whether something lies over the window that has to go first.
+fn State.modal(s: State) -> bool { s.dialog.is_some() || s.export.is_some() }
+
+/// What there is to choose from in the box that has the focus, and what is chosen.
+priv fn State.options_of(s: State, id: Spot) -> (Vec<Spot>, Spot) {
+    if id == .Delay { return ([.Seconds(n) for n in DELAYS], .Seconds(s.settings.delay)) }
+    if id == .Format { return ([.Use(f) for f in FORMATS], .Use(s.settings.format)) }
+    let req = if s.capture.active() { s.capture.req } else { s.settings.next() }
+    ([.Choose(mode) for mode in req.modes()], .Choose(req.mode))
+}
+
+fn State.open_list(mut s: State, mut p: pane.Pane<Spot>, id: Spot) needs { pane.Ink } {
+    let box = p.place(id) ?? { return }
+    p.focus = .Some(id)
+    let (options, chosen) = s.options_of(id)
+    let (texts, at, wide): (Vec<str>, Option<u64>, f32) = ([], .None, 0.0)
+    for i in 0..options.len() {
+        if options[i] == chosen { at = .Some(i) }
+        texts.push(match options[i] { .Choose(mode) => mode.name(mut s.labels), .Seconds(n) => wait_label(mut s.labels, n), .Use(f) => f.name(), _ => "" })
+        wide = std.num.max(wide, text_width(mut p, texts[i], fluent.BODY) + if s.capture.active() { 68.0 } else { 60.0 })
+    }
+    s.list.show(move texts, at, box, if id == .Format { 190.0 } else { wide })
+}
+
+fn State.draw_list(mut s: State, mut p: pane.Pane<Spot>) needs { pane.Ink } {
+    if !s.list.is_open() { return }
+    let (t, id) = (s.theme, p.focus ?? Spot.Area)
+    let (options, _) = s.options_of(id)
+    let texts = s.list.texts.clone()
+    let names: Vec<str> = []
+    for i in 0..options.len() { names.push(if options[i] is .Seconds(n) { wait_label(mut s.labels, n, true) } else { texts[i].clone() }) }
+    s.list.list(mut p, t, p.owner(id), { part => .Listed(part) }, .None, { mut p, i, row =>
+        let at = pane.rect(row.x + 12.0, row.y + 6.0, row.w - 24.0, 19.0)
+        if p.reading {
+            let (id, control) = p.owner(.Listed(.Row(i)))
+            control.name = names[i].clone()
+            p.describe(id, move control)
+            p.element(at, win.Control { role: .Group, class_name: "NamedContainerAutomationPeer", name: names[i].clone() })
+        }
+        let icon = match options[i] { .Choose(mode) => mode.icon(), .Seconds(n) => clock_icon(n), _ => 0 }
+        if icon != 0 { glyph(mut p, icon, pane.rect(at.x, at.y + 2.0, 16.0, 16.0), t.text()) }
+        p.text(texts[i], fluent.BODY, t.text(), pane.Rect { x: at.x + if icon != 0 { 24.0 } else { 0.0 }, h: 20.0, ..at })
+        if options[i] is .Use(format) {
+            let example = match format { .Hex => "#RRGGBB", .Rgb => "rgb(RRR, GGG, BBB)", .Hsl => "hsl(HHH, SSS%, LLL%)" }
+            p.text(example, fluent.CAPTION, t.text_secondary(), pane.Rect { y: at.y + 2.0, h: 16.0, ..at }, .Right)
+        }
+    })
+}
+
+fn State.close_list(mut s: State, mut p: pane.Pane<Spot>, w: win.Window, take: Option<u64>) needs { App } {
+    let (options, _) = s.options_of(p.focus ?? Spot.Area)
+    s.list.close()
+    p.stale = true
+    if take is .Some(i) { s.run(mut p, w, options[i]) }
+}
+
+fn State.open_menu(mut s: State, mut p: pane.Pane<Spot>, id: Spot) needs { pane.Ink } {
+    let spot = p.place(id) ?? { return }
+    p.focus = .Some(id)
+    s.steered = false
+    let y = spot.y
+    let items: Vec<fluent.Item<Spot>> = []
+    if id == .ZoomMenu {
+        s.editor.viewport.zoom_items(mut items, mut s.labels, 0)
+        let anchor = fluent.Anchor { x: p.w - 36.0, below: TOP + 52.0, above: TOP - 4.0, side: .Middle, rises: true }
+        s.menus.show(move items, anchor, 255.0, 33.0, p.marks(id), fluent.MenuOptions { uwp: .Some(.Window) })
+        return
+    }
+    let open = s.labels.get("OpenFileButton/Label", "Open file", "Datei öffnen")
+    let settings = s.labels.get("SettingsButton/Label", "Settings", "Einstellungen")
+
+    let keys = s.labels.get("", "Ctrl+O", "Strg+O")
+    if s.editor.open {
+        items.push(fluent.Item { text: s.labels.get("ZoomButton/Text", "Zoom", "Zoom"), icon: 0xE8A3, access: menu_key(mut s.labels, "ZoomButton", "Z") })
+        s.editor.viewport.zoom_items(mut items, mut s.labels, 1)
+        let ruler = if s.editor.ruler.on { s.labels.get("HideRulerButtonText", "Hide ruler", "Lineal ausblenden") } else { s.labels.get("ShowRulerButtonText", "Show ruler", "Lineal einblenden") }
+        items.push(fluent.Item { text: ruler, automation_id: "RulerButton", choice: .Some(.Ruler), keys: s.labels.get("", "Ctrl+R", "Strg+R"), icon: 0xECC6, access: menu_key(mut s.labels, "RulerButton", "R"), usable: s.rules() })
+        items.push(fluent.Item { text: s.labels.get("VisualSearchButton/Label", "Visual Search with Bing", "Thematische Suche mit Bing"), automation_id: "VisualSearchButton", choice: .Some(.Search), icon: 0xE312, access: menu_key(mut s.labels, "VisualSearch", "V") })
+        if s.touch && p.place(.Finger).is_none() {
+            items.push(option(s.labels.get("TouchButton/ToolTipService/ToolTip", "Touch writing", "Schreiben durch Berühren"), .Finger, s.settings.writing))
+        }
+    }
+    if s.movie.is_some() {
+        if !share_fits(p.w) { items.push(fluent.Item { text: s.labels.get("ShareButtonTooltip", "Share", "Teilen"), automation_id: "shareButton", choice: .Some(.Share), icon: 0xE72D, access: menu_key(mut s.labels, "ShareButton", "SH") }) }
+        if !gif_fits(p.w) { items.push(fluent.Item { text: s.labels.get("CreateGifButton/Text", "Create GIF", "GIF erstellen"), automation_id: "CreateGifButton", choice: .Some(.Gif), keys: s.labels.get("", "Ctrl+G", "Strg+G"), icon: 0xF4A9, access: menu_key(mut s.labels, "CreateGifButton", "H") }) }
+        items.push(fluent.Item { text: s.labels.get("OpenRecordingsFolderButton", "Open screen recordings folder", "Ordner „Bildschirmaufzeichnungen“ öffnen"), automation_id: "OpenRecordingsFolderBarButton", choice: .Some(.Screenshots), icon: 0xF481, access: menu_key(mut s.labels, "OpenScreenRecordingsFolderBarButton", "RF"), apart: !gif_fits(p.w) })
+    } else { items.push(fluent.Item { text: open, automation_id: "OpenFileBarButton", choice: .Some(.Open), keys, icon: 0xE838, access: menu_key(mut s.labels, "OpenFileButton", "F") }) }
+    if s.editor.open {
+        items.push(fluent.Item { text: s.labels.get("OpenScreenshotsFolder/Label", "Open screenshots folder", "Ordner „Screenshots“ öffnen"), automation_id: "OpenScreenshotsFolderBarButton", choice: .Some(.Screenshots), icon: 0xEEC2, access: menu_key(mut s.labels, "OpenScreenshotsFolder", "SF") })
+        items.push(fluent.Item { text: s.labels.get("PrintButton/Label", "Print", "Drucken"), automation_id: "PrintBarButton", choice: .Some(.Print), keys: s.labels.get("", "Ctrl+P", "Strg+P"), icon: 0xE749, access: menu_key(mut s.labels, "PrintButton", "P") })
+    }
+    items.push(fluent.Item { text: settings, automation_id: if s.movie.is_some() { "settingsButton" } else { "SettingsMenuAppBarButton" }, choice: .Some(.Settings), icon: 0xE713, access: menu_key(mut s.labels, "SettingsButton", "AU") })
+    s.menus.show(move items, fluent.Anchor { x: p.w, below: BAR + if s.movie.is_some() { 3.0 } else { 0.0 }, above: y, side: .Right }, 0.0, 32.0, p.marks(id), fluent.MenuOptions { style: .Overflow, uwp: .Some(.Window) })
+}
+
+/// The letters that choose an item, as a menu takes them.
+fn menu_key(mut labels: suite.Labels, id: str, key: str) -> u32 needs { win.Sys } {
+    let (code, at) = (0u32, 0u32)
+    for c in labels.get("$id/AccessKey", key, key).chars() { code |= c.to_u16().to_u32() << at; at += 8 }
+    code
+}
+
+/// Whether the ruler can guide the chosen tool.
+fn State.rules(s: State) -> bool { s.editor.open && s.reader.area.is_empty() && s.editor.tool != .Shapes }
+
+fn Viewport.zoom_items(v: Viewport, mut items: Vec<fluent.Item<Spot>>, mut labels: suite.Labels, level: u32) needs { win.Sys } {
+    let ctrl = labels.get("", "Ctrl", "Strg")
+    for (id, name, keys, access, step) in [
+        ("ZoomToActualSizeMenuItem", labels.get("ZoomToActualSize", "100%", "100%"), "$ctrl+0", menu_key(mut labels, "ZoomToActualSizeMenuItem", "H"), 100i32)
+        ("ZoomInMenuItem", labels.get("ZoomIn", "Zoom in", "Vergrößern"), "$ctrl++", menu_key(mut labels, "ZoomInMenuItem", "N"), 1)
+        ("ZoomOutMenuItem", labels.get("ZoomOut", "Zoom out", "Verkleinern"), "$ctrl+-", menu_key(mut labels, "ZoomOutMenuItem", "T"), -1)
+        ("ZoomFitToWindow", labels.get("FitToWindow", "Fit to window", "An Fenstergröße anpassen"), "$ctrl+1", menu_key(mut labels, "ZoomFitToWindowMenuItem", "W"), 0)
+    ] {
+        let usable = match step { 1i32 => v.zoom < 4.0, -1i32 => v.zoom > v.fit, _ => true }
+        items.push(fluent.Item { text: name.clone(), keys: keys.clone(), choice: .Some(.Zoom(step)), automation_id: id.clone(), level, access, usable })
+    }
+}

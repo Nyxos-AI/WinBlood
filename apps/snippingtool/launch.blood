@@ -1,0 +1,109 @@
+namespace snippingtool
+
+@derive(Copy, Eq)
+pub enum Kind { Image, Video, Text, Color }
+
+@derive(Copy, Eq, win.Json)
+pub enum Mode { Rectangle, Window, Full, Free }
+
+pub const MODES: [Mode; 4] = [.Rectangle, .Window, .Full, .Free]
+
+pub fn Mode.index(m: Mode) -> u32 { match m { .Rectangle => 0, .Window => 1, .Full => 2, .Free => 3 } }
+
+/// The low four bits are image modes in toolbar order, then rectangle and window recordings.
+@derive(Copy, Eq)
+pub struct Request {
+    kind: Kind = .Image
+    mode: Mode = .Rectangle
+    enabled: u32 = 63
+    save: bool = true
+    /// In seconds.
+    delay: u32 = 0
+}
+
+pub fn Request.offers(r: Request, kind: Kind, mode: Mode) -> bool {
+    r.enabled & (1u32 << (mode.index() + if kind == .Video { 4 } else { 0 })) != 0
+}
+
+fn Request.switchable(r: Request) -> bool { r.enabled & 15 != 0 && r.enabled & 48 != 0 }
+
+fn Request.modes(r: Request) -> Vec<Mode> { [mode for mode in MODES if r.offers(r.kind, mode)] }
+
+@derive(Eq)
+enum Sketch { File(str), Token(str) }
+
+/// Windows may pass a one-use token or the file from a capture notification.
+/// A link never grants permission to delete the source, even if marked temporary.
+fn sketch(uri: str) -> Option<Sketch> {
+    let route = uri[0..uri.find("?") ?? uri.len()].lower()
+    if route != "ms-screensketch:edit" && route != "ms-screensketch://edit" { return .None }
+    match (win.parameter(uri, "filePath"), win.parameter(uri, "sharedAccessToken")) {
+        (.Some(path), .None) => if win.valid_local_path(path) { .Some(.File(path)) } else { .None }
+        (.None, .Some(token)) => if token == "" { .None } else { .Some(.Token(token)) }
+        _ => .None
+    }
+}
+
+fn edit_link(path: str) -> str {
+    "ms-screensketch:edit?&filePath=${win.query_value(path)}&isTemporary=false&saved=true&source=Toast"
+}
+
+/// What the menu of the taskbar button offers: argument, seconds, resource, English, German and icon.
+const TASKS: [(str, u32, str, str, str); 4] = [
+    ("new-snip", 0, "NewSnipJumpListItemText", "Take a new snip", "Einen neuen Screenshot erstellen")
+    ("new-snip-short", 3, "NewSnipShortDelayJumpListItem/Text", "New snip in 3 seconds", "Neuer Screenshot in 3 Sekunden")
+    ("new-snip-medium", 5, "NewSnipMediumDelayJumpListItem/Text", "New snip in 5 seconds", "Neuer Screenshot in 5 Sekunden")
+    ("new-snip-long", 10, "NewSnipLongDelayJumpListItem/Text", "New snip in 10 seconds", "Neuer Screenshot in 10 Sekunden")
+]
+
+fn offer_tasks(mut labels: suite.Labels) needs { win.Sys, win.Ordinals, std.sys.Env } {
+    let tasks: Vec<win.Task> = []
+    for (name, _, key, en, de) in TASKS {
+        tasks.push(win.Task { title: labels.get(key, en, de), arguments: name.clone() })
+    }
+    win.set_tasks(tasks, "${folder()}\\tasks.txt", true)
+}
+
+/// The shell and the command line can ask for capture, but only a verified packaged activation can name a recipient.
+pub fn request(argument: str) -> Option<Request> {
+    let arg = argument.lower()
+    if arg == "/clip" || arg == "ms-screenclip:" || arg == "ms-screenclip://" { return .Some(Request {}) }
+    for (name, delay, _, _, _) in TASKS { if arg == name { return .Some(Request { delay }) } }
+    if arg == "/record" { return .Some(Request { kind: .Video }) }
+    if arg == "/text" { return .Some(Request { kind: .Text }) }
+    if arg == "/color" { return .Some(Request { kind: .Color }) }
+    let parts = arg.split("?")
+    let video = parts[0] == "ms-screenclip://capture/video"
+    // The shell passes an empty authority and a root path for its keyboard shortcuts.
+    let legacy = parts[0] == "ms-screenclip:" || parts[0] == "ms-screenclip://" || parts[0] == "ms-screenclip:///"
+    if !legacy && !video && parts[0] != "ms-screenclip://capture/image" { return .None }
+    let req = Request { kind: if video { .Video } else { .Image }, enabled: if legacy { 63 } else { 0 }, save: legacy }
+    let specified = false
+    if parts.len() > 1 { for token in parts[1].split("&") {
+        let pair = token.split("=")
+        let value = if pair.len() > 1 { pair[1].clone() } else { "" }
+        match pair[0] {
+            "api-version" => if value != "1.0" && value != "1.1" && value != "1.2" { return .None }
+            "auto-save" => req.save = true
+            "enabledmodes" => for name in value.replace("%2c", ",").split(",") {
+                req.enabled |= match name {
+                    "rectanglesnip" => 1u32, "windowsnip" => 2, "fullscreensnip" => 4, "freeformsnip" => 8,
+                    "snippingallmodes" => 15, "rectanglerecord" | "recordallmodes" => 16, "all" => 31, _ => 0
+                }
+            }
+            "rectangle" | "window" | "freeform" => if !video {
+                if specified || pair.len() != 1 { return .None }
+                specified = true
+                req.mode = match token { "window" => .Window, "freeform" => .Free, _ => .Rectangle }
+            }
+            "type" | "cliptype" => if legacy {
+                if value == "recording" { req.kind = .Video }
+                req.mode = match value { "window" => .Window, "freeform" => .Free, "fullscreen" => .Full, _ => .Rectangle }
+            }
+            _ => {}
+        }
+    } }
+    if !video && !legacy && !specified { return .None }
+    req.enabled |= if video { 16 } else { 1u32 << req.mode.index() }
+    .Some(req)
+}

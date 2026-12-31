@@ -1,0 +1,106 @@
+namespace snippingtool
+
+priv fn farthest(points: [(f32, f32)], from: u64) -> (u64, f32) {
+    let (a, b) = points[from]
+    let (index, longest) = (from, 0.0f32)
+    for i in 0..points.len {
+        let (x, y) = points[i]
+        let d = (x - a) * (x - a) + (y - b) * (y - b)
+        if d > longest { longest = d; index = i }
+    }
+    (index, std.f32.sqrt(longest))
+}
+
+priv fn Axis.along(a: Axis, x: f32, y: f32) -> f32 { (x - a.x) * a.c + (y - a.y) * a.s }
+
+/// A held pen can straighten a single stroke. Reject short marks, retracing and handwriting.
+fn neat(m: markup.Mark, scale: f32) -> Option<markup.Mark> {
+    let p = m.points
+    if m.tool != .Pen || p.len() < 2 { return .None }
+    let (tip, length) = farthest(p, 0)
+    let least = std.num.max(12.0 / scale, 2.0 * m.size)
+    if length < least { return .None }
+    let ((a, b), (u, v)) = (p[0], p[tip])
+    let (x, y) = p[p.len() - 1]
+    if (x - a) * (x - a) + (y - b) * (y - b) < length * length * 0.09 {
+        return closed_stroke(m, tip, least)
+    }
+    let axis = Axis { x: a, y: b, c: (u - a) / length, s: (v - b) / length }
+    let tolerance = std.num.max(2.0 / scale, length * 0.055)
+    let high = 0.0f32
+    for (px, py) in p[0..tip] {
+        let d = axis.along(px, py)
+        if d < high - tolerance || std.f32.abs(axis.distance(px, py)) > tolerance { return .None }
+        high = std.num.max(high, d)
+    }
+    let (left, right, back) = (0.0f32, 0.0f32, 0.0f32)
+    for (px, py) in p[tip..p.len()] {
+        let h = axis.distance(px, py)
+        left = std.num.min(left, h)
+        right = std.num.max(right, h)
+        back = std.num.max(back, length - axis.along(px, py))
+    }
+    let wing = std.num.max(3.0 / scale, length * 0.025)
+    let arrow = left < -wing && right > wing && back > wing
+    if back > length * 0.4 || !arrow && back > tolerance { return .None }
+    let tool = if arrow { markup.Tool.Arrow } else { markup.Tool.Line }
+    .Some(markup.Mark { tool, color: m.color, size: m.size, points: [(a, b), (x, y)] })
+}
+
+/// A closed loop can start halfway along an edge. Find opposite corners first, then a side.
+priv fn closed_stroke(m: markup.Mark, end: u64, least: f32) -> Option<markup.Mark> {
+    let p = m.points
+    if p.len() < 5 { return .None }
+    let (start, length) = farthest(p, end)
+    let ((x, y), (a, b)) = (p[start], p[end])
+    let diagonal = Axis { x, y, c: (a - x) / length, s: (b - y) / length }
+    let (corner, height) = (start, 0.0f32)
+    for i in 0..p.len() {
+        let (u, v) = p[i]
+        let h = std.f32.abs(diagonal.distance(u, v))
+        if h > height { height = h; corner = i }
+    }
+    if height < least * 0.5 { return .None }
+    let (u, v) = p[corner]
+    let d = std.f32.sqrt((u - x) * (u - x) + (v - y) * (v - y))
+    let side = Axis { x, y, c: (u - x) / d, s: (v - y) / d }
+    if loop_fit(m, side, least, .Rectangle) is .Some(rect) { return .Some(rect) }
+    loop_fit(m, diagonal, least, .Ellipse)
+}
+
+priv fn loop_fit(m: markup.Mark, axis: Axis, least: f32, tool: markup.Tool) -> Option<markup.Mark> {
+    let (l, t, r, b) = (0.0f32, 0.0f32, 0.0f32, 0.0f32)
+    let (area, last_x, last_y) = (0.0f32, 0.0f32, 0.0f32)
+    for (x, y) in m.points {
+        let (u, v) = (axis.along(x, y), axis.distance(x, y))
+        l = std.num.min(l, u); t = std.num.min(t, v)
+        r = std.num.max(r, u); b = std.num.max(b, v)
+        area += last_x * v - last_y * u
+        last_x = u; last_y = v
+    }
+    let (w, h) = (r - l, b - t)
+    if w < least || h < least { return .None }
+    let filled = std.f32.abs(area) / (2.0 * w * h)
+    if tool == .Rectangle {
+        if filled < 0.88 || filled > 1.08 { return .None }
+    } else if filled < 0.63 || filled > 0.89 { return .None }
+    for (x, y) in m.points {
+        let u = (axis.along(x, y) - l) * 2.0 / w - 1.0
+        let v = (axis.distance(x, y) - t) * 2.0 / h - 1.0
+        if tool == .Rectangle {
+            if std.num.max(std.f32.abs(u), std.f32.abs(v)) < 0.74 { return .None }
+        } else if std.f32.abs(u * u + v * v - 1.0) > 0.36 { return .None }
+    }
+    let (cx, cy) = axis.at((r + l) * 0.5, (b + t) * 0.5)
+    let points: Vec<(f32, f32)> = [(cx - w * 0.5, cy - h * 0.5), (cx + w * 0.5, cy + h * 0.5)]
+    .Some(markup.Mark { tool, color: m.color, size: m.size, points, angle: std.f32.atan2(axis.s, axis.c) })
+}
+
+fn Editor.hold(mut e: Editor, time: u64) {
+    if e.deadline == 0 || time < e.deadline { return }
+    e.deadline = 0
+    if e.draft is .Some(m) && neat(m, e.view.scale) is .Some(shape) {
+        e.ink = e.draft.take()
+        e.draft = .Some(shape)
+    }
+}

@@ -1,0 +1,128 @@
+namespace snippingtool
+
+/// Edit directly over the selected pixels. The previous editor stays intact until Capture.
+fn State.quick_bar(mut s: State, mut p: pane.Pane<Spot>, area: pane.Rect) needs { pane.Ink } {
+    let t = s.theme
+    s.editor.view = pane.View { x: area.x, y: area.y, scale: 1.0 / p.scale }
+    let _ = p.spot(area, .Picture)
+    s.editor.canvas(mut p, true)
+    let label = s.labels.get("CaptureLabel", "Capture", "Aufnahme")
+    let width = text_width(mut p, label, fluent.BODY) + 60.0
+    let size = width + 407.0
+    let middle = middle(p.room, area, size)
+    let x = std.f32.floor(middle - size / 2.0)
+    let shapes = s.editor.tool == .Shapes
+    let (y, shapes_y) = s.capture.monitor.stack(s.capture.area, shapes)
+    panel(t, mut p, pane.rect(x - 1.0, y - 1.0, size + 2.0, 50.0), { mut p =>
+        let whole = pane.rect(x + 8.0, y + 7.0, width, 35.0)
+        let body = pane.Rect { w: width - 36.0, ..whole }
+        let menu = pane.rect(body.x + body.w, body.y, 36.0, body.h)
+        let (one, two) = (p.spot(body, .Accept), p.spot(menu, .CaptureMenu))
+        for (part, lit) in [(body, one), (menu, two)] { p.within(part, { mut p => t.accent_control(mut p, whole, lit) }) }
+        p.text(label, fluent.BODY, t.text_on_accent(one.down), pane.rect(body.x, body.y + 7.0, body.w, 20.0), .Middle)
+        p.fill(pane.Rect { w: 1.0, ..menu }, 0x0F000000)
+        glyph(mut p, 0xE70D, menu, t.text_on_accent(two.down), 10.0)
+        t.stop(mut p, whole, .Accept)
+        if p.reading {
+            p.describe(.Accept, win.Control { role: .SplitButton, class_name: "Microsoft.UI.Xaml.Controls.SplitButton", automation_id: "CaptureButton", name: label.clone(), help: s.labels.get("CaptureButton/HelpText", "", ""), expandable: true, expanded: s.menus.is_open() })
+            p.bounds(.Accept, whole)
+            let name = s.labels.get("OverlayAnnotateCanvas/AutomationProperties/Name", "Annotation area within the selected area", "Anmerkungsbereich innerhalb des ausgewählten Bereichs")
+            p.element(area, win.Control { role: .Group, class_name: "NamedContainerAutomationPeer", automation_id: "OverlayFrame", name })
+            p.element(area, win.Control { role: .Pane, class_name: "InkCanvas", automation_id: "AnnotateInkCanvas" })
+        }
+        let right = x + 8.0 + width
+        for (id, dx, icon) in [(Spot.Share, 6.0f32, 0xE72Du32), (.Search, 46.0, 0xE312), (.Close, 357.0, 0xE74D)] {
+            let at = pane.rect(right + dx, y + 6.0, 36.0, 36.0)
+            s.button(mut p, id, at, icon)
+            if p.reading { p.bounds(id, command_bounds(at)) }
+            s.explain(mut p, id)
+        }
+        for dx in [88.0f32, 346.0] { p.fill(pane.rect(right + dx, y + 12.0, 1.0, 24.0), t.divider()) }
+        s.ink_bar(mut p, right + 97.0, y + 6.0, true)
+    })
+    if shapes { s.shape_bar(mut p, middle, shapes_y) }
+    if s.flyout.is_some() { s.palette(mut p) }
+}
+
+/// Place both bars beside the part of the selection visible on this monitor.
+fn Monitor.stack(m: Monitor, selection: pane.Box, shapes: bool) -> (f32, f32) {
+    let free = m.view().rect(m.free)
+    let area = m.view().rect(selection.meet(m.at))
+    let end = area.y + area.h
+    let rest = free.y + free.h - end
+    let (below, above, size) = if shapes { (104.0f32, 129.0f32, 128.0f32) } else { (68.0f32, 76.0f32, 72.0f32) }
+    let y = if rest >= below { end + 24.0 } else if area.y - free.y >= above { area.y - size } else { end - size }
+    if shapes && rest < 74.0 { (y + 56.0, y - 1.0) } else { (y, y + 57.0) }
+}
+
+/// Where the middle of the bar is, and with it that of the shapes: that of the selection, unless the bar would leave the screen there.
+fn middle(room: pane.Rect, area: pane.Rect, width: f32) -> f32 {
+    std.num.clamp(area.x + (area.w + 1.0) / 2.0, room.x + width / 2.0 + 1.0, room.x + room.w - width / 2.0 - 1.0)
+}
+
+fn State.quick_event(mut s: State, mut p: pane.Pane<Spot>, w: win.Window, e: win.Event, touch: Option<pane.Touch<Spot>>) -> bool needs { App } {
+    if e is .Close { s.cancel(mut p, w); return true }
+    if s.flyout.is_some() { return false }
+    if e is .Key { code, keys } {
+        if code == 27 { s.cancel(mut p, w); return true }
+        if keys.ctrl && code == 13 { s.run(mut p, w, .Accept); return true }
+        if keys.alt && code == 40 { s.run(mut p, w, .CaptureMenu); return true }
+        if code >= 37 && code <= 40 && p.focus is .Some(.Handle(grip)) {
+            let (before, (dx, dy)) = (s.capture.area, arrows(code))
+            s.capture.area = drag(before, s.capture.full(), grip, dx * 5, dy * 5)
+            s.reselect(mut p, before, true)
+            return true
+        }
+        if code == 9 || code == 13 || code == 32 || keys.ctrl && (code == 90 || code == 89 || code == 67 || code == 83) { return false }
+        if s.editor.selected.is_some() && (code == 46 || code >= 37 && code <= 40) { return false }
+        return true
+    }
+    let a = touch ?? { return false }
+    if a.id is .Handle(grip) {
+        if a.kind is .Press | .Twice { s.editor.cancel_mark(); s.editor.selected = .None; let _ = p.take(PICTURE) }
+        let before = s.capture.area
+        s.move_handle(mut p, grip, a.kind)
+        s.reselect(mut p, before, a.kind is .Drop | .Click)
+        return true
+    }
+    a.id == .Desktop
+}
+
+/// The strokes stay where they are on the desktop.
+fn State.reselect(mut s: State, mut p: pane.Pane<Spot>, before: pane.Box, done: bool) needs { pane.Ink, Desk } {
+    s.editor.sheet.recut(s.capture.area.moved(-before.l, -before.t))
+    if done {
+        let _ = s.capture.follow()
+        if s.selection(mut p) is .Some(pic) { p.keep(PICTURE, move pic) }
+    }
+    p.stale = true
+}
+
+fn State.quick_action(mut s: State, mut p: pane.Pane<Spot>, w: win.Window, id: Spot) -> bool needs { App } {
+    match id {
+        .Accept => {
+            let pic = s.editor.sheet.render(mut p, PICTURE, EMOJI)
+            s.finish(mut p, w, move pic)
+        }
+        .Close => s.cancel(mut p, w)
+        .CaptureMenu => {
+            let b = p.place(.CaptureMenu) ?? { return true }
+            let items: Vec<fluent.Item<Spot>> = [
+                fluent.Item { text: s.labels.get("CopyOnlyMenuItemText", "Copy only", "Nur kopieren"), choice: .Some(.OnlyCopy), icon: 0xE8C8 }
+                fluent.Item { text: s.labels.get("SaveToMenuItemText", "Save to", "Speichern unter"), choice: .Some(.Save), icon: 0xE74E }
+            ]
+            s.menus.show(move items, fluent.beside(b, 4.0, .Right), 160.0, 32.0)
+        }
+        .OnlyCopy | .Copy => {
+            s.output(mut p, w, .Copy)
+            if s.dialog.is_none() { s.confirm(mut p, w, s.labels.get("LiveAnnotationCopy/ConfirmationMessage", "Screenshot copied", "Screenshot kopiert")) }
+        }
+        .Save => {
+            w.stay_on_top(false)
+            if s.save_as(mut p, w) { s.confirm(mut p, w, s.labels.get("LiveAnnotationSave/ConfirmationMessage", "Screenshot saved", "Screenshot gespeichert")) } else { w.stay_on_top(true) }
+        }
+        .Share | .Search => { w.stay_on_top(false); s.output(mut p, w, id) }
+        _ => return false
+    }
+    true
+}

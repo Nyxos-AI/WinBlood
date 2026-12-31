@@ -1,0 +1,113 @@
+/// What shows that a picture is searched for text: a colorful frame around it, and a message when there is none.
+namespace snippingtool
+
+/// The first of the four images with the sides of the frame.
+const FRAME: u32 = 11
+
+pub struct Scan {
+    since: u64 = 0
+    /// Since when the frame goes away.
+    over: u64 = 0
+    note: str = ""
+    told: u64 = 0
+    /// How long the message stays.
+    stay: u64 = 3000
+}
+
+fn State.search_text(mut s: State, pic: win.Image, area: pane.Box) needs { App } {
+    s.reader.start(pic, area)
+    if !s.capture.active() { s.editor.codes = find_codes(pic, area) }
+    s.scan = Scan { since: win.now() }
+}
+
+/// Leaves a picture without text and tells about it.
+fn State.nothing_found(mut s: State) needs { App } {
+    let (overlay, area) = (s.capture.active(), s.reader.area)
+    s.scan.told = win.now()
+    s.scan.note = if area.w() < 10 || area.h() < 10 {
+        s.scan.stay = 4000
+        if overlay { s.labels.get("TextExtractor/Error/RegionTooSmall", "This area is too small to scan for text.", "Dieser Bereich ist zu klein, um nach Text zu suchen.") }
+        else { s.labels.get("OcrScanImageTooSmall", "This image is too small to scan for text.", "Dieses Bild ist zu klein, um nach Text zu suchen.") }
+    } else if s.reader.unavailable { s.labels.get("", "Can't scan this area. Check your Windows OCR languages.", "Bereich nicht lesbar. Überprüfen Sie die OCR-Sprachen in Windows.") }
+        else if overlay { s.labels.get("TextExtractor/Error/NoTextDetected", "There was no text detected", "Es wurde kein Text erkannt") }
+        else { s.labels.get("TextActionsScansCompletedWithoutResults", "There was no text or QR codes detected.", "Es wurden keine Text- oder QR-Codes erkannt.") }
+    s.reader.clear()
+    if overlay { s.capture.ready = false; s.capture.area = EMPTY } else { s.editor.textless = true }
+}
+
+/// The frame around `at`. Its colors turn once in `lap` milliseconds.
+fn State.scan_frame(mut s: State, mut p: pane.Pane<Spot>, at: pane.Rect, lap: f32) {
+    if s.scan.since == 0 { return }
+    let left = if s.scan.over != 0 { 1.0 - (win.now() - s.scan.over).to_f32() / 250.0 } else if s.reader.job.is_some() { 1.0 } else { 0.0 }
+    if left <= 0.0 {
+        s.scan.since = 0
+        for i in 0..4u32 { let _ = p.take(FRAME + i) }
+        return
+    }
+    p.moves = true
+    let time = (win.now() - s.scan.since).to_f32()
+    let swell = if time < 250.0 { 0.5 * std.f32.sin((time - 30.0) / 70.0) } else { 0.0 }
+    band(mut p, at, swell, swell + 6.0 * left * left, time / lap)
+}
+
+/// Paints the band from `near` to `far` points outside of `at`, blue on its left and red on its right before it has turned.
+fn band(mut p: pane.Pane<Spot>, at: pane.Rect, near: f32, far: f32, turned: f32) {
+    let k = p.scale
+    let (w, h) = (at.w * k / 2.0, at.h * k / 2.0)
+    let (x, y) = (at.x * k + w, at.y * k + h)
+    let all = pane.Box { l: std.f32.floor(x - w - far * k).to_i32(), t: std.f32.floor(y - h - far * k).to_i32(), r: std.f32.ceil(x + w + far * k).to_i32(), b: std.f32.ceil(y + h + far * k).to_i32() }
+    let side = std.f32.ceil((far + 2.0) * k).to_i32()
+    let (t, b) = (std.num.min(all.t + side, (all.t + all.b) / 2), std.num.max(all.b - side, (all.t + all.b) / 2))
+    let (l, r) = (std.num.min(all.l + side, (all.l + all.r) / 2), std.num.max(all.r - side, (all.l + all.r) / 2))
+    let sides = [pane.Box { b: t, ..all }, pane.Box { t: b, ..all }, pane.Box { r: l, t, b, ..all }, pane.Box { l: r, t, b, ..all }]
+    for i in 0..4u32 {
+        let part = sides[i.to_u64()]
+        if part.is_empty() { continue }
+        let pixels: Vec<u32> = Vec.with_capacity((part.w() * part.h()).to_u64())
+        for v in part.t..part.b {
+            for u in part.l..part.r {
+                let (dx, dy) = (u.to_f32() + 0.5 - x, v.to_f32() + 0.5 - y)
+                let alpha = within(dx, dy, w + far * k, h + far * k, (2.0 + far - near) * k) - within(dx, dy, w + near * k, h + near * k, 2.0 * k)
+                let turn = std.f32.atan2(dy, dx) / 6.2831855 - turned
+                pixels.push(if alpha <= 0.0 { 0 } else { tint(std.f32.abs(turn - std.f32.floor(turn) - 0.5) * 2.0, alpha) })
+            }
+        }
+        p.keep(FRAME + i, win.Image { w: part.w(), h: part.h(), pixels })
+        p.image(FRAME + i, pane.rect(part.l.to_f32() / k, part.t.to_f32() / k, part.w().to_f32() / k, part.h().to_f32() / k))
+    }
+}
+
+/// How much of a pixel lies in a round rectangle, seen from its middle.
+fn within(x: f32, y: f32, w: f32, h: f32, radius: f32) -> f32 {
+    let (u, v) = (std.f32.abs(x) - w + radius, std.f32.abs(y) - h + radius)
+    let (a, b) = (std.f32.max(u, 0.0), std.f32.max(v, 0.0))
+    std.f32.clamp(radius + 0.5 - std.f32.sqrt(a * a + b * b) - std.f32.min(std.f32.max(u, v), 0.0), 0.0, 1.0)
+}
+
+/// From blue at 0 by violet to red at 1.
+fn tint(part: f32, alpha: f32) -> u32 {
+    let (a, b, t): ([f32; 3], [f32; 3], f32) = if part < 0.72 { ([70.0, 79.0, 235.0], [214.0, 96.0, 255.0], part / 0.72) } else { ([214.0, 96.0, 255.0], [253.0, 116.0, 121.0], (part - 0.72) / 0.28) }
+    let color = (255.0 * alpha + 0.5).to_u32()
+    for i in 0..3u64 { color = color << 8 | ((a[i] + (b[i] - a[i]) * t) * alpha + 0.5).to_u32() }
+    color
+}
+
+/// The message about it in the middle of the room. It slides in and out over `way` points.
+fn State.scan_note(mut s: State, mut p: pane.Pane<Spot>, room: pane.Rect, top: f32, way: f32) needs { pane.Ink } {
+    if s.scan.told == 0 { return }
+    let (t, overlay) = (s.theme, s.capture.active())
+    let time = win.now() - s.scan.told
+    let stay = s.scan.stay
+    let away = if time >= stay + 167 || time >= stay && !t.animated { s.scan.told = 0; return }
+        else if time >= stay { pane.ease((time - stay).to_f32() / 167.0, 1.0, 0.0, 1.0, 1.0) }
+        else if time < 250 && t.animated { 1.0 - pane.ease(time.to_f32() / 250.0, 0.0, 0.0, 0.0, 1.0) } else { 0.0 }
+    if away != 0.0 { p.moves = true } else { p.later((stay - time).to_u32()) }
+    let width = text_width(mut p, s.scan.note, fluent.BODY) + 64.0
+    let at = pane.rect(room.x + std.f32.floor((room.w - width + 1.0) / 2.0), top + std.f32.round(away * way), width, 53.0)
+    p.ring(at, 8.0, t.pick(0x0F000000, 0x1A000000))
+    p.inside(at, 8.0, t.status_fill(.Info))
+    if p.reading { p.element(at, win.Control { role: .StatusBar, automation_id: if overlay { "OverlayInfoBar" } else { "AnnotationInfoBar" }, name: if overlay { s.scan.note.clone() } else { "" } }) }
+    t.status_icon(mut p, pane.rect(at.x + 17.0, at.y + 17.0, 16.0, 16.0), .Info, s.labels.get("", "Information icon", "Informationssymbol"))
+    let text = pane.rect(at.x + 47.0, at.y + 15.0, width - 64.0, 20.0)
+    p.label(s.scan.note, fluent.BODY, t.text(), text, "Message")
+}

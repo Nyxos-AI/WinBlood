@@ -1,0 +1,387 @@
+namespace snippingtool
+
+/// What links to Clipchamp start with.
+const CLIPCHAMP: str = "com.clipchamp.app"
+
+pub struct Movie {
+    engine: media.Engine
+    file: str
+    muted: bool = false
+    volume: u32 = 100
+    at: win.Rect = win.NO_RECT
+    /// Whether the window has made room for it.
+    sized: bool = false
+    trim: record.Trim = record.Trim {}
+    changed: bool = false
+    /// The height of what is told above it.
+    told: f32 = 0.0
+    /// When the pointer or a key last asked for its bar, since it plays.
+    asked: u64 = 0
+}
+
+fn is_movie(path: str) -> bool {
+    let name = path.lower()
+    name.ends_with(".mp4") || name.ends_with(".mov") || name.ends_with(".m4v") || name.ends_with(".avi") || name.ends_with(".wmv")
+}
+
+fn State.close_movie(mut s: State) needs { media.Media } {
+    s.cancel_transfer()
+    if s.movie.take() is .Some(m) { m.engine.close() }
+}
+
+/// Makes room for a recording of this many pixels.
+fn hold_movie(w: win.Window, width: i32, height: i32) needs { win.Sys } { resize(w, width + win.px(16.0, w.scale()), height + win.px(104.0, w.scale())) }
+
+fn State.open_movie(mut s: State, mut p: pane.Pane<Spot>, w: win.Window, path: str, changed: bool = false) needs { App } {
+    if media.Engine.new(w.hwnd, video: true) is .Some(engine) {
+        if engine.open_shared(path) >= 0 {
+            s.close_movie()
+            s.editor = Editor {}
+            let _ = p.take(PICTURE)
+            s.movie = .Some(Movie { engine, file: path.clone(), sized: changed, changed })
+            s.settings.recording = true
+            if p.kept(CHAMP).is_none() && win.protocol_icon(CLIPCHAMP, win.px(16.0, p.scale)) is .Some(icon) { p.keep(CHAMP, move icon) }
+            s.arrange(mut p, w)
+            p.focus = .Some(.Play)
+            p.stale = true
+            return
+        }
+        engine.close()
+    }
+    s.ask(mut p, .Message(s.title.clone(), s.labels.get("ErrorOpeningFile", "Failed to open the file.", "Fehler beim Öffnen der Datei.")))
+}
+
+/// While a dialog covers the native video child, use the same frame in the pane behind it.
+fn Movie.poster(m: Movie, mut p: pane.Pane<Spot>) needs { App } {
+    let pos = m.engine.position()
+    if record.frame_at(m.file, pos.elapsed, pos.duration) is .Some(pic) { p.keep(POSTER, move pic) }
+}
+
+/// Shows the picture of [[Movie.poster]] where the video was.
+fn Movie.still(m: Movie, mut p: pane.Pane<Spot>) {
+    let pic = p.kept(POSTER) ?? { return }
+    let area = pane.Box.new(0, 0, pic.w, pic.h)
+    p.image(POSTER, pane.View.fit(area, m.limits(p), p.scale).rect(area))
+}
+
+fn Movie.limits(m: Movie, p: pane.Pane<Spot>) -> pane.Rect {
+    if m.trim.active() { return pane.rect(24.0, BAR + 32.0, p.w - 48.0, p.h - BAR - 244.0) }
+    let top = BAR + 16.0 + m.told
+    pane.rect(0.0, top, p.w, p.h - top)
+}
+
+/// Media Foundation renders into a native child. Keep it away from top-level controls and dialogs.
+fn State.video_area(mut s: State, p: pane.Pane<Spot>, w: win.Window) needs { win.Sys, media.Media } {
+    let m = s.movie.take() ?? { return }
+    let area = win.NO_RECT
+    if !s.options.open && !s.modal() {
+        let limits = m.limits(p)
+        let (width, height) = (0u32, 0u32)
+        if media.Api.size(m.engine.player.method(40), m.engine.player.at, mut width, mut height) >= 0 && width != 0 && height != 0 {
+            let frame = pane.Box.new(0, 0, width.to_i32(), height.to_i32())
+            if !m.sized {
+                m.sized = true
+                hold_movie(w, frame.r, frame.b)
+            }
+            let at = pane.View.fit(frame, limits, p.scale).rect(frame)
+            area = win.Rect { left: win.px(at.x, p.scale), top: win.px(at.y, p.scale), right: win.px(at.x + at.w, p.scale), bottom: win.px(at.y + at.h, p.scale) }
+        }
+    }
+    if m.at != area {
+        m.engine.place(area)
+        m.at = area
+    }
+    s.movie = .Some(move m)
+}
+
+/// The bar over a recording has room for these. What it leaves out is in its menu.
+fn gif_fits(w: f32) -> bool { w >= 577.0 }
+fn share_fits(w: f32) -> bool { w >= 536.0 }
+
+priv fn State.movie_bar(mut s: State, mut p: pane.Pane<Spot>) needs { pane.Ink } {
+    let t = s.theme
+    let (full, gif, share) = (p.w >= 881.0, gif_fits(p.w), share_fits(p.w))
+    s.toolbar(mut p, full)
+    let text = s.labels.get("Trim/Label", "Trim", "Kürzen")
+    let long = text_width(mut p, text, fluent.BODY) + 46.0
+    let roomy = p.w >= 642.0
+    let width = if roomy { long } else { std.num.min(80.0, long) }
+    let right = if full { 0.0f32 } else if roomy { 6.0 } else if gif { 4.0 } else if share { 32.0 } else { 50.0 }
+    let trim = pane.rect(std.f32.round((p.w - width) / 2.0 + right), TOP + 6.0, width, 36.0)
+    let lit = p.spot(trim, .Trim)
+    t.subtle(mut p, trim, lit)
+    t.stop(mut p, trim, .Trim)
+    glyph(mut p, 0xE78A, pane.rect(trim.x + if share { 10.0 } else { std.f32.round(width * 0.35) }, trim.y, 16.0, trim.h), t.text_of(lit))
+    if share {
+        let label = pane.rect(trim.x + if roomy { 35.0 } else { 36.0 }, trim.y + 8.0, width - if roomy { 46.0 } else { 48.0 }, 19.0)
+        p.label(text, fluent.BODY, t.text_of(lit), label, "TrimButtonText")
+    }
+    s.explain(mut p, .Trim)
+    let x = p.w - if gif { 219.0 } else if share { 166.0 } else { 126.0 }
+    let edit = s.labels.get("EditInClipchampButton/Label", "Edit in Clipchamp", "In Clipchamp bearbeiten")
+    let room = std.num.min(text_width(mut p, edit, fluent.BODY), 123.0)
+    let champ = pane.rect(x - 6.0 - if full { room + 46.0 } else { 40.0 }, TOP + 6.0, if full { room + 46.0 } else { 40.0 }, 36.0)
+    let lit = p.spot(champ, .Clipchamp)
+    t.subtle(mut p, champ, lit)
+    let logo = pane.rect(champ.x + 11.0, champ.y + 10.0, 16.0, 16.0)
+    if p.kept(CHAMP).is_some() { p.image(CHAMP, logo) } else { glyph(mut p, 0xE714, logo, t.accent()) }
+    if full { p.text(edit, fluent.BODY, t.text_of(lit), pane.rect(champ.x + 35.0, champ.y + 8.0, room, 20.0)) }
+    if p.reading {
+        p.element(logo, win.Control { role: .Image })
+        if full { p.element(pane.rect(champ.x + 35.0, champ.y + 8.0, room, 19.0), win.Control { role: .Text, name: edit, automation_id: "EditInClipchampButtonText" }) }
+    }
+    t.stop(mut p, champ, .Clipchamp)
+    s.explain(mut p, .Clipchamp)
+    for (id, icon) in [(Spot.Save, 0xE74Eu32), (.Copy, 0xE8C8), (.Share, 0xE72D), (.Gif, 0xF4A9)] {
+        if id == .Share && !share || id == .Gif && !gif { continue }
+        let at = pane.rect(x, TOP + 6.0, 36.0, 36.0)
+        x += 40.0
+        if id == .Gif {
+            let lit = p.spot(at, id)
+            t.subtle(mut p, at, lit)
+            t.stop(mut p, at, id)
+            p.text("GIF", fluent.CAPTION, t.text_of(lit), pane.rect(at.x, at.y + 10.0, at.w, 16.0), .Middle)
+        } else { s.button(mut p, id, at, icon) }
+        if id == .Share && p.reading { p.bounds(id, pane.rect(at.x - 2.0, TOP, at.w + 4.0, 48.0)) }
+        s.explain(mut p, id)
+    }
+    if gif { s.split(mut p) }
+    s.more(mut p)
+}
+
+fn State.player(mut s: State, mut p: pane.Pane<Spot>) needs { App } {
+    let (pos, muted, cut, asked) = if s.movie is .Some(m) { (m.engine.position(), m.muted, m.trim, m.asked) } else { return }
+    if cut.active() { s.trim_bar(mut p, cut, pos, muted); return }
+    let t = s.theme
+    page(mut p, t, BAR + 5.0)
+    p.shift(0.0, 3.0, { mut p => s.movie_bar(mut p) })
+    let told = s.saving_notice(mut p, BAR + 11.0)
+    if s.movie.take() is .Some(m) {
+        m.told = told
+        m.still(mut p)
+        s.movie = .Some(move m)
+    }
+    let still = pos.paused || pos.ended || pos.error != 0
+    let w = std.num.min(p.w - 32.0, 544.0)
+    let bar = pane.rect(std.f32.floor((p.w - w) / 2.0), p.h - 64.0, w, 48.0)
+    let on = still || s.flyout.is_some() || asked != 0 && (win.now() < asked + 4000 || p.is_over(bar))
+    let shown = p.turned(.Play, on, 0.0, 0.0, if on { 300.0 } else { 700.0 }, 4)
+    if shown > 0.0 {
+        // Only a window of its own lies in front of the video, but it would lie in front of a dialog as well.
+        if s.modal() { s.transport(mut p, bar, pos, muted) }
+        else { p.float(bar, { mut p => p.faded(shown, { mut p => s.transport(mut p, bar, pos, muted) }) }) }
+    }
+    if pos.error != 0 {
+        let text = s.labels.get("ErrorOpeningFile", "Failed to open the file.", "Fehler beim Öffnen der Datei.")
+        p.text(text, fluent.BODY, t.text(), pane.rect(0.0, p.h / 2.0, p.w, 24.0), .Middle)
+    } else if !still || !pos.ready { p.later(33) }
+}
+
+/// The bar over the picture.
+priv fn State.transport(mut s: State, mut p: pane.Pane<Spot>, bar: pane.Rect, pos: media.Position, muted: bool) needs { pane.Ink } {
+    let (t, x, y, w) = (s.theme, bar.x, bar.y, bar.w)
+    let _ = p.spot(bar, .Background, false)
+    p.ring(bar, 8.0, t.pick(0x0F000000, 0x33000000))
+    if s.modal() { p.inside(bar, 8.0, t.pick(0xD9FCFCFC, 0xF52F2F2F)) } else { p.glass(bar.within(1.0), 7.5, t.flyout_acrylic()) }
+    s.media_button(mut p, .Play, pane.rect(x + 8.0, y + 4.0, 40.0, 40.0), if pos.paused || pos.ended { 0xF5B0 } else { 0xE62E })
+    let start = clock(pos.elapsed).replace("∶", ":")
+    let left = clock(pos.duration - std.num.min(pos.duration, pos.elapsed)).replace("∶", ":")
+    let track = pane.rect(x + 115.0, y + 9.0, w - 228.0, 32.0)
+    let ratio = if pos.duration == 0 { 0.0 } else { pos.elapsed.to_f32() / pos.duration.to_f32() }
+    t.slider(mut p, track, ratio, .Seek, .Playhead, start)
+    if p.reading {
+        let (_, control) = p.owner(.Seek)
+        control.name = s.labels.get("", "Seek bar", "Suchleiste")
+        control.automation_id = "ProgressSlider"
+        control.class_name = "SeekSliderAutomationPeer"
+        p.describe(.Seek, move control)
+    }
+    for (time, dx, elapsed) in [(start, 56.0f32, true), (left, w - 97.0, false)] {
+        let at = pane.rect(x + dx, y + 16.0, 45.0, 16.0)
+        p.text(time, fluent.CAPTION, t.text(), at, .Middle)
+        if p.reading {
+            let id = if elapsed { "TimeElapsedElement" } else { "TimeRemainingElement" }
+            let label = if elapsed { s.labels.get("", "Elapsed time", "Abgelaufene Zeit") } else { s.labels.get("", "Remaining time", "Verbleibende Zeit") }
+            p.element(at, win.Control { role: .Text, automation_id: id, name: "$label $time" })
+        }
+    }
+    s.media_button(mut p, .Mute, pane.rect(x + w - 44.0, y + 4.0, 40.0, 40.0), if muted { 0xE74F } else { 0xE767 })
+    s.explain(mut p, .Play, !pos.paused && !pos.ended)
+    s.explain(mut p, .Mute)
+}
+
+/// A button that lights up only around its glyph.
+fn State.media_button(s: State, mut p: pane.Pane<Spot>, id: Spot, at: pane.Rect, code: u32) needs { pane.Ink } {
+    let lit = p.spot(at, id)
+    let side: f32 = if at.w < 40.0 { 28.0 } else { 30.0 }
+    let part = pane.rect(at.x + (at.w - side) / 2.0, at.y + (at.h - side) / 2.0, side, side)
+    s.theme.subtle(mut p, part, lit)
+    glyph(mut p, code, at, s.theme.text_of(lit))
+    s.theme.stop(mut p, part, id)
+}
+
+/// The flyout of the volume button.
+fn State.volume(mut s: State, mut p: pane.Pane<Spot>, area: pane.Rect) needs { pane.Ink } {
+    let (n, muted, trim) = if s.movie is .Some(m) { (m.volume, m.muted, m.trim.active()) } else { return }
+    let t = s.theme
+    let (x, y, wide, long) = if trim { (area.x + 3.0, area.y + 2.0, 32.0f32, 180.0f32) } else { (area.x + 4.0, area.y + 12.0, 40.0f32, 190.0f32) }
+    s.media_button(mut p, .Silence, pane.rect(x, y, wide, 40.0), if muted { 0xE74F } else { 0xE767 })
+    s.explain(mut p, .Silence, muted)
+    let name = if trim { s.labels.get("TrimVolumeSlider/AutomationProperties/Name", "Volume slider", "Lautstärkeregler") } else { s.labels.get("", "Volume", "Lautstärke") }
+    let track = pane.rect(x + wide + 12.0, y + 4.0, long, 32.0)
+    slider(mut p, t, .Volume, track, n, 0, 100, name, if trim { "TrimVolumeSlider" } else { "VolumeSlider" }, true, trim)
+    if !trim { s.explain(mut p, .Volume) }
+    let end = track.x + long + if trim { 44.0 } else { 40.0 }
+    p.text("$n", fluent.CAPTION, t.text(), pane.rect(end - 40.0, y + 12.0, 40.0, 16.0), .Right)
+}
+
+fn State.set_volume(mut s: State, percent: u32) needs { media.Media } {
+    let m = s.movie.take() ?? { return }
+    m.volume = percent
+    m.muted = percent == 0
+    m.engine.volume(m.volume, m.muted)
+    s.movie = .Some(move m)
+}
+
+fn State.movie_event(mut s: State, mut p: pane.Pane<Spot>, w: win.Window, e: win.Event, touch: Option<pane.Touch<Spot>>) -> bool needs { App } {
+    if e is .Wake { p.stale = true }
+    if e is .Signal(code) && code == media.FRAME && s.movie.take() is .Some(m) {
+        m.at = win.NO_RECT
+        s.movie = .Some(move m)
+        p.stale = true
+    }
+    if e is .Move { .. } || e is .Key { code, .. } && code != 32 {
+        let m = s.movie.take() ?? { return false }
+        m.asked = win.now()
+        s.movie = .Some(move m)
+    }
+    let trimming = if s.movie is .Some(m) { m.trim.active() } else { false }
+    if trimming && s.trim_event(mut p, w, e, touch) { return true }
+    if s.flyout.is_some() { return false }
+    if e is .Key { code, keys } {
+        if code == 9 && !keys.shift && p.focus.is_none() { p.focus = .Some(.Play); p.stale = true; return true }
+        if keys.ctrl && code == 69 { s.run(mut p, w, .Trim); return true }
+        if keys.ctrl && code == 71 { s.run(mut p, w, .Gif); return true }
+        if code == 32 { s.run(mut p, w, .Play); return true }
+        if code == 77 && !keys.ctrl && !keys.alt { s.run(mut p, w, .Silence); return true }
+        if keys.ctrl && (code == 67 || code == 83) { s.run(mut p, w, if code == 67 { .Copy } else { .Save }); return true }
+        if s.movie is .Some(m) && (code == 37 || code == 39 || code == 35 || code == 36) {
+            let pos = m.engine.position()
+            let step = if keys.shift { 34u64 } else { 5000u64 }
+            let target = match code {
+                36u32 => 0u64
+                35u32 => pos.duration
+                37u32 => pos.elapsed - std.num.min(pos.elapsed, step)
+                _ => std.num.min(pos.elapsed + step, pos.duration)
+            }
+            m.engine.seek(target)
+            p.stale = true
+            return true
+        }
+    }
+    if touch is .Some(a) {
+
+        if a.id == .Seek || a.id == .Playhead {
+            let m = s.movie ?? { return false }
+            let at = p.place(.Seek) ?? { return false }
+            let pos = m.engine.position()
+            if pos.duration == 0 { return true }
+            let f = s.slider.touch(a, .Playhead, at.w, pos.elapsed.to_f32() / pos.duration.to_f32())
+            if a.kind is .Press | .Twice | .Drag { .. } { m.engine.seek((pos.duration.to_f32() * f).to_u64()) }
+            p.focus = .Some(.Seek)
+            p.stale = true
+            return true
+        }
+    }
+    false
+}
+
+fn State.movie_action(mut s: State, mut p: pane.Pane<Spot>, w: win.Window, id: Spot) -> bool needs { App } {
+    if id == .Settings || id == .New || id == .Open {
+        if s.movie is .Some(m) { m.engine.pause() }
+        return false
+    }
+    if id == .Save { let _ = s.save_movie(mut p, w); return true }
+    if !(id is .Play | .Mute | .Silence | .Copy | .Share | .Clipchamp | .Trim | .Apply | .Discard | .Gif) { return false }
+    let m = s.movie.take() ?? { return false }
+    match id {
+        .Play => {
+            let pos = m.engine.position()
+            if m.trim.active() && (pos.elapsed < m.trim.left || pos.elapsed + 34 >= m.trim.right) { m.engine.seek(m.trim.left) }
+            else if pos.ended { m.engine.seek(0) }
+            if pos.paused || pos.ended { let _ = m.engine.play(); m.asked = 0 } else { m.engine.pause() }
+        }
+        .Mute => {
+            s.flyout = .Some(.Mute)
+            p.focus = if m.trim.active() { .None } else { .Some(.Silence) }
+        }
+        .Silence => { m.muted = !m.muted; m.engine.volume(m.volume, m.muted) }
+        .Trim => {
+            m.engine.pause()
+            let duration = m.engine.position().duration
+            m.trim = record.Trim { right: duration, duration }
+            p.focus = .Some(.Play)
+        }
+        .Gif => {
+            m.engine.pause()
+            let (width, height) = (0u32, 0u32)
+            let ms = m.engine.position().duration
+            if media.Api.size(m.engine.player.method(40), m.engine.player.at, mut width, mut height) < 0 || width == 0 || height == 0 || ms == 0 {
+                s.gif_error(mut p)
+            } else {
+                let info = GifInfo { width, height, ms: std.num.min(ms, 30000) }
+                s.ask(mut p, if ms > 30000 { .Limit(info) } else { .Gif(info) })
+            }
+        }
+        .Apply | .Discard => {
+            m.engine.pause()
+            let cut = m.trim
+            if id == .Apply && (cut.left != 0 || cut.right != cut.duration) {
+                s.start_trim(mut p, m.file, cut)
+            } else {
+                m.trim = record.Trim {}
+                p.focus = .None
+            }
+        }
+        .Copy => { let _ = win.copy_files(w.hwnd, [m.file.clone()]) }
+        .Share => {
+            m.engine.pause()
+            s.cancel_transfer()
+            if winrt.file(m.file) is .Some(op) { s.transfer = .Some((op, .Share)) }
+            else { s.share_error(mut p) }
+        }
+        .Clipchamp => {
+            m.engine.pause()
+            s.cancel_transfer()
+            if win.association(CLIPCHAMP, 21, 0x1400) == "" { win.launch("ms-windows-store://pdp/?ProductId=9p1j8s7ccwwt&mode=mini") }
+            else if winrt.file(m.file) is .Some(op) { s.transfer = .Some((op, .Clipchamp)) }
+            else { s.told = .Some((.Unopened, true)) }
+        }
+        _ => {}
+    }
+    s.movie = .Some(move m)
+    p.stale = true
+    true
+}
+
+fn State.save_movie(mut s: State, mut p: pane.Pane<Spot>, w: win.Window) -> bool needs { App } {
+    let m = s.movie ?? { return false }
+    m.engine.pause()
+    let dir = if m.changed { s.settings.directory(mut s.labels, true) } else { std.path.parent(m.file) ?? "" }
+    let file = m.file.clone()
+    let name = win.name_on_disk(file)
+    let ext = std.path.extension(name) ?? "mp4"
+    let d = win.FileDialog { saves: true, many: false, name, folder: dir, extension: ext.clone(), kinds: [(ext.upper(), "*.$ext")] }
+    let target = s.pick_file(mut p, w, d) ?? { return false }
+    if !win.copy_file(file, target, true) { s.movie_error(mut p); return false }
+    if s.movie.take() is .Some(m) {
+        m.file = target.clone()
+        m.changed = false
+        s.movie = .Some(move m)
+    }
+    true
+}
+
+fn State.movie_error(mut s: State, mut p: pane.Pane<Spot>) needs { win.Sys } {
+    s.ask(mut p, .Message(s.title.clone(), s.labels.get("", "Couldn't save the recording.", "Die Aufzeichnung konnte nicht gespeichert werden.")))
+}

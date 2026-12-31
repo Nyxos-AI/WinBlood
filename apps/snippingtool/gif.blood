@@ -1,0 +1,100 @@
+namespace snippingtool
+
+@derive(Copy)
+pub struct GifInfo { width: u32, height: u32, ms: u64, high: bool = false }
+
+fn GifInfo.rate(g: GifInfo) -> u64 { if g.high { 24 } else { 12 } }
+fn GifInfo.limit(g: GifInfo) -> u32 { if g.high { 1920 } else { 1280 } }
+
+fn GifInfo.side(g: GifInfo, n: u32) -> u32 {
+    let side = std.num.max(g.width, g.height)
+    if side <= g.limit() { return n }
+    std.num.max((n * g.limit() + side / 2) / side, 1)
+}
+
+fn State.gif_dialog(mut s: State, mut p: pane.Pane<Spot>, info: GifInfo) needs { pane.Ink } {
+    let high = info.high
+    let t = s.theme
+    let quality = s.labels.get("CreateGif/Quality", "Quality", "Qualität")
+    let low = s.labels.get("CreateGif/LowRes/Title", "Low", "Niedrig")
+    let lower = s.labels.get("CreateGif/LowRes/Message", "Smaller file, faster to export and copy", "Kleinere Datei, schneller zu exportieren und zu kopieren")
+    let best = s.labels.get("CreateGif/HighRes/Title", "High", "Hoch")
+    let higher = s.labels.get("CreateGif/HighRes/Message", "Larger file with a clearer image", "Größere Datei mit klarerem Bild")
+    let low_name = s.labels.get("CreateGif/LowRes/AutomationProperties/Name", "Quality Low", "Niedrige Qualität")
+    let high_name = s.labels.get("CreateGif/HighRes/AutomationProperties/Name", "Quality High", "Hohe Qualität")
+    let size = s.labels.get("CreateGif/Information", "Size info", "Größeninfo")
+    let length = s.labels.get("CreateGif/SecondsInfo", "{0} seconds", "{0} Sekunden").replace("{0}", "${info.ms / 1000}")
+    let resolution = s.labels.get("CreateGif/ResolutionInfo", "{0} x {1} px", "{0} x {1} px").replace("{0}", "${info.side(info.width)}").replace("{1}", "${info.side(info.height)}")
+    let rate = if high { s.labels.get("CreateGif/HighQualityFPS", "24 frames/second", "24 Bilder/Sekunde") }
+        else { s.labels.get("CreateGif/LowQualityFPS", "12 frames/second", "12 Bilder/Sekunde") }
+    let title = s.labels.get("CreateGifButton/Text", "Create GIF", "GIF erstellen")
+    let save = s.labels.get("CreateGif/ExportButton", "Export", "Exportieren")
+    let copy = s.labels.get("CreateGif/CopyButton", "Copy", "Kopieren")
+    let cancel = s.labels.get("CreateGif/CancelButton", "Cancel", "Abbrechen")
+    let full = p.h >= 407.0
+    let detail = std.f32.ceil(std.num.max(p.width(lower, fluent.CAPTION), p.width(higher, fluent.CAPTION))) + 36.0
+    let choices = [(false, low, lower, low_name), (true, best, higher, high_name)]
+    let values = [length, resolution, rate]
+    let box = fluent.Ask<Spot> { title, wide: std.num.min(p.w - 62.0, std.num.max(380.0, detail)), body: if full { 200.0 } else { 111.0 }, buttons: [(save, .Answer(0)), (copy, .Answer(1)), (cancel, .Answer(2))] }
+    t.dialog_box(mut p, box, { smoke => .Dialog(smoke) }, { mut p, at =>
+        let y = at.y
+        if full {
+            p.text(quality, fluent.BODY, t.text(), pane.rect(at.x, y, at.w, 20.0))
+            if p.reading { p.element(pane.rect(at.x, y, at.w, 35.0), win.Control { role: .Text, name: quality.clone(), automation_id: "CreateGifQualityTitle" }) }
+            y += 35.0
+        }
+        for (on, text, hint, name) in choices {
+            let id = Spot.Quality(on)
+            let step: f32 = if full { 50.0 } else { 35.0 }
+            let width = if full { std.num.min(at.w, text_width(mut p, hint, fluent.CAPTION) + 36.0) } else { at.w }
+            let row = pane.rect(at.x, y, width, if full && on { 47.0 } else { step })
+            t.dot(mut p, at.x, y + 6.0, id, on == high, "", .Some(row), true)
+            if p.reading { p.identify(id, if on { "HighQualityButton" } else { "LowQualityButton" }, name) }
+            p.text(text, fluent.BODY, t.text(), pane.rect(at.x + 36.0, y + if full { 0.0 } else { 6.0 }, at.w - 36.0, 20.0))
+            if full { p.text(hint, fluent.CAPTION, t.text_secondary(), pane.rect(at.x + 36.0, y + 19.0, at.w - 35.0, 16.0)) }
+            y += step
+        }
+        let line = t.pick(0x37000000, 0x24FFFFFF)
+        p.fill(pane.rect(at.x, y + if full { 9.0 } else { 2.0 }, at.w, 1.0), line)
+        if full { p.text(size, fluent.BODY, t.text(), pane.rect(at.x, y + 22.0, at.w, 20.0)) }
+        let x = at.x
+        y = at.y + at.h - 16.0
+        for value in values {
+            if x != at.x { p.fill(pane.rect(x - 13.0, y, 1.0, 16.0), line) }
+            let width = text_width(mut p, value, fluent.CAPTION)
+            p.text(value, fluent.CAPTION, t.text_secondary(), pane.rect(x, y, width + 1.0, 16.0))
+            x += width + 25.0
+        }
+    })
+}
+
+fn State.start_gif(mut s: State, mut p: pane.Pane<Spot>, w: win.Window, info: GifInfo, copy: bool) needs { App } {
+    let file = if s.movie is .Some(m) { m.file.clone() } else { return }
+    let path = if copy { s.record_file(true, "gif") } else {
+        let name = std.path.with_extension(win.name_on_disk(file), "gif") ?? "Recording.gif"
+        let dir = std.path.parent(file) ?? ""
+        let d = win.FileDialog { saves: true, many: false, name, folder: dir, extension: "gif", kinds: [("GIF", "*.gif")] }
+        s.pick_file(mut p, w, d) ?? { return }
+    }
+    let before: Option<win.FileStamp> = if copy { .None } else { win.FileStamp.at(path) }
+    let stream = record.Clip.open(file, 0, info.ms * 10000, true, false) ?? { s.gif_error(mut p); return }
+    let gif = image.Gif.open(path, info.width, info.height, info.limit()) ?? { stream.close(); s.gif_error(mut p); return }
+    s.export = .Some(Export { stream, before, target: .Gif(gif, path, copy, info) })
+    p.focus = .Some(.Discard)
+    p.stale = true
+}
+
+fn State.gif_error(mut s: State, mut p: pane.Pane<Spot>) needs { win.Sys } {
+    let title = s.labels.get("CreateGif/ErrorTitle", "Unable to export GIF", "GIF-Export nicht möglich")
+    s.ask(mut p, .Message(title, s.labels.get("", "Try again or choose a different folder.", "Wiederholen Sie den Vorgang oder wählen Sie einen anderen Ordner.")))
+}
+
+/// Derive delays from the accumulated frame count. Rounding each delay would gradually speed up the GIF.
+fn GifInfo.time(info: GifInfo, end: u64, written: u64) -> (u64, u16) {
+    let rate = info.rate()
+    let frames = (end * rate + record.SECOND - 1) / record.SECOND
+    if frames <= written { return (written, 0) }
+    let stop = std.num.min((frames * 100 + rate / 2) / rate, (info.ms + 5) / 10)
+    let last = (written * 100 + rate / 2) / rate
+    (frames, (stop - std.num.min(stop, last)).to_u16())
+}

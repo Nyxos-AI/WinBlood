@@ -1,0 +1,163 @@
+namespace snippingtool
+
+/// Hue in degrees, saturation and brightness in [0, 1]. Keep hue even when brightness is zero.
+@derive(Copy)
+pub struct Tone {
+    hue: f32
+    saturation: f32
+    value: f32
+}
+
+fn Tone.from_color(color: u32) -> Tone {
+    let (lo, hi, part) = bands(color)
+    let span = hi - lo
+    let h = if span == 0 { 0.0f32 } else { part.to_f32() * 60.0 / span.to_f32() }
+    Tone { hue: if h >= 360.0 { h - 360.0 } else { h }, saturation: if hi == 0 { 0.0 } else { span.to_f32() / hi.to_f32() }, value: hi.to_f32() / 255.0 }
+}
+
+fn Tone.color(t: Tone) -> u32 {
+    let sector = t.hue / 60.0
+    let whole = sector.to_u32()
+    let f = sector - whole.to_f32()
+    let high = t.value * 255.0
+    let span = high * t.saturation
+    let low = high - span
+    let middle = if whole % 2 == 0 { low + span * f } else { high - span * f }
+    let (r, g, b) = match whole {
+        1u32 => (middle, high, low)
+        2u32 => (low, high, middle)
+        3u32 => (low, middle, high)
+        4u32 => (middle, low, high)
+        5u32 => (high, low, middle)
+        _ => (high, middle, low)
+    }
+    0xFF000000 | (std.f32.round(r).to_u32() << 16) | (std.f32.round(g).to_u32() << 8) | std.f32.round(b).to_u32()
+}
+
+fn spectrum() -> win.Image {
+    let pixels: Vec<u32> = []
+    for y in 0..256u32 {
+        let saturation = 1.0 - y.to_f32() / 255.0
+        for x in 0..256u32 {
+            pixels.push(Tone { hue: 359.0 * x.to_f32() / 255.0, saturation, value: 1.0 }.color())
+        }
+    }
+    win.Image { w: 256, h: 256, pixels: move pixels }
+}
+
+fn Tone.pick(mut t: Tone, x: f32, y: f32, size: f32) {
+    let edge = std.num.max(1.0, size - 1.0)
+    t.hue = std.num.clamp(x / edge, 0.0, 1.0) * 359.0
+    t.saturation = 1.0 - std.num.clamp(y / edge, 0.0, 1.0)
+}
+
+fn Tone.adjust(mut t: Tone, id: Spot, code: u32) -> bool {
+    if id == .Spectrum && code >= 37 && code <= 40 {
+        if code == 37 || code == 39 {
+            t.hue = std.f32.round(t.hue) + if code == 37 { -1.0 } else { 1.0 }
+            if t.hue < 0.0 { t.hue = 359.0 } else if t.hue >= 360.0 { t.hue = 0.0 }
+        } else {
+            t.saturation = std.num.clamp(std.f32.round(t.saturation * 100.0) + if code == 40 { -1.0 } else { 1.0 }, 0.0, 100.0) / 100.0
+        }
+        return true
+    }
+    if id != .Brightness { return false }
+    let step = slider_step(code) ?? { return false }
+    t.value = std.num.clamp(std.f32.round(100.0 * t.value) + step, 0.0, 100.0) / 100.0
+    true
+}
+
+fn State.border_event(mut s: State, mut p: pane.Pane<Spot>, tone: Tone, event: win.Event, touch: Option<pane.Touch<Spot>>) -> bool {
+    let next = tone
+    if event is .Key { code, .. } {
+        if !next.adjust(p.focus ?? Spot.Background, code) { return false }
+    } else {
+        let a = touch ?? { return false }
+        if !(a.id is .Spectrum | .Brightness) { return false }
+        if !(a.kind is .Press | .Twice | .Drag { .. } | .Wheel { .. }) { return true }
+        let at = p.place(a.id) ?? { return true }
+        let size = at.w
+        if a.kind is .Wheel { dy, .. } {
+            next.value = std.num.clamp(next.value - dy / 100.0, 0.0, 1.0)
+        } else if a.id == .Spectrum {
+            if event is .Access { action: .Position(hue), .. } { next.hue = std.f64.round(hue).to_f32() }
+            else { next.pick(a.x, a.y, size) }
+        } else {
+            let f = std.num.clamp((a.x - 4.0) / (size - 8.0), 0.0, 1.0)
+            next.value = if event is .Access { action: .Position(value), .. } { std.f64.round(value).to_f32() / 100.0 } else { std.f32.floor(f * 100.0) / 100.0 }
+        }
+        p.focus = .Some(a.id)
+    }
+    s.dialog = .Some(.Border(next))
+    p.stale = true
+    true
+}
+
+fn State.border_dialog(mut s: State, mut p: pane.Pane<Spot>, tone: Tone) needs { pane.Ink } {
+    let t = s.theme
+    if p.kept(SPECTRUM).is_none() {
+        p.keep(SPECTRUM, spectrum())
+        let pixels: Vec<u32> = []
+        for x in 0..312u32 { pixels.push((((311 - x) * 255 + 155) / 311) << 24) }
+        p.keep(BRIGHTNESS, win.Image { w: 312, h: 1, pixels: move pixels })
+    }
+    let size = std.num.min(256.0f32, p.h - TOP - 171.0)
+    let h = size + 156.0
+    let x = 25.0 + std.f32.round((256.0 - size) / 2.0)
+    let (a, b) = (tone.hue / 359.0 * (size - 1.0), (1.0 - tone.saturation) * (size - 1.0))
+    let thumb = 4.0 + 304.0 * tone.value
+    let color = tone.color()
+    let name = color_name(color)
+    let value = std.f32.round(100.0 * tone.value).to_u32()
+    let full = Tone { value: 1.0, ..tone }.color()
+    let bright = (full >> 16 & 255) * 299 + (full >> 8 & 255) * 587 + (full & 255) * 114 > 128000
+    let square = pane.rect(x, 25.0, size, size)
+    let preview = pane.rect(x + size + 12.0, 25.0, 44.0, size)
+    let track = pane.rect(25.0, size + 42.0, 312.0, 44.0)
+    let text = fluent.dialog_text(mut p, "", "", 312.0)
+    text.automation_id = "ContentScrollViewer"
+    p.fill(pane.rect(0.0, -TOP, p.w, p.h + TOP), t.pick(0x99FFFFFF, 0x99000000))
+    t.dialog_frame(mut p, text, h, .None, { smoke => .Dialog(smoke) }, { mut p =>
+        let _ = p.spot(square, .Spectrum)
+        p.image(SPECTRUM, square)
+        p.as_is({ mut p => p.fill(preview, color) })
+        for r in [square, preview] { p.ring(r, 0.0, t.card_line(), 2.0) }
+        p.within(square, { mut p =>
+            p.ring(pane.rect(x + a - 8.0, 17.0 + b, 16.0, 16.0), 8.0, if bright { 0xFF000000 } else { 0xFFFFFFFF }, 2.0)
+        })
+        t.stop(mut p, square, .Spectrum, 0.0)
+        let _ = p.spot(track, .Brightness)
+        p.wheel(track, .Brightness)
+        p.grip(track)
+        let scale = pane.rect(25.0, size + 56.0, 312.0, 11.0)
+        p.as_is({ mut p => p.fill(scale, full) })
+        p.image(BRIGHTNESS, scale)
+        p.round(pane.rect(21.0 + thumb, size + 50.0, 8.0, 24.0), 4.0, t.ink())
+        t.stop(mut p, track, .Brightness)
+        if p.reading {
+            let hue = std.f32.round(tone.hue).to_u32()
+            let sat = std.f32.round(100.0 * tone.saturation).to_u32()
+            let key = s.labels.get("ColorPickerAuxMode/Label", "Color picker", "Farbwähler")
+            let desc = s.labels.get("", "$name, Hue: $hue, Saturation: $sat, Brightness: $value", "$name, Farbton: $hue, Sättigung: $sat, Helligkeit: $value")
+            p.describe(.Spectrum, win.Control { role: .Slider, class_name: "Windows.UI.Xaml.Controls.Primitives.ColorSpectrum", name: key, automation_id: "ColorSpectrum", value: desc, invoke: false,
+                range: win.Range { value: hue.to_f64(), max: 359.0, small: 1.0, large: 10.0 } })
+            p.describe(.Brightness, win.Control { role: .Slider, name: s.labels.get("", "Brightness", "Helligkeit"), automation_id: "ThirdDimensionSlider", value: "$value, $name", invoke: false,
+                range: win.Range { value: value.to_f64(), max: 100.0, inset: 4.0, small: 1.0, large: 10.0 } })
+        }
+        let ok = s.labels.get("SnipOutlineColorOkButton/ToolTipService/ToolTip", "OK", "OK")
+        let cancel = s.labels.get("SnipOutlineColorCancelButton/AutomationProperties/Name", "Cancel", "Abbrechen")
+        t.button(mut p, pane.rect(25.0, h - 58.0, 150.0, 32.0), ok, .Answer(0), .Enter)
+        t.button(mut p, pane.rect(187.0, h - 58.0, 150.0, 32.0), cancel, .Answer(1))
+        p.identify(.Answer(0), "AcceptBorderColorButton", ok)
+        p.identify(.Answer(1), "CancelBorderColorButton", cancel)
+    }, 0.0, false)
+    if p.focus is .Some(.Spectrum) | .Some(.Brightness) {
+        let id = p.focus ?? { return }
+        let r = p.place(id) ?? { return }
+        let (left, top) = (r.x, r.y)
+        let label = if id == .Spectrum { name } else { s.labels.get("", "Value: $value ($name)", "Wert: $value ($name)") }
+        let near = if id == .Spectrum { pane.Near { x: left + a, y: top + b, along: 28.0, part: 1.0 } }
+            else { pane.Near { x: left + thumb, y: top, along: 12.0, part: 1.0 } }
+        t.tip(mut p, id, near, .Above, label)
+    }
+}

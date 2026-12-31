@@ -1,0 +1,467 @@
+namespace snippingtool
+
+test "settings leave a margin around the active control except for inline links" {
+    let options = Options { height: 900.0, reveal: .Some(.OpenDir(true)) }
+    let row = pane.rect(120.0, 170.0, 112.0, 32.0)
+    options.expose(.OpenDir(false), row, 200.0)
+    assert options.scroll.to == 0.0
+    options.expose(.OpenDir(true), row, 222.0)
+    assert options.scroll.to == 0.0
+    options.expose(.OpenDir(true), row, 200.0)
+    assert options.scroll.to == 22.0
+    options.expose(.OpenDir(true), pane.Rect { y: 12.0, ..row }, 200.0)
+    assert options.scroll.to == 0.0
+    options.expose(.OpenDir(true), pane.Rect { y: 856.0, ..row }, 200.0)
+    assert options.scroll.to == 700.0
+    options.reveal = .Some(.PickDir(true))
+    options.expose(.PickDir(true), row, 200.0)
+    assert options.scroll.to == 170.0
+}
+
+test "theme and GIF arrows wrap in display order without committing a choice" {
+    assert radio_step(.Appearance(0), 39) == .Some(.Appearance(1))
+    assert radio_step(.Appearance(1), 38) == .Some(.Appearance(0))
+    assert radio_step(.Appearance(2), 40) == .Some(.Appearance(0))
+    for code in [37u32, 38, 39, 40] {
+        assert radio_step(.Quality(false), code) == .Some(.Quality(true))
+        assert radio_step(.Quality(true), code) == .Some(.Quality(false))
+    }
+    assert radio_step(.Quality(false), 32).is_none() && radio_step(.Appearance(0), 9).is_none()
+}
+
+test "the outline picker opens on red and shows a different preview before confirming" {
+    provide { std.Unsafe } { provide { win.Sys, win.Ordinals, pane.Gdi, pane.Write } {
+        let labels = suite.Labels.open("WinBlood.Test", "apps\\snippingtool")
+        let s = State { theme: theme(1), labels, title: "", settings: Settings {}, menus: fluent.Menus.new<Spot>(), list: fluent.Choices.new() }
+        let p: pane.Pane<Spot> = pane.Pane.new(fluent.faces())
+        s.ask(mut p, .Border(Tone.from_color(s.settings.outline)))
+        let pic = p.render(1040, 840, { mut p => s.question(mut p) })
+        assert pic.pixels[400 * 1040 + 645] == 0xFFFF0000
+        s.dialog = .Some(.Border(Tone.from_color(0xFF1C5E2E)))
+        let changed = p.render(1040, 840, { mut p => s.question(mut p) })
+        assert changed.pixels[400 * 1040 + 645] == 0xFF1C5E2E && s.settings.outline == 0xFFFF0000
+    } }
+}
+
+test "opening the border picker never changes the selected RGB color" {
+    for r in 0..17u32 {
+        for g in 0..17u32 {
+            for b in 0..17u32 {
+                let c = 0xFF000000u32 | ((r * 255 / 16) << 16) | ((g * 255 / 16) << 8) | (b * 255 / 16)
+                assert Tone.from_color(c).color() == c
+            }
+        }
+    }
+}
+
+test "brightness preserves the hue picked in the spectrum, even through black" {
+    let tone = Tone.from_color(0xFFFF0000)
+    assert tone.adjust(.Spectrum, 39) && tone.adjust(.Spectrum, 40)
+    assert tone.hue == 1.0 && tone.saturation == 0.99
+    tone.pick(97.0, 75.0, 256.0)
+    assert tone.color() == 0xFF4BFF7D
+    tone.value = 0.37
+    assert tone.color() == 0xFF1C5E2E
+    assert tone.adjust(.Brightness, 36) && tone.color() == 0xFF000000
+    assert tone.adjust(.Brightness, 35) && tone.color() == 0xFF4BFF7D
+    tone.pick(-9.0, 400.0, 256.0)
+    assert tone.color() == 0xFFFFFFFF
+}
+
+test "shape opacity is a whole percentage and leaves transparent fill alone" {
+    let red = swatch(.Outline, 7).0
+    assert with_opacity(red, 50) == 0x80E61B1B
+    assert with_opacity(0, 100) == 0 && opacity(0) == 1
+    for level in 1..101u32 {
+        let color = with_opacity(red, level)
+        assert opacity(color) == level && (color & 0xFFFFFF) == 0xE61B1B
+    }
+}
+
+test "arrow keys stay in the palette and its rows contain six swatches" {
+    assert next_cell(7, 30, 38) == 1 && next_cell(7, 30, 40) == 13
+    assert next_cell(0, 30, 37) == 0 && next_cell(29, 30, 39) == 29
+    assert next_cell(3, 6, 40) == 3 && next_cell(4, 6, 35) == 5
+    assert next_cell(15, 18, 40) == 15 && next_cell(17, 18, 36) == 0
+    assert swatch(.Highlighter, 0).0 == swatch(.Pen, 11).0
+    assert swatch(.Fill, 0).0 == 0 && swatch(.Pen, 0).0 == 0xFF000000
+}
+
+test "saved brushes have independent widths and reopening returns to the last ink" {
+    let s = Settings { highlighter: true, shape: .Arrow }
+    s.set_weight(.Pen, 24)
+    s.set_weight(.Highlighter, 40)
+    s.set_weight(.Outline, 32)
+    s.set_weight(.BorderColor, 0)
+    let restored = win.from_json<Settings>(win.to_json(s)) ?? { assert false; return }
+    assert restored.ink() == .Highlighter && restored.shape.tool() == .Arrow
+    assert restored.tip == 24 && restored.nib == 40 && restored.width == 24 && restored.thickness == 1
+    let previous = win.from_json<Settings>("{\"tip\":17,\"nib\":16}") ?? { assert false; return }
+    assert previous.ink() == .Pen && previous.shape.tool() == .Rectangle && previous.tip == 17 && previous.nib == 16
+}
+
+test "a selection can reach the last pixel without leaving the desktop" {
+    let c = Capture { base: pane.Box.new(-1366, -300, 3286, 1600) }
+    c.point(4000, 1700)
+    assert c.x == 3285 && c.y == 1599
+    c.start(c.x, c.y)
+    c.point(3286, 1600)
+    assert c.area == pane.Box.new(3285, 1599, 1, 1)
+    c.point(-30, -10)
+    assert c.area == pane.Box.new(0, 0, 3285, 1599)
+    c.req.mode = .Window
+    c.stack = [Candidate { hwnd: 1, at: pane.Box.new(100, 200, 820, 490) }, Candidate { hwnd: 2, at: pane.Box.new(160, 260, 1200, 600) }]
+    c.point(280, 400)
+    assert c.area == c.stack[0].at
+    c.ready = true
+    c.point(1080, 420)
+    assert c.area == c.stack[0].at
+}
+
+test "dragging across the origin and against the edge of a second screen" {
+    let desktop = pane.Box.new(-1920, -180, 4480, 1620)
+    let at = between(10, 450, -250, -16)
+    assert at == pane.Box.new(-250, -16, 260, 466)
+    assert drag(at, desktop, .Centre, -3000, 1900) == pane.Box.new(-1920, 974, 260, 466)
+    assert drag(at, desktop, .TopRight, -320, -200, 16) == pane.Box.new(-250, -180, 16, 630)
+}
+
+test "a selection across displays remains pixel aligned when the controls change scale" {
+    let area = pane.Box.new(1839, 187, 861, 583)
+    for scale in [1.0f32, 1.25, 1.5, 1.75, 2.0] {
+        let monitor = Monitor { at: pane.Box.new(1920, 180, 2560, 1440), free: EMPTY, scale }
+        let v = monitor.view()
+        let room = v.rect(monitor.at)
+        let r = v.rect(area)
+        assert win.px(r.x, scale) == area.l && win.px(r.y, scale) == area.t
+        assert win.px(r.x + r.w, scale) == area.r && win.px(r.y + r.h, scale) == area.b
+        let left = middle(room, r, 502.0) - 251.0
+        assert left >= room.x + 1.0 && left + 502.0 <= room.x + room.w - 1.0
+    }
+}
+
+test "the bars of quick markup keep to the selection where the screen ends" {
+    let screen = Monitor { at: pane.Box.new(0, 0, 1920, 1080), free: pane.Box.new(0, 0, 1920, 1032), scale: 1.0 }
+    for (top, end, shapes, bars) in [
+        (300i32, 928i32, true, (952.0f32, 1009.0f32)), (300, 929, true, (172.0, 229.0)), (300, 958, true, (172.0, 229.0)), (300, 959, true, (228.0, 171.0))
+        (128, 950, true, (822.0, 879.0)), (129, 1070, true, (57.0, 0.0)), (128, 1070, true, (998.0, 941.0))
+        (300, 964, false, (988.0, 1045.0)), (76, 965, false, (4.0, 61.0)), (75, 965, false, (893.0, 950.0))
+        (40, 1650, true, (1008.0, 951.0))
+    ] { assert screen.stack(pane.Box.new(500, top, 400, end - top), shapes) == bars }
+}
+
+test "a snip leaves out the rest of the screen, even across a concave edge, and halves the pixels that a line halves" {
+    provide { std.Unsafe } { provide { pane.Gdi, pane.Write, win.Sys, win.Ordinals } {
+        let pic = win.Image { w: 4, h: 3, pixels: [0xFF000000 | i for i in 1..13u32] }
+        let rect = cut(pic, between(5, 3, 1, 0)) ?? { assert false; return }
+        assert rect.w == 3 && rect.h == 3 && rect.pixels == [pic.pixels[i] for i in [1u64, 2, 3, 5, 6, 7, 9, 10, 11]]
+        let p: pane.Pane<u32> = pane.Pane.new([])
+        let free = cut_along(mut p, pic, [(1.0, 0.0), (4.0, 0.0), (4.0, 3.0), (3.0, 3.0), (3.0, 1.0), (2.0, 1.0), (2.0, 3.0), (1.0, 3.0)]) ?? { assert false; return }
+        assert free.pixels[4] == 0 && free.pixels[7] == 0 && free.pixels[3] == pic.pixels[5] && free.pixels[8] == pic.pixels[11]
+        let half = cut_along(mut p, pic, [(0.0, 0.0), (1.5, 0.0), (1.5, 2.0), (0.0, 2.0)]) ?? { assert false; return }
+        assert half.w == 2 && half.h == 2 && half.pixels[0] == pic.pixels[0] && half.pixels[1] >> 24 == 128
+        assert cut_along(mut p, pic, [(1.0, 1.0), (3.0, 2.0), (1.0, 1.0)]).is_none()
+    } }
+}
+
+test "a rotated HDR display uses its own SDR white without changing the pixels beside it" {
+    let table = srgb(2000)
+    assert table[0] == 0 && table[0xBC00] == 0 && table[0x7E00] == 0
+    assert table[0x3800] == 137 && table[0x3C00] == 188 && table[0x4000] == 255 && table[0x4800] == 255
+    let pic = win.Image { w: 4, h: 4, pixels: Vec.filled(16, 0u32) }
+    let area = pane.Box.new(1, 1, 2, 2)
+    for (rotation, first, last) in [(1u32, 5u64, 6u64), (2, 6, 10), (3, 10, 9), (4, 9, 5)] {
+        hdr_row(mut pic, area, rotation, 0, [0x4000, 0x3C0040000000], table)
+        assert pic.pixels[first] == 0xFFFF0000
+        assert pic.pixels[last] == 0xFF00FFBC
+    }
+    assert pic.pixels[4] == 0 && pic.pixels[7] == 0 && pic.pixels[2] == 0 && pic.pixels[13] == 0
+}
+
+test "a stationary pointer cannot undo an arrow key when the overlay takes focus" {
+    let c = Capture { base: pane.Box.new(0, 0, 1920, 1080) }
+    assert c.mouse(400, 420)
+    c.point(410, 420)
+    c.keyboard = true
+    assert !c.mouse(400, 420) && c.keyboard && c.x == 410
+    assert c.mouse(400, 421) && !c.keyboard && c.x == 400 && c.y == 421
+}
+
+test "the picker reports sRGB bytes, rounds HSL and wraps at red" {
+    assert Format.Hex.color(0xFF090FA4) == "#090FA4"
+    assert Format.Rgb.color(0xFFFF6347) == "rgb(255, 99, 71)"
+    assert Format.Hsl.color(0xFFFF6347) == "hsl(9, 100%, 64%)"
+    assert Format.Hsl.color(0xFF00FF00) == "hsl(120, 100%, 50%)"
+    assert Format.Hsl.color(0xFFFF0001) == "hsl(0, 100%, 50%)"
+    assert Format.Hsl.color(0xFF808080) == "hsl(0, 0%, 50%)"
+    assert Format.Hsl.color(0xFFFFFFFF) == "hsl(0, 0%, 100%)"
+}
+
+test "a color has the name that Windows gives it" {
+    for (color, name) in [(0xFFFFFFFFu32, 5114u32), (0xFF000001, 5118), (0xFF909294, 5116), (0xFFFF6347, 5135), (0xFFD1B0AD, 5119), (0xFFFF0000, 5135),
+        (0xFFFF0040, 5135), (0xFF0067C0, 5153), (0xFF606438, 5140), (0xFF535B33, 5137), (0xFF879231, 5141)] {
+        assert shade(color) == name
+    }
+}
+
+test "Windows launches the snip, Print Screen and recording overlays with a root path" {
+    assert request("ms-screenclip:///?source=HotKey") == request("/clip")
+    assert request("ms-screenclip:///?source=PrintScreen") == request("/clip")
+    assert request("new-snip") == request("/clip") && request("new-snip-long") == .Some(Request { delay: 10 })
+    assert request("ms-screenclip:///?source=ScreenRecorderHotKey&type=recording") == request("/record")
+    assert request("MS-SCREENCLIP:///?TYPE=Recording&source=ScreenRecorderHotKey") == request("/record")
+    assert request("ms-screenclip:///capture/image?rectangle").is_none()
+}
+
+test "capture links require one bare image mode and always include the caller's choice" {
+    let r = request("ms-screenclip://capture/Image?FREEFORM&enabledModes=WindowSnip%2cRectangleSnip") ?? { assert false; return }
+    assert r.mode == .Free && r.offers(.Image, .Free) && r.offers(.Image, .Window) && r.offers(.Image, .Rectangle)
+    assert !r.save && !r.offers(.Image, .Full) && !r.offers(.Video, .Rectangle)
+    assert request("ms-screenclip://capture/image?rectangle=1").is_none()
+    assert request("ms-screenclip://capture/image?rectangle&window").is_none()
+    assert request("ms-screenclip://capture/image?enabledModes=All").is_none()
+    assert request("ms-screenclip://capture/video?api-version=1.15").is_none()
+    assert request("ms-screenclip://capture/video?window&auto-save") == .Some(Request { kind: .Video, enabled: 16 })
+    assert request("ms-screenclip:") == .Some(Request {})
+    assert request("ms-screenclip:?type=recording") == request("/record")
+    assert request("ms-screenclip://?clipType=Recording") == request("/record")
+    assert request("ms-screenclip://capture/image?rectangle&type=recording") == .Some(Request { enabled: 1, save: false })
+}
+
+test "a capture notification can reopen its saved file or a shared item, never a remote path" {
+    let path = "C:\\Screenshots\\A #1 & Ü+.png"
+    assert sketch(edit_link(path)) == .Some(.File(path))
+    assert sketch("ms-screensketch:edit?&filePath=C%3A%5CTemp%5CTest.png&isTemporary=true") == .Some(.File("C:\\Temp\\Test.png"))
+    assert sketch("ms-screensketch:edit?filePath=%5C%5Cserver%5Cshare%5CX.png").is_none()
+    assert sketch("ms-screensketch:edit?filePath=C:/x.png&sharedAccessToken=abc").is_none()
+    assert sketch("ms-screensketch:edit?isTemporary=true&sharedAccessToken=Ab%2D12") == .Some(.Token("Ab-12"))
+    assert sketch("ms-screensketch://edit?fileName=C:%5Ca.png").is_none()
+    assert sketch("other:edit?sharedAccessToken=Ab-12").is_none()
+}
+
+test "a scanned table pastes literal cell text and keeps empty edge cells" {
+    let html = table_html("\tA & B\t\r\n<Zürich>\t\t2")
+    assert html.contains("<tr><td></td><td>A &amp; B</td><td></td></tr><tr><td>&lt;Zürich&gt;</td><td></td><td>2</td></tr>")
+}
+
+test "redaction joins split addresses and numbers without crossing lines or leaving them in the text" {
+    let words: Vec<ocr.Word> = []
+    let line = 0u64
+    for row in ["Name hello @ example . org", "Tel +1 (202) 555-0145", "2024", "106", "Tokyo Berlin Oslo"] {
+        let x = 0
+        for word in row.split(" ") {
+            let at = pane.Box.new(x, line.to_i32() * 18, word.len().to_i32() * 8, 12)
+            words.push(ocr.Word { text: word.clone(), line, at })
+            x = at.r + if line == 4 { 30 } else { 6 }
+        }
+        line += 1
+    }
+    let bars = quick_redact(words, true, true)
+    assert bars.len() == 2
+    assert ocr.text(words, .Single, bars) == "Name Tel 2024 106 Tokyo Berlin Oslo"
+    assert ocr.text(words, .Table, bars) == "Name\r\nTel\r\n2024\r\n106\r\nTokyo\tBerlin\tOslo"
+    assert ocr.text(words, .Lines, quick_redact(words, false, true)).starts_with("Name hello @ example . org\r\nTel\r\n")
+    assert ocr.text(words, .Lines, quick_redact(words, true, false)).contains("Tel +1 (202) 555-0145")
+    assert ocr.lines(words[2..8]).len() == 2
+}
+
+test "redaction includes split mailbox names, country codes and extensions" {
+    for row in ["Name one . two + tag @ example . org", "Name a＠example.org", "Name + 49 30 555-0145 ext. 23", "Name +1 202 555‑0145,", "Name ０１２３４５６７８９"] {
+        let words: Vec<ocr.Word> = []
+        let x = 0i32
+        for word in row.split(" ") {
+            let at = pane.Box.new(x, 0, word.len().to_i32() * 8, 12)
+            words.push(ocr.Word { text: word.clone(), line: 0, at })
+            x = at.r + 6
+        }
+        assert ocr.text(words, .Lines, quick_redact(words, true, true), "[x]") == "Name [x]"
+    }
+    let alongside = [
+        ocr.Word { text: "user@example.org", line: 0, at: pane.Box.new(10, 0, 130, 18) }
+        ocr.Word { text: "+1", line: 0, at: pane.Box.new(147, 0, 20, 18) }
+        ocr.Word { text: "202-555-0145", line: 0, at: pane.Box.new(174, 0, 110, 18) }
+    ]
+    assert ocr.text(alongside, .Lines, quick_redact(alongside, true, false), "[x]") == "[x] +1 202-555-0145"
+    assert ocr.text(alongside, .Lines, quick_redact(alongside, false, true), "[x]") == "user@example.org [x]"
+}
+
+test "remove the selected redaction as one gesture without uncovering a different one" {
+    let words = [
+        ocr.Word { text: "Call", line: 0, at: pane.Box.new(10, 4, 28, 12) }
+        ocr.Word { text: "202", line: 0, at: pane.Box.new(44, 4, 24, 12) }
+        ocr.Word { text: "555-0145", line: 0, at: pane.Box.new(74, 4, 63, 12) }
+        ocr.Word { text: "x@example.org", line: 1, at: pane.Box.new(10, 26, 100, 12) }
+    ]
+    let e = Editor { sheet: markup.Sheet.new(150, 45) }
+    e.sheet.edit([markup.Mark.mask(b) for b in quick_redact(words, true, true)], [])
+    assert e.selected_masks(words).is_empty()
+    let ids = e.selected_masks(words[1..2])
+    assert ids == [0u64]
+    e.sheet.edit([], ids)
+    assert ocr.text(words, .Lines, e.redactions(), "[x]") == "Call 202 555-0145\r\n[x]"
+    e.sheet.undo()
+    assert ocr.text(words, .Lines, e.redactions(), "[x]") == "Call [x]\r\n[x]"
+}
+
+test "two shots in the same second keep both originals" {
+    provide { std.Unsafe } { provide { image.Wic, win.Sys, win.Ordinals, std.sys.Host } {
+        let com = win.Apartment.new()
+        defer com.close()
+        let dir = std.r#test.TempDir.with_prefix("shots")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let base = dated("Shot", [2026, 8, 5, 23, 9, 5, 12, 72])
+        assert base == "Shot 2026-08-23 090512"
+        let first = autosave(dir.path(), base, win.Image { w: 1, h: 1, pixels: [0xFF112233] })
+        let next = autosave(dir.path(), base, win.Image { w: 1, h: 1, pixels: [0xFF556677] })
+        assert first != "" && next != "" && first != next
+        assert win.file_name(next) == "$base (2).png"
+        let a = image.read(first) ?? { assert false; return }
+        let b = image.read(next) ?? { assert false; return }
+        assert a.pixels[0] == 0xFF112233 && b.pixels[0] == 0xFF556677
+    } }
+}
+
+test "the first window under the pointer wins even when its visible edge is the desktop edge" {
+    let small = Candidate { hwnd: 1, at: pane.Box.new(0, 10, 70, 32) }
+    let big = Candidate { hwnd: 2, at: pane.Box.new(0, 0, 300, 240) }
+    let stack = [small, big]
+    assert under(stack, 0, 10) == .Some(small)
+    assert under(stack, 70, 10) == .Some(big)
+    assert under(stack, 0, 42) == .Some(big)
+    assert under(stack, -1, 10).is_none()
+}
+
+test "the ruler straightens a stroke and turns about the pointer" {
+    let r = Ruler { on: true }
+    let at = pane.rect(0.0, 0.0, 1000.0, 640.0)
+    assert r.point(at, 560.0, 311.0, .Press) == .Some((560.0, 320.0))
+    assert r.point(at, 830.0, 359.0, .Drop) == .Some((830.0, 320.0))
+    assert r.point(at, 553.0, 380.0, .Wheel { dx: 0.0, dy: -4.0, ctrl: false, finger: false }).is_none()
+    assert r.angle == 4 && std.f32.abs(r.axis(at).distance(553.0, 380.0)) < 0.01
+}
+
+test "a frame goes around a snip and shows as much again where that lets see through" {
+    let pic = win.Image { w: 5, h: 4, pixels: Vec.filled(20, 0xFFAABBCCu32) }
+    pic.pixels[0] = 0
+    pic.pixels[1] = 0x80000000
+    pic.pixels[7] = 0
+    let out = framed(pic, 0xFFFF0000, 1)
+    assert out.w == 7 && out.h == 6 && out.pixels[0] == 0xFFFF0000 && out.pixels[41] == 0xFFFF0000
+    assert out.pixels[8] == 0xFFFF0000 && out.pixels[9] == 0xFF7F0000 && out.pixels[10] == 0xFFAABBCC && out.pixels[17] == 0
+}
+
+test "edited pictures can be offered as a bitmap without a window or a share target" {
+    provide { std.Unsafe } { provide { win.Sys, win.Ordinals, winrt.Runtime, winrt.Transfer, image.Wic, std.sys.Host } {
+        let hr = winrt.Runtime.start(1)
+        defer { if hr >= 0 { winrt.Runtime.stop() } }
+        let pic = win.Image { w: 1, h: 2, pixels: [0xFFAABBCC, 0x80000080] }
+        let item = winrt.data("Card") ?? { assert false; return }
+        defer item.release()
+        let stream = image.png_stream(pic) ?? { assert false; return }
+        let ok = winrt.set_bitmap(item, stream)
+        stream.release()
+        assert ok
+        let at = 0u64
+        assert item.get(6, mut at) == 0
+        let data = win.Object { at }
+        defer data.release()
+        let key = winrt.string("Bitmap")
+        defer { let _ = winrt.Runtime.free(key) }
+        let found = 0u64
+        assert data.ask(10, key, mut found) == 0 && found == 1
+        assert data.get(18, mut at) == 0
+        let op = winrt.Operation.take(at) ?? { assert false; return }
+        defer op.close()
+        assert op.wait(5000)
+        let bitmap = op.result() ?? { assert false; return }
+        bitmap.release()
+    } }
+}
+
+test "Tab crosses toolbars at the first or last enabled command and the arrows stay in the bar" {
+    let buttons: Vec<pane.Spot<Spot>> = []
+    for id in [Spot.New, .Switch, .Still, .Record, .Area, .Delay, .Pen, .Highlighter, .Shapes, .Crop, .Text, .Redo, .Paint, .Save, .Share, .More, .Picture] {
+        buttons.push(pane.Spot { id, at: EMPTY, hit: EMPTY, floats: false })
+    }
+    assert command_key(buttons, .Switch, 39, false, false) == .Some(.Area)
+    assert command_key(buttons, .New, 37, false, false) == .Some(.Delay)
+    assert command_key(buttons, .Shapes, 40, false, false) == .Some(.Pen)
+    assert command_key(buttons, .Crop, 9, false, false) == .Some(.Redo)
+    assert command_key(buttons, .Crop, 9, true, false) == .Some(.Shapes)
+    assert command_key(buttons, .Picture, 9, false, false) == .Some(.New)
+    assert command_key(buttons, .Share, 9, true, false) == .Some(.Redo)
+    assert command_key(buttons, .More, 39, false, false) == .Some(.Paint)
+    assert command_key(buttons, .More, 39, false, true) == .Some(.More)
+    assert command_key(buttons, .Play, 39, false, true).is_none()
+}
+
+@tag("mode")
+test "closed capture lists use their own order and omit unavailable recording options" {
+    let s = Settings { mode: .Window, delay: 5 }
+    assert s.choice(.Area, 38) == .Some(.Choose(.Rectangle))
+    assert s.choice(.Area, 35) == .Some(.Choose(.Free))
+    assert s.choice(.Delay, 38) == .Some(.Seconds(3))
+    assert s.choice(.Delay, 40) == .Some(.Seconds(10))
+    s.recording = true
+    assert s.choice(.Delay, 40).is_none() && s.choice(.Area, 35) == .Some(.Choose(.Window))
+}
+
+test "only the modes the caller offered can be reached from the keyboard" {
+    let r = Request { mode: .Window, enabled: 10 }
+    assert !r.switchable()
+    assert r.area_key(38) == .Some(.Choose(.Window))
+    assert r.area_key(40) == .Some(.Choose(.Free))
+    assert r.area_key(39).is_none()
+    r.enabled |= 16
+    assert r.switchable()
+    r.kind = .Video
+    r.mode = .Rectangle
+    assert r.area_key(35) == .Some(.Choose(.Rectangle))
+}
+
+test "a rejected microphone, a missing speaker and a lost stream have different remedies" {
+    assert sound_failure(0x80070005, 0x80070490, true) == .MicDenied
+    assert sound_failure(0, 0x80070490, true) == .NoOutput
+    assert sound_failure(0x8889000A, 0, true) == .Busy
+    assert sound_failure(0, 0, true) == .AudioLost
+    assert sound_failure(0, 0, false) == .NoAudio
+    assert sound_failure(0x80070490, 0, true) == .NoAudio
+}
+
+test "the recording clock shows hours and odd selections never capture an extra pixel" {
+    assert clock(3902000) == "01∶05∶02"
+    let base = pane.Box.new(-1920, -180, 4480, 1620)
+    assert recording_area(base, pane.Box.new(241, 150, 601, 365)) == pane.Box.new(-1679, -30, 600, 364)
+}
+
+test "trim time shows hundredths and adds the hour for long recordings" {
+    assert trim_time(3661130) == "01:01:01.13" && trim_time(9999) == "00:09.99"
+}
+
+test "both GIF quality levels keep thirty seconds of video at their original speed" {
+    for high in [false, true] {
+        let g = GifInfo { width: 3840, height: 2160, ms: 30000, high }
+        assert g.side(g.width) == g.limit() && g.side(g.height) == if high { 1080 } else { 720 }
+        let (frames, duration) = (0u64, 0u64)
+        for i in 1..901u64 {
+            let (n, delay) = g.time(i * record.SECOND / 30, frames)
+            if n == frames { assert delay == 0 }
+            frames = n
+            duration += delay.to_u64()
+        }
+        assert frames == g.rate() * 30 && duration == 3000
+    }
+    let short = GifInfo { width: 640, height: 360, ms: 5952 }
+    assert short.time(59520000, 71) == (72, 3)
+}
+
+test "a code opens in any case, and its menu leaves out a scheme in small letters" {
+    for (text, kind, shown) in [
+        ("https://example.org/a", Content.Link, "example.org/a"), ("HTTP://EXAMPLE.ORG", .Link, "HTTP://EXAMPLE.ORG"), ("tel:+49123", .Phone, "+49123"),
+        ("mailto:a@example.org", .Mail, "a@example.org"), ("www.example.org", .Words, "www.example.org"), ("ms-settings:about", .Words, "ms-settings:about")
+    ] {
+        let (found, start) = content(text)
+        assert found == kind
+        assert text[start..] == shown
+    }
+}

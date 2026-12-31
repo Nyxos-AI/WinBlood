@@ -1,0 +1,382 @@
+namespace snippingtool
+
+pub struct Editor {
+    open: bool = false
+    file: str = ""
+    name: str = ""
+    sheet: markup.Sheet = markup.Sheet.new(0, 0)
+    view: pane.View = pane.View { x: 0.0, y: 0.0, scale: 1.0 }
+    viewport: Viewport = Viewport {}
+    crop: pane.Box = EMPTY
+    tool: Spot = .Pen
+    /// How often the button of the shapes was pressed.
+    shaped: f32 = 0.0
+    /// Only the last shape is adjustable. Once deselected it is an ordinary stroke.
+    selected: Option<u64> = .None
+    moving: Option<ShapeDrag> = .None
+    pan: Option<(f32, f32)> = .None
+    ruler: Ruler = Ruler {}
+    draft: Option<markup.Mark> = .None
+    deadline: u64 = 0
+    review: Option<(u64, str)> = .None
+    /// Whether text was searched for and there is none.
+    textless: bool = false
+    /// The QR codes that were found with it.
+    codes: Vec<(str, pane.Box)> = []
+    /// The one whose text was copied, and when.
+    copied: Option<(u64, u64)> = .None
+    ink: Option<markup.Mark> = .None
+    erase: Vec<u64> = []
+}
+
+fn State.choose(mut s: State, mut p: pane.Pane<Spot>, w: win.Window) needs { App } {
+    let pictures = s.labels.get("", "Pictures and recordings", "Bilder und Aufzeichnungen")
+    let all = s.labels.get("", "All files", "Alle Dateien")
+    let d = win.FileDialog { many: false, kinds: [(pictures, "*.png;*.jpg;*.jpeg;*.bmp;*.gif;*.tiff;*.tif;*.webp;*.heic;*.avif;*.mp4;*.mov;*.m4v;*.wmv;*.avi"), (all, "*.*")] }
+    if s.pick_file(mut p, w, d) is .Some(path) { s.proceed(mut p, w, .Load(path)) }
+}
+
+/// What is chosen in a dialog, which stops all motion in the window.
+fn State.pick_file(mut s: State, mut p: pane.Pane<Spot>, w: win.Window, d: win.FileDialog) -> Option<str> needs { App } {
+    p.come_to_rest({ mut p => s.show(mut p, w) })
+    let paths = d.show(w.hwnd)?.paths
+    if paths.is_empty() { .None } else { .Some(paths[0].clone()) }
+}
+
+fn State.set_picture(mut s: State, mut p: pane.Pane<Spot>, w: win.Window, move pic: win.Image, file: str, name: str) needs { App } {
+    s.close_movie()
+    s.editor = Editor { open: true, file: file.clone(), name: name.clone(), tool: s.settings.ink(), sheet: markup.Sheet.new(pic.w, pic.h) }
+    s.editor.sheet.free = true
+    p.keep(PICTURE, move pic)
+    s.arrange(mut p, w)
+}
+
+fn State.arrange(mut s: State, mut p: pane.Pane<Spot>, w: win.Window) needs { App } {
+    s.reader.clear()
+    s.told = .None
+    s.options.open = false
+    if p.kept(PAINT).is_none() && win.file_icon("${win.windows()}\\System32\\mspaint.exe") is .Some(icon) { p.keep(PAINT, move icon) }
+    p.focus = .Some(.Picture)
+    if s.movie.is_none() { resize(w, win.px(1200.0, w.scale()), win.px(800.0, w.scale())) }
+}
+
+/// Makes room for what came into the window, whose size counts with its frame, where it is.
+fn resize(w: win.Window, width: i32, height: i32) needs { win.Sys } {
+    if !w.zoomed() { let _ = win.Sys.place_window(w.hwnd, 0, 0, 0, width, height, 0x16) }
+}
+
+fn State.save_as(mut s: State, mut p: pane.Pane<Spot>, w: win.Window) -> bool needs { App } {
+    if s.movie.is_some() { return s.save_movie(mut p, w) }
+    let dir = std.path.parent(s.editor.file) ?? ""
+    let d = win.FileDialog { saves: true, many: false, name: s.editor.name.clone(), folder: dir, extension: "png", kinds: [("PNG", "*.png"), ("JPEG", "*.jpg;*.jpeg"), ("GIF", "*.gif"), ("Bitmap", "*.bmp")] }
+    let file = s.pick_file(mut p, w, d) ?? { return false }
+    let before = win.FileStamp.at(file)
+    let pic = s.editor.sheet.render(mut p, PICTURE, EMOJI)
+    if win.Pending.open(file) is .Some(output) {
+        let written = image.write(output.stream, file, pic)
+        if output.finish(written, win.can_replace(file, before)) {
+            s.editor.file = file.clone()
+            s.editor.name = win.name_on_disk(file)
+            s.editor.sheet.saved()
+            return true
+        }
+    }
+    s.ask(mut p, .Message(s.title.clone(), s.labels.get("ErrorSaving", "Couldn’t save that image.", "Das Bild konnte nicht gespeichert werden.")))
+    false
+}
+
+fn State.edit(mut s: State, mut p: pane.Pane<Spot>, w: win.Window, id: Spot) needs { App } {
+    if !s.editor.open { return }
+    match id {
+        .Pen | .Highlighter | .Eraser | .Shapes => {
+            let current = s.editor.tool == id && s.reader.area.is_empty()
+            s.reader.clear()
+            s.editor.selected = .None
+            if current && id != .Shapes { s.flyout = .Some(id) }
+            if id is .Pen | .Highlighter { s.settings.highlighter = id == .Highlighter }
+            s.editor.tool = id
+            if id == .Shapes && !s.capture.active() { p.focus = .Some(.Smile); s.editor.shaped += 1.0 }
+            return
+        }
+        .Save => { let _ = s.save_as(mut p, w); return }
+        .Undo | .Redo => {
+            if id == .Undo { s.editor.sheet.undo() } else { s.editor.sheet.redo() }
+            s.editor.selected = .None
+            if !s.capture.active() && p.focus == .Some(id) {
+                if id == .Undo && !s.editor.sheet.can_undo() { p.focus = .Some(.Redo) }
+                if id == .Redo && !s.editor.sheet.can_redo() { p.focus = .Some(.Paint) }
+            }
+        }
+        .Zoom(step) => { s.editor.viewport.zoom_by(step, if s.theme.animated { win.now() } else { 0 }); return }
+        _ => {}
+    }
+    if !s.capture.active() && (id == .Copy || s.settings.shots.copy) {
+        s.output(mut p, w, .Copy)
+    }
+}
+
+fn State.picture(mut s: State, mut p: pane.Pane<Spot>) needs { pane.Ink } {
+    let t = s.theme
+    let cropping = !s.editor.crop.is_empty()
+    let bottom = p.w < 832.0 && !cropping
+    let at = pane.rect(0.0, 80.0, p.w, p.h - 80.0 - if bottom { 48.0 } else { 0.0 })
+    p.fill(pane.rect(0.0, BAR, p.w, 1.0), t.pick(0x14000000, 0x15FFFFFF))
+    p.fill(at, t.pick(0xC8FFFFFF, 0x803A3A3A))
+    if cropping {
+        p.fill(pane.Rect { h: 1.0, ..at }, 0x4D000000)
+        s.apply_bar(mut p)
+    }
+    else {
+        s.toolbar(mut p, p.w >= 1024.0 || p.w >= 660.0 && p.w < 832.0)
+        s.edit_bar(mut p, if bottom { p.h - 48.0 } else { TOP })
+        s.more(mut p)
+    }
+    let _ = p.spot(at, .Picture, false)
+    if p.reading {
+        let name = if s.editor.selected.is_some() {
+            s.labels.get("AnnotateCanvas/WetShapeExist/AutomationProperties/Name",
+                "Annotation Canvas, use arrow keys to move the drawn shape. Use Alt and arrow keys to rotate the shape. Use shift and arrow keys to resize the shape.",
+                "Anmerkungsbereich. Verschieben Sie die Form mit den Pfeiltasten. Mit Alt und den Pfeiltasten drehen Sie die Form, mit der Umschalttaste und den Pfeiltasten ändern Sie die Größe.")
+        } else { s.labels.get("AnnotateCanvas/AutomationProperties/Name", "Annotation canvas", "Zeichenbereich für Anmerkungen") }
+        p.element(at, win.Control { role: .Group, class_name: "NamedContainerAutomationPeer", automation_id: "AnnotateCanvas", name })
+    }
+    let marked = p.stop(.Picture)
+    p.wheel(at, .Picture)
+    p.grip(at)
+    // The picture stays where it is until the frame around what is cropped is let go.
+    let part = if !cropping { s.editor.sheet.area } else if p.held is .Some(.Handle(_)) { s.editor.viewport.part } else { s.editor.crop }
+    s.editor.viewport.resize(at, s.editor.sheet.area, p.scale, .Some(part))
+    let time = win.now()
+    let surface = s.editor.viewport.frame(time)
+    let (x, y) = (surface.x.place(time), surface.y.place(time))
+    if x != surface.x.to || y != surface.y.to || surface.zoom != s.editor.viewport.zoom { p.moves = true }
+    let v = surface.view(x, y)
+    s.editor.view = v
+    let found = !s.reader.area.is_empty() && s.reader.job.is_none()
+    p.viewer(at, win.Control { role: .Pane, class_name: "ScrollViewer", automation_id: "AnnotateCanvasScrollViewer" }, { mut p =>
+        if p.reading && !cropping && s.reader.area.is_empty() { p.element(at, win.Control { role: .Pane, class_name: "InkCanvas", automation_id: "AnnotateInkCanvas" }) }
+        s.editor.canvas(mut p, s.reader.area.is_empty() && !cropping)
+        if s.editor.ruler.on && s.reader.area.is_empty() && !cropping { p.as_is({ mut p => s.editor.ruler.draw(mut p, at) }) }
+        if p.reading && !s.reader.area.is_empty() {
+            let name = s.labels.get("TextActionsOverlay/AutomationProperties/Name", "Scan text overlay", "Überlagerung von gescanntem Text")
+            p.element(v.rect(s.reader.area), win.Control { role: .Group, automation_id: "TextActionsOverlay", class_name: "NamedContainerAutomationPeer", name })
+        }
+        if found {
+            s.reader.highlight(mut p, v, 0x4D0078D4, 0xA0505050, 8, [at.grown(12) for (_, at) in s.editor.codes], 4.0 * v.scale)
+            s.code_buttons(mut p)
+        }
+        s.scan_frame(mut p, v.rect(s.editor.sheet.extent()), 1500.0)
+        s.scan_note(mut p, at, 84.0, -80.0)
+        if cropping {
+            let frame = v.rect(s.editor.crop)
+            dim(mut p, at, frame)
+            p.as_is({ mut p => s.handles(mut p, frame, false) })
+        }
+        surface.bars(mut p, t, x, y)
+    }, .Some(.Picture))
+    if found {
+        s.text_tools(mut p)
+        s.review_note(mut p)
+    } else if s.reader.area.is_empty() && s.editor.tool == .Shapes && !cropping {
+        let ms = if t.animated { std.num.min(p.age(.Shapes), p.keeps(.Shapes, s.editor.shaped)) } else { std.f32.INFINITY }
+        let up = 48.0 * (1.0 - pane.ease(ms / 250.0, 0.0, 0.0, 0.0, 1.0))
+        if up > 0.0 { p.moves = true }
+        p.within(at, { mut p => p.shift(0.0, -up, { mut p => s.shape_bar(mut p, p.w / 2.0, 86.0) }) })
+    }
+    if marked {
+        p.ring(at, 0.0, t.text(), 2.0)
+        p.ring(at.within(2.0), 0.0, t.pick(0xB3FFFFFF, 0xB3000000), 1.0)
+    }
+}
+
+fn Editor.canvas(mut e: Editor, mut p: pane.Pane<Spot>, tools: bool) needs { pane.Ink } {
+    if e.deadline != 0 {
+        let time = win.now()
+        e.hold(time)
+        if e.deadline > time { p.later((e.deadline - time).to_u32()) }
+    }
+    let v = e.view
+    if tools && e.selected is .Some(i) {
+        e.sheet.paint(mut p, v, PICTURE, EMOJI, [i])
+        p.as_is({ mut p => selected_shape(mut p, e.draft ?? e.sheet.marks[i], v) })
+    } else {
+        e.sheet.paint(mut p, v, PICTURE, EMOJI, e.erase)
+        if e.draft is .Some(m) { e.sheet.draw(mut p, m.smoothed(), v, EMOJI) }
+    }
+}
+
+/// The room a button of a command bar takes for a screen reader.
+fn command_bounds(at: pane.Rect) -> pane.Rect { pane.rect(at.x - 2.0, at.y - 6.0, 40.0, 48.0) }
+
+fn State.ink_bar(mut s: State, mut p: pane.Pane<Spot>, x: f32, y: f32, quick: bool) needs { pane.Ink } {
+    let t = s.theme
+    p.fill(pane.rect(x + 164.0, y + 6.0, 1.0, 24.0), t.divider())
+    if !quick { p.fill(pane.rect(x + 257.0, y + 6.0, 1.0, 24.0), t.divider()) }
+    for (id, icon, dx) in [(Spot.Pen, 0xE76Du32, 0.0f32), (.Highlighter, 0xE7E6, 40.0), (.Eraser, 0xED60, 80.0), (.Shapes, 0xEC7C, 120.0), (.Crop, 0xE7A8, 173.0), (.Text, 0xEA9C, 213.0), (.Undo, 0xE7A7, 262.0), (.Redo, 0xE7A6, 298.0)] {
+        if quick && (id == .Crop || id == .Text) { continue }
+        let shift = if quick && id == .Undo { 91.0 } else if quick && id == .Redo { 87.0 } else { 0.0 }
+        let r = pane.rect(x + dx - shift, y, 36.0, 36.0)
+        if p.reading && id is .Pen | .Crop {
+            let key = if id == .Pen { "PrimaryInkToolbar" } else { "SecondaryInkToolbar" }
+            p.element(pane.Rect { w: if id == .Pen { 156.0 } else { 76.0 }, ..r }, win.Control { role: .Pane, class_name: "InkToolbar", automation_id: key })
+        }
+        let command = if quick { command_bounds(r) } else { pane.Rect { y: r.y - 6.0, h: 48.0, ..r } }
+        if id == .Text && s.editor.textless {
+            glyph(mut p, icon, r, t.text_disabled())
+            if p.reading { p.element(r, win.Control { role: .Toggle, class_name: "CheckBox", automation_id: "OcrOverlayButton", name: s.labels.get("OcrOverlayButton/AutomationProperties/Name", "Scan text", "Text scannen"), disabled: true }) }
+            continue
+        }
+        if id == .Undo && !s.editor.sheet.can_undo() || id == .Redo && !s.editor.sheet.can_redo() {
+            glyph(mut p, icon, r, t.text_disabled())
+            if p.reading {
+                let name = if id == .Undo { s.labels.get("UndoButton/AutomationProperties/Name", "Undo", "Rückgängig machen") }
+                    else { s.labels.get("RedoButton/AutomationProperties/Name", "Redo", "Wiederholen") }
+                let key = if id == .Undo { "Undo" } else { "Redo" }
+                p.element(command, win.Control { class_name: "AppBarButton", name, automation_id: if quick { "FloatingToolbar${key}Button" } else { "${key}BarButton" }, disabled: true })
+            }
+            continue
+        }
+        if (s.reader.area.is_empty() && s.editor.tool == id) || (!s.reader.area.is_empty() && id == .Text) {
+            p.round(r, 4.0, t.hover())
+            p.ring(r.within(1.0), 3.0, t.pick(0xFFFFFFFF, 0xFF454545), 2.0)
+            p.ring(r, 4.0, t.accent())
+            if id is .Pen | .Highlighter | .Eraser { glyph(mut p, 0xE70D, pane.rect(r.x, y + 25.0, r.w, 10.0), t.text(), 10.0) }
+        }
+        if id == .Pen || id == .Highlighter { glyph(mut p, if id == .Pen { 0xE88F } else { 0xE891 }, r, if id == .Pen { s.settings.pen } else { s.settings.marker }) }
+        s.button(mut p, id, r, icon)
+        if p.reading && id is .Undo | .Redo { p.bounds(id, command) }
+        s.explain(mut p, id)
+    }
+}
+
+fn State.edit_bar(mut s: State, mut p: pane.Pane<Spot>, top: f32) needs { pane.Ink } {
+    let t = s.theme
+    let full = p.w >= 1024.0 || p.w >= 660.0 && p.w < 832.0
+    let x = std.f32.round((p.w - 334.0) / 2.0 + if p.w < 832.0 { 2.0 } else if full { 3.0 } else { 25.5 })
+    if s.touch && (p.w < 832.0 || p.w >= 1060.0) {
+        if p.w < 832.0 { x += 20.0 }
+        let at = pane.rect(x - 40.0, top + 6.0, 36.0, 36.0)
+        if s.settings.writing { p.round(at, 4.0, t.hover()); p.ring(at, 4.0, t.accent()) }
+        s.button(mut p, .Finger, at, 0xE815)
+        s.explain(mut p, .Finger)
+    }
+    s.ink_bar(mut p, x, top + 6.0, false)
+    s.split(mut p)
+    let paint = pane.rect(p.w - if full { 301.0 } else { 221.0 }, TOP + 6.0, if full { 120.0 } else { 40.0 }, 36.0)
+    let lit = p.spot(paint, .Paint)
+    t.subtle(mut p, paint, lit)
+    let logo = pane.rect(paint.x + if full { 14.0 } else { 12.0 }, paint.y + 10.0, 16.0, 16.0)
+    if p.kept(PAINT).is_some() { p.image(PAINT, logo) }
+    else { glyph(mut p, 0xE790, pane.rect(paint.x, paint.y, 40.0, 36.0), t.accent()) }
+    if p.reading { p.element(logo, win.Control { role: .Image }) }
+    if full {
+        let text = s.labels.get("EditInPaintButton/Label", "Edit in Paint", "In Paint bearbeiten")
+        p.text(text, fluent.BODY, t.text_of(lit), pane.rect(paint.x + 38.0, TOP + 14.0, 69.0, 20.0))
+        if p.reading { p.element(pane.rect(paint.x + 38.0, TOP + 14.0, 69.0, 19.0), win.Control { role: .Text, automation_id: "EditInPaintButtonContent", name: text }) }
+    }
+    t.stop(mut p, paint, .Paint, fluent.SQUARE)
+    if !full || p.reading { s.explain(mut p, .Paint) }
+    for (id, icon, dx) in [(Spot.Save, 0xE74Eu32, 179.0f32), (.Copy, 0xE8C8, 139.0), (.Share, 0xE72D, 99.0)] {
+        s.button(mut p, id, pane.rect(p.w - dx, TOP + 6.0, 36.0, 36.0), icon)
+        if id == .Share && p.reading { p.bounds(id, pane.rect(p.w - dx - 2.0, TOP, 40.0, 48.0)) }
+        s.explain(mut p, id)
+    }
+}
+
+fn State.draw_on(mut s: State, mut p: pane.Pane<Spot>, w: win.Window, a: pane.Touch<Spot>) needs { App } {
+    let (mx, my) = p.mouse()
+    p.stale = true
+    if s.editor.ruler.on && s.reader.area.is_empty() && s.editor.crop.is_empty() {
+        let at = pane.rect(0.0, 80.0, p.w, p.h - 80.0 - if p.w < 832.0 { 48.0 } else { 0.0 })
+        let point = s.editor.ruler.point(at, mx, my, a.kind) ?? { return }
+        mx = point.0; my = point.1
+    }
+    let (x, y) = s.editor.view.pixel(mx, my)
+    if a.kind is .Wheel { dx, dy, ctrl, .. } {
+        if !s.capture.active() {
+            s.editor.viewport.wheel(dx, dy, ctrl, mx, my, if ctrl && !s.theme.animated { 0 } else { win.now() })
+        }
+        return
+    }
+    if !s.editor.crop.is_empty() { return }
+    if !s.reader.area.is_empty() {
+        let _ = s.reader.select(s.editor.view, mx, my, a.kind)
+        if a.kind is .Menu { s.text_menu(mut p, .TextContext) }
+        return
+    }
+    if a.kind is .Menu {
+        let marked = s.editor.selected is .Some(i) && handle_at(s.editor.sheet.marks[i], x, y, s.editor.view.scale).is_some()
+        if marked { s.shape_menu(p) } else if !s.capture.active() { s.context_menu(p, false) }
+        return
+    }
+    if a.kind is .Right | .Middle { return }
+    if a.kind is .Press | .Twice {
+        s.editor.pan = if w.pointer() == .Touch && !s.settings.writing && !s.capture.active() {
+            .Some((s.editor.viewport.x.to, s.editor.viewport.y.to))
+        } else { .None }
+    }
+    if s.editor.pan is .Some((sx, sy)) {
+        if a.kind is .Drag { dx, dy } {
+            s.editor.viewport.scrolled = win.now()
+            s.editor.viewport.pan(sx - dx, sy - dy)
+        }
+        if a.kind is .Drop | .Click { s.editor.pan = .None }
+        return
+    }
+    if a.kind is .Press | .Twice {
+        s.editor.cancel_mark()
+        if s.editor.pick(x, y) { return }
+        if !s.editor.sheet.free && !s.editor.view.rect(s.editor.sheet.area).contains(mx, my) { return }
+        if s.editor.tool != .Eraser {
+            let mark = match s.editor.tool {
+                .Highlighter => markup.Mark { tool: .Chisel, color: s.settings.marker, size: s.settings.nib.to_f32(), points: [(x, y)] }
+                .Shapes => markup.Mark { tool: s.settings.shape.tool(), color: s.settings.edge, fill: s.settings.fill, size: s.settings.width.to_f32(), points: [(x, y), (x, y)] }
+                _ => markup.Mark { tool: .Pen, color: s.settings.pen, size: s.settings.tip.to_f32(), points: [(x, y)] }
+            }
+            s.editor.draft = .Some(mark)
+        }
+    }
+    if s.editor.tool == .Eraser {
+        for i in 0..s.editor.sheet.count {
+            if s.editor.sheet.marks[i].hit(x, y, 6.0 / s.editor.view.scale) && !s.editor.erase.contains(i) { s.editor.erase.push(i) }
+        }
+    } else { s.editor.update_mark(x, y, win.Keys.now().shift) }
+    if a.kind is .Click | .Drop {
+        if s.editor.commit_mark() && s.settings.shots.copy { s.edit(mut p, w, .Copy) }
+    }
+}
+
+fn Editor.cancel_mark(mut e: Editor) {
+    e.erase.clear()
+    e.draft = .None
+    e.deadline = 0
+    e.ink = .None
+    e.moving = .None
+}
+
+fn Editor.commit_mark(mut e: Editor) -> bool {
+    defer { e.cancel_mark() }
+    let add: Vec<markup.Mark> = []
+    if e.draft.take() is .Some(m) {
+        if m.shape() {
+            if m.points[0] == m.points[1] { return false }
+            if e.moving.is_some() && e.selected is .Some(i) {
+                let old = e.sheet.marks[i]
+                if old.points == m.points && old.angle == m.angle { return false }
+                // Moving, turning and resizing finish the same undo step as drawing the shape.
+                e.sheet.marks[i] = move m
+                return true
+            }
+            // Undoing a conversion restores the freehand stroke first.
+            if e.ink.take() is .Some(ink) {
+                e.erase.push(e.sheet.count)
+                e.sheet.edit([ink.smoothed()], [])
+            }
+            e.selected = .Some(e.sheet.count)
+        }
+        add.push(m.smoothed())
+    }
+    if add.is_empty() && e.erase.is_empty() { return false }
+    e.sheet.edit(move add, e.erase)
+    true
+}
