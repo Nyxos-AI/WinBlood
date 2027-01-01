@@ -20,6 +20,7 @@ Both commands write to `build/`. The [build script](tools/Build.ps1) targets `x8
 - [apps](apps/) holds the apps, installer and indexer. Keep app-specific behavior here.
 - [pkg](pkg/README.md) holds reusable libraries. [internal/suite](internal/suite/) holds WinBlood settings, identity and launch rules.
 - [workspace.blood](workspace.blood) lists the packages. Each `package.blood` declares its dependencies.
+- [site](site/) is the website. It takes its numbers, texts and files from this repository. After changing the tables in the [benchmarks](benchmarks/README.md), run `npm install` and `npm run build` there.
 
 If you edit an app’s `icon.svg`, run `bun -i tools/icons.mjs` and include the updated `icon.ico`.
 
